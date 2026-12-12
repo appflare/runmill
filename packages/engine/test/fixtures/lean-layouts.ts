@@ -60,7 +60,7 @@ const V32_TABLES: Record<string, string[]> = {
     "CREATE TABLE IF NOT EXISTS kept_completion ( token_id TEXT PRIMARY KEY, result TEXT NOT NULL, kept_at INTEGER NOT NULL )",
   ],
   queue_item: [
-    "CREATE TABLE IF NOT EXISTS queue_item ( run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, payload TEXT, score INTEGER NOT NULL, state TEXT NOT NULL, started INTEGER NOT NULL DEFAULT 0, parent TEXT, leased_at INTEGER, enqueued_at INTEGER NOT NULL, tags TEXT, replay_of TEXT, concurrency_key TEXT, parent_run_id TEXT, root_run_id TEXT, batch_id TEXT, batch_settle INTEGER, resume_at INTEGER, dispatch_ack INTEGER NOT NULL DEFAULT 0, pending_version INTEGER, code_version TEXT, code_tag TEXT, drifted INTEGER, parked_at INTEGER, token_at INTEGER, metered INTEGER, dispatch_lease INTEGER, schedule_tick TEXT, seq INTEGER ) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS queue_item ( run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, payload TEXT, score INTEGER NOT NULL, state TEXT NOT NULL, started INTEGER NOT NULL DEFAULT 0, parent TEXT, leased_at INTEGER, enqueued_at INTEGER NOT NULL, tags TEXT, replay_of TEXT, concurrency_key TEXT, parent_run_id TEXT, root_run_id TEXT, batch_id TEXT, batch_settle INTEGER, resume_at INTEGER, dispatch_ack INTEGER NOT NULL DEFAULT 0, pending_version INTEGER, code_version TEXT, code_tag TEXT, drifted INTEGER, parked_at INTEGER, token_at INTEGER, metered INTEGER, dispatch_lease INTEGER, schedule_tick TEXT, seq INTEGER, idem_key TEXT ) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS queue_item_lane ON queue_item (concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending'",
     "CREATE INDEX IF NOT EXISTS queue_item_resumable ON queue_item (concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending' AND started = 1 AND metered IS NULL",
     "CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score, seq) WHERE state = 'pending'",
@@ -81,7 +81,6 @@ const V32_TABLES: Record<string, string[]> = {
   ],
   idem: [
     "CREATE TABLE IF NOT EXISTS idem ( key TEXT PRIMARY KEY, run_id TEXT NOT NULL, expires_at INTEGER NOT NULL ) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)",
     "CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)",
   ],
   queue_depth: [
@@ -170,7 +169,7 @@ const V32_TABLES: Record<string, string[]> = {
 
 const V32_ROLES: FrozenLeanLayout["roles"] = {
   run: { eager: ["run"], lazy: ["memo","run_attempt","run_span","run_version","logs","run_metadata","stream_chunk","run_child","run_session","run_drift","kept_completion"] },
-  queue: { eager: ["queue_lane","queue_item","idem","queue_depth"], lazy: [] },
+  queue: { eager: ["queue_lane","queue_item","queue_depth"], lazy: ["idem"] },
   index: { eager: ["index_run"], lazy: [] },
   tag: { eager: ["index_run"], lazy: [] },
   queuedir: { eager: ["queue_dir"], lazy: [] },

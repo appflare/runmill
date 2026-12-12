@@ -990,6 +990,12 @@ interface QueueRow {
    * slot. Unset on an item admitted before storage v28. See `release`.
    */
   dispatchLease?: number;
+  /**
+   * The stored idempotency key the item was admitted under, a caller's key
+   * before a derived `child:` one. Kept on a lean shard's item only (see
+   * `queue-shape.ts`); a full shard finds it through `idem_run`.
+   */
+  idemKey?: string;
 }
 
 /** The single row a batch object keeps about itself, decoded. */
@@ -8274,9 +8280,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Run id held by a deduplication key that has not expired. */
     #dedupRun(key: string): RunId | undefined {
-      const hit = this.#sql
-        .exec(`SELECT run_id, expires_at FROM idem WHERE key = ?`, key)
-        .toArray()[0] as { run_id: string; expires_at: number } | undefined;
+      const hit = this.#read("idem", `SELECT run_id, expires_at FROM idem WHERE key = ?`, key)[0] as
+        | { run_id: string; expires_at: number }
+        | undefined;
       if (!hit || Number(hit.expires_at) <= this.#now()) return undefined;
       return String(hit.run_id) as RunId;
     }
@@ -8335,6 +8341,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .filter((key): key is string => key !== undefined)
           .map((key) => storedIdemKey(item.taskId, key))
           .filter((key, i, all) => all.indexOf(key) === i);
+        if (keys.length > 0) this.#need("idem");
         for (const key of keys) {
           this.#sql.exec(
             `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)
@@ -8348,14 +8355,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Arrival order among equal scores: a full shard's rowid, a lean
         // shard's `seq` (see `queue-shape.ts`).
         const seq = shape.lean ? nextSeq(this.#sql, this.#seqLast, score, Date.now()) : undefined;
+        // The key read back at dispatch and release: a caller's before a
+        // derived run's `child:` one, as `#idemKey` orders them.
+        const itemKey = shape.idemOnItem
+          ? (keys.find((k) => !k.startsWith(CHILD_KEY_PREFIX)) ?? keys[0] ?? null)
+          : undefined;
         // `OR IGNORE` makes a retried enqueue with the same run id a no-op.
         // An item started at once is written as the dispatch's own update
         // leaves one: executing, started, leased now under a lease that is
         // now (a new item has no lease to stay above), not yet acknowledged,
         // and holding the rate token it spends.
         const inserted = this.#sql.exec(
-          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack${seq === undefined ? "" : ", seq"})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0${seq === undefined ? "" : ", ?"})`,
+          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack${shape.lean ? ", seq, idem_key" : ""})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0${shape.lean ? ", ?, ?" : ""})`,
           runId,
           item.taskId,
           item.payload,
@@ -8375,7 +8387,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           direct ? now : null,
           direct ? now : null,
           direct && rate ? now : null,
-          ...(seq === undefined ? [] : [seq])
+          ...(shape.lean ? [seq!, itemKey!] : [])
         );
         inserted.toArray();
         if (seq !== undefined) this.#seqLast = seq;
@@ -8464,6 +8476,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
+     * `#idemKey` on a lean shard, which has no index of keys by run. A run
+     * holds at most two keys, a caller's and a derived run's `child:` one,
+     * and its item names the one `#idemKey` puts first; the answer is that
+     * key while this shard still holds it for the run, else the `child:` key
+     * if it is held. A key purged at expiry, or taken over by a later run
+     * after it, is not the run's any more, exactly as when it was read back
+     * by run id. At most two reads by primary key, and none for an item
+     * admitted without a key.
+     */
+    #heldItemKey(runId: RunId, row: QueueRow): string | undefined {
+      if (row.idemKey === undefined) return undefined;
+      const held = (key: string) =>
+        this.#read("idem", `SELECT 1 AS n FROM idem WHERE key = ? AND run_id = ?`, key, runId).length > 0;
+      if (held(row.idemKey)) return row.idemKey;
+      const child = childIdemKey(runId);
+      return row.idemKey !== child && held(child) ? child : undefined;
+    }
+
+    /**
      * Delete expired deduplication keys, a bounded batch at a time, so the
      * table holds the keys that can still deduplicate rather than every key
      * the shard ever stored. A key past its expiry already deduplicates
@@ -8484,6 +8515,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #purgeExpiredKeys(): void {
       const real = Date.now();
       if (real < this.#idemPurgeAfter) return;
+      if (!this.#has("idem")) return;
       // Keys of queued runs are passed over inside the read, not after it, so
       // a batch is always the oldest keys that can go: however many held
       // keys sit at the front, the ones behind them are still reached.
@@ -8937,6 +8969,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Delete the keys a run holds, except the `child:` key of a derived run. */
     #releaseCallerKeys(runId: RunId): void {
+      if (this.#queueShape().idemOnItem) {
+        // The only key of its own a lean item can hold besides its `child:`
+        // key is the one it keeps (see `#admit`); a key a later run took over
+        // after it expired is that run's now, and stays.
+        const key = this.#loadItem(runId)?.idemKey;
+        if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || !this.#has("idem")) return;
+        this.#sql.exec(`DELETE FROM idem WHERE key = ? AND run_id = ?`, key, runId);
+        return;
+      }
       this.#sql.exec(
         `DELETE FROM idem WHERE run_id = ? AND substr(key, 1, ${CHILD_KEY_PREFIX.length}) <> ?`,
         runId,
@@ -9048,9 +9089,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           found.push(runId);
           continue;
         }
-        const admitted = this.#sql
-          .exec(`SELECT 1 AS n FROM idem WHERE key = ? LIMIT 1`, childIdemKey(runId))
-          .toArray();
+        const admitted = this.#read("idem", `SELECT 1 AS n FROM idem WHERE key = ? LIMIT 1`, childIdemKey(runId));
         if (admitted.length > 0) found.push(runId);
       }
       return found;
@@ -9273,6 +9312,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         resumeAt: r.resume_at === null || r.resume_at === undefined ? undefined : Number(r.resume_at),
         dispatchLease:
           r.dispatch_lease === null || r.dispatch_lease === undefined ? undefined : Number(r.dispatch_lease),
+        idemKey: nullableText(r.idem_key),
       };
     }
 
@@ -9415,7 +9455,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #startArgs(runId: RunId, row: QueueRow, now: number) {
       // One read serves both stamps that come from the key.
-      const key = this.#idemKey(runId);
+      const key = this.#queueShape().idemOnItem ? this.#heldItemKey(runId, row) : this.#idemKey(runId);
       return {
         env: this.#who().env,
         runId,

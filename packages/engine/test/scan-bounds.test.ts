@@ -20,6 +20,7 @@ import {
   type RunId,
 } from "../src/index";
 import { alertDeliveries } from "./fixtures/worker";
+import { createLeanTable } from "../src/do/layout";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -82,6 +83,8 @@ async function fill(
     const sql = state.storage.sql as any;
     const exec = sql.__orig ?? sql.exec;
     state.storage.transactionSync(() => {
+      // A lean shard creates its key table with its first key.
+      if (statement === IDEM) createLeanTable({ exec: (q: string) => exec.call(sql, q) } as SqlStorage, "idem");
       for (let i = 0; i < count; i++) exec.call(sql, statement, ...values(i));
     });
   });

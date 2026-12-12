@@ -315,7 +315,8 @@ export const LEAN_TABLES = {
       metered INTEGER,
       dispatch_lease INTEGER,
       schedule_tick TEXT,
-      seq INTEGER
+      seq INTEGER,
+      idem_key TEXT
     ) WITHOUT ROWID`,
     indexes: [
       // Waiting items. Admission: a lane's head, the resumable head, and the
@@ -366,9 +367,9 @@ export const LEAN_TABLES = {
       expires_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
     indexes: [
-      // The key a run was admitted under, by run id, at dispatch and release.
-      `CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)`,
-      // The bounded purge of expired keys.
+      // The bounded purge of expired keys. (No index by run id: a lean
+      // shard keeps the key a run was admitted under on its item,
+      // `queue_item.idem_key`.)
       `CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)`,
     ],
   },
@@ -757,7 +758,8 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: re
       "kept_completion",
     ],
   },
-  queue: { eager: ["queue_lane", "queue_item", "idem", "queue_depth"], lazy: [] },
+  // `idem` holds deduplication keys, which most queues never see.
+  queue: { eager: ["queue_lane", "queue_item", "queue_depth"], lazy: ["idem"] },
   index: { eager: ["index_run"], lazy: [] },
   tag: { eager: ["index_run"], lazy: [] },
   queuedir: { eager: ["queue_dir"], lazy: [] },

@@ -160,13 +160,15 @@ const catalogueShape = () =>
  * Where the lean layout departs from the ladder's on purpose, all in one
  * place. The lean queue item was reshaped for what a run writes before lean
  * objects were released (see `layout.ts` and `queue-shape.ts`): it adds `seq`
- * in place of the rowid, and has its own indexes and lane triggers. A full
- * shard keeps the ladder's shape, and the engine reads both.
+ * in place of the rowid and `idem_key`, the key it was admitted under, and has
+ * its own indexes and lane triggers. Its `idem` table has no index by run id,
+ * which the item's key replaces. A full shard keeps the ladder's shape, and
+ * the engine reads both.
  */
 const LEAN_ONLY = {
-  columns: { queue_item: ["seq"] } as Record<string, string[]>,
+  columns: { queue_item: ["seq", "idem_key"] } as Record<string, string[]>,
   /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
-  reshaped: ["queue_item"],
+  reshaped: ["queue_item", "idem"],
 };
 
 describe("the lean layout's shapes", () => {
@@ -200,13 +202,16 @@ describe("the lean layout's shapes", () => {
     expect(kept(lean)).toEqual(kept(ladder));
   });
 
-  it("give the queue item one index per state it is read in, and the lean lane triggers", async () => {
+  it("give the queue item one index per state it is read in, idem only its purge index, and the lean lane triggers", async () => {
     const lean = await catalogueShape();
-    const indexes = Object.fromEntries(
-      Object.entries(lean.indexes)
-        .filter(([, i]) => i.table === "queue_item")
-        .map(([n, i]) => [n, `(${i.columns.join(", ")})${i.where ? ` WHERE ${i.where}` : ""}`])
-    );
+    const indexesOf = (table: string) =>
+      Object.fromEntries(
+        Object.entries(lean.indexes)
+          .filter(([n, i]) => i.table === table && !n.startsWith("sqlite_autoindex_"))
+          .map(([n, i]) => [n, `(${i.columns.join(", ")})${i.where ? ` WHERE ${i.where}` : ""}`])
+      );
+    expect(indexesOf("idem")).toEqual({ idem_expiry: "(expires_at)" });
+    const indexes = indexesOf("queue_item");
     expect(indexes).toEqual({
       queue_item_lane: "(concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending'",
       queue_item_resumable:
@@ -259,10 +264,8 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
     ],
   },
   queue: {
-    tables: ["_rm_meta", "idem", "queue_depth", "queue_item", "queue_lane"],
+    tables: ["_rm_meta", "queue_depth", "queue_item", "queue_lane"],
     indexes: [
-      "idem_expiry",
-      "idem_run",
       "queue_item_due",
       "queue_item_executing",
       "queue_item_lane",
@@ -275,6 +278,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
       "queue_lane_resumable",
     ],
     triggers: ["queue_lane_delete", "queue_lane_insert", "queue_lane_move", "queue_lane_update"],
+    lazy: ["idem"],
   },
   index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_expiry", "index_run_schedule", "index_run_updated"] },
   tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_expiry", "index_run_schedule", "index_run_updated"] },

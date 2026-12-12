@@ -73,10 +73,10 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
   "wait.for sleep": { queue: 11, index: 7 },
   "token wait": { queue: 10, index: 7 },
   // Two runs, the parent parked while the child runs.
-  triggerAndWait: { queue: 18, index: 12 },
+  triggerAndWait: { queue: 17, index: 12 },
   // Two tags.
   "tags + metadata": { queue: 5, index: 5, tag: 10 },
-  "schedule tick": { queue: 8, index: 7, schedule: 4 },
+  "schedule tick": { queue: 7, index: 7, schedule: 4 },
 };
 
 /**
@@ -86,7 +86,7 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
   run: 6,
-  queue: 28,
+  queue: 24,
   index: 9,
   queuedir: 6,
   token: 4,

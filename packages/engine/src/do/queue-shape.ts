@@ -32,10 +32,12 @@ export interface QueueShape {
    * record. Below it a lane may have none.
    */
   recordFloor: number;
+  /** Whether an item keeps its idempotency key (`idem_key`) and `idem` has no `idem_run`. */
+  idemOnItem: boolean;
 }
 
-export const FULL_QUEUE: QueueShape = { lean: false, tie: "rowid", recordFloor: 1 };
-export const LEAN_QUEUE: QueueShape = { lean: true, tie: "seq", recordFloor: LEAN_RECORD_FLOOR };
+export const FULL_QUEUE: QueueShape = { lean: false, tie: "rowid", recordFloor: 1, idemOnItem: false };
+export const LEAN_QUEUE: QueueShape = { lean: true, tie: "seq", recordFloor: LEAN_RECORD_FLOOR, idemOnItem: true };
 
 export function queueShapeOf(layout: "full" | "lean"): QueueShape {
   return layout === "lean" ? LEAN_QUEUE : FULL_QUEUE;
