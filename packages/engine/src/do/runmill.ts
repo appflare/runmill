@@ -10828,8 +10828,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Compared with where the walk goes back to, not with the row: a stored
       // place inside the row's millisecond is ahead of `back`, and a second
       // late row of that millisecond, before the stored place, would find the
-      // walk already back here and store nothing.
-      if (pointBefore(cursor.saved, back)) {
+      // walk already back here and store nothing. A stored place at or
+      // behind `back` needs no write.
+      if (!pointBefore(back, cursor.saved)) {
         cursor.at = back;
         return;
       }
