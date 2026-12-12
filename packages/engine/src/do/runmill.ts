@@ -1947,6 +1947,18 @@ const TOKEN_KEPT_CAP = 10;
  * completion that arrived since for another run.
  */
 const TOKEN_HANDED_BACK_MS = 60_000;
+/**
+ * How far before a run's creation a kept completion may have arrived and
+ * still be the run's, on an id that has been used. Creation is stamped by
+ * the queue shard (or the run, on a direct start) and arrival by the token
+ * object, two objects that may run on two machines. The caller learns the
+ * run's id before it completes the token, so by one clock arrival comes
+ * after creation, but two clocks can disagree by a little. A tie goes to the
+ * run, and so does a completion stamped up to this much earlier. What that
+ * lets through: a completion meant for something else (a duplicate of an
+ * earlier one) that arrived less than this before the run was created.
+ */
+const TOKEN_CLOCK_SKEW_MS = 100;
 /** `_rm_meta` key prefix of a run registered on a token object. */
 const TOKEN_WAITER_PREFIX = "token_waiter:";
 /** End of the waiter key range. */
@@ -2030,7 +2042,10 @@ interface TokenDelivery {
 
 /** The head of a kept completion's row (see `TOKEN_KEPT_PREFIX`). */
 interface KeptHead {
-  /** When it arrived, in the object's clock. A run created after this may not take it on a used id. */
+  /**
+   * When it arrived, in the object's clock. On a used id, a run created more
+   * than `TOKEN_CLOCK_SKEW_MS` after this may not take it.
+   */
   at: number;
   /** The delivery that offered it to the runs waiting then, when there were any. */
   d?: string;
@@ -12682,11 +12697,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#armTokenAlarm();
         return answered;
       }
-      // Key order is arrival order, and two completions in one millisecond
-      // still get one each.
-      const newest = kept[kept.length - 1];
-      const keptAt = newest === undefined ? at : Math.max(at, newest.at + 1);
-      this.#writeKept(`${TOKEN_KEPT_PREFIX}${String(keptAt).padStart(16, "0")}`, { at: keptAt, d: delivery }, result);
+      // Key order is arrival order. Two completions in one millisecond keep
+      // that time, which a run's creation is compared with, and the second
+      // takes the next sequence number after it.
+      const stamp = `${TOKEN_KEPT_PREFIX}${String(at).padStart(16, "0")}`;
+      const seq = kept.filter((e) => e.metaKey.startsWith(stamp)).length;
+      this.#writeKept(`${stamp}:${String(seq).padStart(4, "0")}`, { at, d: delivery }, result);
       await this.#armTokenAlarm();
       // A completion with nobody waiting stays listed, as `buffered`: the
       // result is now owed to a run rather than by one, and someone reading
@@ -12856,8 +12872,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * A run that took one is handed it again for the same wait. Registering
      * another wait, it is past the one it took it for, which then goes, and
      * it looks again like any other run. Otherwise the run takes the oldest
-     * kept completion no run has taken that arrived after `createdAfter`
-     * (the run's creation on an id that has been used, none on a new id).
+     * kept completion no run has taken that arrived no earlier than
+     * `TOKEN_CLOCK_SKEW_MS` before `createdAfter` (the run's creation on an
+     * id that has been used, none on a new id).
      *
      * With `waitKey` the completion stays, marked with who took it, so the
      * same run and wait can register again and be handed it again. Without
@@ -12876,7 +12893,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#dropKept(mine.metaKey);
         kept = kept.filter((e) => e !== mine);
       }
-      const pick = kept.find((e) => e.by === undefined && (createdAfter === undefined || e.at > createdAfter));
+      const pick = kept.find(
+        (e) => e.by === undefined && (createdAfter === undefined || e.at >= createdAfter - TOKEN_CLOCK_SKEW_MS)
+      );
       if (pick === undefined) return undefined;
       const result = this.#keptResult(pick.metaKey);
       if (waitKey === undefined) this.#dropKept(pick.metaKey);

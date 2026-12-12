@@ -19,7 +19,7 @@
  * a completion goes to every one still waiting, and a completion that none of
  * them takes is held for a run created before it that has not parked yet.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -176,6 +176,8 @@ describe("a completion the registered run no longer needs", () => {
 
     // A replay of the canceled run made after the completion waits for its
     // own: the id has been used, and the completion came before it.
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
     const replay = await startGate("run_gate-canceled-replay" as RunId, key);
     expect(replay.status).toBe("waiting");
     expect(await complete(key, { note: "for the replay" })).toBe(true);
@@ -189,7 +191,8 @@ describe("completions kept on an id that has been used", () => {
   const tokenOf = (key: string) => stub<TokenStub>(tokenDOName(testEnv, key));
   const register = (key: string, runId: string, createdAt: number) =>
     tokenOf(key).registerToken({ env: testEnv, key, runId: runId as RunId, waitKey: `$token:${key}#0`, createdAt });
-  const tick = () => new Promise((r) => setTimeout(r, 5));
+  // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+  const tick = () => new Promise((r) => setTimeout(r, 150));
   const enc = (note: string) => ({ buffered: superjson.stringify({ note }) });
 
   /**
@@ -269,6 +272,37 @@ describe("completions kept on an id that has been used", () => {
     // B's registration of the same wait is retried, and gets what it took.
     expect(await register(key, "run_b", b)).toEqual(enc("two"));
     expect(await register(key, "run_c", c)).toEqual(enc("three"));
+  });
+
+  it("hands a run a completion that arrived in the millisecond it was created, or just before by another clock", async () => {
+    const arrival = async (key: string) =>
+      runInDurableObject(
+        env.RUNMILL.get(env.RUNMILL.idFromName(tokenDOName(testEnv, key))) as unknown as DurableObjectStub,
+        async (_i, state) =>
+          state.storage.sql
+            .exec(`SELECT value FROM _rm_meta WHERE key >= 'token_kept:' AND key < 'token_kept;'`)
+            .toArray()
+            .map((r) => (JSON.parse(String(r.value).split("\n")[0]!) as { at: number }).at)
+      );
+    const tie = "kept-tie";
+    await used(tie);
+    expect(await complete(tie, { note: "mine" })).toBe(true);
+    const [at] = await arrival(tie);
+    // Created in the same millisecond the completion arrived.
+    expect(await register(tie, "run_tie", at!)).toEqual(enc("mine"));
+
+    const skew = "kept-skew";
+    await used(skew);
+    expect(await complete(skew, { note: "mine" })).toBe(true);
+    const [skewAt] = await arrival(skew);
+    // The queue's clock a little ahead of the token object's.
+    expect(await register(skew, "run_skew", skewAt! + 50)).toEqual(enc("mine"));
+    // Not one created well after it arrived.
+    const late = "kept-late";
+    await used(late);
+    expect(await complete(late, { note: "not yours" })).toBe(true);
+    const [lateAt] = await arrival(late);
+    expect(await register(late, "run_late", lateAt! + 1_000)).toEqual({});
   });
 
   it("refuses a completion beyond the ten it keeps", async () => {

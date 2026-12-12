@@ -289,6 +289,13 @@ above is therefore race free: the approver can click before the task runs.
     delivered twice) of a completion an earlier run consumed is never handed to
     a later, unrelated run, and a run whose own completion arrives before it
     parks gets that one even when a duplicate is stored too.
+  - "After" is judged on two clocks: the run's creation is stamped where the
+    run was created (its queue shard) and the completion's arrival by the
+    token, which can be on another machine. A completion stamped in the same
+    millisecond as the creation, or up to 100 ms before it, counts as after,
+    so a run is not left waiting because two clocks disagree slightly. The
+    cost is that a completion meant for something else (a duplicate) that
+    arrived less than 100 ms before the run was created goes to that run.
 - A stored completion is single use. The run that receives it consumes it, and
   any later run on the same id waits for a new completion. A run keeps the
   result it resumed with whatever arrives after.
