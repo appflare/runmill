@@ -263,7 +263,7 @@ describe("index and tag rows under out-of-order writes", () => {
 
 describe("index rows across a bucket move under a slow write", () => {
   // `start` awaits its first index write. If that write is slow, a repeated
-  // start runs the pass meanwhile and settles the run, and when the clock has
+  // start lets the pass run meanwhile and it settles the run, and when the clock has
   // crossed a bucket by then, the settle writes into a newer bucket. The slow
   // `running` write then lands in the older bucket after the run moved on.
   // The index object orders writes inside one bucket; it cannot see across
@@ -453,11 +453,18 @@ describe("index rows the run must not lose or leave behind", () => {
     const second = run.start(startArgs);
     const newBucket = (await faults(1))[0]!.target;
     expect(newBucket).not.toBe(oldBucket);
-    // The older write has returned and the newer one is still out.
-    await first;
+    // The older write has returned and the newer one is still out. The
+    // first start itself returns only with its pass, which the repeat let
+    // go ahead of that write, so it is the row that shows the write landed.
+    const deadline = Date.now() + 1_000;
+    while ((await rowsIn(oldBucket, runId)).length === 0) {
+      if (Date.now() > deadline) throw new Error("the older write never landed");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 100));
     expect(await rowsIn(oldBucket, runId)).toHaveLength(1);
     expect(await rowsIn(newBucket, runId)).toEqual([]);
-    await second;
+    await Promise.all([first, second]);
     setChaosInjector(testEnv, undefined);
     expect(await rowsIn(newBucket, runId)).toEqual(["waiting"]);
     expect(await rowsIn(oldBucket, runId)).toEqual([]);

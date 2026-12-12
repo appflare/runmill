@@ -2719,6 +2719,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #idemPurgeFrom = 0;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
+    /**
+     * A new run's first pass waiting on its first index write, which a
+     * repeated start lets go of (see `start`): `release` lets the body run
+     * with the write still out, and `pass` ends when the pass does. Only the
+     * start that opened the pass sets it, and only until its body begins.
+     */
+    #firstPassWait?: { release: () => void; pass: Promise<void>; lease: number | undefined };
     /** Passes this instance is running or settling (see `#passHere`). */
     #passesHere = new Set<number>();
     /**
@@ -3568,7 +3575,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#chain = startOpts.chain ?? 0;
       const existing = this.#loadRun();
       if (existing) {
-        // Idempotent: the first start to land wins. A start whose row landed
+        // Idempotent: the first start to land wins. A repeat that finds the
+        // first start's pass still waiting on its index write lets the body
+        // run now and waits for the pass, as it once ran the pass itself: an
+        // index object that is slow or hung does not hold a run back from a
+        // queue that sends its start again. A start whose row landed
         // without a pass (a task this Worker does not serve, whose pass
         // opens once its app is found, and the object reset before that)
         // has nothing else that would run that pass, so a repeat runs it. A
@@ -3578,7 +3589,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // queue's to run again, as any pass cut off is: its lease watchdog
         // sends this start, which serves nothing, and then a resume.
         let served = false;
-        if (
+        const waiting = this.#firstPassWait;
+        if (waiting !== undefined) {
+          waiting.release();
+          await waiting.pass;
+          served = waiting.lease === startOpts.lease;
+        } else if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
           existing.pass === undefined
@@ -3658,15 +3674,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (first !== undefined) {
         // The pass is this call's from the write on: a repeat of this start,
         // a resume or a read meanwhile finds it in flight, as they would
-        // once its body runs. Its index write goes first, as before.
+        // once its body runs. Its index write goes first, as before, unless
+        // a repeated start lets the body go ahead of it (see above).
         this.#spanLog().beginPass(1);
-        await this.#holdLocalPass((signal) =>
+        let release!: () => void;
+        const released = new Promise<void>((r) => (release = r));
+        let indexed: Promise<boolean> | undefined;
+        const pass = this.#holdLocalPass((signal) =>
           this.#localPassRun(this.#loadRun()!, task!, signal, startOpts.lease, {
             opened: { pass: 1, attempt: 1, initialMetadata: {} },
             version: first.version,
-            before: () => this.#indexWrite(),
+            before: async () => {
+              indexed = this.#indexWrite();
+              await Promise.race([indexed, released]);
+              this.#firstPassWait = undefined;
+            },
           })
         );
+        this.#firstPassWait = { release, pass, lease: startOpts.lease };
+        try {
+          await pass;
+        } finally {
+          if (this.#firstPassWait?.pass === pass) this.#firstPassWait = undefined;
+        }
+        await indexed;
         return this.#startReply(true, startOpts.lease);
       }
       await this.#indexWrite();
@@ -5354,8 +5385,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * status. If the time bucket changed, delete the prior row so each run has
      * one global index row.
      *
-     * Two of these can be out at once: `start` awaits its first write while a
-     * repeated start or a rescue resume runs the pass and settles the run. The
+     * Two of these can be out at once: a repeated start lets a new run's
+     * first pass go ahead of its first write, and the pass settles the run
+     * while that write is still out (see `start`). The
      * index object orders writes within one bucket, but it cannot see across
      * buckets, so a slow write into an older bucket can land after a newer one
      * moved the row on and deleted the old one. The run is the only party that
