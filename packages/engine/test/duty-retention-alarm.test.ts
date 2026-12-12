@@ -58,10 +58,9 @@ describe("a duty pass that outlasts the retry alarm standing for it", () => {
           let duties: string | undefined;
           let pruneAt: number | undefined;
           try {
-            const meta = (key: string) =>
-              state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0]?.value;
-            duties = meta("duties") as string | undefined;
-            pruneAt = Number(meta("prune_at"));
+            const row = state.storage.sql.exec(`SELECT duties, prune_at FROM run`).toArray()[0];
+            duties = (row?.duties ?? undefined) as string | undefined;
+            pruneAt = Number(row?.prune_at ?? NaN);
           } catch {
             // Not created yet.
           }

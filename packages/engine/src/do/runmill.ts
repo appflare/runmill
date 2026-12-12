@@ -228,7 +228,24 @@ import {
   type ScheduleDirRow,
   type ScheduleTick,
 } from "./schedule-dir";
-import { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta, formatMeta, metaGet, metaSet } from "./schema";
+import { DO_MIGRATIONS, bootstrapMeta, formatMeta, metaGet, metaSet } from "./schema";
+import {
+  attemptRecord,
+  attemptRows,
+  keepAttempt,
+  keepVersion,
+  parseJson,
+  SpanLog,
+  SqliteMemoStore,
+  versionRows,
+  type AttemptRow,
+  type IndexState,
+  type PassSpans,
+  type RunInfo,
+  type RunInfoKey,
+  type TableAccess,
+  type VersionRow,
+} from "./run-store";
 import {
   ROLE_TABLES,
   createLeanLayout,
@@ -840,10 +857,35 @@ interface RunRow {
   error?: SerializedError;
   runAttempts: number;
   createdAt: number;
+  /** Never goes back; the stamp of the run's index row (see `#indexWrite`). */
+  updatedAt: number;
   dequeuedAt?: number;
   startedAt?: number;
   finishedAt?: number;
   tags: string[];
+  /** What the run was started with (see `RUN_INFO_KEYS`). */
+  info: RunInfo;
+  /** Passes opened so far; undefined before the first. */
+  pass?: number;
+  /** `<pass>:<lease>`: the queue lease the latest pass holds its slot under. */
+  passLease?: string;
+  /** The highest queue lease a pass opened for (see `checkDispatch`). */
+  dispatchLease?: number;
+  /** The current body attempt; earlier ones are in `run_attempt`. */
+  attempt?: AttemptRow;
+  /** The latest code change; earlier ones are in `run_version`. */
+  version?: VersionRow;
+  /** What the run still owes, once it settled (see `#driveDuties`). */
+  duties?: DutyRecord;
+  /** When retention deletes the settled run. */
+  pruneAt?: number;
+  indexState: IndexState;
+}
+
+/** A body attempt a status write ends: `attempt`, or without it whichever is open. */
+interface AttemptClose {
+  attempt?: number;
+  error?: SerializedError;
 }
 
 /** One app pass of this run, as `run_session` stores it. */
@@ -2613,6 +2655,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * cross-object call would otherwise let the next message overtake it.
      */
     #executorChain: Promise<void> = Promise.resolve();
+    /** This run's spans, see `#spanLog`. */
+    #spans: SpanLog | undefined;
+    /** Live-tail sequence number, see `#broadcast`. */
+    #eventSeq: number | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env);
@@ -2834,6 +2880,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!tables.lazy.includes(table)) return false;
       this.#tables ??= presentTables(this.#sql);
       return this.#tables.has(table);
+    }
+
+    /** The run's steps, through the store that creates `memo` on first write. */
+    #memo(spans?: PassSpans): SqliteMemoStore {
+      return new SqliteMemoStore(this.#sql, this.#tableAccess(), spans);
+    }
+
+    /** `#has` and `#need`, for the storage helpers in `run-store.ts`. */
+    #tableAccess(): TableAccess {
+      return { has: (t) => this.#has(t), need: (t) => this.#need(t) };
     }
 
     /** Create a lazy table before the first write to it. */
@@ -3268,7 +3324,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
-          this.#meta("pass_count") === undefined
+          existing.pass === undefined
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
         }
@@ -3279,29 +3335,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#setMeta("clock_offset", String(this.#clockOffset));
       }
       const now = this.#now();
+      // What the run is started with, kept on its row (see `RUN_INFO_KEYS`).
+      const info: RunInfo = {};
       // The stored value is the dispatching queue's KEY, so a sharded queue
       // keeps its `#i` suffix here and `acquire`/`release`/`finish` reach the
       // same shard. Everything user-facing reports the base queue name.
-      if (startOpts.queue) this.#setMeta("queue_name", startOpts.queue);
-      if (startOpts.parent) this.#setMeta("parent", JSON.stringify(startOpts.parent));
-      if (startOpts.idempotencyKey) this.#setMeta("idem_key", startOpts.idempotencyKey);
-      if (startOpts.replayOf) this.#setMeta("replay_of", startOpts.replayOf);
-      if (startOpts.concurrencyKey) this.#setMeta("concurrency_key", startOpts.concurrencyKey);
-      if (startOpts.scheduleKey) this.#setMeta("schedule_key", startOpts.scheduleKey);
-      if (startOpts.scheduleTick) {
-        this.#setMeta("schedule_tick", JSON.stringify(startOpts.scheduleTick));
-      }
+      if (startOpts.queue) info.queue_name = startOpts.queue;
+      if (startOpts.parent) info.parent = JSON.stringify(startOpts.parent);
+      if (startOpts.idempotencyKey) info.idem_key = startOpts.idempotencyKey;
+      if (startOpts.replayOf) info.replay_of = startOpts.replayOf;
+      if (startOpts.concurrencyKey) info.concurrency_key = startOpts.concurrencyKey;
+      if (startOpts.scheduleKey) info.schedule_key = startOpts.scheduleKey;
+      if (startOpts.scheduleTick) info.schedule_tick = JSON.stringify(startOpts.scheduleTick);
       // An awaited child reports its parent inside `parent`; a fire-and-forget
       // child reports it on its own. Either way the run stores one link.
       const parentRunId = startOpts.parentRunId ?? startOpts.parent?.runId;
-      if (parentRunId) this.#setMeta("parent_run_id", parentRunId);
-      if (startOpts.rootRunId) this.#setMeta("root_run_id", startOpts.rootRunId);
-      if (startOpts.batchId) this.#setMeta("batch_id", startOpts.batchId);
-      if (startOpts.batchSettle) this.#setMeta("batch_settle", "1");
+      if (parentRunId) info.parent_run_id = parentRunId;
+      if (startOpts.rootRunId) info.root_run_id = startOpts.rootRunId;
+      if (startOpts.batchId) info.batch_id = startOpts.batchId;
+      if (startOpts.batchSettle) info.batch_settle = "1";
       // A cancel that arrived before dispatch left a record instead of a run.
       // The first start attempt turns it into a canceled run and executes
-      // nothing.
+      // nothing, and keeps the record's expiry as the run's.
       const canceled = this.#meta("cancel_requested") !== undefined;
+      const cancelPruneAt = canceled ? this.#meta("prune_at") : undefined;
       // A queue dispatch supplies both stamps. A direct start has no queue
       // stage at all, so it leaves `dequeued_at` null rather than inventing it.
       const createdAt = startOpts.createdAt ?? now;
@@ -3310,23 +3367,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A run that is born canceled is born terminal, so its duty list is
       // committed with the row that makes it terminal, exactly as `#update`
       // commits one with a status flip.
-      this.#tx(() => {
-        this.#sql.exec(
-          `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at, updated_at, tags, dequeued_at)
-           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-          startOpts.runId,
-          startOpts.taskId,
-          canceled ? "canceled" : "running",
-          startOpts.payload,
-          canceled ? JSON.stringify(CANCEL_ERROR) : null,
-          RUN_FORMAT,
-          createdAt,
-          now,
-          startOpts.tags && startOpts.tags.length ? JSON.stringify(startOpts.tags) : null,
-          dequeuedAt ?? null
-        );
-        if (canceled) this.#recordDuties(DUTIES_CANCELED);
-      });
+      //
+      // The row names the index bucket its first index write goes to, so
+      // that write has nothing of its own to record (see `#indexWrite`).
+      const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, now).name };
+      this.#sql.exec(
+        `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at,
+           updated_at, tags, dequeued_at, info, duties, prune_at, index_state)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        startOpts.runId,
+        startOpts.taskId,
+        canceled ? "canceled" : "running",
+        startOpts.payload,
+        canceled ? JSON.stringify(CANCEL_ERROR) : null,
+        RUN_FORMAT,
+        createdAt,
+        now,
+        startOpts.tags && startOpts.tags.length ? JSON.stringify(startOpts.tags) : null,
+        dequeuedAt ?? null,
+        JSON.stringify(info),
+        canceled ? JSON.stringify({ p: [...DUTIES_CANCELED], a: 0 } satisfies DutyRecord) : null,
+        cancelPruneAt === undefined ? null : Number(cancelPruneAt),
+        JSON.stringify(indexState)
+      );
       await this.#indexWrite();
       if (canceled) {
         await this.#driveDuties("wait");
@@ -3335,7 +3398,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A repeat of this start that arrived while the index write was out
       // has run the first pass already (see above), and a second one here
       // would only replay it.
-      if (this.#meta("pass_count") !== undefined) return this.getState();
+      if (this.#loadRun()?.pass !== undefined) return this.getState();
       return this.#startReply(await this.#replayPass({ lease: startOpts.lease }), startOpts.lease);
     }
 
@@ -3385,8 +3448,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (isTerminalStatus(run.status)) {
         return { canceled: false, pending: false, taskId: run.taskId, status: run.status };
       }
-      this.#closeOpenAttempts(CANCEL_ERROR);
-      this.#update({ status: "canceled", error: CANCEL_ERROR, duties: DUTIES_CANCELED });
+      this.#update({
+        status: "canceled",
+        error: CANCEL_ERROR,
+        duties: DUTIES_CANCELED,
+        closeAttempt: { error: CANCEL_ERROR },
+      });
       // A pass in flight learns of the cancel through its signal. For an app
       // pass that is the request closing, which is how the app sees it too.
       this.#passAbort?.abort();
@@ -3417,7 +3484,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         payload: run.payload,
         tags: run.tags,
         queue: this.#baseQueue(),
-        scheduleTick: parseScheduleTick(this.#meta("schedule_tick")),
+        scheduleTick: parseScheduleTick(this.#fact("schedule_tick")),
       };
     }
 
@@ -3473,16 +3540,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#raisePassLease(args.lease);
         return true;
       }
-      const noted = this.#meta("dispatch_lease");
-      return noted !== undefined && Number(noted) >= args.lease;
+      return run.dispatchLease !== undefined && run.dispatchLease >= args.lease;
     }
 
-    /** Record that a pass opened for the dispatch leased at `lease`. */
+    /**
+     * Record that a pass opened for the dispatch leased at `lease`: the
+     * dispatch lease to store, or undefined when the stored one stands. A
+     * pass that opens writes it with the rest of its row (see `#openPass`).
+     */
+    #raisedDispatch(run: RunRow, lease: number | undefined): number | undefined {
+      if (lease === undefined) return undefined;
+      if (run.dispatchLease !== undefined && run.dispatchLease >= lease) return undefined;
+      return lease;
+    }
+
+    /** Record that the pass in flight served the dispatch leased at `lease`. */
     #noteDispatch(lease: number | undefined): void {
-      if (lease === undefined) return;
-      const noted = this.#meta("dispatch_lease");
-      if (noted !== undefined && Number(noted) >= lease) return;
-      this.#setMeta("dispatch_lease", String(lease));
+      const run = this.#loadRun();
+      if (!run) return;
+      const raised = this.#raisedDispatch(run, lease);
+      if (raised !== undefined) this.#sql.exec(`UPDATE run SET dispatch_lease = ?`, raised);
     }
 
     /**
@@ -3497,7 +3574,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * hibernates, and the outcome is settled by whichever instance wakes.
      */
     #passLease(pass: number): number | undefined {
-      const held = this.#meta("pass_lease");
+      const held = this.#loadRun()?.passLease;
       if (held === undefined) return undefined;
       const [at, lease] = held.split(":");
       return Number(at) === pass && lease ? Number(lease) : undefined;
@@ -3513,11 +3590,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * with nothing running it until the lease timed out.
      */
     #raisePassLease(lease: number): void {
-      const held = this.#meta("pass_lease");
+      const held = this.#loadRun()?.passLease;
       if (held === undefined) return;
       const [at, current] = held.split(":");
       if (current && Number(current) >= lease) return;
-      this.#setMeta("pass_lease", `${at}:${lease}`);
+      this.#sql.exec(`UPDATE run SET pass_lease = ?`, `${at}:${lease}`);
     }
 
     async completeWaitpoint(
@@ -3543,7 +3620,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A canceled run keeps its pending waitpoint rows. Completing one must
       // not wake it, so report that nothing was waiting.
       if (this.#loadRun()?.status === "canceled") return false;
-      const store = new SqliteMemoStore(this.#sql);
+      const store = this.#memo();
       // The wait this completes, read before it stops being pending: a run can
       // wait on one id more than once, and the earlier waits are settled.
       const key = store
@@ -3682,7 +3759,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #applyEarly(early: EarlyCompletion): Promise<boolean> {
       const taken = completeToken(
-        new SqliteMemoStore(this.#sql),
+        this.#memo(),
         early.tokenId,
         early.result,
         early.waitKey
@@ -3710,7 +3787,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // Snapshots carry values, never spill references, so no API consumer has
       // to know that a value was stored outside the run.
-      const steps = new SqliteMemoStore(this.#sql).all();
+      const steps = this.#memo().all();
       for (const step of steps) {
         if (step.result !== undefined) step.result = await this.#resolve(step.result);
       }
@@ -3727,14 +3804,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metadata,
         tags: run.tags,
         streams: this.#streamsAll(),
-        replayOf: this.#meta("replay_of") as RunId | undefined,
-        concurrencyKey: this.#meta("concurrency_key"),
-        idempotencyKey: this.#meta("idem_key"),
+        replayOf: this.#fact("replay_of") as RunId | undefined,
+        concurrencyKey: this.#fact("concurrency_key"),
+        idempotencyKey: this.#fact("idem_key"),
         queueName: this.#baseQueue(),
         retry: task === undefined ? undefined : resolveRetry(DEFAULT_RETRY, task.retry),
         parentRunId: this.#parentRunId(),
         rootRunId: this.#rootRunId(run.id),
-        batchId: this.#meta("batch_id") as BatchId | undefined,
+        batchId: this.#fact("batch_id") as BatchId | undefined,
         createdAt: run.createdAt,
         dequeuedAt: run.dequeuedAt,
         startedAt: run.startedAt,
@@ -3762,10 +3839,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       const results = new Map<string, string>();
-      for (const entry of new SqliteMemoStore(this.#sql).all()) {
+      for (const entry of this.#memo().all()) {
         if (entry.result !== undefined) results.set(entry.key, entry.result);
       }
-      const spans = this.#spanRows();
+      const { spans, truncated } = this.#spanLog().rows();
       for (const span of spans) {
         const result = results.get(span.memoKey);
         // Only a finished step carries a result; a wait's value is the run's.
@@ -3788,7 +3865,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         spans,
         logs: await this.logs({ limit: opts.logs ?? 500 }),
         children: this.#childRows(),
-        truncated: this.#spansTruncated(),
+        truncated,
         sessions: this.#sessionRows().map(({ ticket: _ticket, ...info }) => info),
         versions: this.#versionRows(),
       });
@@ -3911,7 +3988,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         server.send(
           JSON.stringify({
             type: "snapshot",
-            seq: Number(this.#meta("event_seq") ?? 0),
+            seq: this.#tailSeq(),
             runs: this.#tagRows({ limit: 100 }),
           })
         );
@@ -3926,7 +4003,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       server.send(
         JSON.stringify({
           type: "snapshot",
-          seq: Number(this.#meta("event_seq") ?? 0),
+          seq: this.#tailSeq(),
           run: await this.getState(),
         })
       );
@@ -4001,14 +4078,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       });
     }
 
+    /**
+     * Send `event` to every live-tail subscriber, numbered one past the last.
+     *
+     * The number only has to grow for a subscriber, from the snapshot it was
+     * sent on connecting. So it is counted in memory, and stored only while
+     * someone is subscribed: a subscriber's socket outlives this instance
+     * (the Hibernation API), and the next one must count on from it. A
+     * subscriber's snapshot stores the number it carries (see `#tailSeq`), so
+     * events nobody heard may be counted again after a reset without any
+     * subscriber seeing a number go back.
+     */
     #broadcast(event: Record<string, unknown>): void {
-      const seq = Number(this.#meta("event_seq") ?? 0) + 1;
-      this.#setMeta("event_seq", String(seq));
-      const message = JSON.stringify({ seq, ...event });
-      for (const ws of this.ctx.getWebSockets()) {
+      const subscribers = this.ctx.getWebSockets().filter((ws) => {
         // Executor sockets carry frames the other way and want none of this.
         const attachment = ws.deserializeAttachment() as { role?: string } | null;
-        if (attachment?.role === "executor" || attachment?.role === "runner") continue;
+        return attachment?.role !== "executor" && attachment?.role !== "runner";
+      });
+      const seq = this.#currentSeq() + 1;
+      this.#eventSeq = seq;
+      if (subscribers.length === 0) return;
+      this.#setMeta("event_seq", String(seq));
+      const message = JSON.stringify({ seq, ...event });
+      for (const ws of subscribers) {
         try {
           ws.send(message);
         } catch {
@@ -4017,12 +4109,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
     }
 
+    #currentSeq(): number {
+      return this.#eventSeq ?? Number(this.#meta("event_seq") ?? 0);
+    }
+
+    /** The number a new subscriber's snapshot carries, stored so later events count on from it. */
+    #tailSeq(): number {
+      const seq = this.#currentSeq();
+      if (this.#meta("event_seq") !== String(seq)) this.#setMeta("event_seq", String(seq));
+      return seq;
+    }
+
     /**
      * The shard Durable Object that dispatched this run. The stored key holds
      * the shard suffix, so the name rebuilds exactly.
      */
     #queueStub(): QueueStubApi | undefined {
-      const queueKey = this.#meta("queue_name");
+      const queueKey = this.#fact("queue_name");
       if (!queueKey) return undefined;
       return this.#stubFor(queueDOName(this.#who().env, queueKey)) as QueueStubApi;
     }
@@ -4033,9 +4136,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * before storage v11 has only the parent reference.
      */
     #parentRunId(): RunId | undefined {
-      const own = this.#meta("parent_run_id");
+      const own = this.#fact("parent_run_id");
       if (own !== undefined) return own as RunId;
-      const raw = this.#meta("parent");
+      const raw = this.#fact("parent");
       return raw === undefined ? undefined : (JSON.parse(raw) as ParentRef).runId;
     }
 
@@ -4046,14 +4149,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * fire-and-forget child of such a run) reports none rather than guessing.
      */
     #rootRunId(runId: RunId): RunId | undefined {
-      const stored = this.#meta("root_run_id");
+      const stored = this.#fact("root_run_id");
       if (stored !== undefined) return stored as RunId;
       return this.#parentRunId() === undefined ? runId : undefined;
     }
 
     /** Queue name without its shard suffix, for anything a user reads. */
     #baseQueue(): string | undefined {
-      const queueKey = this.#meta("queue_name");
+      const queueKey = this.#fact("queue_name");
       return queueKey === undefined ? undefined : baseQueueName(queueKey);
     }
 
@@ -4153,11 +4256,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       output?: unknown;
       error?: { name: string; message: string };
     }): Promise<boolean> {
-      const batchId = this.#meta("batch_id") as BatchId | undefined;
-      if (batchId !== undefined && this.#meta("batch_settle") === "1") {
+      const batchId = this.#fact("batch_id") as BatchId | undefined;
+      if (batchId !== undefined && this.#fact("batch_settle") === "1") {
         return this.#notifyBatch(batchId, result);
       }
-      const raw = this.#meta("parent");
+      const raw = this.#fact("parent");
       if (raw === undefined) return true;
       const parent = JSON.parse(raw) as ParentRef;
       try {
@@ -4353,7 +4456,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #cancelOpenBatches(): Promise<boolean> {
       const env = this.#who().env;
       let reached = true;
-      for (const entry of new SqliteMemoStore(this.#sql).all()) {
+      for (const entry of this.#memo().all()) {
         if (entry.kind !== "token" || entry.status !== "pending") continue;
         const tokenId = entry.tokenId;
         if (tokenId === undefined || !tokenId.startsWith("$batch:")) continue;
@@ -4657,6 +4760,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const rows = this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray();
       if (!rows.length) return undefined;
       const r = rows[0] as Record<string, unknown>;
+      const num = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
       return {
         id: String(r.id) as RunId,
         taskId: String(r.task_id),
@@ -4666,28 +4770,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         error: r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
         runAttempts: Number(r.run_attempts),
         createdAt: Number(r.created_at),
-        dequeuedAt: r.dequeued_at === null ? undefined : Number(r.dequeued_at),
-        startedAt: r.started_at === null ? undefined : Number(r.started_at),
-        finishedAt: r.finished_at === null ? undefined : Number(r.finished_at),
+        updatedAt: Number(r.updated_at),
+        dequeuedAt: num(r.dequeued_at),
+        startedAt: num(r.started_at),
+        finishedAt: num(r.finished_at),
         tags: r.tags === null || r.tags === undefined ? [] : (JSON.parse(String(r.tags)) as string[]),
+        info: parseJson<RunInfo>(r.info) ?? {},
+        pass: num(r.pass),
+        passLease: r.pass_lease === null || r.pass_lease === undefined ? undefined : String(r.pass_lease),
+        dispatchLease: num(r.dispatch_lease),
+        attempt: parseJson<AttemptRow>(r.attempt),
+        version: parseJson<VersionRow>(r.version),
+        duties: parseJson<DutyRecord>(r.duties),
+        pruneAt: num(r.prune_at),
+        indexState: parseJson<IndexState>(r.index_state) ?? {},
       };
+    }
+
+    /**
+     * A fact the run was started with, under the `_rm_meta` key an engine
+     * before format 32 kept it in. Undefined before the run's first start.
+     */
+    #fact(key: RunInfoKey): string | undefined {
+      return this.#loadRun()?.info[key];
     }
 
     /** One record per task body attempt, oldest first. */
     #attemptRecords(): RunAttemptRecord[] {
-      return this.#sql
-        .exec(`SELECT * FROM run_attempt ORDER BY attempt`)
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          return {
-            attempt: Number(r.attempt),
-            startedAt: Number(r.started_at),
-            endedAt: r.ended_at === null ? undefined : Number(r.ended_at),
-            error:
-              r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
-          };
-        });
+      return attemptRows(this.#sql, this.#tableAccess(), this.#loadRun()?.attempt).map(attemptRecord);
     }
 
     /**
@@ -4696,133 +4806,41 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * attempt records are the source here, as they are for the snapshot.
      */
     #attemptCount(): number {
-      const rows = this.#sql.exec(`SELECT COUNT(*) AS n FROM run_attempt`).toArray();
-      return Number(rows[0]?.n ?? 0);
-    }
-
-    /** Open the record for a body attempt. A resumed attempt keeps its row. */
-    #openAttempt(attempt: number): void {
-      this.#sql.exec(
-        `INSERT OR IGNORE INTO run_attempt (attempt, started_at) VALUES (?, ?)`,
-        attempt,
-        this.#now()
-      );
+      return attemptRows(this.#sql, this.#tableAccess(), this.#loadRun()?.attempt).length;
     }
 
     /**
-     * Close an open attempt record. A parked run leaves its attempt open,
-     * because a sleep or a token wait happens inside the attempt.
+     * The run row's attempt once `close` has ended it, or undefined when it
+     * stays as it is. A parked run leaves its attempt open, because a sleep or
+     * a token wait happens inside the attempt; `attempt` names the one to
+     * close, and without it (a run stopped from outside) whichever is open.
      */
-    #closeAttempt(attempt: number, error?: SerializedError): void {
-      this.#sql.exec(
-        `UPDATE run_attempt SET ended_at = ?, error = ? WHERE attempt = ? AND ended_at IS NULL`,
-        this.#now(),
-        error ? JSON.stringify(error) : null,
-        attempt
-      );
-    }
-
-    /** Close whichever attempt is still open, for a run stopped from outside. */
-    #closeOpenAttempts(error: SerializedError): void {
-      this.#sql.exec(
-        `UPDATE run_attempt SET ended_at = ?, error = ? WHERE ended_at IS NULL`,
-        this.#now(),
-        JSON.stringify(error)
-      );
+    #closedAttempt(run: RunRow, close: AttemptClose): AttemptRow | undefined {
+      const row = run.attempt;
+      if (row === undefined || (row.ended_at !== null && row.ended_at !== undefined)) return undefined;
+      if (close.attempt !== undefined && row.attempt !== close.attempt) return undefined;
+      return { ...row, ended_at: this.#now(), error: close.error ? JSON.stringify(close.error) : null };
     }
 
     /**
-     * Persist one span boundary. The executor reports the same completed wait
-     * again on later passes, so a closed span stays closed: the first
-     * observation is the real resume time.
-     *
-     * A run past the configured cap drops its oldest rows. The drop is
-     * recorded as run metadata rather than inferred at read time, because a
-     * later trim cannot tell that an earlier one already removed rows.
+     * The pass an app frame belongs to, for the memo and span writes it
+     * makes. An app reports a span's end in a frame of its own, on its own
+     * clock, so the memo write before it leaves the span open.
      */
-    #spanSink(pass: number, attempt: number, span: SpanEvent): void {
-      this.#sql.exec(
-        `INSERT INTO run_span
-           (kind, memo_key, name, execution, attempt, pass, started_at, ended_at, status, error, child_run_id, resume_at, token_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(memo_key, execution) DO UPDATE SET
-           ended_at = COALESCE(ended_at, excluded.ended_at),
-           status = CASE WHEN ended_at IS NULL THEN excluded.status ELSE status END,
-           error = CASE WHEN ended_at IS NULL THEN excluded.error ELSE error END,
-           resume_at = COALESCE(resume_at, excluded.resume_at)`,
-        span.kind,
-        span.key,
-        span.name,
-        span.execution,
-        attempt,
-        pass,
-        span.startedAt,
-        span.endedAt ?? null,
-        span.status,
-        span.error ? JSON.stringify(span.error) : null,
-        span.childRunId ?? null,
-        span.resumeAt ?? null,
-        span.tokenId ?? null
+    #appSpans(pass: number, attempt: number): PassSpans {
+      return { log: this.#spanLog(), pass, attempt, now: () => this.#now(), closeOnPut: false };
+    }
+
+    /** The spans of this run (see `run-store.ts`), one log per instance. */
+    #spanLog(): SpanLog {
+      this.#spans ??= new SpanLog(
+        this.#sql,
+        this.#tableAccess(),
+        spanCap,
+        () => this.#setMeta("spans_truncated", "1"),
+        () => this.#meta("spans_truncated") === "1"
       );
-      this.#trimSpans();
-    }
-
-    /**
-     * Drop the oldest span rows past the cap. Logs trim by seq arithmetic
-     * alone, which spans cannot do: an upsert that lands on the conflict
-     * branch still consumes an autoincrement value, so the highest seq runs
-     * ahead of the row count and that form would delete live rows. The
-     * highest seq is still an O(1) ceiling on the count, so the count only
-     * runs once a run has written more span events than the cap.
-     */
-    #trimSpans(): void {
-      const highest = this.#sql.exec(`SELECT MAX(seq) AS n FROM run_span`).toArray()[0]?.n;
-      if (highest === null || highest === undefined || Number(highest) <= spanCap) return;
-      const rows = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM run_span`).toArray()[0]!.n);
-      const excess = rows - spanCap;
-      if (excess <= 0) return;
-      // The delete and the flag are one transaction. After the delete a retry
-      // recounts, finds no excess, and returns before the flag is ever written,
-      // so a throw in between would leave a trace that really was trimmed
-      // reporting `truncated: false` for the rest of the run's life.
-      this.#tx(() => {
-        this.#sql.exec(
-          `DELETE FROM run_span WHERE seq IN (SELECT seq FROM run_span ORDER BY seq LIMIT ?)`,
-          excess
-        );
-        this.#setMeta("spans_truncated", "1");
-      });
-    }
-
-    /** True once the span cap dropped rows from this run. */
-    #spansTruncated(): boolean {
-      return this.#meta("spans_truncated") === "1";
-    }
-
-    #spanRows(): SpanRow[] {
-      return this.#sql
-        .exec(`SELECT * FROM run_span ORDER BY seq`)
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          return {
-            seq: Number(r.seq),
-            kind: r.kind as SpanRow["kind"],
-            memoKey: String(r.memo_key),
-            name: String(r.name),
-            execution: Number(r.execution),
-            attempt: Number(r.attempt),
-            pass: Number(r.pass),
-            startedAt: Number(r.started_at),
-            endedAt: r.ended_at === null ? undefined : Number(r.ended_at),
-            status: r.status as SpanRow["status"],
-            error:
-              r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
-            childRunId: r.child_run_id === null ? undefined : (String(r.child_run_id) as RunId),
-            resumeAt: r.resume_at === null ? undefined : Number(r.resume_at),
-            tokenId: r.token_id === null ? undefined : String(r.token_id),
-          };
-        });
+      return this.#spans;
     }
 
     /** Record a run this run started. `waited` marks a `triggerAndWait` child. */
@@ -4863,6 +4881,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        * the two: a run that reads terminal always has a duty list to drive.
        */
       duties?: readonly RunDuty[];
+      /** The body attempt this ends, with the error that ended it. */
+      closeAttempt?: AttemptClose;
     }): void {
       // A terminal status is final, so this write refuses to leave one. Every
       // caller already checks, but every one of those checks is separated from
@@ -4872,33 +4892,57 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // guard below true rather than merely intended.
       const before = this.#loadRun();
       if (before && isTerminalStatus(before.status)) return;
-      // The status write, the finish stamp, and the duty list are one
-      // transaction. A terminal status is the object's own non-reentrant guard:
-      // `cancel`, `#wake`, and `#replayPass` all short-circuit on it, and the
-      // check above holds the line for whatever was already past them when it
-      // landed. If the finish stamp threw once the status
-      // was committed, the run would read terminal with no `finishedAt`
-      // forever. The duty list is in the same transaction for the same reason
-      // and one more: everything the terminal sequence owes elsewhere (the
-      // index row, the queue release, the parent notify, the alert, retention)
-      // is driven off that list, so a status that committed without it would
-      // leave a terminal run owing work nothing knows about.
+      // The status, the finish stamp, the attempt it ends and the duty list
+      // are one row, written by one statement. A terminal status is the
+      // object's own non-reentrant guard: `cancel`, `#wake`, and
+      // `#replayPass` all short-circuit on it, and the check above holds the
+      // line for whatever was already past them when it landed. A run that
+      // reads terminal has its `finishedAt`. The duty list is in the same
+      // write for the same reason and one more: everything the terminal
+      // sequence owes elsewhere (the index row, the queue release, the parent
+      // notify, the alert, retention) is driven off that list, so a status
+      // that committed without it would leave a terminal run owing work
+      // nothing knows about.
+      //
+      // `updated_at` only moves forward, and always does: it is the stamp of
+      // the run's next index write (see `#indexWrite`).
+      const now = this.#now();
+      const terminal = isTerminalStatus(fields.status);
+      const attempt =
+        before && fields.closeAttempt ? this.#closedAttempt(before, fields.closeAttempt) : undefined;
+      const duties =
+        terminal && fields.duties !== undefined
+          ? JSON.stringify({ p: [...fields.duties], a: 0 } satisfies DutyRecord)
+          : null;
+      let updatedAt = now;
       this.#tx(() => {
-        this.#sql.exec(
+        const row = this.#sql.exec<{ updated_at: number }>(
           `UPDATE run SET status = ?, output = ?, error = ?,
-             run_attempts = COALESCE(?, run_attempts), updated_at = ?`,
+             run_attempts = COALESCE(?, run_attempts), updated_at = MAX(?, updated_at + 1),
+             finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
+             attempt = COALESCE(?, attempt), duties = COALESCE(?, duties)
+           RETURNING updated_at`,
           fields.status,
           fields.output ?? null,
           fields.error ? JSON.stringify(fields.error) : null,
           fields.runAttempts ?? null,
-          this.#now()
-        );
-        if (isTerminalStatus(fields.status)) {
-          this.#sql.exec(
-            `UPDATE run SET finished_at = ? WHERE finished_at IS NULL`,
-            this.#now()
-          );
-          if (fields.duties !== undefined) this.#recordDuties(fields.duties);
+          now,
+          terminal ? 1 : 0,
+          now,
+          attempt === undefined ? null : JSON.stringify(attempt),
+          duties
+        ).toArray()[0];
+        if (row) updatedAt = row.updated_at;
+        if (terminal) {
+          // A run stopped from outside may have an attempt open in the
+          // history an engine before format 32 kept.
+          if (fields.closeAttempt?.attempt === undefined && fields.closeAttempt && this.#has("run_attempt")) {
+            this.#sql.exec(
+              `UPDATE run_attempt SET ended_at = ?, error = ? WHERE ended_at IS NULL`,
+              now,
+              JSON.stringify(fields.closeAttempt.error ?? null)
+            );
+          }
           // A settled run parks on nothing again, so nothing it kept can
           // still be applied.
           if (this.#has("kept_completion")) this.#sql.exec(`DELETE FROM kept_completion`);
@@ -4910,7 +4954,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         status: fields.status,
         error: fields.error,
         output: fields.liveOutput ?? fields.output,
-        updatedAt: this.#now(),
+        updatedAt,
       });
     }
 
@@ -4938,7 +4982,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (rows.length === 0) return;
       const run = this.#loadRun();
       const settled = run !== undefined && isTerminalStatus(run.status);
-      const entries = new Map(new SqliteMemoStore(this.#sql).all().map((e) => [e.key, e]));
+      const entries = new Map(this.#memo().all().map((e) => [e.key, e]));
       const { env } = this.#who();
       for (const row of rows) {
         const waitKey = String(row.key).slice(TOKEN_REG_PREFIX.length);
@@ -4969,9 +5013,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * buckets, so a slow write into an older bucket can land after a newer one
      * moved the row on and deleted the old one. The run is the only party that
      * knows which bucket is current, so it records the target before sending
-     * (`index_at`, with every bucket it leaves on `index_old`) and checks again
-     * once the write returns. A write to the current bucket that lands records
-     * so (`index_landed`) and removes the rows left behind; a write whose
+     * (`index_state.at`, with every bucket it leaves on `index_state.old`) and
+     * checks again once the write returns. A write to the current bucket that
+     * lands with buckets left behind records so (`index_state.landed`) and
+     * removes their rows; a write whose
      * bucket is no longer current removes the row it put there, but only once
      * a write to the current bucket has landed, because until then that row
      * may be the only one the run has. Only a landed write deletes, so a
@@ -4990,21 +5035,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#wiping) return true;
       const run = this.#loadRun();
       if (!run) return true;
-      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
-      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
-      // Never below a stamp this run already sent. The index and tag objects
-      // keep a row only against a write stamped at or after it, so a write
-      // stamped earlier (a clock that stepped back) would be dropped there,
-      // the duty would count it as landed, and a finished run would list as
-      // live for good, because live rows never expire. The bucket follows
-      // from the same stamp, so a row still sits in the bucket of its own
-      // `updatedAt`, which the listing relies on (see `queryRuns`).
-      const updatedAt = Math.max(this.#now(), Number(this.#meta("index_stamp") ?? 0));
-      this.#setMeta("index_stamp", String(updatedAt));
+      // The row is stamped with the run's `updated_at`, which every change
+      // moves forward and never back (see `#update`). The index and tag
+      // objects keep a row only against a write stamped at or after it, so a
+      // write stamped earlier (a clock that stepped back) would be dropped
+      // there, the duty would count it as landed, and a finished run would
+      // list as live for good, because live rows never expire. The bucket
+      // follows from the same stamp, so a row still sits in the bucket of its
+      // own `updatedAt`, which the listing relies on (see `queryRuns`).
+      const updatedAt = run.updatedAt;
       const env = this.#who().env;
-      const bucket = Math.floor(updatedAt / bucketMs);
-      const shard = shardOf(run.id, shards);
-      const name = indexDOName(env, bucket, shard);
+      const { name, bucket, shard } = this.#indexTarget(run.id, updatedAt);
       const latestVersion = this.#versionAt(Number.MAX_SAFE_INTEGER);
       const row: IndexRow = {
         runId: run.id,
@@ -5021,15 +5062,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Carried on the row so the runs list can filter by parentage, lane,
         // and schedule origin without opening one run object per row.
         parentRunId: this.#parentRunId(),
-        concurrencyKey: this.#meta("concurrency_key"),
-        scheduleKey: this.#meta("schedule_key"),
+        concurrencyKey: this.#fact("concurrency_key"),
+        scheduleKey: this.#fact("schedule_key"),
         // Carried on the row so the runs list can show tag chips and the
         // attempt count without opening one run object per row.
         tags: run.tags.length ? run.tags : undefined,
         attempts: this.#attemptCount(),
         // Carried on the row so the runs list can filter by batch and the
         // batch listing can group without opening one run object per row.
-        batchKey: this.#meta("batch_id") as BatchId | undefined,
+        batchKey: this.#fact("batch_id") as BatchId | undefined,
         // Carried on the row so the runs list can mark and filter drifted
         // runs, and filter by the code a run last ran on, without opening one
         // run object per row.
@@ -5037,11 +5078,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         codeVersion: latestVersion?.id,
         codeTag: latestVersion?.tag,
       };
-      const prev = this.#meta("index_at");
-      if (prev !== name) {
-        if (prev !== undefined) this.#indexOldEdit((old) => [...old, prev]);
-        this.#indexOldEdit((old) => old.filter((n) => n !== name));
-        this.#setMeta("index_at", name);
+      const state = run.indexState;
+      if (state.at !== name) {
+        const old = [...(state.old ?? []), ...(state.at === undefined ? [] : [state.at])];
+        this.#setIndexState({ ...state, at: name, old: old.filter((n) => n !== name) });
       }
       let landed = true;
       try {
@@ -5057,24 +5097,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The run may have moved on while the write was out. A run that was
       // deleted meanwhile has no current bucket at all.
       const gone = this.#indexGone();
-      const current = gone ? undefined : this.#meta("index_at");
+      const latest = gone ? undefined : this.#loadRun()?.indexState;
+      const current = latest?.at;
       try {
-        if (current === name) {
-          if (landed) {
+        if (latest !== undefined && current === name) {
+          const left = latest.old ?? [];
+          if (landed && left.length > 0) {
             // This is the current row, so every bucket the run left can go,
             // and a write returning to one of them later removes its own row.
-            this.#setMeta("index_landed", name);
-            for (const old of this.#indexOld()) {
+            // That write learns so from `landed`, which goes down before any
+            // row is deleted: a write that lands in an old bucket after its
+            // delete must still find it. A run that never left a bucket has
+            // no such write out, so it never records one.
+            if (latest.landed !== name) this.#setIndexState({ ...latest, landed: name });
+            for (const old of left) {
               await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
-              this.#indexOldEdit((list) => list.filter((n) => n !== old));
             }
+            this.#indexOldDrop(left);
           }
-        } else if (current === undefined || this.#meta("index_landed") === current) {
+        } else if (current === undefined || latest?.landed === current) {
           // A newer write landed in a newer bucket (or the run is gone), so
           // the row this one put here is abandoned. Whatever it carried is
           // older than that write's.
           await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
-          if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+          if (!gone) this.#indexOldDrop([name]);
         }
         // Otherwise no write to the current bucket has landed yet, and it may
         // never: this row can be the only one the run has, so it stays on the
@@ -5110,16 +5156,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return landed;
     }
 
-    /** Buckets the run's index row has left and not yet been deleted from. */
-    #indexOld(): string[] {
-      const raw = this.#meta("index_old");
-      return raw === undefined ? [] : (JSON.parse(raw) as string[]);
+    /** The index object a row stamped `updatedAt` belongs in. */
+    #indexTarget(runId: RunId, updatedAt: number): { name: string; bucket: number; shard: number } {
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+      const bucket = Math.floor(updatedAt / bucketMs);
+      const shard = shardOf(runId, shards);
+      return { name: indexDOName(this.#who().env, bucket, shard), bucket, shard };
     }
 
-    #indexOldEdit(edit: (old: string[]) => string[]): void {
-      const next = [...new Set(edit(this.#indexOld()))];
-      if (next.length === 0) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'index_old'`);
-      else this.#setMeta("index_old", JSON.stringify(next));
+    #setIndexState(state: IndexState): void {
+      const next: IndexState = { at: state.at };
+      if (state.old && state.old.length > 0) next.old = [...new Set(state.old)];
+      if (state.landed !== undefined) next.landed = state.landed;
+      this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify(next));
+    }
+
+    /** Forget buckets whose rows are deleted, as the run's storage now stands. */
+    #indexOldDrop(names: string[]): void {
+      const state = this.#loadRun()?.indexState;
+      if (!state?.old?.some((n) => names.includes(n))) return;
+      this.#setIndexState({ ...state, old: state.old.filter((n) => !names.includes(n)) });
     }
 
     /**
@@ -5146,29 +5203,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     // waiting on a `triggerAndWait` child was stranded forever.
     //
     // It is a list instead. The list is committed with the terminal status flip
-    // (see `#update`), every entry runs with its own containment so one failure
-    // cannot block the rest, each entry is cleared as it lands, and while any
+    // (see `#update`, which writes it on the run row), every entry runs with
+    // its own containment so one failure cannot block the rest, and while any
     // remain the run arms its own retry alarm. The run object is the right
     // owner: it is the only party that knows what it owes, and it owns an alarm.
-
-    /** Commit a fresh duty list. Only ever called inside the status flip. */
-    #recordDuties(duties: readonly RunDuty[]): void {
-      this.#setMeta("duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
-    }
+    //
+    // Every duty is idempotent, so the list is written back once per pass, not
+    // once per duty: a reset mid-pass repeats the duties that landed before
+    // it, which each of them takes.
 
     /**
      * The duty list for this run.
      *
      * An absent record means a run that settled under an engine that did not
-     * keep one. It is seeded with what that engine re-issued on every touch of
-     * a terminal run, so nothing it owed is dropped by the upgrade.
+     * keep one. It reads as what that engine re-issued on every touch of a
+     * terminal run, so nothing it owed is dropped by the upgrade, until the
+     * first duty pass writes the list back.
      */
-    #loadDuties(): DutyRecord {
-      const raw = this.#meta("duties");
-      if (raw !== undefined) return JSON.parse(raw) as DutyRecord;
-      const seeded: DutyRecord = { p: [...DUTIES_LEGACY], a: 0 };
-      this.#setMeta("duties", JSON.stringify(seeded));
-      return seeded;
+    #loadDuties(run: RunRow | undefined = this.#loadRun()): DutyRecord {
+      return run?.duties ?? { p: [...DUTIES_LEGACY], a: 0 };
     }
 
     /**
@@ -5206,7 +5259,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // What the pass in flight will answer, short of the duties it lands:
         // a run that has not settled, or owes nothing, leaves the alarm free.
         const run = this.#loadRun();
-        const owes = !!run && isTerminalStatus(run.status) && this.#loadDuties().p.length > 0;
+        const owes = !!run && isTerminalStatus(run.status) && this.#loadDuties(run).p.length > 0;
         if (owes) this.#dutyAgain = true;
         return caller === "wait" ? this.#dutyPass : Promise.resolve(owes);
       }
@@ -5231,9 +5284,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #dutyPassOnce(): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
-      const record = this.#loadDuties();
+      const record = this.#loadDuties(run);
       if (record.p.length === 0) return false;
       const status = run.status as "completed" | "failed" | "canceled";
+      // When retention starts, if the `prune` duty is on this pass's list.
+      let pruneAt: number | undefined;
       // Arm the retry before the work, not after it. The alarm that started
       // this pass is already spent, and a re-drive returns before the pass
       // ends, so an object reset while a duty is out would otherwise leave
@@ -5245,26 +5300,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const duty = record.p[i]!;
         let done = false;
         try {
-          done = await this.#runDuty(duty, run, status);
+          if (duty === "prune") {
+            // Retention starts now. It is written with the list below, and
+            // the alarm for it is armed once nothing else is owed.
+            pruneAt = Date.now() + this.#retentionMs(status);
+            done = true;
+          } else {
+            done = await this.#runDuty(duty, run, status);
+          }
         } catch (err) {
           // Containment per duty. A duty that throws past its own retries is
           // one this run still owes; the ones after it on the list are not.
           console.error(`[runmill] terminal duty "${duty}" for ${run.id} failed`, err);
         }
         if (!done) remaining.push(duty);
-        // Persist after each duty rather than after the list, so an object
-        // reset mid-drain keeps the progress it made. What is owed is whatever
-        // failed so far plus whatever has not been tried yet.
-        this.#setMeta(
-          "duties",
-          JSON.stringify({
-            p: [...remaining, ...record.p.slice(i + 1)],
-            a: record.a,
-          } satisfies DutyRecord)
-        );
       }
+      // A run deleted while a duty was out (`destroy`) has nothing to write to.
+      if (this.#wiping) return false;
       if (remaining.length === 0) {
-        this.#setMeta("duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
+        // One write: the list is empty, and retention has its time. A list
+        // without `prune` (none has one today) starts retention here too.
+        this.#sql.exec(
+          `UPDATE run SET duties = ?, prune_at = COALESCE(prune_at, ?)`,
+          JSON.stringify({ p: [], a: 0 } satisfies DutyRecord),
+          pruneAt ?? Date.now() + this.#retentionMs(status)
+        );
         // Nothing is owed, so the retry armed above goes, if it is still the
         // alarm, and retention takes its place. Retention is armed whether or
         // not the retry was still there: a pass that outlasts its retry finds
@@ -5275,7 +5335,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return false;
       }
       const attempts = record.a + 1;
-      this.#setMeta("duties", JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord));
+      this.#sql.exec(
+        `UPDATE run SET duties = ?, prune_at = COALESCE(prune_at, ?)`,
+        JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord),
+        pruneAt ?? null
+      );
       await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
       return true;
     }
@@ -5307,7 +5371,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         case "alert":
           return this.#alertRunFailed(run, run.error ?? CANCEL_ERROR);
         case "prune":
-          await this.#armPruneAlarm(status);
+          // Taken by the pass itself, see `#dutyPassOnce`.
           return true;
       }
     }
@@ -5343,9 +5407,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #reDriveDuties(): Promise<void> {
       // The common case is a terminal run with nothing outstanding, which costs
-      // one key read. A run that never settled costs the same.
-      const raw = this.#meta("duties");
-      if (raw !== undefined && (JSON.parse(raw) as DutyRecord).p.length === 0) return;
+      // one row read. A run that never settled costs the same.
+      const duties = this.#loadRun()?.duties;
+      if (duties !== undefined && duties.p.length === 0) return;
       await this.#driveDuties("redrive");
     }
 
@@ -5353,22 +5417,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Schedule deletion when a run reaches a terminal state. Retention uses
      * wall time so advancing a test clock cannot delete a run mid-assertion.
      */
-    async #armPruneAlarm(status?: "completed" | "failed" | "canceled"): Promise<void> {
-      let at = Number(this.#meta("prune_at") ?? NaN);
-      if (Number.isNaN(at)) {
-        if (status === undefined) {
-          const run = this.#loadRun();
-          if (!run || !isTerminalStatus(run.status)) return;
-          status = run.status as "completed" | "failed" | "canceled";
-        }
-        // Canceled runs expire on the completed-run period.
-        at = Date.now() + (status === "failed" ? retention.failedMs : retention.completedMs);
-        this.#setMeta("prune_at", String(at));
+    async #armPruneAlarm(): Promise<void> {
+      const run = this.#loadRun();
+      if (!run || !isTerminalStatus(run.status)) return;
+      let at = run.pruneAt;
+      if (at === undefined) {
+        at = Date.now() + this.#retentionMs(run.status as "completed" | "failed" | "canceled");
+        this.#sql.exec(`UPDATE run SET prune_at = ?`, at);
       }
       // Keeps an earlier alarm rather than only filling an empty one: a
       // terminal run with duties left arms a retry that is due long before
       // retention, and retention must not push it out.
       await this.#armAlarmAt(at);
+    }
+
+    /** How long a run that settled as `status` is kept. */
+    #retentionMs(status: "completed" | "failed" | "canceled"): number {
+      // Canceled runs expire on the completed-run period.
+      return status === "failed" ? retention.failedMs : retention.completedMs;
     }
 
     /**
@@ -5412,11 +5478,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * uninitialized run.
      */
     async #maybePrune(): Promise<boolean> {
-      const raw = this.#meta("prune_at");
-      if (raw === undefined) return false;
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
-      const at = Number(raw);
+      const at = run.pruneAt;
+      if (at === undefined) return false;
       if (Date.now() < at) {
         // Restore the retention alarm after an earlier alarm fired, without
         // pushing out a duty retry that is due sooner.
@@ -5483,8 +5548,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // Delete index rows first because `deleteAll` removes the run identity.
         // That is the current bucket and any older one not yet cleared.
-        const prev = this.#meta("index_at");
-        for (const at of [...(prev === undefined ? [] : [prev]), ...this.#indexOld()]) {
+        const { at: prev, old = [] } = this.#loadRun()?.indexState ?? run.indexState;
+        for (const at of [...(prev === undefined ? [] : [prev]), ...old]) {
           try {
             await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id));
           } catch (err) {
@@ -5518,6 +5583,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#name = undefined;
       this.#clockOffset = 0;
       this.#spilled.clear();
+      this.#spans?.reset();
+      this.#eventSeq = undefined;
     }
 
     /**
@@ -5541,7 +5608,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("run", "destroy");
       const env = this.#who().env;
       const run = this.#loadRun();
-      const tokenIds = new SqliteMemoStore(this.#sql)
+      const tokenIds = this.#memo()
         .all()
         .flatMap((entry) =>
           entry.kind === "token" && entry.tokenId !== undefined && isDirectoryToken(entry.tokenId)
@@ -5576,8 +5643,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the executor keeps reading results synchronously, while the database
      * rows keep holding references.
      */
-    async #replayMemo(): Promise<MemoStore> {
-      const store = new SqliteMemoStore(this.#sql);
+    async #replayMemo(spans?: PassSpans): Promise<MemoStore> {
+      const store = this.#memo(spans);
       const entries = store.all();
       const resolved = new Map<string, { ref: string; value: string }>();
       for (const entry of entries) {
@@ -5597,8 +5664,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * run has exhausted its retries, which is what reaching here means), and
      * retention are each retried on their own until they land.
      */
-    async #settleFailed(run: RunRow, error: SerializedError, runAttempts: number): Promise<void> {
-      this.#update({ status: "failed", error, runAttempts, duties: DUTIES_FAILED });
+    async #settleFailed(
+      run: RunRow,
+      error: SerializedError,
+      runAttempts: number,
+      attempt?: number
+    ): Promise<void> {
+      this.#update({
+        status: "failed",
+        error,
+        runAttempts,
+        duties: DUTIES_FAILED,
+        ...(attempt === undefined ? {} : { closeAttempt: { attempt, error } }),
+      });
       await this.#driveDuties("wait");
     }
 
@@ -5680,7 +5758,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#noteDispatch(opts.lease);
         return true;
       }
-      this.#noteDispatch(opts.lease);
       this.#localPass = true;
       this.#passReleased = false;
       const abort = new AbortController();
@@ -5715,15 +5792,37 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       lease: number | undefined
     ): Promise<boolean> {
       const who = this.#who();
-      const { pass, attempt, initialMetadata } = this.#openPass(run, lease);
       const env = testEnvOverride(who.env) ?? this.env;
       // The body runs in this object, so the code it runs is this Worker's.
       const version = workerCodeVersion(env, opts.versionBinding);
-      this.#recordPassVersion(pass, version);
-      const outcome = await executeReplay({
+      const { pass, attempt, initialMetadata } = this.#openPass(run, lease, { version });
+      const spans: PassSpans = { log: this.#spanLog(), pass, attempt, now: () => this.#now(), closeOnPut: true };
+      let outcome: ReplayOutcome;
+      try {
+        outcome = await this.#executePass(run, task, signal, who, env, version, pass, attempt, initialMetadata, spans);
+      } finally {
+        // A step this pass left running is not running any more.
+        spans.log.endPass(pass);
+      }
+      return this.#settlePass(run, attempt, outcome, pass);
+    }
+
+    async #executePass(
+      run: RunRow,
+      task: TaskDefinition<any, any>,
+      signal: AbortSignal,
+      who: ParsedDOName,
+      env: unknown,
+      version: CodeVersion | undefined,
+      pass: number,
+      attempt: number,
+      initialMetadata: Record<string, string>,
+      spans: PassSpans
+    ): Promise<ReplayOutcome> {
+      return executeReplay({
         run: task.run,
         payload: await this.#resolve(run.payload),
-        store: await this.#replayMemo(),
+        store: await this.#replayMemo(spans),
         now: () => this.#now(),
         // Without a payloads option the hook below refuses values past the
         // inline limit, so the executor only calls it when one appears.
@@ -5744,7 +5843,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         injectStepFailure: (stepId, attempt) =>
           stepFailureInjector()?.({ env: who.env, taskId: run.taskId, runId: run.id, stepId, attempt }),
         emitLog: (level, message, dataJson) => this.#logSink(pass, level, message, dataJson),
-        emitSpan: (span) => this.#spanSink(pass, attempt, span),
+        emitSpan: (span) => spans.log.event(spans, span),
         metadataOp: (op, key, valueJson) => this.#metadataSink(op, key, valueJson),
         emitStreamChunk: (stream, index, data) => this.#streamSink(stream, index, data),
         emitStreamEnd: (stream, count) => this.#streamEnd(stream, count),
@@ -5752,7 +5851,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         readBatchOutcomes: (batchId, query) => this.#readBatchOutcomes(batchId, query),
         spawnChildren: (items) => this.#spawnChildren(run, items),
       });
-      return this.#settlePass(run, attempt, outcome, pass);
     }
 
     /**
@@ -5762,16 +5860,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #openPass(
       run: RunRow,
-      lease: number | undefined
+      lease: number | undefined,
+      code?: { version: CodeVersion | undefined }
     ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
-      const pass = Number(this.#meta("pass_count") ?? 0) + 1;
-      this.#setMeta("pass_count", String(pass));
-      this.#setMeta("pass_lease", `${pass}:${lease ?? ""}`);
-      this.#sql.exec(`UPDATE run SET started_at = ? WHERE started_at IS NULL`, this.#now());
+      const now = this.#now();
+      // Read again: the caller's copy can be older than an await.
+      const current = this.#loadRun() ?? run;
+      const pass = (current.pass ?? 0) + 1;
       // The attempt spans every pass it takes, so a run that parks and wakes
       // stays inside the record opened here until the body settles or retries.
+      // A new one sends the one before it to `run_attempt`.
       const attempt = run.runAttempts + 1;
-      this.#openAttempt(attempt);
+      let attemptRow = current.attempt;
+      if (attemptRow === undefined || attemptRow.attempt !== attempt) {
+        if (attemptRow !== undefined) keepAttempt(this.#sql, this.#tableAccess(), attemptRow);
+        attemptRow = { attempt, started_at: now };
+      }
+      // A pass run here knows its code now; an app's says so in its first frame.
+      const version = code === undefined ? undefined : this.#versionChange(current, pass, code.version, now);
+      // One write: the pass count, the lease it holds its slot under, the
+      // dispatch it serves, the first start, the attempt and the code.
+      this.#sql.exec(
+        `UPDATE run SET pass = ?, pass_lease = ?, dispatch_lease = COALESCE(?, dispatch_lease),
+           started_at = COALESCE(started_at, ?), attempt = ?, version = COALESCE(?, version)`,
+        pass,
+        `${pass}:${lease ?? ""}`,
+        this.#raisedDispatch(current, lease) ?? null,
+        now,
+        JSON.stringify(attemptRow),
+        version === undefined ? null : JSON.stringify(version)
+      );
       const initialMetadata: Record<string, string> = {};
       for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
@@ -5790,70 +5908,72 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * "unknown", so the latest row always describes the latest pass. The
      * first pass is always recorded, known or not, so the first row always
      * describes the first pass.
+     *
+     * The latest change is on the run row and the ones before it in
+     * `run_version`, so a pass on the code the run already ran on writes
+     * nothing, and a change writes the run row and moves one row.
      */
     #recordPassVersion(pass: number, version: CodeVersion | undefined): void {
-      const last = this.#sql
-        .exec(`SELECT * FROM run_version ORDER BY pass DESC LIMIT 1`)
-        .toArray()[0] as Record<string, unknown> | undefined;
+      const run = this.#loadRun();
+      if (!run) return;
+      const change = this.#versionChange(run, pass, version, this.#now());
+      if (change !== undefined) this.#sql.exec(`UPDATE run SET version = ?`, JSON.stringify(change));
+    }
+
+    /**
+     * The run row's new `version` when `pass` runs on other code than the
+     * run last did, with the change it replaces kept in `run_version`.
+     * Undefined when nothing changes.
+     */
+    #versionChange(
+      run: RunRow,
+      pass: number,
+      version: CodeVersion | undefined,
+      now: number
+    ): VersionRow | undefined {
+      const last = run.version;
       if (last !== undefined) {
         // A hello repeated for the same pass, or one from a pass already
         // replaced, says nothing about the code the run runs now.
-        if (Number(last.pass) >= pass) return;
-        if (sameCodeVersion(versionFromRow(last), version)) return;
+        if (Number(last.pass) >= pass) return undefined;
+        if (sameCodeVersion(versionFromRow(last as unknown as Record<string, unknown>), version)) return undefined;
+        // Past the cap, the first change is kept, which is what the run
+        // started on, and the oldest of the rest are folded into one stretch
+        // of unknown code: a pass inside it resolves to unknown, never to the
+        // version on either side of it (see `keepVersion`).
+        keepVersion(this.#sql, this.#tableAccess(), last, MAX_VERSION_ROWS);
       }
-      this.#sql.exec(
-        `INSERT OR IGNORE INTO run_version (pass, version, tag, source, app, at) VALUES (?, ?, ?, ?, ?, ?)`,
+      return {
         pass,
-        version?.id ?? null,
-        version?.tag ?? null,
-        version?.source ?? null,
-        version?.app ?? null,
-        this.#now()
-      );
-      const rows = Number(
-        this.#sql.exec(`SELECT COUNT(*) AS n FROM run_version`).toArray()[0]?.n ?? 0
-      );
-      if (rows > MAX_VERSION_ROWS) {
-        // Keep the first row, which is what the run started on, and drop the
-        // oldest of the rest. A run that flips between versions this often
-        // is better described by its start and its recent history anyway.
-        //
-        // The second row becomes the start of a stretch of unknown code and
-        // the rows after it are dropped. Lookups take the newest row at or
-        // before a pass, so a pass inside the stretch resolves to unknown,
-        // never to the version on either side of it, and later trims only
-        // lengthen it.
-        this.#sql.exec(
-          `UPDATE run_version SET version = NULL, tag = NULL, source = NULL, app = NULL
-             WHERE pass = (SELECT pass FROM run_version ORDER BY pass ASC LIMIT 1 OFFSET 1)`
-        );
-        this.#sql.exec(
-          `DELETE FROM run_version WHERE pass IN
-             (SELECT pass FROM run_version ORDER BY pass ASC LIMIT ? OFFSET 2)`,
-          rows - MAX_VERSION_ROWS
-        );
-      }
+        version: version?.id ?? null,
+        tag: version?.tag ?? null,
+        source: version?.source ?? null,
+        app: version?.app ?? null,
+        at: now,
+      };
+    }
+
+    /** Every version change, oldest first. */
+    #versionList(): VersionRow[] {
+      return versionRows(this.#sql, this.#tableAccess(), this.#loadRun()?.version);
     }
 
     #versionRows(): RunVersionChange[] {
-      return this.#sql
-        .exec(`SELECT * FROM run_version ORDER BY pass ASC`)
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          const version = versionFromRow(r);
-          const change: RunVersionChange = { pass: Number(r.pass), at: Number(r.at) };
-          if (version !== undefined) change.version = version;
-          return change;
-        });
+      return this.#versionList().map((raw) => {
+        const r = raw as unknown as Record<string, unknown>;
+        const version = versionFromRow(r);
+        const change: RunVersionChange = { pass: Number(r.pass), at: Number(r.at) };
+        if (version !== undefined) change.version = version;
+        return change;
+      });
     }
 
     /** The code in effect at `pass`: the newest change at or before it. */
     #versionAt(pass: number): CodeVersion | undefined {
-      const r = this.#sql
-        .exec(`SELECT * FROM run_version WHERE pass <= ? ORDER BY pass DESC LIMIT 1`, pass)
-        .toArray()[0] as Record<string, unknown> | undefined;
-      return r === undefined ? undefined : versionFromRow(r);
+      const r = this.#versionList()
+        .filter((v) => Number(v.pass) <= pass)
+        .pop();
+      return r === undefined ? undefined : versionFromRow(r as unknown as Record<string, unknown>);
     }
 
     /**
@@ -5870,9 +5990,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * unknown.
      */
     #driftVersions(pass: number): { version?: CodeVersion; previous?: CodeVersion } {
-      const rows = this.#sql
-        .exec(`SELECT * FROM run_version WHERE pass <= ? ORDER BY pass DESC LIMIT 2`, pass)
-        .toArray() as Record<string, unknown>[];
+      const rows = this.#versionList()
+        .filter((v) => Number(v.pass) <= pass)
+        .slice(-2)
+        .reverse() as unknown as Record<string, unknown>[];
       if (rows.length === 0) return {};
       const version = versionFromRow(rows[0]!);
       const previous = versionFromRow(rows[rows.length - 1]!);
@@ -6025,8 +6146,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         queue: this.#baseQueue() ?? run.taskId,
         createdAt: run.createdAt,
         tags: run.tags,
-        idempotencyKey: this.#meta("idem_key"),
-        concurrencyKey: this.#meta("concurrency_key"),
+        idempotencyKey: this.#fact("idem_key"),
+        concurrencyKey: this.#fact("concurrency_key"),
         rootId: this.#rootRunId(run.id),
         env: testEnvName(who.env) ?? who.env,
         schedule: this.#runScheduleTick(),
@@ -6039,9 +6160,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * which dispatch stamped from the tick's deduplication key.
      */
     #runScheduleTick(): ScheduleTick | undefined {
-      const tick = parseScheduleTick(this.#meta("schedule_tick"));
+      const tick = parseScheduleTick(this.#fact("schedule_tick"));
       if (tick === undefined || tick.key !== undefined) return tick;
-      const key = this.#meta("schedule_key");
+      const key = this.#fact("schedule_key");
       return key === undefined ? tick : { ...tick, key };
     }
 
@@ -6237,11 +6358,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             // running would let the lease sweeper produce the same result
             // again on every retry.
             const error = serializeError(err);
-            this.#closeAttempt(attempt, error);
-            await this.#settleFailed(run, error, outcome.runAttempts);
+            await this.#settleFailed(run, error, outcome.runAttempts, attempt);
             return false;
           }
-          this.#closeAttempt(attempt);
           // Parents and live subscribers receive the output itself; only the
           // stored column may hold a reference.
           this.#update({
@@ -6250,6 +6369,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             liveOutput: outcome.output,
             runAttempts: outcome.runAttempts,
             duties: DUTIES_COMPLETED,
+            closeAttempt: { attempt },
           });
           // The index write, the queue finish, the parent notify, and retention
           // are a duty list, not a chain. This is the ordinary success path of
@@ -6259,8 +6379,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return false;
         }
         case "failed":
-          this.#closeAttempt(attempt, outcome.error);
-          await this.#settleFailed(run, outcome.error, outcome.runAttempts);
+          await this.#settleFailed(run, outcome.error, outcome.runAttempts, attempt);
           return false;
         case "suspended": {
           const status: RunStatus =
@@ -6272,7 +6391,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // full speed would only burn invocations. Back off instead, and
           // start over the moment a pass gets somewhere.
           if (outcome.reason === "detach") {
-            const memoCount = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM memo`).toArray()[0]?.n ?? 0);
+            const memoCount = this.#memo().count();
             const last = this.#meta("detach_memo");
             const streak = last === String(memoCount) ? Number(this.#meta("detach_streak") ?? 0) + 1 : 0;
             this.#setMeta("detach_memo", String(memoCount));
@@ -6289,8 +6408,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
           // Only a body retry ends the attempt. A sleep, a token wait, and a
           // step backoff all happen inside the attempt that is running.
-          if (outcome.reason === "run-retry") this.#closeAttempt(attempt, outcome.error);
-          this.#update({ status, runAttempts: outcome.runAttempts });
+          this.#update({
+            status,
+            runAttempts: outcome.runAttempts,
+            ...(outcome.reason === "run-retry" ? { closeAttempt: { attempt, error: outcome.error } } : {}),
+          });
           // Register a user-keyed token on every pass so `wait.complete(id)`
           // can find the parked run after a reset.
           let early: EarlyCompletion | undefined;
@@ -6298,7 +6420,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // not start a pass of its own, so the run owes it one now.
           let alreadyDone = false;
           if (outcome.reason === "token" && outcome.key !== undefined) {
-            const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === outcome.key);
+            const entry = this.#memo().all().find((e) => e.key === outcome.key);
             const tokenId = entry?.tokenId;
             if (entry !== undefined && entry.status === "completed") {
               alreadyDone = true;
@@ -6323,7 +6445,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               // timeout alarm written below would replace, leaving the run
               // parked on a finished wait until the timeout. So look again,
               // and owe the pass from here as for one that landed earlier.
-              const after = new SqliteMemoStore(this.#sql).all().find((e) => e.key === outcome.key);
+              const after = this.#memo().all().find((e) => e.key === outcome.key);
               if (after?.status === "completed") alreadyDone = true;
             }
           }
@@ -6518,7 +6640,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // records the wait, which is still in the pass's response stream. An
       // entry this object has not seen yet is held like a pending one; the
       // frame lands in the meantime, and a completion or the timeout answers.
-      const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === args.key);
+      const entry = this.#memo().all().find((e) => e.key === args.key);
       if (entry?.status === "completed") {
         return {
           state: "completed",
@@ -6697,7 +6819,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return true;
       }
       const who = this.#who();
-      this.#noteDispatch(lease);
       const { pass, attempt } = this.#openPass(run, lease);
       const ticket = newTicket();
       const now = this.#now();
@@ -6913,10 +7034,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // before the app reached the wait and reported it pending. The
           // settled row stays; the app learns of it when it polls or parks.
           if (entry.status === "pending") {
-            const current = this.#sql
-              .exec(`SELECT status FROM memo WHERE key = ?`, entry.key)
-              .toArray()[0] as { status: string } | undefined;
-            if (current !== undefined && current.status !== "pending") return false;
+            const current = this.#memo().status(entry.key);
+            if (current !== undefined && current !== "pending") return false;
           }
           if (entry.result !== undefined) {
             try {
@@ -6940,11 +7059,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               return true;
             }
           }
-          new SqliteMemoStore(this.#sql).put(entry);
+          this.#memo(this.#appSpans(pass, attempt)).put(entry);
           return false;
         }
         case "span":
-          this.#spanSink(pass, attempt, frame.span);
+          this.#spanLog().event(this.#appSpans(pass, attempt), frame.span);
           return false;
         case "log":
           this.#logSink(pass, frame.level, frame.message, frame.data);
@@ -6964,7 +7083,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // The pass is staying alive inside a wait. The run reads as waiting,
           // and a token it waits on is registered now, the way a parked pass
           // registers it, so a completion can find this run.
-          const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === frame.key);
+          const entry = this.#memo().all().find((e) => e.key === frame.key);
           if (entry !== undefined && entry.status === "pending" && entry.kind === "token") {
             // A registration that fails here is retried when the pass leaves
             // the wait: it parks, and the park registers again (see

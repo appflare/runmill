@@ -473,10 +473,12 @@ describe("a start whose run row landed without its first pass", () => {
     // pass wrote.
     await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
       const sql = state.storage.sql;
+      // Everything the first pass's opening wrote is on the run row.
       sql.exec(`DELETE FROM memo`);
-      sql.exec(`DELETE FROM run_attempt`);
-      sql.exec(`DELETE FROM _rm_meta WHERE key = 'pass_count'`);
-      sql.exec(`UPDATE run SET status = 'running', started_at = NULL`);
+      sql.exec(
+        `UPDATE run SET status = 'running', started_at = NULL, pass = NULL, pass_lease = NULL,
+           dispatch_lease = NULL, attempt = NULL, version = NULL`
+      );
     });
 
     await runStub(runId).start(args);

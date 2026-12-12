@@ -196,9 +196,20 @@ describe("the lean layout's shapes", () => {
 /** What each role's new object holds: named here, not derived from the catalogue. */
 const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?: string[]; lazy?: string[] }> = {
   run: {
-    tables: ["_rm_meta", "memo", "run", "run_attempt", "run_span", "run_version"],
-    indexes: ["run_span_memo"],
-    lazy: ["kept_completion", "logs", "run_child", "run_drift", "run_metadata", "run_session", "stream_chunk"],
+    tables: ["_rm_meta", "run"],
+    lazy: [
+      "kept_completion",
+      "logs",
+      "memo",
+      "run_attempt",
+      "run_child",
+      "run_drift",
+      "run_metadata",
+      "run_session",
+      "run_span",
+      "run_version",
+      "stream_chunk",
+    ],
   },
   queue: {
     tables: ["_rm_meta", "idem", "queue_depth", "queue_item", "queue_lane"],
@@ -488,8 +499,8 @@ describe("a lazy table", () => {
     await run.getTrace();
     expect(await namesIn(runDOName(e, runId))).toEqual(expectedNames("run"));
 
-    // A run that logs and sets metadata creates those two tables, and reads
-    // them back.
+    // A run that runs a step, logs and sets metadata creates those three
+    // tables, and reads them back.
     const loud = "run_lazy2" as RunId;
     const observant = stubOf<RunStub>(runDOName(e, loud));
     const done = await observant.start({ env: e, runId: loud, taskId: "observant", payload: superjson.stringify(null) });
@@ -497,7 +508,7 @@ describe("a lazy table", () => {
     expect((await observant.logs()).length).toBe(2);
     expect(Object.keys((await observant.getState()).metadata ?? {}).sort()).toEqual(["events", "progress"]);
     const tables = (await namesIn(runDOName(e, loud))).tables;
-    expect(tables).toEqual([...expectedNames("run").tables, "logs", "run_metadata"].sort());
+    expect(tables).toEqual([...expectedNames("run").tables, "logs", "memo", "run_metadata"].sort());
   });
 
   it("keeps a token's early completion without creating a table", async () => {

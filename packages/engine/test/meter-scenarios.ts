@@ -83,9 +83,32 @@ async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: stri
   }
 }
 
+/**
+ * A write that starts a run's retention: `prune_at` set on the run row (from
+ * format 32), or the `_rm_meta` key an older engine kept it in.
+ */
+export const setsPruneAt = (r: MeterRow): boolean =>
+  r.metaKey === "prune_at" ||
+  (r.table === "run" &&
+    r.kind === "UPDATE" &&
+    /\bprune_at = /.test(r.sql) &&
+    typeof r.bindings?.[r.bindings.length - 1] === "number");
+
+/**
+ * A write that commits a settled run's duty list: the terminal status flip on
+ * the run row (from format 32), or the `_rm_meta` key an older engine kept it
+ * in.
+ */
+export const commitsDuties = (r: MeterRow): boolean =>
+  (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") ||
+  (r.table === "run" &&
+    r.kind === "UPDATE" &&
+    /\bduties = COALESCE/.test(r.sql) &&
+    (r.bindings ?? []).some((b) => typeof b === "string" && b.startsWith('{"p":[')));
+
 /** Runs whose retention alarm is armed, which is the last duty of a settled run. */
 const retained = (rows: MeterRow[]) =>
-  new Set(rows.filter((r) => r.role === "run" && r.metaKey === "prune_at").map((r) => r.obj)).size;
+  new Set(rows.filter((r) => r.role === "run" && setsPruneAt(r)).map((r) => r.obj)).size;
 
 function stub<T>(ns: Ns, name: string): T {
   return ns.get(ns.idFromName(name)) as unknown as T;
@@ -260,7 +283,7 @@ async function scheduleTicks(): Promise<Measurement[]> {
       const born = new Set(
         rows.filter((r) => r.role === "run" && (r.metaKey === "object" || r.metaKey === "do_role")).map((r) => r.obj)
       );
-      return rows.some((r) => r.metaKey === "prune_at" && born.has(r.obj));
+      return rows.some((r) => setsPruneAt(r) && born.has(r.obj));
     };
     await settle(e, whole, `schedule ${temp} tick`, 300);
     await fireQueueAlarms(e, ns);
@@ -343,7 +366,7 @@ export function phaseOf(r: MeterRow, dutyEntered: Set<number>): string {
       return r.label === "running" || r.label === "waiting" || r.label === "pending" ? "start" : "duties";
     case "run": {
       if (dutyEntered.has(r.entryId)) return "duties";
-      if (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") {
+      if (commitsDuties(r)) {
         // The commit of the list ends "finish"; later writes in this call are duties.
         dutyEntered.add(r.entryId);
         return "finish";
