@@ -27,6 +27,7 @@ import {
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import {
   admitDue,
+  anyDue,
   checkLaneRange,
   countWaiting,
   LANE_CHECK_MS,
@@ -39,6 +40,7 @@ import {
   type Lane,
 } from "./admission";
 import { completeToken } from "../replay/memory-store";
+import { nextSeq, queueShapeOf, type QueueShape } from "./queue-shape";
 import type {
   MemoEntry,
   MemoStore,
@@ -101,6 +103,7 @@ import {
   chaosWrap,
   coupledWriteInjector,
   formatRefusalEnv,
+  laneCheckFaultEnvName,
   legacyLayoutFor,
   noteAlarmDropped,
   runRowCheckOn,
@@ -2650,6 +2653,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a missing task back. See `#checkPendingVersion`.
      */
     #pendingVersionStartChecked = false;
+    /** The last `seq` this instance gave an item on a lean queue shard. */
+    #seqLast = 0;
     /**
      * When this shard next tries to join the queue directory after a failed
      * attempt, on the queue's clock. Kept in memory: an evicted instance
@@ -8065,7 +8070,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
       this.#assertRole("queue", "enqueue");
       const admitted = this.#admit(
-        this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item
+        this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item,
+        { chain: item.chain }
       );
       if (item.parentRunId !== undefined && !admitted.deduplicated && item.recordOnParent !== false) {
         this.#notifyParents([
@@ -8077,8 +8083,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           },
         ]);
       }
+      if (admitted.lease !== undefined) this.#startAdmitted(admitted.runId, admitted.lease, item.chain);
       await this.#dispatch(item.chain);
-      return admitted;
+      return { runId: admitted.runId, deduplicated: admitted.deduplicated };
+    }
+
+    /**
+     * Start the run of an item `#admit` stored executing, as the dispatch
+     * that admitted it would have. The item is durable before the start is
+     * sent; a start that never lands is the lost-dispatch sweep's, as for
+     * any admission.
+     */
+    #startAdmitted(runId: RunId, lease: number, chain: number | undefined): void {
+      const row = this.#loadItem(runId);
+      if (row === undefined) return;
+      this.#kickAdmitted(runId, row, lease, lease, chain ?? 0, false);
     }
 
     /** Enqueue a batch with one RPC and one dispatch pass. */
@@ -8125,6 +8144,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
       const runIds: RunId[] = [];
+      const started: Array<{ runId: RunId; lease?: number }> = [];
       const spawned: Array<{
         parentRunId: RunId;
         runId: RunId;
@@ -8138,7 +8158,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const admit = this.#needsSpill(item.payload)
           ? await this.#spillTriggerPayload(item)
           : item;
-        const admitted = this.#admit(admit);
+        // A lone item is started as it is stored when nothing else is due
+        // (see `#startsAtOnce`). Several are stored waiting and admitted
+        // together, so the lanes and the rate budget share them out as
+        // admission always has.
+        const admitted = this.#admit(admit, args.items.length === 1 ? { chain: args.chain } : undefined);
+        if (admitted.lease !== undefined) started.push(admitted);
         runIds.push(admitted.runId);
         if (
           item.parentRunId !== undefined &&
@@ -8155,6 +8180,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
       }
       this.#notifyParents(spawned);
+      for (const { runId, lease } of started) this.#startAdmitted(runId, lease!, args.chain);
       await this.#dispatch(args.chain);
       return { runIds };
     }
@@ -8273,7 +8299,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchId?: BatchId;
       batchSettle?: boolean;
       scheduleTick?: ScheduleTick;
-    }): { runId: RunId; deduplicated: boolean } {
+    }, admitNow?: { chain?: number }): { runId: RunId; deduplicated: boolean; lease?: number } {
       validateRunLabels(item.tags, item.concurrencyKey);
       const now = this.#now();
       // A derived run this shard admitted before is the run a repeat of the
@@ -8287,6 +8313,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const runId = item.runId ?? newRunId();
       const score = now + (item.delay ?? 0) - (item.priority ?? 0);
+      const shape = this.#queueShape();
+      // An item the dispatch that follows would start at once is stored
+      // executing, under the lease that dispatch would have given it; see
+      // `#startsAtOnce` for when that holds. The caller starts its run.
+      const direct = admitNow !== undefined && this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain);
+      const rate = direct ? this.#rateLimit() : undefined;
+      let lease: number | undefined;
       // The deduplication key and the queue item are one transaction. The key is
       // a claim on a run that this statement pair is about to create, and it is
       // not reentrant: once it exists, a retried trigger reads it, reports the
@@ -8312,14 +8345,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
         }
         if (keys.length > 0 && !this.#coupledWriteFault("queue-admit")) return;
+        // Arrival order among equal scores: a full shard's rowid, a lean
+        // shard's `seq` (see `queue-shape.ts`).
+        const seq = shape.lean ? nextSeq(this.#sql, this.#seqLast, score, Date.now()) : undefined;
         // `OR IGNORE` makes a retried enqueue with the same run id a no-op.
-        this.#sql.exec(
-          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick)
-           VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        // An item started at once is written as the dispatch's own update
+        // leaves one: executing, started, leased now under a lease that is
+        // now (a new item has no lease to stay above), not yet acknowledged,
+        // and holding the rate token it spends.
+        const inserted = this.#sql.exec(
+          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack${seq === undefined ? "" : ", seq"})
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0${seq === undefined ? "" : ", ?"})`,
           runId,
           item.taskId,
           item.payload,
           score,
+          direct ? "executing" : "pending",
+          direct ? 1 : 0,
           item.parent ? JSON.stringify(item.parent) : null,
           now,
           item.tags && item.tags.length ? JSON.stringify(item.tags) : null,
@@ -8329,10 +8371,76 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           item.rootRunId ?? null,
           item.batchId ?? null,
           item.batchSettle ? "1" : null,
-          item.scheduleTick === undefined ? null : JSON.stringify(item.scheduleTick)
+          item.scheduleTick === undefined ? null : JSON.stringify(item.scheduleTick),
+          direct ? now : null,
+          direct ? now : null,
+          direct && rate ? now : null,
+          ...(seq === undefined ? [] : [seq])
         );
+        inserted.toArray();
+        if (seq !== undefined) this.#seqLast = seq;
+        if (direct && inserted.rowsWritten > 0) {
+          if (rate) this.#rateSpend(now, 1, rate);
+          lease = now;
+        }
       });
+      if (lease !== undefined) return { runId, deduplicated: false, lease };
       return { runId, deduplicated: false };
+    }
+
+    /** This queue shard's storage shape (see `queue-shape.ts`). */
+    #queueShape(): QueueShape {
+      return queueShapeOf(this.#object!.layout);
+    }
+
+    /**
+     * Whether the dispatch that follows an enqueue would start the new item
+     * at once, so `#admit` can store it executing instead of waiting.
+     *
+     * That dispatch admits from everything due, by lane and in admission
+     * order. When nothing else is due, and nothing the dispatch does before
+     * it admits can change that, the new item is the only one it could take,
+     * and it takes it when the item is due, the queue is not paused, its lane
+     * has room and the rate window has a token. The things a dispatch does
+     * before admitting are the pending-version check, which can put items
+     * back in line, and the lane record check, which can correct the room a
+     * lane is read to have: when either is due the item waits and the
+     * dispatch admits as it always did. So does a call too deep in its chain
+     * to start a run (see `DISPATCH_CHAIN_MAX`).
+     *
+     * The saving is the waiting item's index entries and a second write of
+     * the item: a run on a quiet queue is written once, already executing.
+     */
+    #startsAtOnce(lane: Lane, score: number, now: number, chain: number | undefined): boolean {
+      if ((chain ?? 0) >= DISPATCH_CHAIN_MAX) return false;
+      if (score > now) return false;
+      if (this.#paused()) return false;
+      if (this.#pendingVersionCheckDue(now)) return false;
+      if (this.#laneCheckDue()) return false;
+      if (anyDue(this.#sql, now)) return false;
+      if (laneExecuting(this.#sql, lane, this.#queueShape()) >= this.#concurrency()) return false;
+      const rate = this.#rateLimit();
+      return rate === undefined || this.#rateWindow(now, rate.per).length < rate.max;
+    }
+
+    /**
+     * Start the run of an item just admitted, without awaiting its pass:
+     * awaiting from the queue would block the run's release and finish
+     * callbacks. `resume` for an item whose run has run a pass before.
+     */
+    #kickAdmitted(runId: RunId, row: QueueRow, lease: number, now: number, chain: number, resume: boolean): void {
+      const kicked = chain + 1;
+      // Create a stub for each attempt because a reset invalidates the old stub.
+      const kick = retryDOCall(async () => {
+        const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+        const reply = resume
+          ? await stub.resume({ lease, chain: kicked })
+          : await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: kicked });
+        await this.#finishSettled(runId, reply, chain);
+      });
+      this.ctx.waitUntil(
+        kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
+      );
     }
 
     /**
@@ -8431,17 +8539,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return lease;
       }
       // A resuming run competes only inside its own lane.
-      if (laneExecuting(this.#sql, row.concurrencyKey) < this.#concurrency()) {
-        this.#setState(runId, "executing");
+      if (laneExecuting(this.#sql, row.concurrencyKey, this.#queueShape()) < this.#concurrency()) {
         // The lease starts now. The stamp left from the item's last admission
         // can be hours old, and the next dispatch would read it as an expired
         // lease and send this run a start and a resume it does not need. The
         // run's pass carries the number back on its release (see `release`).
-        // A run on older code reads any truthy answer as a grant.
+        // A run on older code reads any truthy answer as a grant. The move
+        // and the lease are one statement, so the item enters the executing
+        // indexes once (see `#setState` for what the move clears).
         const now = this.#now();
         const lease = this.#nextLease(runId, now);
         this.#sql.exec(
-          `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+          `UPDATE queue_item SET state = 'executing', resume_at = NULL, pending_version = NULL, dispatch_ack = 1,
+               leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
           now,
           lease,
           runId
@@ -8757,13 +8867,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * dispatch an app registry read, at most once per rung.
      */
     async #checkPendingVersion(now: number): Promise<void> {
-      if (!this.#pendingVersionStartChecked) {
-        this.#pendingVersionStartChecked = true;
-        const any = this.#sql.exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 LIMIT 1`).toArray();
-        if (any.length > 0) this.#setMeta("pv_check_at", String(now));
-      }
-      const due = this.#meta("pv_check_at");
-      if (due === undefined || Number(due) > now) return;
+      if (!this.#pendingVersionCheckDue(now)) return;
       const waiting = this.#pendingVersionTasks();
       if (waiting.length === 0) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_check_at', 'pv_check_rung')`);
@@ -8796,6 +8900,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             `${back.join(", ")} are back in line now that the task is served`
         );
       }
+    }
+
+    /**
+     * Whether this shard's pending-version check is due at `now`, with the
+     * first-dispatch-of-an-instance rule of `#checkPendingVersion` applied.
+     */
+    #pendingVersionCheckDue(now: number): boolean {
+      if (!this.#pendingVersionStartChecked) {
+        this.#pendingVersionStartChecked = true;
+        const any = this.#sql.exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 LIMIT 1`).toArray();
+        if (any.length > 0) this.#setMeta("pv_check_at", String(now));
+      }
+      const due = this.#meta("pv_check_at");
+      return due !== undefined && Number(due) <= now;
     }
 
     /**
@@ -8952,10 +9070,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         };
       }
       this.#assertRole("queue", "stats");
-      const count = (state: string) =>
+      // Each state is named in the statement rather than bound, so the count
+      // goes through that state's index on either shape (a partial index is
+      // only used for a predicate that names its state).
+      const count = (state: "pending" | "executing" | "parked") =>
         Number(
-          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = ?`, state).toArray()[0]!
-            .n
+          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = '${state}'`).toArray()[0]!.n
         );
       const duePending = Number(
         this.#sql
@@ -9237,26 +9357,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                 .toArray();
         if (taskId !== undefined && marked.length === 0) this.#markPendingVersion(taskId, runId, this.#now());
       }
+      // `metered` follows the park: a run waiting for its task owes a token
+      // when it comes back, and any other park proves a pass ran. What the
+      // run reports about its pass goes in the same statement, so a park is
+      // one write of the item.
+      const report = pass ? [pass.codeVersion ?? null, pass.codeTag ?? null, pass.drifted ? 1 : null] : [];
       this.#sql.exec(
-        // `metered` follows the park: a run waiting for its task owes a token
-        // when it comes back, and any other park proves a pass ran.
         `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
-             parked_at = ?, token_at = NULL, metered = ? WHERE run_id = ?`,
+             parked_at = ?, token_at = NULL, metered = ?${pass ? ", code_version = ?, code_tag = ?, drifted = ?" : ""}
+           WHERE run_id = ?`,
         resumeAt ?? null,
         pendingVersion ? 1 : null,
         this.#now(),
         pendingVersion ? 1 : null,
+        ...report,
         runId
       );
-      if (pass) {
-        this.#sql.exec(
-          `UPDATE queue_item SET code_version = ?, code_tag = ?, drifted = ? WHERE run_id = ?`,
-          pass.codeVersion ?? null,
-          pass.codeTag ?? null,
-          pass.drifted ? 1 : null,
-          runId
-        );
-      }
     }
 
     /**
@@ -9288,7 +9404,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const budget = rate
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
-      return admitDue(this.#sql, now, { limit, budget });
+      return admitDue(this.#sql, now, { limit, budget }, this.#queueShape());
     }
 
     /**
@@ -9636,17 +9752,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           rate && spent ? now : null,
           runId
         );
-        // Create a stub for each attempt because a reset invalidates the old stub.
-        const kick = retryDOCall(async () => {
-          const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          const reply = row.started
-            ? await stub.resume({ lease, chain: kicked })
-            : await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: kicked });
-          await this.#finishSettled(runId, reply, chain);
-        });
-        this.ctx.waitUntil(
-          kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
-        );
+        this.#kickAdmitted(runId, row, lease, now, chain, row.started);
       }
       const leaseTimeoutMs = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
       // The sweeps below call runs as well, so a pass too deep for that leaves
@@ -9843,16 +9949,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * alert as well as logged.
      */
     async #checkLanes(): Promise<void> {
+      if (!this.#laneCheckDue()) return;
       const real = Date.now();
-      this.#laneCheckAt ??= Number(this.#meta("lane_check_at") ?? 0);
-      if (real < this.#laneCheckAt) return;
       this.#laneCheckAt = real + LANE_CHECK_MS;
       this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       await this.ctx.storage.sync();
       const after = this.#meta("lane_check_cursor");
       let result: ReturnType<typeof checkLaneRange>;
       try {
-        result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS);
+        if (laneCheckFaultEnvName() === this.#who().env) throw new Error("lane check fault (test)");
+        result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS, this.#queueShape());
       } catch (err) {
         console.error(`[runmill] queue ${this.#who().key}: lane record check failed`, err);
         return;
@@ -9888,6 +9994,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return hub.notifyAlert({ env, event });
         }).catch((err) => console.error(`[runmill] engine.fault alert failed`, err))
       );
+    }
+
+    /**
+     * Whether a share of the lane record check is due. A shard holding no
+     * record and no item waiting or executing has nothing a share could read
+     * or correct (parked items belong to no lane), so its share waits, and
+     * writes nothing, until it holds something: three seeks. A probe that
+     * throws reads as due, so the share runs and its own failure path (see
+     * `#checkLanes`) puts it off an interval.
+     */
+    #laneCheckDue(): boolean {
+      this.#laneCheckAt ??= Number(this.#meta("lane_check_at") ?? 0);
+      if (Date.now() < this.#laneCheckAt) return false;
+      try {
+        return (
+          this.#sql
+            .exec(
+              `SELECT EXISTS (SELECT 1 FROM queue_lane)
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_due WHERE state = 'pending')
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_executing WHERE state = 'executing') AS held`
+            )
+            .toArray()[0]?.held === 1
+        );
+      } catch {
+        return true;
+      }
     }
 
     /**

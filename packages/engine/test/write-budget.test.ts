@@ -59,13 +59,34 @@ const MEMO_ROWS_PER_SEQUENTIAL_CHILD = 4;
 const WAKE_RUN_ROW_READS = 12;
 
 /**
+ * Rows a warm run writes to each shared object outside the run object, by
+ * scenario: the queue shard, the index shard, a tag object, the schedule.
+ * Setting an alarm counts as a row. The queue's depth sample is left out: it
+ * is a row per minute the queue is active, whatever the runs, so a run that
+ * happens to open a new minute writes one more (see `QUEUE_DEPTH_SAMPLE_MS`).
+ * Lower as cuts land.
+ */
+const SHARED_BUDGET: Record<string, Record<string, number>> = {
+  "trivial run": { queue: 5, index: 5 },
+  "5 steps": { queue: 5, index: 5 },
+  // Parked on the queue for the sleep, and back.
+  "wait.for sleep": { queue: 11, index: 7 },
+  "token wait": { queue: 10, index: 7 },
+  // Two runs, the parent parked while the child runs.
+  triggerAndWait: { queue: 18, index: 12 },
+  // Two tags.
+  "tags + metadata": { queue: 5, index: 5, tag: 10 },
+  "schedule tick": { queue: 8, index: 7, schedule: 4 },
+};
+
+/**
  * Rows a new object of each role writes to create its storage and record its
  * identity: its eager tables and their indexes, the format row and the
  * object row. A lazy table, created when first written, is not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
   run: 6,
-  queue: 29,
+  queue: 28,
   index: 9,
   queuedir: 6,
   token: 4,
@@ -151,6 +172,24 @@ describe("row-write budget", () => {
     const fifteen = await memoRows(15);
     const perStep = (fifteen - five) / 10;
     expect(perStep, `5 steps wrote ${five} memo rows, 15 wrote ${fifteen}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
+  });
+
+  it("a warm run writes to each shared object within budget", async () => {
+    const seen: Record<string, Record<string, number>> = {};
+    for (const [name, budgets] of Object.entries(SHARED_BUDGET)) {
+      // By temperature: the schedule scenario puts its configure call first.
+      const warm = (await scenarios[name]!()).find((m) => m.scenario === name && m.temp === "warm");
+      const rows = warm!.rows.filter((r) => r.table !== "queue_depth");
+      seen[name] = {};
+      for (const [role, budget] of Object.entries(budgets)) {
+        const written = total(rows, (r) => r.role === role).written;
+        seen[name][role] = written;
+        expect(written, `${name}: the warm run wrote ${written} rows to its ${role} object\n${formatMeasurement(warm!)}`)
+          .toBeLessThanOrEqual(budget);
+      }
+    }
+    // Printed so a cut can lower the budgets to what it measures.
+    console.log(`warm rows on shared objects: ${JSON.stringify(seen)}`);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

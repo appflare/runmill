@@ -53,7 +53,7 @@ import {
   writeStoredObject,
   type LeanTable,
 } from "../src/do/layout";
-import { LANE_TRIGGERS } from "../src/do/lanes";
+import { LEAN_LANE_TRIGGERS } from "../src/do/lanes";
 import type { DORole } from "../src/do/naming";
 import { FROZEN_LEAN_LAYOUTS } from "./fixtures/lean-layouts";
 import { FROZEN_RUNS } from "./fixtures/frozen-runs";
@@ -156,6 +156,19 @@ const catalogueShape = () =>
     return shapeOf(sql);
   });
 
+/**
+ * Where the lean layout departs from the ladder's on purpose, all in one
+ * place. The lean queue item was reshaped for what a run writes before lean
+ * objects were released (see `layout.ts` and `queue-shape.ts`): it adds `seq`
+ * in place of the rowid, and has its own indexes and lane triggers. A full
+ * shard keeps the ladder's shape, and the engine reads both.
+ */
+const LEAN_ONLY = {
+  columns: { queue_item: ["seq"] } as Record<string, string[]>,
+  /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
+  reshaped: ["queue_item"],
+};
+
 describe("the lean layout's shapes", () => {
   it("are the ladder's: every table, column for column, with the same indexes and triggers", async () => {
     const [ladder, lean] = await Promise.all([ladderShape(), catalogueShape()]);
@@ -167,14 +180,47 @@ describe("the lean layout's shapes", () => {
       // says so in the pragma.
       const columns = (t: Shape["tables"][string]) =>
         t.columns.map((c) => ({ ...c, notnull: c.pk > 0 ? null : c.notnull }));
-      expect(columns(table), name).toEqual(columns(ladder.tables[name]!));
+      const extra = LEAN_ONLY.columns[name] ?? [];
+      expect(columns(table).filter((c) => !extra.includes(c.name)), name).toEqual(columns(ladder.tables[name]!));
+      expect(table.columns.filter((c) => extra.includes(c.name)).map((c) => c.name), name).toEqual(extra);
     }
     // Every secondary index and trigger the ladder builds is kept, with the
-    // same columns and the same partial clause.
+    // same columns and the same partial clause, except on a reshaped table.
     const declared = (shape: Shape) =>
-      Object.fromEntries(Object.entries(shape.indexes).filter(([n]) => !n.startsWith("sqlite_autoindex_")));
+      Object.fromEntries(
+        Object.entries(shape.indexes).filter(
+          ([n, i]) => !n.startsWith("sqlite_autoindex_") && !LEAN_ONLY.reshaped.includes(i.table)
+        )
+      );
     expect(declared(lean)).toEqual(declared(ladder));
-    expect(lean.triggers).toEqual(ladder.triggers);
+    const kept = (shape: Shape) =>
+      Object.fromEntries(
+        Object.entries(shape.triggers).filter(([, t]) => !LEAN_ONLY.reshaped.some((r) => t.includes(` ON ${r} `)))
+      );
+    expect(kept(lean)).toEqual(kept(ladder));
+  });
+
+  it("give the queue item one index per state it is read in, and the lean lane triggers", async () => {
+    const lean = await catalogueShape();
+    const indexes = Object.fromEntries(
+      Object.entries(lean.indexes)
+        .filter(([, i]) => i.table === "queue_item")
+        .map(([n, i]) => [n, `(${i.columns.join(", ")})${i.where ? ` WHERE ${i.where}` : ""}`])
+    );
+    expect(indexes).toEqual({
+      queue_item_lane: "(concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending'",
+      queue_item_resumable:
+        "(concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending' AND started = 1 AND metered IS NULL",
+      queue_item_due: "(score, seq) WHERE state = 'pending'",
+      queue_item_lease: "(dispatch_ack, leased_at) WHERE state = 'executing'",
+      queue_item_executing: "(concurrency_key) WHERE state = 'executing'",
+      queue_item_park: "(resume_at) WHERE state = 'parked'",
+      queue_item_pending_version: "(task_id) WHERE pending_version = 1",
+      queue_item_metered: "(task_id) WHERE metered = 1",
+    });
+    const triggers = Object.values(lean.triggers).filter((t) => t.includes(" ON queue_item "));
+    // SQLite keeps a trigger's statement without its IF NOT EXISTS.
+    expect(triggers.sort()).toEqual(LEAN_LANE_TRIGGERS.map((t) => squash(t).replace(" IF NOT EXISTS", "")).sort());
   });
 
   it("are keyed without rowid except where code reads rowid order, and keep AUTOINCREMENT only on the alert outbox", async () => {
@@ -183,10 +229,10 @@ describe("the lean layout's shapes", () => {
       .filter(([, t]) => !t.withoutRowid && t.columns.some((c) => c.pk > 0 && c.type !== "INTEGER"))
       .map(([n]) => n)
       .sort();
-    // queue_item: admission breaks score ties by rowid. kept_completion:
-    // applied by `kept_at, rowid`. pool_instance: placement breaks ties by
-    // connection order.
-    expect(rowidTables).toEqual(["kept_completion", "pool_instance", "queue_item"]);
+    // kept_completion: applied by `kept_at, rowid`. pool_instance: placement
+    // breaks ties by connection order. (A lean queue item breaks admission's
+    // ties by its own `seq`, not the rowid.)
+    expect(rowidTables).toEqual(["kept_completion", "pool_instance"]);
     const autoincrement = Object.entries(lean.tables)
       .filter(([, t]) => t.autoincrement)
       .map(([n]) => n);
@@ -220,11 +266,11 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
       "queue_item_due",
       "queue_item_executing",
       "queue_item_lane",
+      "queue_item_lease",
       "queue_item_metered",
-      "queue_item_parked",
+      "queue_item_park",
       "queue_item_pending_version",
       "queue_item_resumable",
-      "queue_item_unacked",
       "queue_lane_due",
       "queue_lane_resumable",
     ],
@@ -431,10 +477,10 @@ describe("a new object of each role", () => {
 
   it("keeps a queue's lane records through the triggers its layout creates", async () => {
     const e = leanEnv("lanes");
-    // The lean catalogue carries the ladder's triggers; it once read them
-    // through an import cycle that left them undefined.
-    expect(LANE_TRIGGERS).toHaveLength(4);
-    expect(LEAN_TABLES.queue_item.triggers).toEqual(LANE_TRIGGERS);
+    // The lean catalogue carries the lean lane triggers; it once read the
+    // ladder's through an import cycle that left them undefined.
+    expect(LEAN_LANE_TRIGGERS).toHaveLength(4);
+    expect(LEAN_TABLES.queue_item.triggers).toEqual(LEAN_LANE_TRIGGERS);
     const name = queueDOName(e, "lanes");
     await stubOf<{ enqueue(a: unknown): Promise<unknown> }>(name).enqueue({
       env: e,

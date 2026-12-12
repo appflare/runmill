@@ -118,6 +118,22 @@ export function runRowCheckOn(): boolean {
   return runRowCheck;
 }
 
+let laneCheckFaultEnv: string | undefined;
+
+/**
+ * Make the lane record check of one environment's queue shards throw, as a
+ * storage fault inside the check would. The check reads only indexes that
+ * admission and the lane triggers read as well, so no damage done to storage
+ * breaks the check alone. Production never sets this.
+ */
+export function setLaneCheckFault(env: string | undefined): void {
+  laneCheckFaultEnv = env;
+}
+
+export function laneCheckFaultEnvName(): string | undefined {
+  return laneCheckFaultEnv;
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam

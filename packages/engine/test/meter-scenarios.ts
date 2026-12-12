@@ -656,8 +656,16 @@ export function withoutRowid(schema: SchemaEntry[]): SchemaEntry[] {
 
 /** Drop the named indexes (all non-unique ones with `"*"`). */
 export function dropIndexes(schema: SchemaEntry[], names: string[] | "*"): SchemaEntry[] {
-  return schema.filter(
+  const kept = schema.filter(
     (e) => e.type !== "index" || (names === "*" ? /CREATE UNIQUE/i.test(e.sql) : !names.includes(e.name))
+  );
+  // A trigger that names a dropped index (`INDEXED BY`) reads the table
+  // without it instead.
+  const dropped = new Set(schema.filter((e) => e.type === "index" && !kept.includes(e)).map((e) => e.name));
+  return kept.map((e) =>
+    e.type !== "trigger"
+      ? e
+      : { ...e, sql: e.sql.replace(/\s+INDEXED BY\s+(\w+)/g, (m, name: string) => (dropped.has(name) ? "" : m)) }
   );
 }
 
