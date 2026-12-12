@@ -2124,13 +2124,15 @@ const TOKEN_DELIVERY_ALARM_OFFERS = 400;
  */
 const TOKEN_DELIVERY_BACKSTOP_MS = 5_000;
 /**
- * `_rm_meta` key of a token object's state row: there once a run's
- * registration on the id has to be remembered past the run's own waiter row,
- * and holding the delivery in progress, with the result it carries, while
- * there is one (see `#tokenState`). One row, so a delivery costs one write to
- * begin and one to end, and the id counts as used from the first delivery on
- * without a write of its own. A run that registers and finds no state row is
- * known by its waiter row (see `#tokenUsed`).
+ * `_rm_meta` key of a token object's state row. The key is named for the
+ * mark it first held, that the id was used; the row now also holds the
+ * delivery in progress. It is there once a run's registration on the id has
+ * to be remembered past the run's own waiter row, and its value is
+ * `TOKEN_IDLE`, or, while a delivery is in progress, that delivery with the
+ * result it carries (see `#tokenDelivery`). One row, so a delivery costs one
+ * write to begin and one to end, and the id counts as used from the first
+ * delivery on without a write of its own. A run that registers and finds no
+ * state row is known by its waiter row (see `#tokenUsed`).
  */
 const TOKEN_USED = "token_used";
 /** The state row's value when no delivery is in progress. */

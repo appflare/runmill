@@ -304,9 +304,16 @@ describe("touching a terminal run re-drives what it still owes", () => {
     const settled = await waitFor(runId, (s) => s.status === "completed", "completed");
     expect(superjson.parse(settled.output!)).toBe(16);
 
-    // The run is terminal and still owes its queue a finish.
-    const owed = await queue("strand-touch").stats();
-    expect(owed.pending + owed.executing + owed.parked).toBe(1);
+    // The run is terminal and still owes its queue a finish. The run's duty
+    // list is what says so: the queue may clear the item on its own (from
+    // the start's reply, or its check of the dispatch), so the item is no
+    // witness to the debt.
+    const duties = () =>
+      runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) => {
+        const raw = state.storage.sql.exec(`SELECT duties FROM run`).toArray()[0]?.duties;
+        return (JSON.parse(String(raw ?? "{}")) as { p?: string[] }).p ?? [];
+      });
+    expect(await duties()).toContain("finish");
 
     setChaosInjector(testEnv, undefined);
     // `advanceClock` deletes whatever alarm the run had armed, which is exactly
@@ -314,10 +321,11 @@ describe("touching a terminal run re-drives what it still owes", () => {
     // have to come back from the touch itself.
     await run(runId).advanceClock(1);
 
-    // Asserted with no polling: if the touch had not driven the list, the item
-    // would still be here and only a later alarm could remove it. When a pass
-    // is already out (the read that saw the run settle can start one), the
-    // touch asks it for one more pass and waits for it.
+    // Asserted with no polling: if the touch had not driven the list, the
+    // finish would still be owed and only a later alarm could drive it. When
+    // a pass is already out (the read that saw the run settle can start one),
+    // the touch asks it for one more pass and waits for it.
+    expect(await duties()).toEqual([]);
     const after = await queue("strand-touch").stats();
     expect(after.pending + after.executing + after.parked).toBe(0);
   });
