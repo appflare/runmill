@@ -118,6 +118,57 @@ export function runRowCheckOn(): boolean {
   return runRowCheck;
 }
 
+let laneCheckFaultEnv: string | undefined;
+
+/**
+ * Make the lane record check of one environment's queue shards throw, as a
+ * storage fault inside the check would. The check reads only indexes that
+ * admission and the lane triggers read as well, so no damage done to storage
+ * breaks the check alone. Production never sets this.
+ */
+export function setLaneCheckFault(env: string | undefined): void {
+  laneCheckFaultEnv = env;
+}
+
+export function laneCheckFaultEnvName(): string | undefined {
+  return laneCheckFaultEnv;
+}
+
+const directStartOff = new Set<string>();
+
+/**
+ * Make one environment's queue shards store every enqueued item waiting and
+ * leave it to the dispatch that follows, as they did before a run could be
+ * started as it is stored. A test compares the two. Production never sets
+ * this.
+ */
+export function setDirectStartOff(env: string, off: boolean): void {
+  if (off) directStartOff.add(env);
+  else directStartOff.delete(env);
+}
+
+export function directStartIsOff(env: string): boolean {
+  return directStartOff.size > 0 && directStartOff.has(env);
+}
+
+const deadAlarms = new Map<string, number>();
+
+/**
+ * Make one environment's objects read `at` as their stored alarm whenever no
+ * alarm is live, as an alarm whose handler threw through every retry can go
+ * on reporting its old time while it will never fire again (and as local
+ * workerd reports an alarm it will not fire after a restart). `undefined`
+ * clears it. Production never sets this.
+ */
+export function setDeadAlarm(env: string, at: number | undefined): void {
+  if (at === undefined) deadAlarms.delete(env);
+  else deadAlarms.set(env, at);
+}
+
+export function deadAlarmAt(env: string): number | undefined {
+  return deadAlarms.size === 0 ? undefined : deadAlarms.get(env);
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam

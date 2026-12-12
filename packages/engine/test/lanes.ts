@@ -1,5 +1,5 @@
 /**
- * The lane records of storage v30, recomputed from `queue_item` in plain
+ * The lane records of storage v30 (and of the lean queue layout), recomputed from `queue_item` in plain
  * JavaScript, for tests that hold the triggers to them. Deliberately shares
  * nothing with the engine's own check (`repairLanes`) or the rung's backfill.
  */
@@ -13,8 +13,22 @@ export interface LaneRow {
   rhead: number | null;
 }
 
-/** What `queue_lane` should hold for the items in `queue_item`, by lane key. */
+/**
+ * What `queue_lane` should hold for the items in `queue_item`, by lane key.
+ *
+ * A lean shard (its items carry `seq`) keeps a record only for a lane with an
+ * item waiting or with at least two executing (`LEAN_RECORD_FLOOR`); a lane
+ * with one executing item and nothing waiting is counted from the items.
+ */
 export function recomputeLanes(sql: SqlStorage): LaneRow[] {
+  const lean = sql
+    .exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`)
+    .toArray().length > 0;
+  const all = recomputeAllLanes(sql);
+  return lean ? all.filter((r) => r.head !== null || r.executing >= 2) : all;
+}
+
+export function recomputeAllLanes(sql: SqlStorage): LaneRow[] {
   const lanes = new Map<string, LaneRow>();
   for (const r of sql
     .exec(`SELECT concurrency_key AS k, state, score, started, metered FROM queue_item`)

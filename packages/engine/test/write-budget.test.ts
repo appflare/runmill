@@ -13,6 +13,7 @@ import {
   appSteps,
   formatMeasurement,
   IDENTITY_KEYS,
+  phaseOf,
   scenarios,
   sequentialChildren,
   total,
@@ -23,12 +24,12 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 40, or 41 when the run's dispatch opens a new queue depth bucket
+ * Measured 28, or 29 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 41;
+const WARM_BUDGET = 29;
 /** The first run in an environment: every object it touches is created. Lower as cuts land. */
-const COLD_BUDGET = 89;
+const COLD_BUDGET = 71;
 
 /**
  * Rows the run object itself writes, schema and alarms included. Lower as
@@ -59,18 +60,65 @@ const MEMO_ROWS_PER_SEQUENTIAL_CHILD = 4;
 const WAKE_RUN_ROW_READS = 12;
 
 /**
+ * Rows a warm run writes to each shared object outside the run object, by
+ * scenario: the queue shard, the index shard, a tag object, the schedule.
+ * Setting an alarm counts as a row. The queue's depth sample is left out: it
+ * is a row per minute the queue is active, whatever the runs, so a run that
+ * happens to open a new minute writes one more (see `QUEUE_DEPTH_SAMPLE_MS`).
+ * Lower as cuts land.
+ */
+const SHARED_BUDGET: Record<string, Record<string, number>> = {
+  "trivial run": { queue: 5, index: 4 },
+  "5 steps": { queue: 5, index: 4 },
+  // Parked on the queue for the sleep, and back.
+  "wait.for sleep": { queue: 10, index: 6 },
+  "token wait": { queue: 10, index: 6 },
+  // Two runs, the parent parked while the child runs.
+  triggerAndWait: { queue: 16, index: 10 },
+  // Two tags.
+  "tags + metadata": { queue: 5, index: 4, tag: 8 },
+  "schedule tick": { queue: 6, index: 6, schedule: 2 },
+  // A caller's idempotency key (its row and expiry entry) and a concurrency key.
+  "keyed run": { queue: 6, index: 4 },
+  // Waits on the queue (its item and a lane record) until the alarm admits it.
+  "delayed run": { queue: 12, index: 4 },
+  "rate-limited queue": { queue: 5, index: 4 },
+  // Waits while the queue is paused, and is admitted when it resumes.
+  "paused queue": { queue: 12, index: 4 },
+  // Two runs on a one-slot queue, enqueued together: neither starts as it is
+  // stored. The first is stored waiting with its lane's record (5), admitted
+  // by the dispatch, moving the record's head to the second (5), and finishes
+  // with the record counting it out (3); the second is stored behind it (3),
+  // admitted when the slot frees, which drops the record (4), and finishes (1).
+  "waits for a slot": { queue: 21, index: 8 },
+  // A parent and the three children it awaits, admitted as they are enqueued.
+  batch: { queue: 32, index: 18 },
+  "bulk replay": { queue: 5, index: 4 },
+};
+
+/**
+ * Rows a run's park and resume write to its queue shard, warm: the parked
+ * item and its index entry, then the item executing again with its two
+ * index entries.
+ */
+const PARK_RESUME_BUDGET: Record<string, number> = {
+  "wait.for sleep": 5,
+  "token wait": 5,
+};
+
+/**
  * Rows a new object of each role writes to create its storage and record its
  * identity: its eager tables and their indexes, the format row and the
  * object row. A lazy table, created when first written, is not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
   run: 6,
-  queue: 29,
-  index: 9,
+  queue: 24,
+  index: 8,
   queuedir: 6,
   token: 4,
   tokendir: 7,
-  tag: 9,
+  tag: 8,
   schedule: 4,
   alert: 15,
   // Each also writes a `do_role` row for engines before format 32 (see
@@ -151,6 +199,36 @@ describe("row-write budget", () => {
     const fifteen = await memoRows(15);
     const perStep = (fifteen - five) / 10;
     expect(perStep, `5 steps wrote ${five} memo rows, 15 wrote ${fifteen}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
+  });
+
+  it("a warm run writes to each shared object within budget", async () => {
+    const seen: Record<string, Record<string, number>> = {};
+    for (const [name, budgets] of Object.entries(SHARED_BUDGET)) {
+      // By temperature: the schedule scenario puts its configure call first.
+      const warm = (await scenarios[name]!()).find((m) => m.scenario === name && m.temp === "warm");
+      const rows = warm!.rows.filter((r) => r.table !== "queue_depth");
+      seen[name] = {};
+      for (const [role, budget] of Object.entries(budgets)) {
+        const written = total(rows, (r) => r.role === role).written;
+        seen[name][role] = written;
+        expect(written, `${name}: the warm run wrote ${written} rows to its ${role} object\n${formatMeasurement(warm!)}`)
+          .toBeLessThanOrEqual(budget);
+      }
+    }
+    // Printed so a cut can lower the budgets to what it measures.
+    console.log(`warm rows on shared objects: ${JSON.stringify(seen)}`);
+  });
+
+  it("a park and resume write to the queue within budget", async () => {
+    for (const [name, budget] of Object.entries(PARK_RESUME_BUDGET)) {
+      const warm = (await scenarios[name]!()).find((m) => m.temp === "warm")!;
+      const dutyEntered = new Set<number>();
+      const rows = warm.rows.filter(
+        (r) => r.role === "queue" && ["park", "resume"].includes(phaseOf(r, dutyEntered))
+      );
+      const written = total(rows).written;
+      expect(written, `${name}: park and resume wrote ${written} queue rows\n${formatMeasurement(warm)}`).toBeLessThanOrEqual(budget);
+    }
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

@@ -95,3 +95,111 @@ export const LANE_TRIGGERS = [
      ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
    END`,
 ];
+
+/**
+ * How many items of one lane are executing, counted up to `cap` through
+ * `queue_item_executing`: at most `cap` rows read, however many execute.
+ */
+export const EXECUTING_UP_TO = (key: string, cap: number) =>
+  `(SELECT COUNT(*) FROM (SELECT 1 FROM queue_item INDEXED BY queue_item_executing
+      WHERE state = 'executing' AND concurrency_key IS ${key} LIMIT ${cap}))`;
+
+/**
+ * Executing items at or above which a lean shard keeps a lane's record when
+ * the lane has no waiting item. See `LEAN_LANE_TRIGGERS`.
+ */
+export const LEAN_RECORD_FLOOR = 2;
+
+/**
+ * Bring one lane's record in line on a lean shard. Same inputs as
+ * `LANE_SYNC`; the record is deleted when the lane is left with fewer than
+ * `LEAN_RECORD_FLOOR` executing and nothing waiting, updated when it still
+ * holds something and a value moved, and created when a lane without one
+ * now needs one. A lane without a record has at most one item executing, so
+ * creating one counts its executing items with a read of at most two rows,
+ * and a change that leaves a lane without a record writes nothing.
+ */
+const LEAN_SYNC = (key: string, delta: string, head: string, rhead: string) => {
+  const lane = LANE_OF(key);
+  const h = HEAD_OF(key, false);
+  const rh = HEAD_OF(key, true);
+  return `
+  DELETE FROM queue_lane
+   WHERE lane = ${lane} AND executing + (${delta}) < ${LEAN_RECORD_FLOOR}
+     AND CASE WHEN ${head} THEN ${h} IS NULL ELSE head IS NULL END;
+  UPDATE queue_lane SET
+    executing = executing + (${delta}),
+    head = CASE WHEN ${head} THEN ${h} ELSE head END,
+    rhead = CASE WHEN ${rhead} THEN ${rh} ELSE rhead END
+   WHERE lane = ${lane} AND (${delta}) <> 0;
+  UPDATE queue_lane SET
+    head = CASE WHEN ${head} THEN ${h} ELSE head END,
+    rhead = CASE WHEN ${rhead} THEN ${rh} ELSE rhead END
+   WHERE lane = ${lane} AND (${delta}) = 0
+     AND ((${head} AND head IS NOT ${h}) OR (${rhead} AND rhead IS NOT ${rh}));
+  INSERT INTO queue_lane (lane, executing, head, rhead)
+  SELECT ${lane}, ${EXECUTING_UP_TO(key, LEAN_RECORD_FLOOR)}, ${h}, ${rh}
+   WHERE NOT EXISTS (SELECT 1 FROM queue_lane WHERE lane = ${lane})
+     AND (${h} IS NOT NULL OR ${EXECUTING_UP_TO(key, LEAN_RECORD_FLOOR)} >= ${LEAN_RECORD_FLOOR});`;
+};
+
+/**
+ * The lane triggers of a lean queue shard (see `layout.ts`). They keep the
+ * same records as `LANE_TRIGGERS` for every lane with a waiting item or with
+ * `LEAN_RECORD_FLOOR` or more executing, and none for a lane that only has
+ * one item executing: the usual lane of a quiet queue, whose runs then start
+ * and finish without writing a record. `laneExecuting` counts such a lane's
+ * one item through `queue_item_executing`.
+ *
+ * A record's executing count is still kept by adding and subtracting, so it
+ * is exact whenever the record exists; the heads are read again when a
+ * change can have moved them, as before.
+ */
+export const LEAN_LANE_TRIGGERS = [
+  // A new item lowers its lane's heads or adds to its count. With a record
+  // that is a write only when something moves; without one, a record is made
+  // only for a waiting item or a second executing one.
+  `CREATE TRIGGER IF NOT EXISTS queue_lane_insert AFTER INSERT ON queue_item
+     WHEN NEW.state IN ('pending', 'executing')
+   BEGIN
+     UPDATE queue_lane SET
+       executing = executing + (NEW.state = 'executing'),
+       head = CASE WHEN NEW.state = 'pending' AND (head IS NULL OR NEW.score < head) THEN NEW.score ELSE head END,
+       rhead = CASE WHEN ${RESUMABLE("NEW.")} AND (rhead IS NULL OR NEW.score < rhead) THEN NEW.score ELSE rhead END
+      WHERE lane = ${LANE_OF("NEW.concurrency_key")}
+        AND (NEW.state = 'executing'
+             OR (NEW.state = 'pending' AND (head IS NULL OR NEW.score < head))
+             OR (${RESUMABLE("NEW.")} AND (rhead IS NULL OR NEW.score < rhead)));
+     INSERT INTO queue_lane (lane, executing, head, rhead)
+     SELECT ${LANE_OF("NEW.concurrency_key")}, ${EXECUTING_UP_TO("NEW.concurrency_key", LEAN_RECORD_FLOOR)},
+            CASE WHEN NEW.state = 'pending' THEN NEW.score END,
+            CASE WHEN ${RESUMABLE("NEW.")} THEN NEW.score END
+      WHERE NOT EXISTS (SELECT 1 FROM queue_lane WHERE lane = ${LANE_OF("NEW.concurrency_key")})
+        AND (NEW.state = 'pending'
+             OR ${EXECUTING_UP_TO("NEW.concurrency_key", LEAN_RECORD_FLOOR)} >= ${LEAN_RECORD_FLOOR});
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS queue_lane_delete AFTER DELETE ON queue_item
+     WHEN OLD.state IN ('pending', 'executing')
+   BEGIN
+     ${LEAN_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS queue_lane_update
+     AFTER UPDATE OF state, score, concurrency_key, started, metered ON queue_item
+     WHEN (OLD.state IN ('pending', 'executing') OR NEW.state IN ('pending', 'executing'))
+      AND (OLD.state IS NOT NEW.state OR OLD.score IS NOT NEW.score
+           OR OLD.concurrency_key IS NOT NEW.concurrency_key
+           OR OLD.started IS NOT NEW.started OR OLD.metered IS NOT NEW.metered)
+   BEGIN
+     ${LEAN_SYNC(
+       "NEW.concurrency_key",
+       "(NEW.state = 'executing') - (OLD.state = 'executing' AND OLD.concurrency_key IS NEW.concurrency_key)",
+       "(OLD.state = 'pending' OR NEW.state = 'pending')",
+       `((${RESUMABLE("OLD.")}) OR (${RESUMABLE("NEW.")}))`
+     )}
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS queue_lane_move AFTER UPDATE OF concurrency_key ON queue_item
+     WHEN OLD.state IN ('pending', 'executing') AND OLD.concurrency_key IS NOT NEW.concurrency_key
+   BEGIN
+     ${LEAN_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
+   END`,
+];

@@ -1364,6 +1364,19 @@ const meterTasks: TaskRegistry = {
       return ok;
     },
   },
+  "meter-batch": {
+    id: "meter-batch",
+    run: async (_p: null, ctx: TaskContext) => {
+      meterMark("park");
+      const result = await ctx.batchTriggerAndWait([
+        { taskId: "meter-trivial", payload: null },
+        { taskId: "meter-trivial", payload: null },
+        { taskId: "meter-trivial", payload: null },
+      ]);
+      meterMark("finish");
+      return result.succeeded;
+    },
+  },
   "meter-labels": {
     id: "meter-labels",
     run: async (_p: null, { step, metadata, logger }: TaskContext) => {

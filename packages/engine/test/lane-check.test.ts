@@ -11,7 +11,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { checkLaneRange, LANE_CHECK_ROWS, type LaneFix } from "../src/do/admission";
 import {
   bootstrapMeta,
@@ -23,6 +23,8 @@ import {
   type RunId,
   type RunSnapshot,
 } from "../src/index";
+import { setLaneCheckFault } from "../src/test-hooks";
+import { FULL_QUEUE } from "../src/do/queue-shape";
 import { alertDeliveries } from "./fixtures/worker";
 import { expectLanesInStep, expectQueueLanesInStep, recomputeLanes, storedLanes } from "./lanes";
 
@@ -102,7 +104,7 @@ function sweep(sql: SqlStorage, budget: number): { shares: number[]; fixed: Lane
   const fixed: LaneFix[] = [];
   let after: string | undefined;
   do {
-    const r = checkLaneRange(sql, after, budget);
+    const r = checkLaneRange(sql, after, budget, FULL_QUEUE);
     shares.push(r.rowsRead);
     fixed.push(...r.fixed);
     after = r.next;
@@ -297,10 +299,11 @@ describe("the lane record check on a live queue shard", () => {
     const stub = () => env.RUNMILL.get(env.RUNMILL.idFromName(name));
     const q = () => stub() as unknown as QueueStub;
     await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR });
-    // Without its index the check's first statement fails.
-    await runInDurableObject(stub(), async (_i, state) => {
-      state.storage.sql.exec(`DROP INDEX queue_item_executing`);
-    });
+    // From here the check throws, as a storage fault inside it would. (It
+    // once dropped an index only the check read; on a lean shard admission
+    // and the lane triggers read every index the check does.)
+    setLaneCheckFault(e);
+    onTestFinished(() => setLaneCheckFault(undefined));
     await checkDueNow(stub());
     vi.spyOn(console, "error").mockImplementation(() => {});
     // A stub from before the reset stays broken; this read reaches the new
@@ -319,9 +322,6 @@ describe("the lane record check on a live queue shard", () => {
       Number(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'lane_check_at'`).toArray()[0]!.value)
     );
     expect(next).toBeGreaterThan(before + 4 * 60_000);
-    await runInDurableObject(stub(), async (_i, state) => {
-      state.storage.sql.exec(`CREATE INDEX queue_item_executing ON queue_item (concurrency_key) WHERE state = 'executing'`);
-    });
   });
 
   it("raises an engine.fault alert for a record it corrects", async () => {

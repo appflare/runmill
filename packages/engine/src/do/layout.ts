@@ -1,5 +1,5 @@
 import type { DORole } from "./naming";
-import { LANE_TRIGGERS } from "./lanes";
+import { LEAN_LANE_TRIGGERS } from "./lanes";
 
 /**
  * Storage layouts.
@@ -94,8 +94,6 @@ interface TableDef {
  * ROWID`, so a row is one b-tree entry instead of a row plus a primary key
  * entry, except where code reads rowid order:
  *
- * - `queue_item`: admission breaks score ties by rowid, which is arrival
- *   order (`ADMISSION_ORDER` in `admission.ts`).
  * - `kept_completion`: applied oldest first by `kept_at, rowid`.
  * - `pool_instance`: listed, and placement ties broken, in connection order.
  *
@@ -274,7 +272,20 @@ export const LEAN_TABLES = {
     )`,
   },
 
-  // Queue shards.
+  // Queue shards. A lean shard is shaped for what one run writes there, and
+  // differs from the ladder's in three ways, all of them read through
+  // `queue-shape.ts` so the rest of the engine does not tell the two apart:
+  //
+  // - `queue_item` is keyed without rowid, so an item is one b-tree entry,
+  //   and `seq` stands in for the rowid as admission's last tie-break (the
+  //   order items arrived in among equal scores).
+  // - Each state has its own partial indexes and nothing else, so an item
+  //   enters an index when it enters a state and leaves it for free (SQLite
+  //   bills an index entry it inserts, not one it removes). A run admitted
+  //   as it is enqueued is in two indexes, `queue_item_lease` and
+  //   `queue_item_executing`, and never in a waiting one.
+  // - A lane has a record only while it has a waiting item or two or more
+  //   executing (`LEAN_LANE_TRIGGERS`), so a quiet lane writes none.
   queue_item: {
     table: `CREATE TABLE IF NOT EXISTS queue_item (
       run_id TEXT PRIMARY KEY,
@@ -303,33 +314,39 @@ export const LEAN_TABLES = {
       token_at INTEGER,
       metered INTEGER,
       dispatch_lease INTEGER,
-      schedule_tick TEXT
-    )`,
+      schedule_tick TEXT,
+      seq INTEGER,
+      idem_key TEXT
+    ) WITHOUT ROWID`,
     indexes: [
-      // The parked sweep (`#sweepParked`) and the per-state counts.
-      `CREATE INDEX IF NOT EXISTS queue_item_parked ON queue_item (state, resume_at)`,
-      // The lost-dispatch sweep and the lease watchdog.
-      `CREATE INDEX IF NOT EXISTS queue_item_unacked ON queue_item (state, dispatch_ack, leased_at)`,
-      // The pending-version check; partial, so an ordinary item writes nothing to it.
-      `CREATE INDEX IF NOT EXISTS queue_item_pending_version ON queue_item (task_id)
-         WHERE pending_version = 1`,
-      // Whether a task put back in line still has a metered run; partial likewise.
-      `CREATE INDEX IF NOT EXISTS queue_item_metered ON queue_item (task_id)
-         WHERE metered = 1`,
-      // Admission: a lane's head, the resumable head, and the next due item.
+      // Waiting items. Admission: a lane's head, the resumable head, and the
+      // next due item, each in admission order (`seq` last, for the rowid).
       `CREATE INDEX IF NOT EXISTS queue_item_lane
-         ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+         ON queue_item (concurrency_key, score, dispatch_ack, leased_at, seq)
          WHERE state = 'pending'`,
       `CREATE INDEX IF NOT EXISTS queue_item_resumable
-         ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+         ON queue_item (concurrency_key, score, dispatch_ack, leased_at, seq)
          WHERE state = 'pending' AND started = 1 AND metered IS NULL`,
-      `CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score)
+      `CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score, seq)
          WHERE state = 'pending'`,
-      // The lane record check counts a lane's executing items.
+      // Executing items. The lease watchdog and the lost-dispatch sweep, by
+      // lease time; and each lane's executing items, which the lane records
+      // and their check count.
+      `CREATE INDEX IF NOT EXISTS queue_item_lease ON queue_item (dispatch_ack, leased_at)
+         WHERE state = 'executing'`,
       `CREATE INDEX IF NOT EXISTS queue_item_executing ON queue_item (concurrency_key)
          WHERE state = 'executing'`,
+      // Parked items. The parked sweep, by resume time, and the parked count.
+      `CREATE INDEX IF NOT EXISTS queue_item_park ON queue_item (resume_at)
+         WHERE state = 'parked'`,
+      // The pending-version check, and whether a task put back in line still
+      // has a metered run; an ordinary item writes nothing to either.
+      `CREATE INDEX IF NOT EXISTS queue_item_pending_version ON queue_item (task_id)
+         WHERE pending_version = 1`,
+      `CREATE INDEX IF NOT EXISTS queue_item_metered ON queue_item (task_id)
+         WHERE metered = 1`,
     ],
-    triggers: LANE_TRIGGERS,
+    triggers: LEAN_LANE_TRIGGERS,
   },
   queue_lane: {
     table: `CREATE TABLE IF NOT EXISTS queue_lane (
@@ -350,9 +367,9 @@ export const LEAN_TABLES = {
       expires_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
     indexes: [
-      // The key a run was admitted under, by run id, at dispatch and release.
-      `CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)`,
-      // The bounded purge of expired keys.
+      // The bounded purge of expired keys. (No index by run id: a lean
+      // shard keeps the key a run was admitted under on its item,
+      // `queue_item.idem_key`.)
       `CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)`,
     ],
   },
@@ -387,11 +404,11 @@ export const LEAN_TABLES = {
       code_tag TEXT
     ) WITHOUT ROWID`,
     indexes: [
-      // Listings and the metrics sample, newest first in an `updated_at` window.
+      // Listings, the metrics sample, and the retention cleanup's walk (see
+      // `#pruneByWalk`), in `updated_at` order. The ladder's
+      // `index_run_expiry` is not here: it cost a row each time a run
+      // finished, and the walk reads each row about once instead.
       `CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)`,
-      // The retention cleanup; only finished rows, so live upserts skip it.
-      `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
-         WHERE status IN ('completed', 'canceled', 'failed')`,
       // The runs of one schedule; only rows a schedule started.
       `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
          WHERE schedule_key IS NOT NULL`,
@@ -741,7 +758,8 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: re
       "kept_completion",
     ],
   },
-  queue: { eager: ["queue_lane", "queue_item", "idem", "queue_depth"], lazy: [] },
+  // `idem` holds deduplication keys, which most queues never see.
+  queue: { eager: ["queue_lane", "queue_item", "queue_depth"], lazy: ["idem"] },
   index: { eager: ["index_run"], lazy: [] },
   tag: { eager: ["index_run"], lazy: [] },
   queuedir: { eager: ["queue_dir"], lazy: [] },

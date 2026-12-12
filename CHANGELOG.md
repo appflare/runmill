@@ -104,6 +104,21 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Changed
 
+- Queue shards, index shards, tag objects and schedules created at format 32
+  write fewer rows, which is what Cloudflare bills SQLite storage by. Measured
+  locally per warm run: a queue shard 16 rows to 4 or 5 for a run that starts
+  when it is triggered (a queue with room and nothing waiting), an index shard
+  5 to 4, a tag object 1 fewer per tag, a schedule 4 to 2 per tick, and a new
+  queue shard's schema 29 to 24. Objects created before keep their layout and
+  their costs. Such a run is stored already started and is started by the
+  trigger call itself; a run that has to wait is queued as before.
+- The retention cleanup of an index shard or tag object created at format 32
+  walks its rows in update order from where it last stopped, deleting expired
+  completed and canceled rows on one walk and expired failed rows on another,
+  still at most 200 rows read per write. Each walk gets at least half of
+  them while it has rows left, and records where it stopped whenever it has,
+  so it makes progress even when the object restarts between writes. See
+  [Retention](apps/web/content/docs/guides/retention.mdx).
 - Run listings accept any window. One request reads at most the read budget
   of index objects, newest bucket first, and answers the rows found with a
   `next` cursor where the budget ran out. A metrics read over a window wider

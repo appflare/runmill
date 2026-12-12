@@ -108,6 +108,20 @@ const settled = (runId: RunId) =>
 
 const idle = (s: QueueStats) => s.executing === 0 && s.pending === 0;
 
+/**
+ * A run on "solo" has settled and its finish has reached the queue. A run
+ * reports its status before its finish duty lands on its queue, so a step
+ * that needs the queue to have let go of the run (its item, a caller's key)
+ * waits for both. A run started as it is enqueued can settle before the
+ * enqueue even replies, which puts the first read of its status inside that
+ * window.
+ */
+async function settledOnSolo(runId: RunId): Promise<RunSnapshot> {
+  const done = await settled(runId);
+  await waitFor(() => queue("solo").stats(), idle);
+  return done;
+}
+
 /** The queue holds nothing now and still holds nothing three leases later. */
 async function staysIdle(name: string): Promise<void> {
   await waitFor(() => queue(name).stats(), idle, 3 * LEASE_MS);
@@ -162,7 +176,7 @@ describe("a derived child's key", () => {
     const tag = `${testEnv}-key`;
     const first = await enqueue("solo", "fail-counted", { tag }, { runId, idempotencyKey: key });
     expect(first).toEqual({ runId, deduplicated: false });
-    expect((await settled(runId)).status).toBe("failed");
+    expect((await settledOnSolo(runId)).status).toBe("failed");
 
     const repeat = await enqueue("solo", "fail-counted", { tag }, { runId, idempotencyKey: key });
     expect(repeat).toEqual({ runId, deduplicated: true });
@@ -176,7 +190,7 @@ describe("a derived child's key", () => {
     const key = `own-${tag}`;
     const extra = { runId, idempotencyKey: key, derived: true };
     expect(await enqueue("solo", "fail-counted", { tag }, extra)).toEqual({ runId, deduplicated: false });
-    expect((await settled(runId)).status).toBe("failed");
+    expect((await settledOnSolo(runId)).status).toBe("failed");
 
     // The repeat of the call that derived the run reads it.
     expect(await enqueue("solo", "fail-counted", { tag }, extra)).toEqual({ runId, deduplicated: true });
@@ -193,7 +207,7 @@ describe("a derived child's key", () => {
     const tag = `${testEnv}-own`;
     const key = `own-${tag}`;
     const first = await enqueue("solo", "fail-counted", { tag }, { idempotencyKey: key });
-    expect((await settled(first.runId)).status).toBe("failed");
+    expect((await settledOnSolo(first.runId)).status).toBe("failed");
     const again = await enqueue("solo", "fail-counted", { tag }, { idempotencyKey: key });
     expect(again.deduplicated).toBe(false);
     expect(again.runId).not.toBe(first.runId);
@@ -206,7 +220,7 @@ describe("an item admitted for a run that has settled", () => {
   it("is finished by the dispatch that reaches the run", async () => {
     const tag = `${testEnv}-direct`;
     const { runId } = await enqueue("solo", "fail-counted", { tag });
-    expect((await settled(runId)).status).toBe("failed");
+    expect((await settledOnSolo(runId)).status).toBe("failed");
 
     // Any route that names the run again without its key: the item lands.
     const again = await enqueue("solo", "fail-counted", { tag }, { runId });
@@ -222,7 +236,7 @@ describe("an item admitted for a run that has settled", () => {
   it("is finished by the lease watchdog when the dispatch's reply was lost", async () => {
     const tag = `${testEnv}-lost`;
     const { runId } = await enqueue("solo", "fail-counted", { tag });
-    expect((await settled(runId)).status).toBe("failed");
+    expect((await settledOnSolo(runId)).status).toBe("failed");
 
     // The start reaches the settled run and its reply is lost, so the
     // queue learns nothing from it. The lost-dispatch check then finds a

@@ -41,6 +41,7 @@
  * columns after `score`, and every read here orders by `ADMISSION_ORDER`.
  */
 import type { RunId } from "../id";
+import { type QueueShape } from "./queue-shape";
 
 /**
  * Concurrency lane of a queue item. Every distinct concurrency key is its own
@@ -69,8 +70,11 @@ const RESUMABLE_ITEMS = [
   "state = 'pending' AND started = 1 AND metered IS NULL",
 ] as const;
 
-/** Admission order inside a lane. See the module comment for the tie-break. */
-const ADMISSION_ORDER = "score, dispatch_ack, leased_at, rowid";
+/**
+ * Admission order inside a lane. See the module comment for the tie-break;
+ * a lean shard orders arrival by `seq` where a full one has its rowid.
+ */
+const admissionOrder = (shape: QueueShape) => `score, dispatch_ack, leased_at, ${shape.tie}`;
 
 /**
  * The key of a lane's record in `queue_lane`: the concurrency key behind a
@@ -86,10 +90,31 @@ function laneOfKey(key: unknown): Lane {
   return k === "" ? undefined : k.slice(1);
 }
 
-/** Executing items in one lane, from its record: one row. */
-export function laneExecuting(sql: SqlStorage, lane: Lane): number {
+/**
+ * Executing items in one lane, from its record: one row. A lane without a
+ * record has fewer than the shape's record floor executing; on a lean shard
+ * that is one or none, counted through `queue_item_executing` in at most two
+ * rows.
+ */
+export function laneExecuting(sql: SqlStorage, lane: Lane, shape: QueueShape): number {
   const row = sql.exec(`SELECT executing FROM queue_lane WHERE lane = ?`, laneKey(lane)).toArray()[0];
-  return row === undefined ? 0 : Number(row.executing);
+  if (row !== undefined) return Number(row.executing);
+  if (shape.recordFloor <= 1) return 0;
+  return executingUpTo(sql, lane, shape.recordFloor);
+}
+
+/** A lane's executing items, counted up to `cap` through `queue_item_executing`. */
+function executingUpTo(sql: SqlStorage, lane: Lane, cap: number): number {
+  const [index, executing] = EXECUTING_ITEMS;
+  const row = sql
+    .exec(
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM queue_item INDEXED BY ${index}
+          WHERE ${executing} AND concurrency_key IS ? LIMIT ?)`,
+      lane ?? null,
+      cap
+    )
+    .toArray()[0];
+  return Number(row?.n ?? 0);
 }
 
 /** The lane record index and head column for all waiting items, or the resumable ones. */
@@ -161,14 +186,20 @@ function roomyLanes(
  * The due head of one lane, the item admission would take from it first, or
  * undefined when it has none. A seek on the lane's index.
  */
-function dueHead(sql: SqlStorage, now: number, lane: Lane, resumableOnly: boolean): Position | undefined {
+function dueHead(
+  sql: SqlStorage,
+  now: number,
+  lane: Lane,
+  resumableOnly: boolean,
+  shape: QueueShape
+): Position | undefined {
   const [index, waiting] = resumableOnly ? RESUMABLE_ITEMS : PENDING_ITEMS;
   const row = sql
     .exec(
-      `SELECT rowid AS rid, score, dispatch_ack AS ack, leased_at AS leased
+      `SELECT ${shape.tie} AS rid, score, dispatch_ack AS ack, leased_at AS leased
          FROM queue_item INDEXED BY ${index}
         WHERE ${waiting} AND concurrency_key IS ? AND score <= ?
-        ORDER BY ${ADMISSION_ORDER} LIMIT 1`,
+        ORDER BY ${admissionOrder(shape)} LIMIT 1`,
       lane ?? null,
       now
     )
@@ -227,7 +258,8 @@ class DueLane {
     private readonly now: number,
     readonly lane: Lane,
     private readonly room: number,
-    resumable: boolean
+    resumable: boolean,
+    private readonly shape: QueueShape
   ) {
     this.#resumable = resumable;
   }
@@ -259,10 +291,10 @@ class DueLane {
     // asking for that many more is enough to find `want` after it.
     const rows = this.sql
       .exec(
-        `SELECT rowid AS rid, run_id, score, dispatch_ack AS ack, leased_at AS leased, started, metered
+        `SELECT ${this.shape.tie} AS rid, run_id, score, dispatch_ack AS ack, leased_at AS leased, started, metered
            FROM queue_item INDEXED BY ${index}
            WHERE ${waiting} AND concurrency_key IS ? AND score <= ?${after ? " AND score >= ?" : ""}
-           ORDER BY ${ADMISSION_ORDER} LIMIT ?`,
+           ORDER BY ${admissionOrder(this.shape)} LIMIT ?`,
         ...(after
           ? [this.lane ?? null, this.now, after.score, want + this.#taken]
           : [this.lane ?? null, this.now, want])
@@ -305,7 +337,8 @@ class DueLane {
 export function admitDue(
   sql: SqlStorage,
   now: number,
-  args: { limit: number; budget: number }
+  args: { limit: number; budget: number },
+  shape: QueueShape
 ): Array<{ runId: RunId; fresh: boolean }> {
   const { limit, budget } = args;
   // Nothing due, nothing to read: a backlog that is all in the future costs
@@ -323,12 +356,12 @@ export function admitDue(
   }
   const executing = new Map<Lane, number>();
   const lanes = found
-    .map((l) => ({ ...l, head: dueHead(sql, now, l.lane, budget === 0) }))
+    .map((l) => ({ ...l, head: dueHead(sql, now, l.lane, budget === 0, shape) }))
     .filter((l): l is RoomyLane & { head: Position } => l.head !== undefined)
     .sort((a, b) => compare(a.head, b.head))
     .map((l) => {
       executing.set(l.lane, l.executing);
-      return new DueLane(sql, now, l.lane, limit - l.executing, budget === 0);
+      return new DueLane(sql, now, l.lane, limit - l.executing, budget === 0, shape);
     });
   const admitted: Array<{ runId: RunId; fresh: boolean }> = [];
   let spent = 0;
@@ -381,7 +414,7 @@ export function waitingWake(
 }
 
 /** Whether any waiting item is due: one seek on `queue_item_due`. */
-function anyDue(sql: SqlStorage, now: number): boolean {
+export function anyDue(sql: SqlStorage, now: number): boolean {
   const [index, waiting] = DUE_ITEMS;
   return (
     sql
@@ -465,7 +498,8 @@ const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing'"] as const
 export function checkLaneRange(
   sql: SqlStorage,
   after: string | undefined,
-  budget: number
+  budget: number,
+  shape: QueueShape
 ): { next: string | undefined; rowsRead: number; fixed: LaneFix[] } {
   let rowsRead = 0;
   const exec: Exec = (query, ...bindings) => {
@@ -490,13 +524,13 @@ export function checkLaneRange(
               (SELECT rhead FROM queue_lane WHERE lane = '') AS rrh,
               EXISTS (SELECT 1 FROM queue_lane WHERE lane = '') AS held`
     )[0]!;
-    const want = expected(Number(row.e), row.h ?? null, row.rh ?? null);
+    const want = expected(Number(row.e), row.h ?? null, row.rh ?? null, shape);
     const held = Number(row.held) === 1 ? record(row.re ?? 0, row.rhd ?? null, row.rrh ?? null) : undefined;
     repair(sql, "", held, want, fixed);
     cursor = "";
   }
   while (rowsRead < budget) {
-    const step = laneStep(exec, cursor);
+    const step = laneStep(exec, cursor, shape);
     for (const [key, { held, want }] of step.lanes) repair(sql, key, held, want, fixed);
     if (step.end === undefined) return { next: undefined, rowsRead, fixed };
     cursor = step.end;
@@ -508,12 +542,12 @@ export function checkLaneRange(
  * Every lane, checked in one go: `checkLaneRange` from the start to the end.
  * For tests and tools; the queue checks a budget at a time.
  */
-export function repairLanes(sql: SqlStorage): { fixed: LaneFix[]; rowsRead: number } {
+export function repairLanes(sql: SqlStorage, shape: QueueShape): { fixed: LaneFix[]; rowsRead: number } {
   const fixed: LaneFix[] = [];
   let rowsRead = 0;
   let after: string | undefined;
   do {
-    const r = checkLaneRange(sql, after, 10_000);
+    const r = checkLaneRange(sql, after, 10_000, shape);
     fixed.push(...r.fixed);
     rowsRead += r.rowsRead;
     after = r.next;
@@ -529,8 +563,9 @@ export function repairLanes(sql: SqlStorage): { fixed: LaneFix[]; rowsRead: numb
  */
 function laneStep(
   exec: Exec,
-  after: string
-): { lanes: Map<string, { held?: LaneRecord; want?: LaneRecord }>; end: string | undefined } {
+  after: string,
+  shape: QueueShape
+): { lanes: Map<string, { held?: LaneRecord; want?: Want }>; end: string | undefined } {
   const n = CHECK_STEP_LANES;
   // Lane keys are the concurrency key behind a '.', so their order is the
   // keys' order; past the default lane every key counts, the empty one too.
@@ -577,7 +612,7 @@ function laneStep(
   ].filter((k): k is string => k !== undefined);
   const end = ends.length === 0 ? undefined : ends.reduce((a, b) => (compareKeys(b, a) < 0 ? b : a));
   const within = (key: string) => end === undefined || compareKeys(key, end) <= 0;
-  const lanes = new Map<string, { held?: LaneRecord; want?: LaneRecord }>();
+  const lanes = new Map<string, { held?: LaneRecord; want?: Want }>();
   const at = (key: string) => {
     let l = lanes.get(key);
     if (!l) lanes.set(key, (l = {}));
@@ -599,7 +634,7 @@ function laneStep(
   }
   for (const key of new Set([...counts.keys(), ...heads.keys(), ...lanes.keys()])) {
     const [h, rh] = heads.get(key) ?? [null, null];
-    at(key).want = expected(counts.get(key) ?? 0, h, rh);
+    at(key).want = expected(counts.get(key) ?? 0, h, rh, shape);
   }
   return { lanes, end };
 }
@@ -627,20 +662,44 @@ function record(executing: SqlStorageValue, head: SqlStorageValue, rhead: SqlSto
   };
 }
 
-/** The record a lane should have, or undefined when it should have none. */
-function expected(executing: number, head: SqlStorageValue, rhead: SqlStorageValue): LaneRecord | undefined {
+/**
+ * What a lane's record should be: the record, none, or, for a lane with
+ * nothing waiting and fewer executing than the shape's record floor, either
+ * none or that exact record (`optional`). A lean shard keeps none for such a
+ * lane, and a record one held before its last change is still right.
+ */
+type Want = LaneRecord | { optional: LaneRecord };
+
+function expected(
+  executing: number,
+  head: SqlStorageValue,
+  rhead: SqlStorageValue,
+  shape: QueueShape
+): Want | undefined {
   if (executing === 0 && head === null) return undefined;
+  if (head === null && executing < shape.recordFloor) return { optional: record(executing, head, rhead) };
   return record(executing, head, rhead);
 }
+
+const sameRecord = (a: LaneRecord, b: LaneRecord) =>
+  a.executing === b.executing && a.head === b.head && a.rhead === b.rhead;
 
 /** Put one lane's record right if it disagrees, noting it in `fixed`. */
 function repair(
   sql: SqlStorage,
   key: string,
   held: LaneRecord | undefined,
-  want: LaneRecord | undefined,
+  wanted: Want | undefined,
   fixed: LaneFix[]
 ): void {
+  let want: LaneRecord | undefined;
+  if (wanted !== undefined && "optional" in wanted) {
+    // Either is right; a record that disagrees goes, as the shape keeps none.
+    if (held === undefined || sameRecord(held, wanted.optional)) return;
+    want = undefined;
+  } else {
+    want = wanted;
+  }
   if (held === undefined && want === undefined) return;
   if (
     held !== undefined &&

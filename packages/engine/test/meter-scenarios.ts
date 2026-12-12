@@ -18,6 +18,8 @@ import superjson from "superjson";
 import {
   appsDOName,
   DEFAULT_INDEX_SHARDS,
+  bulkDOName,
+  newBulkId,
   newRunId,
   queueDOName,
   runDOName,
@@ -252,7 +254,91 @@ export const scenarios: Record<string, () => Promise<Measurement[]>> = {
   "tags + metadata": () => coldWarm("tags + metadata", simpleRun("meter-labels", null, { tags: ["team-a", "urgent"] })),
   // A dynamic schedule ticking every two seconds: cold is its first tick, warm its second.
   "schedule tick": () => scheduleTicks(),
+  // A caller's idempotency key and a concurrency key on the trigger.
+  "keyed run": () =>
+    coldWarm("keyed run", (e, ns, round) =>
+      simpleRun("meter-trivial", null, { idempotencyKey: `order-${round}`, concurrencyKey: "tenant-1" })(e, ns, round)
+    ),
+  // Delayed half a second: it waits on the queue, and the queue's alarm admits it.
+  "delayed run": () => coldWarm("delayed run", simpleRun("meter-trivial", null, { delay: 500 })),
+  // A queue with a rate limit: each admission spends a token from the window.
+  "rate-limited queue": () =>
+    coldWarm("rate-limited queue", async (e, ns, round) => {
+      if (round === 0) {
+        await stub<{ configureQueue(a: unknown): Promise<void> }>(ns, queueDOName(e, "meter-trivial")).configureQueue({
+          env: e,
+          queue: "meter-trivial",
+          config: { rateLimit: { max: 100, per: 60_000 } },
+        });
+      }
+      await simpleRun("meter-trivial", null)(e, ns, round);
+    }),
+  // Two runs enqueued together on a queue with one slot: neither starts as
+  // it is stored. The dispatch admits the first, and the second waits for
+  // its slot until the first finishes.
+  "waits for a slot": () =>
+    coldWarm("waits for a slot", async (e, ns, round) => {
+      const q = stub<{ configureQueue(a: unknown): Promise<void>; enqueueMany(a: unknown): Promise<unknown> }>(
+        ns,
+        queueDOName(e, "meter-trivial")
+      );
+      if (round === 0) await q.configureQueue({ env: e, queue: "meter-trivial", config: { concurrency: 1 } });
+      await q.enqueueMany({
+        env: e,
+        queue: "meter-trivial",
+        items: [runIdFor(e, round), newRunId()].map((runId) => ({
+          taskId: "meter-trivial",
+          payload: superjson.stringify(null),
+          runId,
+        })),
+      });
+      await settle(e, (rows) => retained(rows) >= 2, "two runs on one slot");
+    }),
+  // Triggered while the queue is paused, then the queue is resumed.
+  "paused queue": () =>
+    coldWarm("paused queue", async (e, ns, round) => {
+      const q = stub<{
+        configureQueue(a: unknown): Promise<void>;
+        pauseQueue(): Promise<unknown>;
+        resumeQueue(): Promise<unknown>;
+      }>(ns, queueDOName(e, "meter-trivial"));
+      // A pause names no environment, so the shard is made by a call that
+      // does, as a lean one like the scenario's other objects.
+      if (round === 0) await q.configureQueue({ env: e, queue: "meter-trivial", config: {} });
+      await q.pauseQueue();
+      await trigger(ns, e, "meter-trivial", null, { runId: runIdFor(e, round) });
+      await q.resumeQueue();
+      await settle(e, (rows) => retained(rows) >= 1, "paused run");
+    }),
+  // A parent that awaits a batch of three trivial children.
+  batch: () =>
+    coldWarm("batch", async (e, ns, round) => {
+      await trigger(ns, e, "meter-batch", null, { runId: runIdFor(e, round) });
+      await settle(e, (rows) => retained(rows) >= 4, "batch parent and children", 500);
+    }),
+  // A bulk replay of one finished run: the action, and the run it makes.
+  "bulk replay": () =>
+    coldWarm("bulk replay", async (e, ns, round) => {
+      const source = runIdFor(e, round);
+      if (round === 0) {
+        await trigger(ns, e, "meter-trivial", null, { runId: source });
+        await settle(e, (rows) => retained(rows) >= 1, "bulk source run");
+        meter.reset();
+      }
+      const bulkId = newBulkId();
+      await stub<{ createBulk(a: unknown): Promise<unknown> }>(ns, bulkDOName(e, bulkId)).createBulk({
+        env: e,
+        bulkId,
+        kind: "replay",
+        runIds: [bulkSource.get(e) ?? source],
+      });
+      if (round === 0) bulkSource.set(e, source);
+      await settle(e, (rows) => retained(rows) >= 1, "bulk replay run", 500);
+    }),
 };
+
+/** The run the bulk replay scenario replays, made in its cold round. */
+const bulkSource = new Map<string, RunId>();
 
 /**
  * A dynamic schedule's ticks, counted one at a time. The configure call is
@@ -656,8 +742,16 @@ export function withoutRowid(schema: SchemaEntry[]): SchemaEntry[] {
 
 /** Drop the named indexes (all non-unique ones with `"*"`). */
 export function dropIndexes(schema: SchemaEntry[], names: string[] | "*"): SchemaEntry[] {
-  return schema.filter(
+  const kept = schema.filter(
     (e) => e.type !== "index" || (names === "*" ? /CREATE UNIQUE/i.test(e.sql) : !names.includes(e.name))
+  );
+  // A trigger that names a dropped index (`INDEXED BY`) reads the table
+  // without it instead.
+  const dropped = new Set(schema.filter((e) => e.type === "index" && !kept.includes(e)).map((e) => e.name));
+  return kept.map((e) =>
+    e.type !== "trigger"
+      ? e
+      : { ...e, sql: e.sql.replace(/\s+INDEXED BY\s+(\w+)/g, (m, name: string) => (dropped.has(name) ? "" : m)) }
   );
 }
 
