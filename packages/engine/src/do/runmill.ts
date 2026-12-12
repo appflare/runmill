@@ -100,6 +100,7 @@ import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/form
 import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
   alarmDropped,
+  alarmFaultEnvName,
   chaosArmed,
   chaosWrap,
   coupledWriteInjector,
@@ -1657,6 +1658,15 @@ const WRITES_RUN = /^(?!\s*SELECT\b)[\s\S]*\brun\b/i;
  * a readable engine is back.
  */
 const FORMAT_RETRY_MS = 60_000;
+/**
+ * How many times the platform retries an alarm handler that throws before it
+ * gives up on the alarm (see `#armAfterLastRetry`).
+ */
+const ALARM_PLATFORM_RETRIES = 6;
+/** The first delay of the alarm put back after the last retry failed. */
+const ALARM_GIVE_UP_MS = 60_000;
+/** The longest delay of the alarm put back after the last retry failed. */
+const ALARM_GIVE_UP_MAX_MS = 3_600_000;
 const FORMAT_RETRY_MAX_MS = 900_000;
 /**
  * Where a refused alarm counts its refusals in a row: a key of the Durable
@@ -2653,6 +2663,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * went out (see `#restartLostStart`).
      */
     readonly #bornAt = Date.now();
+    /** Alarms this instance put back after a last retry failed, in a row. */
+    #alarmGiveUps = 0;
     /**
      * Runs this instance has sent a lost start again for (see
      * `#restartLostStart`): one each, however many repeats follow. A run is
@@ -3150,8 +3162,50 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
     }
 
-    async alarm(): Promise<void> {
+    async alarm(info?: AlarmInvocationInfo): Promise<void> {
       if (!(await this.#openForAlarm())) return;
+      try {
+        await this.#alarmWork();
+      } catch (err) {
+        if ((info?.retryCount ?? 0) >= ALARM_PLATFORM_RETRIES) await this.#armAfterLastRetry();
+        throw err;
+      }
+      this.#alarmGiveUps = 0;
+    }
+
+    /**
+     * Put a later alarm back when the platform's last retry of this one has
+     * failed, so whatever it was armed for is tried again instead of waiting
+     * for something else to touch the object (for a finished run's retention,
+     * nothing ever does).
+     *
+     * The platform retries a handler that throws `ALARM_PLATFORM_RETRIES`
+     * times, then gives up on the alarm, and `getAlarm()` goes on reporting
+     * its spent time. A handler that sets an alarm and then throws gets no
+     * retries: the alarm it set fires instead, with the platform's retries
+     * behind it (pinned workerd, probed). So this sets nothing before the
+     * last retry, and nothing when the failed pass already armed an alarm:
+     * the platform's own retries are left as they are. The delay doubles
+     * from `ALARM_GIVE_UP_MS` to `ALARM_GIVE_UP_MAX_MS` while this instance
+     * keeps failing, counted in memory, so a pass that succeeds writes
+     * nothing for it.
+     */
+    async #armAfterLastRetry(): Promise<void> {
+      try {
+        if ((await this.ctx.storage.getAlarm()) !== null) return;
+        const delay = Math.min(ALARM_GIVE_UP_MAX_MS, ALARM_GIVE_UP_MS * 2 ** this.#alarmGiveUps);
+        this.#alarmGiveUps++;
+        await this.#setAlarm(Date.now() + delay);
+      } catch (err) {
+        // The error the pass threw is the one worth reporting.
+        console.error(`[runmill] could not arm the alarm after its last retry failed`, err);
+      }
+    }
+
+    async #alarmWork(): Promise<void> {
+      if (alarmFaultEnvName() !== undefined && this.#named() && alarmFaultEnvName() === this.#who().env) {
+        throw new Error("alarm fault (test)");
+      }
       // A run canceled before it was ever dispatched has no identity. Its only
       // alarm is the retention sweep of the cancellation record.
       if (!this.#named()) {

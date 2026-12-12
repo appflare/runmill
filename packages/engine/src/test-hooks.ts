@@ -179,6 +179,20 @@ export function noteAlarmLive(objectId: string): void {
   if (deadAlarms.size > 0) deadAlarmReplaced.add(objectId);
 }
 
+let alarmFaultEnv: string | undefined;
+
+/**
+ * Make the alarm work of one environment's objects throw, after storage is
+ * open, as a handler that fails would. Production never sets this.
+ */
+export function setAlarmFault(env: string | undefined): void {
+  alarmFaultEnv = env;
+}
+
+export function alarmFaultEnvName(): string | undefined {
+  return alarmFaultEnv;
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam

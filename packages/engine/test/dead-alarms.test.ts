@@ -13,7 +13,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, describe, expect, it } from "vitest";
 import { alertDOName, queueDOName, runDOName, setChaosInjector, tokenDOName, type RunId } from "../src/index";
-import { setDeadAlarm } from "../src/test-hooks";
+import { setAlarmFault, setDeadAlarm } from "../src/test-hooks";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -136,5 +136,44 @@ describe("an alarm storage reports that will never fire", () => {
     // expires it.
     const live = await runInDurableObject(raw(ns, hub), async (_i, state) => state.storage.getAlarm());
     expect(live).not.toBeNull();
+  });
+});
+
+describe("an alarm handler that fails", () => {
+  afterEach(() => setAlarmFault(undefined));
+
+  // The platform retries a handler that throws six times, about 140 s in all,
+  // then gives up on that alarm. A handler that sets an alarm and throws gets
+  // no retries; the alarm it set fires instead (pinned workerd).
+  const fail = async (e: string, runId: RunId, retryCount: number) => {
+    const name = runDOName(e, runId);
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => state.storage.deleteAlarm());
+    setAlarmFault(e);
+    const thrown = await runInDurableObject(raw(env.RUNMILL, name), async (instance) =>
+      (instance as unknown as { alarm(info: AlarmInvocationInfo): Promise<void> })
+        .alarm({ retryCount, isRetry: retryCount > 0, scheduledTime: Date.now() })
+        .then(() => false, () => true)
+    );
+    setAlarmFault(undefined);
+    expect(thrown).toBe(true);
+    return runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => state.storage.getAlarm());
+  };
+
+  it("leaves a later alarm armed when the platform's last retry fails", { timeout: 30_000 }, async () => {
+    const e = fresh("lasttry");
+    const runId = await parkedRun(env.RUNMILL, e);
+    const at = await fail(e, runId, 6);
+    expect(at).not.toBeNull();
+    expect(at! - Date.now()).toBeGreaterThan(30_000);
+    expect(at! - Date.now()).toBeLessThanOrEqual(60_000);
+    // The run still wakes when its token is completed.
+    expect(await approve(env.RUNMILL, e)).toBe(true);
+    await until(() => statusOf(env.RUNMILL, e, runId), (s) => s.status === "completed", 15_000, "the run never woke");
+  });
+
+  it("sets nothing on an earlier failure, which the platform retries itself", { timeout: 30_000 }, async () => {
+    const e = fresh("earlytry");
+    const runId = await parkedRun(env.RUNMILL, e);
+    expect(await fail(e, runId, 2)).toBeNull();
   });
 });
