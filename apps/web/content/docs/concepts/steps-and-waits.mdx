@@ -342,10 +342,13 @@ const open = await waitpoints.list({ env });
 // [{ tokenId: "expense-42", runId, taskId, state: "outstanding", createdAt, timeoutAt }]
 ```
 
-A token leaves the directory when its completion is delivered, and a timed out
+A token leaves the directory when a completion is delivered, and a timed out
 wait or an expired stored completion is swept on the next read. `state` is
 `buffered` for a token whose completion is stored for a run that has not
-parked on it yet.
+parked on it yet. A run that takes a stored completion takes the token off
+the list even when more are stored for later runs, so a token with stored
+completions can be missing from the list; it still completes and hands them
+out by id.
 
 The directory exists to answer "what is still waiting", not to run anything. It
 is written best effort, off the path that executes a task, and keeps the newest
