@@ -1173,8 +1173,6 @@ interface TokenOfferStubApi {
   ): Promise<boolean | string>;
 }
 
-/** `_rm_meta` key prefix of a token delivery a run applied, valued by its wait. */
-const TOKEN_TOOK_PREFIX = "token_took:";
 
 /**
  * Most completions a run keeps for waits it has not registered yet. A run
@@ -2038,8 +2036,6 @@ const TOKEN_DELIVERY_BACKSTOP_MS = 5_000;
 const TOKEN_DELIVERY = "token_delivery";
 const TOKEN_DELIVERY_RESULT = "token_delivery_result";
 const TOKEN_DELIVERY_ANSWERED = "token_delivery_answered";
-/** `_rm_meta` key prefix a run keeps for each token wait it registered. */
-const TOKEN_REG_PREFIX = "token_reg:";
 /** `_rm_meta` key a token object holds once any run has registered on it. */
 const TOKEN_USED = "token_used";
 /** `_rm_meta` key prefix of a delivery's result while a waiter row still owes it. */
@@ -3611,7 +3607,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // alarm that runs the pass it owes was written either, so a run still
       // waiting has it armed again (a write only when no alarm is due).
       if (delivery !== undefined) {
-        const took = this.#meta(`${TOKEN_TOOK_PREFIX}${delivery}`);
+        const took = this.#memo().took(delivery);
         if (took !== undefined) {
           if (this.#loadRun()?.status === "waiting" && !this.#activeSession()) await this.#armAlarmAt(Date.now());
           return took;
@@ -3632,14 +3628,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             e.status === "pending" &&
             (completeOpts?.waitKey === undefined || e.key === completeOpts.waitKey)
         )?.key;
-      const ok = completeToken(store, tokenId, resultJson, completeOpts?.waitKey);
+      // One write: the result, the delivery taken, and the registration's end.
+      const ok = key !== undefined && store.complete(key, resultJson, delivery);
       if (!ok) {
         return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
       }
       // A copy kept before the entry existed is spent by this one.
       this.#dropKeptCompletion(tokenId);
       const answer = delivery !== undefined && key !== undefined ? key : true;
-      if (answer !== true) this.#setMeta(`${TOKEN_TOOK_PREFIX}${delivery}`, answer);
       // A pass resident on this wait takes the completion where it stands.
       if (key !== undefined && this.#resolveWaiters(key, { state: "completed", result: resultJson })) {
         return answer;
@@ -4969,28 +4965,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Best effort and never awaited: a row left behind costs the token one
      * offer, which this run answers by saying it is not waiting. Runs on
      * every status write, which is where a pass ends and where a cancel
-     * lands; a run with no registered waits reads one empty key range.
+     * lands; a run with no steps reads nothing, and one with steps reads
+     * its memo rows for the ones marked registered (`token_reg`).
      */
     #releaseEndedTokenWaits(): void {
-      const rows = this.#sql
-        .exec(
-          `SELECT key, value FROM _rm_meta WHERE key >= ? AND key < ?`,
-          TOKEN_REG_PREFIX,
-          `${TOKEN_REG_PREFIX}\uffff`
-        )
-        .toArray();
+      const store = this.#memo();
+      const rows = store.registered();
       if (rows.length === 0) return;
       const run = this.#loadRun();
       const settled = run !== undefined && isTerminalStatus(run.status);
-      const entries = new Map(this.#memo().all().map((e) => [e.key, e]));
+      const entries = new Map(store.all().map((e) => [e.key, e]));
       const { env } = this.#who();
-      for (const row of rows) {
-        const waitKey = String(row.key).slice(TOKEN_REG_PREFIX.length);
-        const tokenId = String(row.value);
+      for (const { key: waitKey, tokenId } of rows) {
         const entry = entries.get(waitKey);
         // A completed wait was completed by the token, which removed the row.
         if (entry?.status === "pending" && !settled) continue;
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, String(row.key));
+        store.setRegistered(waitKey, false);
         if (entry === undefined || entry.status === "completed" || run === undefined) continue;
         const token = this.#stubFor(tokenDOName(env, tokenId)) as TokenStubApi;
         this.ctx.waitUntil(
@@ -6566,7 +6556,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           } else {
             // The token object now holds a row for this wait. Should the wait
             // end without the token, the row is undone (`#releaseEndedTokenWaits`).
-            this.#setMeta(`${TOKEN_REG_PREFIX}${entry.key}`, tokenId);
+            this.#memo().setRegistered(entry.key, true);
           }
           if (this.#meta("token_reg_streak") !== undefined) {
             this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_reg_streak'`);

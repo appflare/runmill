@@ -18,6 +18,7 @@ import {
   queueDOName,
   runDOName,
   setChaosInjector,
+  tokenDOName,
   type RunId,
   type RunSnapshot,
   type RunTrace,
@@ -36,7 +37,7 @@ interface RunStub {
   advanceClock(ms: number): Promise<void>;
   getState(): Promise<RunSnapshot>;
   getTrace(): Promise<RunTrace>;
-  completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean | string>;
+  completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
   fetch(input: string, init?: RequestInit): Promise<Response>;
 }
 interface QueueStub {
@@ -256,6 +257,36 @@ describe("a reset at a run store write", () => {
       );
     expect(await rowIn(first)).toEqual([]);
     expect(await rowIn(after.at)).toEqual([{ status: "completed" }]);
+  });
+
+  it("after a token completed a wait, keeps the delivery it took and asks the token for nothing more", async () => {
+    const runId: RunId = `run_token-${uniq}`;
+    const name = runDOName(testEnv, runId);
+    expect((await runStub(runId).start({ env: testEnv, runId, taskId: "approval", payload: superjson.stringify(null) })).status).toBe("waiting");
+    // Hold the run's own pass back: the completion's write is the point.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, roles: ["run"], methods: ["completeWaitpoint"], modes: ["delay-after"], delayMs: 1_000, maxFaults: 1 });
+    const token = object(tokenDOName(testEnv, "tok-1")) as unknown as {
+      completeTokenById(a: { env: string; key: string; resultJson: string }): Promise<boolean>;
+    };
+    void token.completeTokenById({ env: testEnv, key: "tok-1", resultJson: superjson.stringify({ ok: true, by: "reset" }) }).catch(() => {});
+    await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the completion was never made");
+    const memo = () =>
+      runInDurableObject(object(name), async (_i, state) =>
+        state.storage.sql.exec(`SELECT key, status, took, token_reg FROM memo WHERE kind = 'token'`).one()
+      );
+    // The result, the delivery taken and the registration's end: one write.
+    const written = await memo();
+    expect(written.status).toBe("completed");
+    expect(written.took).not.toBeNull();
+    expect(written.token_reg).toBeNull();
+    await reset(name);
+    const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    expect(superjson.parse(done.output!)).toBe("approved by reset");
+    expect(await settled(memo)).toEqual(written);
+    // A retry of the same delivery is answered as taken, by the wait that took it.
+    expect(
+      await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: false }), { delivery: String(written.took) }))
+    ).toBe(written.key);
   });
 
   describe("on the live-tail counter", () => {

@@ -158,7 +158,9 @@ export const LEAN_TABLES = {
       aborted INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       body_attempt INTEGER,
-      span TEXT
+      span TEXT,
+      took TEXT,
+      token_reg INTEGER
     ) WITHOUT ROWID`,
   },
   run_attempt: {

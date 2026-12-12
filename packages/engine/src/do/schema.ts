@@ -1159,8 +1159,23 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       // spans already in `run_span` and every attempt and version but the
       // newest stay where they are, as history.
       //
-      // 1. A step's span on its memo row.
+      // 1. A step's span on its memo row, and on a token wait's row the
+      //    delivery it took and whether the token object holds a row for it.
       sql.exec(`ALTER TABLE memo ADD COLUMN span TEXT`);
+      sql.exec(`ALTER TABLE memo ADD COLUMN took TEXT`);
+      sql.exec(`ALTER TABLE memo ADD COLUMN token_reg INTEGER`);
+      sql.exec(
+        `UPDATE memo SET took = (SELECT substr(m.key, 12) FROM _rm_meta m
+                                  WHERE m.key > 'token_took:' AND m.key < 'token_took;' AND m.value = memo.key LIMIT 1)
+          WHERE key IN (SELECT value FROM _rm_meta WHERE key > 'token_took:' AND key < 'token_took;')`
+      );
+      sql.exec(
+        `UPDATE memo SET token_reg = 1
+          WHERE key IN (SELECT substr(key, 11) FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      sql.exec(
+        `DELETE FROM _rm_meta WHERE (key > 'token_took:' AND key < 'token_took;') OR (key > 'token_reg:' AND key < 'token_reg;')`
+      );
       // 2. The run's start facts and bookkeeping on its row.
       for (const column of [
         "info TEXT",

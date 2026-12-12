@@ -611,6 +611,49 @@ export class SqliteMemoStore implements MemoStore {
     return row === undefined ? undefined : (String(row.status) as MemoEntry["status"]);
   }
 
+  /**
+   * Complete the pending wait under `key`: its result, and in the same write
+   * the delivery it took (answered as taken from then on, see `took`) and
+   * the end of its registration, since the token object that completed it
+   * removed its own row. Returns false when the wait is not pending.
+   */
+  complete(key: string, resultJson: string, delivery?: string): boolean {
+    if (!this.tables.has("memo")) return false;
+    return (
+      this.sql
+        .exec(
+          `UPDATE memo SET status = 'completed', result = ?, resume_at = NULL,
+             took = COALESCE(?, took), token_reg = NULL
+           WHERE key = ? AND status = 'pending' RETURNING key`,
+          resultJson,
+          delivery ?? null,
+          key
+        )
+        .toArray().length > 0
+    );
+  }
+
+  /** The wait that took `delivery`, if one did. */
+  took(delivery: string): string | undefined {
+    if (!this.tables.has("memo")) return undefined;
+    const row = this.sql.exec(`SELECT key FROM memo WHERE took = ?`, delivery).toArray()[0];
+    return row === undefined ? undefined : String(row.key);
+  }
+
+  /** Token waits whose token object holds a row for them. */
+  registered(): Array<{ key: string; tokenId: string }> {
+    if (!this.tables.has("memo")) return [];
+    return this.sql
+      .exec(`SELECT key, token_id FROM memo WHERE token_reg IS NOT NULL`)
+      .toArray()
+      .map((r) => ({ key: String(r.key), tokenId: String(r.token_id) }));
+  }
+
+  /** Record whether the token object holds a row for the wait under `key`. */
+  setRegistered(key: string, registered: boolean): void {
+    this.sql.exec(`UPDATE memo SET token_reg = ? WHERE key = ?`, registered ? 1 : null, key);
+  }
+
   /** How many entries the run holds. */
   count(): number {
     if (!this.tables.has("memo")) return 0;

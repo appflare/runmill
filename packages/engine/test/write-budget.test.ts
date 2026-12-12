@@ -30,6 +30,14 @@ const COLD_BUDGET = 89;
 const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
 
 /**
+ * Rows the run object writes for a run that parks once and resumes, schema and
+ * alarms included. A token wait keeps the delivery it took and whether the
+ * token object holds it on the wait's own memo row, so it costs no more than
+ * a sleep.
+ */
+const PARKED_RUN_BUDGET = { sleep: 21, token: 21 };
+
+/**
  * Rows a new object of each role writes to create its storage and record its
  * identity: its eager tables and their indexes, the format row and the
  * object row. A lazy table, created when first written, is not part of it.
@@ -77,6 +85,17 @@ describe("row-write budget", () => {
     );
     const perStep = (ten.rows - five.rows) / 5;
     expect(perStep, `each step past five cost ${perStep} rows\n${ten.report}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
+  });
+
+  it("a run that parks on a sleep or a token writes no row beyond its wait to its object", async () => {
+    for (const [name, budget] of [
+      ["wait.for sleep", PARKED_RUN_BUDGET.sleep],
+      ["token wait", PARKED_RUN_BUDGET.token],
+    ] as const) {
+      const [, m] = await scenarios[name]!();
+      const rows = total(m!.rows, (r) => r.role === "run").written;
+      expect(rows, `${name} wrote ${rows} rows to its run object\n${formatMeasurement(m!)}`).toBeLessThanOrEqual(budget);
+    }
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

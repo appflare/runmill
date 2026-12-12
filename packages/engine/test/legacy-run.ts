@@ -86,6 +86,9 @@ function legacyRows(kept: Map<string, Row[]>): Map<string, Row[]> {
   const version = json(run.version);
   if (version !== undefined) out.get("run_version")!.push(version as Row);
   for (const memo of kept.get("memo") ?? []) {
+    // A token wait's delivery and registration, as keys of their own.
+    if (memo.took !== null && memo.took !== undefined) meta(`token_took:${String(memo.took)}`, memo.key);
+    if (memo.token_reg !== null && memo.token_reg !== undefined) meta(`token_reg:${String(memo.key)}`, memo.token_id);
     const span = json(memo.span);
     if (span === undefined) continue;
     const tokenId = memo.token_id === null ? undefined : String(memo.token_id);

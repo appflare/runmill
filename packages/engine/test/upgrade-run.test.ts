@@ -14,6 +14,7 @@ import {
   parseDuration,
   runDOName,
   setLegacyLayout,
+  tokenDOName,
   type RunId,
   type RunSnapshot,
   type RunTrace,
@@ -26,6 +27,7 @@ interface RunStub {
   logs(): Promise<unknown[]>;
   getTrace(): Promise<RunTrace>;
   advanceClock(ms: number): Promise<void>;
+  completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
 }
 
 const HOUR = parseDuration("1h");
@@ -148,4 +150,69 @@ describe("a run stored before format 32", () => {
       expect((await stub().logs()).length).toBe(logsBefore.length + 2);
     });
   }
+});
+
+describe("a token wait stored before format 32", () => {
+  it("keeps its registration and the delivery it took through the upgrade", { timeout: 60_000 }, async () => {
+    const envName = `upgrade-token-${++seq}`;
+    setLegacyLayout(envName, true);
+    const runId: RunId = `run_upgrade-token-${seq}`;
+    const ns = env.RUNMILL;
+    const name = runDOName(envName, runId);
+    const stub = () => ns.get(ns.idFromName(name)) as unknown as RunStub;
+    const object = () => stub() as unknown as DurableObjectStub;
+    const memoOf = () =>
+      runInDurableObject(object(), async (_i, state) =>
+        state.storage.sql.exec(`SELECT key, took, token_reg FROM memo WHERE kind = 'token'`).one()
+      );
+    /** Rebuild at format 31, check what it kept where, and reset so the next call climbs the ladder. */
+    const downAndUp = async (expectMeta: string) => {
+      await runInDurableObject(object(), async (_i, state) => {
+        rebuildAtFormat(state.storage.sql, 31);
+        const keys = state.storage.sql
+          .exec(`SELECT key FROM _rm_meta WHERE key LIKE 'token%'`)
+          .toArray()
+          .map((r) => String(r.key));
+        expect(keys.some((k) => k.startsWith(expectMeta))).toBe(true);
+      });
+      await runInDurableObject(object(), async (_i, state) => {
+        try {
+          state.abort("reset to replay the upgrade");
+        } catch {
+          // abort() throws by design once it has scheduled the reset.
+        }
+      }).catch(() => {});
+    };
+
+    // Parked on a token the token object holds a row for.
+    const parked = await stub().start({ env: envName, runId, taskId: "approval", payload: superjson.stringify(null) });
+    expect(parked.status).toBe("waiting");
+    const wait = await memoOf();
+    expect(wait.token_reg).toBe(1);
+    await downAndUp("token_reg:");
+    const upgraded = await settled(() => stub().getState());
+    expect(upgraded.status).toBe("waiting");
+    expect(upgraded.steps).toEqual(parked.steps);
+    expect(await memoOf()).toEqual(wait);
+
+    // The token object completes it; the registration ends with that write.
+    const token = ns.get(ns.idFromName(tokenDOName(envName, "tok-1"))) as unknown as {
+      completeTokenById(a: { env: string; key: string; resultJson: string }): Promise<boolean>;
+    };
+    await token.completeTokenById({ env: envName, key: "tok-1", resultJson: superjson.stringify({ ok: true, by: "upgrade" }) });
+    const done = await until(() => stub().getState(), (s) => s.status === "completed", "the run never finished");
+    expect(superjson.parse(done.output!)).toBe("approved by upgrade");
+    const taken = await memoOf();
+    expect(taken.token_reg).toBeNull();
+    expect(taken.took).not.toBeNull();
+
+    // The delivery it took is still answered as taken after another upgrade.
+    await downAndUp("token_took:");
+    // An engine call opens the object, which climbs the ladder.
+    await settled(() => stub().getState());
+    expect(await memoOf()).toEqual(taken);
+    expect(
+      await settled(() => stub().completeWaitpoint("tok-1", superjson.stringify({ ok: false }), { delivery: String(taken.took) }))
+    ).toBe(wait.key);
+  });
 });
