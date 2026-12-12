@@ -481,7 +481,7 @@ describe("a lean index shard's retention walk across resets", () => {
       });
     // Out of the interval the first write started.
     await sleep(700);
-    return { ns, name, write, lean, old, id, failedLeft, meta };
+    return { ns, e, name, write, lean, old, id, failedLeft, meta };
   };
 
   it("prunes every expired row when each write lands in a fresh instance", { timeout: 90_000 }, async () => {
@@ -510,6 +510,41 @@ describe("a lean index shard's retention walk across resets", () => {
     await reset(raw(ns, name));
     await write();
     expect(await failedLeft()).toBe(0);
+  });
+
+  it("reads two late rows of one millisecond after a reset, whichever lands first", { timeout: 60_000 }, async () => {
+    const { ns, e, name, write, lean, old } = await setup("walklate", 0, 0);
+    if (!lean) return;
+    type Stub = Record<string, (a: unknown) => Promise<unknown>>;
+    const upsert = (r: IndexRow) => stubIn<Stub>(ns, name).upsertIndexRun!({ env: e, key: "1:0", row: r });
+    const stored = () =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'prune_from_done'`).toArray()[0]?.value
+      );
+    // The done walk's stored place is inside millisecond `old`; five live
+    // rows a millisecond on are few enough that passing them stores nothing.
+    await runInDurableObject(raw(ns, name), async (_i, state) => {
+      state.storage.sql.exec(`INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('prune_from_done', ?)`, JSON.stringify([old, "run_m"]));
+      for (let i = 0; i < 5; i++) state.storage.sql.exec(INDEX_ROW, `run_live${i}`, "running", old + 1, old + 1, old + 1, null);
+    });
+    await reset(raw(ns, name));
+    await write();
+    expect(JSON.parse(String(await stored()))).toEqual([old, "run_m"]);
+    // Two finished rows of millisecond `old` land late: one after the stored
+    // place, then one before it.
+    await upsert(indexRow("run_z", "completed", old));
+    await upsert(indexRow("run_a", "completed", old));
+    await reset(raw(ns, name));
+    const left = (id: string) =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM index_run WHERE run_id = ?`, id).toArray()[0]!.n)
+      );
+    for (let i = 0; i < 6 && (await left("run_a")) + (await left("run_z")) > 0; i++) {
+      await sleep(700);
+      await write();
+    }
+    expect(await left("run_z")).toBe(0);
+    expect(await left("run_a")).toBe(0);
   });
 });
 
