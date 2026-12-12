@@ -39,6 +39,21 @@ import type { RunAttemptRecord, SpanRow } from "./trace";
  * there is read and closed where it is.
  */
 
+/**
+ * True for a waitpoint id that has a token directory object. Child tokens,
+ * batch tokens, and engine-generated ids stay inside the run that created
+ * them: their completion comes from another engine object rather than from a
+ * person, so listing them would only add rows nobody can act on. A wait on
+ * such a token is one its token object may take a row for (`token_reg`).
+ */
+export function isDirectoryToken(tokenId: string): boolean {
+  return (
+    !tokenId.startsWith("$child:") &&
+    !tokenId.startsWith("$batch:") &&
+    !/^[0-9a-f]{8}#\d+$/.test(tokenId)
+  );
+}
+
 /** Tables a lean object may not have yet. */
 export interface TableAccess {
   has(table: LeanTable): boolean;
@@ -658,20 +673,27 @@ export class SqliteMemoStore implements MemoStore {
 
   /**
    * Complete the pending wait under `key`: its result, and in the same write
-   * the delivery it took (answered as taken from then on, see `took`) and
-   * the end of its registration, since the token object that completed it
-   * removed its own row. Returns false when the wait is not pending.
+   * the delivery it took (answered as taken from then on, see `took`), the
+   * end of its registration, since the token object that completed it
+   * removed its own row, and the end of its span at `at`, which is when the
+   * wait ended (the pass that resumes the run finds it closed, and writes
+   * nothing for it). A span stored before format 32, in `run_span`, is
+   * closed there by that pass as before. Returns false when the wait is not
+   * pending.
    */
-  complete(key: string, resultJson: string, delivery?: string): boolean {
+  complete(key: string, resultJson: string, delivery: string | undefined, at: number): boolean {
     if (!this.tables.has("memo")) return false;
     return (
       this.sql
         .exec(
           `UPDATE memo SET status = 'completed', result = ?, resume_at = NULL,
-             took = COALESCE(?, took), token_reg = NULL
+             took = COALESCE(?, took), token_reg = NULL,
+             span = CASE WHEN json_extract(span, '$.ended_at') IS NULL
+                         THEN json_set(span, '$.status', 'completed', '$.ended_at', ?) ELSE span END
            WHERE key = ? AND status = 'pending' RETURNING key`,
           resultJson,
           delivery ?? null,
+          at,
           key
         )
         .toArray().length > 0
@@ -714,9 +736,14 @@ export class SqliteMemoStore implements MemoStore {
       .map((r) => ({ key: String(r.key), tokenId: String(r.token_id) }));
   }
 
-  /** Record whether the token object holds a row for the wait under `key`. */
+  /**
+   * Record whether the token object holds a row for the wait under `key`. A
+   * row that says so already is not written: a wait on a directory token is
+   * stored registered (see `put`).
+   */
   setRegistered(key: string, registered: boolean): void {
-    this.sql.exec(`UPDATE memo SET token_reg = ? WHERE key = ?`, registered ? 1 : null, key);
+    const value = registered ? 1 : null;
+    this.sql.exec(`UPDATE memo SET token_reg = ? WHERE key = ? AND token_reg IS NOT ?`, value, key, value);
   }
 
   /** How many entries the run holds. */
@@ -770,9 +797,16 @@ export class SqliteMemoStore implements MemoStore {
     ) {
       return;
     }
+    // A new wait on a directory token is stored as one its token object may
+    // hold a row for (`token_reg`), before the registration that makes one:
+    // the park that registers it then has nothing more to write, and a
+    // registration that landed but whose reply was lost is undone like any
+    // other once the wait ends (`#releaseEndedTokenWaits`). A wait the put
+    // completes was completed by its token, which keeps no row for it.
+    const registers = e.kind === "token" && e.status === "pending" && e.tokenId !== undefined && isDirectoryToken(e.tokenId);
     this.sql.exec(
-      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at, body_attempt, span)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at, body_attempt, span, token_reg)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          status = excluded.status,
          attempts = excluded.attempts,
@@ -780,7 +814,8 @@ export class SqliteMemoStore implements MemoStore {
          error = excluded.error,
          resume_at = excluded.resume_at,
          aborted = excluded.aborted,
-         span = COALESCE(excluded.span, span)`,
+         span = COALESCE(excluded.span, span),
+         token_reg = CASE WHEN excluded.status = 'completed' THEN NULL ELSE token_reg END`,
       e.key,
       e.id,
       e.kind,
@@ -794,7 +829,8 @@ export class SqliteMemoStore implements MemoStore {
       e.aborted ? 1 : 0,
       e.createdAt,
       e.bodyAttempt ?? null,
-      span === undefined ? null : JSON.stringify(span)
+      span === undefined ? null : JSON.stringify(span),
+      registers ? 1 : null
     );
     if (history !== undefined && row !== undefined) this.spans!.log.keep(row, history);
   }

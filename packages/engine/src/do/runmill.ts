@@ -241,6 +241,7 @@ import {
 } from "./schedule-dir";
 import { DO_MIGRATIONS, bootstrapMeta, formatMeta, metaGet, metaSet } from "./schema";
 import {
+  isDirectoryToken,
   attemptRecord,
   attemptRows,
   keepAttempt,
@@ -1162,19 +1163,6 @@ function tagsColumn(value: unknown): string[] | undefined {
   return JSON.parse(String(value)) as string[];
 }
 
-/**
- * True for a waitpoint id that has a token directory object. Child tokens,
- * batch tokens, and engine-generated ids stay inside the run that created
- * them: their completion comes from another engine object rather than from a
- * person, so listing them would only add rows nobody can act on.
- */
-function isDirectoryToken(tokenId: string): boolean {
-  return (
-    !tokenId.startsWith("$child:") &&
-    !tokenId.startsWith("$batch:") &&
-    !/^[0-9a-f]{8}#\d+$/.test(tokenId)
-  );
-}
 
 /**
  * True for the token ids the engine mints for a run awaiting a child or a
@@ -3919,8 +3907,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const key = waits.find(
         (w) => w.status === "pending" && (completeOpts?.waitKey === undefined || w.key === completeOpts.waitKey)
       )?.key;
-      // One write: the result, the delivery taken, and the registration's end.
-      const ok = key !== undefined && store.complete(key, resultJson, delivery);
+      // One write: the result, the delivery taken, the registration's end,
+      // and the wait's span.
+      const ok = key !== undefined && store.complete(key, resultJson, delivery, this.#now());
       if (!ok) {
         return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
       }

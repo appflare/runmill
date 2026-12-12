@@ -458,17 +458,24 @@ describe("a reset at a run store write", () => {
     await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the completion was never made");
     const memo = () =>
       runInDurableObject(object(name), async (_i, state) =>
-        state.storage.sql.exec(`SELECT key, status, took, token_reg FROM memo WHERE kind = 'token'`).one()
+        state.storage.sql.exec(`SELECT key, status, took, token_reg, span FROM memo WHERE kind = 'token'`).one()
       );
-    // The result, the delivery taken and the registration's end: one write.
+    // The result, the delivery taken, the registration's end and the end of
+    // the wait's span: one write.
     const written = await memo();
     expect(written.status).toBe("completed");
     expect(written.took).not.toBeNull();
     expect(written.token_reg).toBeNull();
+    expect(JSON.parse(String(written.span))).toMatchObject({ status: "completed", ended_at: expect.any(Number) });
     await reset(name);
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
     expect(superjson.parse(done.output!)).toBe("approved by reset");
+    // The pass that resumed the run found the wait settled and its span
+    // closed, and wrote nothing to the row.
     expect(await settled(memo)).toEqual(written);
+    const trace = await settled(() => runStub(runId).getTrace());
+    const wait = trace.spans.filter((sp) => sp.kind === "wait");
+    expect(wait.map((sp) => [sp.status, sp.endedAt])).toEqual([["completed", JSON.parse(String(written.span)).ended_at]]);
     // A retry of the same delivery is answered as taken, by the wait that took it.
     expect(
       await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: false }), { delivery: String(written.took) }))
