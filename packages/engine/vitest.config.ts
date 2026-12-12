@@ -16,12 +16,15 @@ export default defineWorkersConfig({
     // after the other: side by side they double the load on one workerd
     // and the slowest tests time out.
     projects: [
-      { extends: true, test: { name: "lean", sequence: { groupOrder: 0 } } },
+      {
+        extends: true,
+        test: { name: "lean", setupFiles: ["./test/setup-checks.ts"], sequence: { groupOrder: 0 } },
+      },
       {
         extends: true,
         test: {
           name: "full",
-          setupFiles: ["./test/setup-full-layout.ts"],
+          setupFiles: ["./test/setup-checks.ts", "./test/setup-full-layout.ts"],
           sequence: { groupOrder: 1 },
         },
       },

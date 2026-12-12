@@ -100,6 +100,24 @@ export function formatRefusalEnv(): string | undefined {
   return refusalEnv;
 }
 
+let runRowCheck = false;
+
+/**
+ * Make every run object compare the run row it holds in memory with a fresh
+ * read each time it uses it, and throw when they differ. The object reads the
+ * row once and drops its copy on any write through its own SQL handle; a
+ * write that goes around that handle (a raw statement, a new code path) would
+ * leave the copy stale without a sign. The engine's test suite runs with this
+ * on. Production never sets it, so the cost there is one boolean read.
+ */
+export function setRunRowCheck(on: boolean): void {
+  runRowCheck = on;
+}
+
+export function runRowCheckOn(): boolean {
+  return runRowCheck;
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam

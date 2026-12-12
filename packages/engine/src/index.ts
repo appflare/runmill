@@ -59,6 +59,7 @@ export {
   setCoupledWriteInjector,
   coupledWriteInjector,
   setFormatRefusal,
+  setRunRowCheck,
   formatRefusalEnv,
   setLegacyLayout,
   legacyLayoutFor,

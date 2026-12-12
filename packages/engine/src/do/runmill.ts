@@ -103,6 +103,7 @@ import {
   formatRefusalEnv,
   legacyLayoutFor,
   noteAlarmDropped,
+  runRowCheckOn,
   stepFailureInjector,
   testEnvName,
   testEnvOverride,
@@ -4844,6 +4845,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // afresh on every call, so no caller can change another's copy.
       if (this.#runRow === undefined) {
         this.#runRow = (this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray()[0] as Record<string, unknown>) ?? null;
+      } else if (runRowCheckOn()) {
+        const fresh = (this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray()[0] as Record<string, unknown>) ?? null;
+        if (JSON.stringify(fresh) !== JSON.stringify(this.#runRow)) {
+          throw new Error(
+            `run row cache is stale: something wrote the run table around the object's SQL handle\n` +
+              `cached ${JSON.stringify(this.#runRow)}\nstored ${JSON.stringify(fresh)}`
+          );
+        }
       }
       const r = this.#runRow;
       if (r === null) return undefined;

@@ -7,7 +7,8 @@
  * lower each one to the new measurement as cuts land, so a change that adds
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { setRunRowCheck } from "../src/index";
 import {
   appSteps,
   formatMeasurement,
@@ -77,6 +78,11 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   schedowner: 10,
   schedshard: 10,
 };
+
+// The run row check (see `setup-checks.ts`) reads the row again on every use,
+// and this file counts reads as a deployment makes them.
+beforeAll(() => setRunRowCheck(false));
+afterAll(() => setRunRowCheck(true));
 
 describe("row-write budget", () => {
   it("a 5-step run stays within its rows-written budget", async () => {

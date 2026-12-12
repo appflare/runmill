@@ -261,6 +261,18 @@ describe("a reset at a run store write", () => {
     expect(trace.truncated).toBe(true);
   });
 
+  it("fails a read once a write went around the run object's SQL handle", async () => {
+    const { runId } = await stubEnqueue("reset-points");
+    await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    // The instance holds the run row now; this write does not tell it so.
+    await runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET tags = '["raw"]'`);
+    });
+    await expect(runStub(runId).getState()).rejects.toThrow(/run row cache is stale/);
+    await reset(runDOName(testEnv, runId));
+    expect((await settled(() => runStub(runId).getState())).tags).toEqual(["raw"]);
+  });
+
   it("shows no pass as cut off on a run whose passes all settled", async () => {
     const { runId } = await stubEnqueue("reset-points");
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
