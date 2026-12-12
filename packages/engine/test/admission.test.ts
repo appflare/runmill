@@ -16,6 +16,8 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { admitDue, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "../src/do/admission";
+import { createLeanLayout } from "../src/do/layout";
+import { LEAN_QUEUE } from "../src/do/queue-shape";
 import { bootstrapMeta, DO_MIGRATIONS, ENGINE_FORMAT_VERSION, ensureFormat, type RunId } from "../src/index";
 import { expectLanesInStep, recomputeLanes, storedLanes } from "./lanes";
 
@@ -232,6 +234,64 @@ describe("admission against the admission it replaced", () => {
     // The cases exercised admission, not just empty queues.
     expect((outcome as { admittedTotal: number }).admittedTotal).toBeGreaterThan(400);
     expect((outcome as { noneDue: number }).noneDue).toBeGreaterThan(0);
+  });
+});
+
+describe("admission on a lean queue shard against the admission it replaced", () => {
+  it("admits the same items in the same order from the same rows, ties broken by arrival", async () => {
+    const ns = env.RUNMILL;
+    // The old admission on a v25 store, rows read back in arrival order.
+    const legacy = await runInDurableObject(ns.get(ns.idFromName(`admission-lean-old-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 25);
+      const out = [];
+      for (let seed = 1; seed <= 600; seed++) {
+        const c = randomState(sql, seed);
+        const before = legacyAdmitDue(sql, c.now, c.limit, c.budget, c.executing);
+        const next = sql
+          .exec(`SELECT MIN(score) AS s FROM queue_item WHERE state = 'pending' AND score > ?`, c.now)
+          .toArray()[0]!.s;
+        const rows = sql
+          .exec(
+            `SELECT run_id, task_id, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at
+               FROM queue_item ORDER BY rowid`
+          )
+          .toArray();
+        out.push({ c: { now: c.now, limit: c.limit, budget: c.budget }, before, next, rows });
+      }
+      return out;
+    });
+    // The same rows on a lean shard, which breaks ties by `seq` (arrival)
+    // instead of the rowid, keeps lane records only from the floor up, and
+    // counts a lane below it from its executing items.
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-lean-new-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLeanLayout(sql, "queue");
+      let admitted = 0;
+      for (const [i, { c, before, next, rows }] of legacy.entries()) {
+        const label = `seed ${i + 1}`;
+        sql.exec(`DELETE FROM queue_item`);
+        sql.exec(`DELETE FROM queue_lane`);
+        for (const [n, r] of rows.entries()) {
+          const cols = Object.keys(r);
+          sql.exec(
+            `INSERT INTO queue_item (${cols.join(", ")}, payload, seq) VALUES (${cols.map(() => "?").join(", ")}, 'null', ?)`,
+            ...cols.map((k) => r[k]!),
+            (n + 1) * 1024
+          );
+        }
+        expectLanesInStep(sql, label);
+        const budget = c.budget === null ? Number.POSITIVE_INFINITY : c.budget;
+        const after = admitDue(sql, c.now, { limit: c.limit, budget }, LEAN_QUEUE);
+        if (JSON.stringify(after) !== JSON.stringify(before)) return { label, before, after, c };
+        const wake = waitingWake(sql, c.now);
+        if (wake.nextScore !== (next === null ? undefined : Number(next))) return { label, next, wake };
+        admitted += after.length;
+      }
+      return { cases: legacy.length, admitted };
+    });
+    expect(outcome).toMatchObject({ cases: 600 });
+    expect((outcome as { admitted: number }).admitted).toBeGreaterThan(400);
   });
 });
 
