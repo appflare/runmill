@@ -60,8 +60,10 @@ import {
 } from "../version";
 import {
   buildTrace,
+  MAX_INTERRUPTED_PASSES,
   type RunAttemptRecord,
   type RunChildRef,
+  type RunInterruptedPass,
   type RunTrace,
   type SpanRow,
 } from "./trace";
@@ -535,6 +537,13 @@ export interface RunSnapshot {
    * with none. Drift never changes how the run executes.
    */
   drift?: RunDriftRecord[];
+  /**
+   * Passes that ended without settling, oldest first and at most the latest
+   * `MAX_INTERRUPTED_PASSES`: the run's object was reset while one ran (a
+   * deploy, an eviction, a crash), or the app running it went away. Absent
+   * for a run with none.
+   */
+  interrupted?: RunInterruptedPass[];
 }
 
 /** Where a `pending-version` run stands, as its snapshot reports it. */
@@ -880,6 +889,25 @@ interface RunRow {
   /** When retention deletes the settled run. */
   pruneAt?: number;
   indexState: IndexState;
+  /** The run's passes: which settled and which were cut off (see `#openPass`). */
+  passLog?: PassLog;
+}
+
+/**
+ * The run row's record of its passes. Written only by statements a pass makes
+ * anyway: its opening sets `pass` and `at`, its settle raises `end`. A pass
+ * that opens and finds the one before it neither settled nor still running
+ * adds that one to `cut`. Absent on a run no pass opened since format 32,
+ * which therefore has no pass it could call cut off.
+ */
+interface PassLog {
+  /** The latest pass opened, and when. */
+  pass: number;
+  at: number;
+  /** The latest pass that settled. */
+  end?: number;
+  /** Passes cut off, newest last, at most `MAX_INTERRUPTED_PASSES`. */
+  cut?: Array<{ pass: number; attempt: number; at: number; found: number }>;
 }
 
 /** A body attempt a status write ends: `attempt`, or without it whichever is open. */
@@ -3833,7 +3861,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         session: this.#sessionInfo(),
         version: this.#codeVersions(),
         drift: this.#hasDrift() ? this.#driftRecords() : undefined,
+        interrupted: this.#interruptedPasses(run),
       };
+    }
+
+    /**
+     * Passes cut off, oldest first; undefined for a run with none. The latest
+     * pass is among them as soon as a read can tell it is over without having
+     * settled, before the pass after it opens and writes it down: a run stuck
+     * after a reset shows why while it waits to be dispatched again.
+     */
+    #interruptedPasses(run: RunRow): RunInterruptedPass[] | undefined {
+      const log = run.passLog;
+      const cut = [...(log?.cut ?? [])];
+      if (
+        log !== undefined &&
+        (log.end ?? 0) < log.pass &&
+        !isTerminalStatus(run.status) &&
+        this.#passOver(log.pass)
+      ) {
+        const attempt = run.attempt?.attempt ?? run.runAttempts + 1;
+        cut.push({ pass: log.pass, attempt, at: log.at, found: this.#now() });
+      }
+      if (cut.length === 0) return undefined;
+      return cut
+        .slice(-MAX_INTERRUPTED_PASSES)
+        .map((c) => ({ pass: c.pass, attempt: c.attempt, startedAt: c.at, foundAt: c.found }));
+    }
+
+    /**
+     * Whether the latest pass, which has not settled, is over. A local pass
+     * runs only in the instance that opened it, and that instance is running
+     * it while `#localPass` holds; an app's is over once its session is lost.
+     */
+    #passOver(pass: number): boolean {
+      const session = this.#sessionRow(pass);
+      return session === undefined ? !this.#localPass : session.state === "lost";
     }
 
     /**
@@ -3880,6 +3943,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         truncated,
         sessions: this.#sessionRows().map(({ ticket: _ticket, ...info }) => info),
         versions: this.#versionRows(),
+        interrupted: this.#interruptedPasses(run),
       });
     }
 
@@ -4810,6 +4874,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         duties: parseJson<DutyRecord>(r.duties),
         pruneAt: num(r.prune_at),
         indexState: parseJson<IndexState>(r.index_state) ?? {},
+        passLog: parseJson<PassLog>(r.pass_log),
       };
     }
 
@@ -4862,6 +4927,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         attempt,
         now: () => at ?? this.#now(),
         closeOnPut: at !== undefined,
+        durableStarts: this.#followsCut(pass),
       };
     }
 
@@ -4923,6 +4989,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        * (see `#releaseEndedTokenWaits`).
        */
       tokenWait?: boolean;
+      /** The pass whose settle this is, raised into the pass log's `end`. */
+      closesPass?: number;
     }): void {
       // A terminal status is final, so this write refuses to leave one. Every
       // caller already checks, but every one of those checks is separated from
@@ -4961,7 +5029,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
              run_attempts = COALESCE(?, run_attempts), updated_at = MAX(?, updated_at + 1),
              finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
              attempt = COALESCE(?, attempt), duties = COALESCE(?, duties),
-             info = CASE WHEN ? THEN json_set(COALESCE(info, '{}'), '$.token_reg', '1') ELSE info END
+             info = CASE WHEN ? THEN json_set(COALESCE(info, '{}'), '$.token_reg', '1') ELSE info END,
+             pass_log = CASE WHEN ? IS NULL OR pass_log IS NULL THEN pass_log
+               ELSE json_set(pass_log, '$.end', max(COALESCE(json_extract(pass_log, '$.end'), 0), ?)) END
            RETURNING updated_at`,
           fields.status,
           fields.output ?? null,
@@ -4972,7 +5042,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           now,
           attempt === undefined ? null : JSON.stringify(attempt),
           duties,
-          fields.tokenWait === true && before?.info.token_reg === undefined ? 1 : 0
+          fields.tokenWait === true && before?.info.token_reg === undefined ? 1 : 0,
+          fields.closesPass ?? null,
+          fields.closesPass ?? null
         ).toArray()[0];
         if (row) updatedAt = row.updated_at;
         if (terminal) {
@@ -5698,7 +5770,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       run: RunRow,
       error: SerializedError,
       runAttempts: number,
-      attempt?: number
+      attempt?: number,
+      pass?: number
     ): Promise<void> {
       this.#update({
         status: "failed",
@@ -5706,6 +5779,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         runAttempts,
         duties: DUTIES_FAILED,
         ...(attempt === undefined ? {} : { closeAttempt: { attempt, error } }),
+        closesPass: pass,
       });
       await this.#driveDuties("wait");
     }
@@ -5826,7 +5900,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The body runs in this object, so the code it runs is this Worker's.
       const version = workerCodeVersion(env, opts.versionBinding);
       const { pass, attempt, initialMetadata } = this.#openPass(run, lease, { version });
-      const spans: PassSpans = { log: this.#spanLog(), pass, attempt, now: () => this.#now(), closeOnPut: true };
+      const spans: PassSpans = {
+        log: this.#spanLog(),
+        pass,
+        attempt,
+        now: () => this.#now(),
+        closeOnPut: true,
+        durableStarts: this.#followsCut(pass),
+      };
       let outcome: ReplayOutcome;
       try {
         outcome = await this.#executePass(run, task, signal, who, env, version, pass, attempt, initialMetadata, spans);
@@ -5908,17 +5989,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // A pass run here knows its code now; an app's says so in its first frame.
       const version = code === undefined ? undefined : this.#versionChange(current, pass, code.version, now);
+      // The pass before this one either settled, which raised `end` to it, or
+      // was cut off: its object was reset while it ran, and what it was doing
+      // went with the instance. It is written down here, where it is found,
+      // so a reset costs nothing until then and a pass after a clean one pays
+      // nothing at all.
+      const log = current.passLog;
+      let cut = log?.cut;
+      if (log !== undefined && (log.end ?? 0) < log.pass && this.#passCutOff(log.pass)) {
+        const entry = { pass: log.pass, attempt: current.attempt?.attempt ?? attempt, at: log.at, found: now };
+        cut = [...(cut ?? []), entry].slice(-MAX_INTERRUPTED_PASSES);
+      }
+      const passLog: PassLog = { pass, at: now, end: log?.end, cut };
       // One write: the pass count, the lease it holds its slot under, the
-      // dispatch it serves, the first start, the attempt and the code.
+      // dispatch it serves, the first start, the attempt, the code, and the
+      // pass log.
       this.#sql.exec(
         `UPDATE run SET pass = ?, pass_lease = ?, dispatch_lease = COALESCE(?, dispatch_lease),
-           started_at = COALESCE(started_at, ?), attempt = ?, version = COALESCE(?, version)`,
+           started_at = COALESCE(started_at, ?), attempt = ?, version = COALESCE(?, version), pass_log = ?`,
         pass,
         `${pass}:${lease ?? ""}`,
         this.#raisedDispatch(current, lease) ?? null,
         now,
         JSON.stringify(attemptRow),
-        version === undefined ? null : JSON.stringify(version)
+        version === undefined ? null : JSON.stringify(version),
+        JSON.stringify(passLog)
       );
       this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
@@ -5927,6 +6022,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         initialMetadata[String(r.key)] = String(r.value);
       }
       return { pass, attempt, initialMetadata };
+    }
+
+    /**
+     * Whether a pass that never settled is over without having settled. A
+     * local pass that has not settled is over when a later one opens: this
+     * object runs one at a time. An app's is still settling when its session
+     * reads `ended`, because the session ends before its outcome is applied
+     * and a dispatch can open the next pass in between; one that `failed`
+     * never reached the app, so nothing ran in it.
+     */
+    #passCutOff(pass: number): boolean {
+      const state = this.#sessionRow(pass)?.state;
+      return state !== "ended" && state !== "failed";
+    }
+
+    /**
+     * Whether `pass` follows one that was cut off. Such a pass writes each
+     * step's start (see `SpanLog.event`), so when it is cut off too, the step
+     * it was in is still named: a run that dies in the same step over and
+     * over shows which step that is.
+     */
+    #followsCut(pass: number): boolean {
+      return this.#loadRun()?.passLog?.cut?.some((c) => c.pass === pass - 1) ?? false;
     }
 
     /**
@@ -6389,7 +6507,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             // running would let the lease sweeper produce the same result
             // again on every retry.
             const error = serializeError(err);
-            await this.#settleFailed(run, error, outcome.runAttempts, attempt);
+            await this.#settleFailed(run, error, outcome.runAttempts, attempt, pass);
             return false;
           }
           // Parents and live subscribers receive the output itself; only the
@@ -6401,6 +6519,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             runAttempts: outcome.runAttempts,
             duties: DUTIES_COMPLETED,
             closeAttempt: { attempt },
+            closesPass: pass,
           });
           // The index write, the queue finish, the parent notify, and retention
           // are a duty list, not a chain. This is the ordinary success path of
@@ -6410,7 +6529,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return false;
         }
         case "failed":
-          await this.#settleFailed(run, outcome.error, outcome.runAttempts, attempt);
+          await this.#settleFailed(run, outcome.error, outcome.runAttempts, attempt, pass);
           return false;
         case "suspended": {
           const status: RunStatus =
@@ -6447,6 +6566,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             runAttempts: outcome.runAttempts,
             ...(outcome.reason === "run-retry" ? { closeAttempt: { attempt, error: outcome.error } } : {}),
             tokenWait: parkedOn !== undefined && isDirectoryToken(parkedOn),
+            closesPass: pass,
           });
           // Register a user-keyed token on every pass so `wait.complete(id)`
           // can find the parked run after a reset.

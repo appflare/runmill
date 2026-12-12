@@ -150,6 +150,7 @@ const SPAN_KIND_LABEL: Record<TraceSpanKind, string> = {
   attempt: "attempt",
   "retry-gap": "retry backoff",
   dispatch: "dispatch to app",
+  interrupted: "interrupted pass",
   step: "step",
   wait: "wait",
   child: "child run",
@@ -194,6 +195,16 @@ function spanVisual(span: TraceSpan): { className: string; style?: CSSProperties
   if (span.kind === "queue") {
     return { className: "bg-muted-foreground/25 border border-muted-foreground/30" };
   }
+  if (span.kind === "interrupted") {
+    // The pass died somewhere along this bar, not at its end.
+    return {
+      className: "border border-dashed border-status-error/60",
+      style: {
+        backgroundImage:
+          "repeating-linear-gradient(45deg, hsl(var(--status-error) / 0.4) 0 3px, transparent 3px 7px)",
+      },
+    };
+  }
   if (span.kind === "dispatch" && span.status !== "failed") {
     // The engine waiting on the app to answer: a cold start shows here.
     return { className: "bg-status-active/25 border border-dashed border-status-active/50" };
@@ -209,7 +220,7 @@ function spanVisual(span: TraceSpan): { className: string; style?: CSSProperties
   return { className: "bg-status-success/60" };
 }
 
-const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted" }[] = [
+const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted" | "error" }[] = [
   { label: "queue time", swatch: "bg-muted-foreground/25" },
   { label: "step", swatch: "bg-status-success/60" },
   { label: "child run", swatch: "bg-status-active/40" },
@@ -217,11 +228,13 @@ const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted"
   { label: "parked wait (billed 0ms)", hatch: "warning" },
   { label: "retry backoff", hatch: "muted" },
   { label: "dispatch to app", swatch: "bg-status-active/25 border border-dashed border-status-active/50" },
+  { label: "interrupted pass", hatch: "error" },
 ];
 
-function LegendSwatch({ swatch, hatch }: { swatch?: string; hatch?: "warning" | "muted" }) {
+function LegendSwatch({ swatch, hatch }: { swatch?: string; hatch?: "warning" | "muted" | "error" }) {
   if (hatch !== undefined) {
-    const color = hatch === "warning" ? "--status-warning" : "--muted-foreground";
+    const color =
+      hatch === "warning" ? "--status-warning" : hatch === "error" ? "--status-error" : "--muted-foreground";
     return (
       <span
         className="inline-block h-2.5 w-4 border border-border"
@@ -302,6 +315,19 @@ function fallbackTrace(run: RunDetail, logs: LogLine[]): RunTrace {
       endedAt: next.startedAt,
       attempt: next.attempt,
       status: "completed",
+    });
+  }
+  for (const cut of run.interrupted ?? []) {
+    spans.push({
+      id: `interrupted:${cut.pass}`,
+      parentId: `attempt:${cut.attempt}`,
+      kind: "interrupted",
+      name: `pass ${cut.pass} interrupted`,
+      startedAt: cut.startedAt,
+      endedAt: cut.foundAt,
+      attempt: cut.attempt,
+      status: "failed",
+      meta: { pass: cut.pass },
     });
   }
   if (attempts.length === 0 && run.startedAt !== undefined) {

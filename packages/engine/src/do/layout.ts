@@ -140,7 +140,8 @@ export const LEAN_TABLES = {
       version TEXT,
       duties TEXT,
       prune_at INTEGER,
-      index_state TEXT
+      index_state TEXT,
+      pass_log TEXT
     ) WITHOUT ROWID`,
   },
   memo: {

@@ -20,6 +20,13 @@ export type TraceSpanKind =
   | "retry-gap"
   /** Time between the engine asking an app for a pass and the app answering. */
   | "dispatch"
+  /**
+   * A replay pass that ended without settling: the run's object was reset
+   * while it ran (a deploy, an eviction, a crash), or the app running it went
+   * away. From the pass's start to when the next pass found it cut off; it
+   * died somewhere in between.
+   */
+  | "interrupted"
   | "step"
   | "wait"
   | "child";
@@ -103,6 +110,23 @@ export interface RunTrace {
   versions: RunVersionChange[];
 }
 
+/**
+ * A replay pass that ended without settling, as the run snapshot reports it.
+ * A run keeps its latest `MAX_INTERRUPTED_PASSES`.
+ */
+export interface RunInterruptedPass {
+  pass: number;
+  /** Body attempt the pass ran in. */
+  attempt: number;
+  /** When the pass opened. */
+  startedAt: number;
+  /** When the next pass opened and found this one cut off. */
+  foundAt: number;
+}
+
+/** Interrupted passes a run keeps, newest last. */
+export const MAX_INTERRUPTED_PASSES = 10;
+
 /** One task body attempt of a run. Step retries stay inside one attempt. */
 export interface RunAttemptRecord {
   /** Attempt number, starting at 1. */
@@ -173,6 +197,8 @@ export function buildTrace(input: {
   sessions?: RunSessionInfo[];
   /** Version changes, oldest first. Absent for a caller with no record. */
   versions?: RunVersionChange[];
+  /** Passes that ended without settling, oldest first. */
+  interrupted?: RunInterruptedPass[];
 }): RunTrace {
   const { run } = input;
   const spans: TraceSpan[] = [];
@@ -279,6 +305,30 @@ export function buildTrace(input: {
         status === "failed" && session.error !== undefined
           ? { name: "DispatchFailed", message: session.error }
           : undefined,
+      meta,
+    });
+  }
+
+  // A pass that never settled. The step it was in is not known unless the
+  // pass followed another that was cut off: such a pass writes each step's
+  // start, so a run that keeps dying in one step shows which.
+  for (const cut of input.interrupted ?? []) {
+    const meta: Record<string, string | number | boolean> = { pass: cut.pass };
+    const version = versionAt(cut.pass);
+    if (version !== undefined) meta.codeVersion = version;
+    spans.push({
+      id: `interrupted:${cut.pass}`,
+      parentId: attemptIds.has(attemptSpanId(cut.attempt)) ? attemptSpanId(cut.attempt) : fallbackAttemptId,
+      kind: "interrupted",
+      name: `pass ${cut.pass} interrupted`,
+      startedAt: cut.startedAt,
+      endedAt: cut.foundAt,
+      attempt: cut.attempt,
+      status: "failed",
+      error: {
+        name: "PassInterrupted",
+        message: "the pass ended without settling: its object was reset, or the app running it went away",
+      },
       meta,
     });
   }

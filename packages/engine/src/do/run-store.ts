@@ -225,6 +225,13 @@ export interface PassSpans {
    * the span frame that reports their end.
    */
   closeOnPut: boolean;
+  /**
+   * Whether a step's start is written when it opens, as every start was
+   * before format 32, rather than held by the live pass. True only in a pass
+   * that follows one that was cut off, so a step that cuts this pass off too
+   * stays in the trace, as running.
+   */
+  durableStarts?: boolean;
 }
 
 const liveKey = (key: string, execution: number) => `${key}\u0000${execution}`;
@@ -455,6 +462,22 @@ export class SpanLog {
     }
     const k = liveKey(ev.key, ev.execution);
     const live = this.live.get(k);
+    if (ev.endedAt === undefined && live === undefined && ctx.durableStarts && ev.kind === "step") {
+      // Kept in `run_span` from the start; its end is written there too (the
+      // branch above), and the step's memo write leaves its row's span alone.
+      this.#keepSpan({
+        seq: this.#nextSeq(ctx.pass),
+        kind: ev.kind,
+        memoKey: ev.key,
+        name: ev.name,
+        execution: ev.execution,
+        attempt: ctx.attempt,
+        pass: ctx.pass,
+        startedAt: ev.startedAt,
+        status: ev.status,
+      });
+      return;
+    }
     if (ev.endedAt === undefined) {
       if (live === undefined) {
         const span: LiveSpan = {

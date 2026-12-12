@@ -155,6 +155,9 @@ The rows, in the order they nest:
 - Wait spans, hatched and framed as parked: the run holds no slot, and the
   inspector reports `0ms parked` for them.
 - Retry backoff between attempts, drawn as a dashed gap.
+- Interrupted passes, hatched red: a pass that ended without settling, from
+  its start to the moment the next pass found it cut off. See
+  [Interrupted passes](/docs/concepts/observability#interrupted-passes).
 - Child run spans, expandable to a summary row that resolves the child's task
   and status and links to it.
 - Log lines, interleaved under the span that was covering them, each with a

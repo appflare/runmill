@@ -236,6 +236,8 @@ export {
   type RunTraceHeader,
   type RunAttemptRecord,
   type RunChildRef,
+  type RunInterruptedPass,
+  MAX_INTERRUPTED_PASSES,
   type TraceSpan,
   type TraceSpanKind,
   type TraceSpanStatus,

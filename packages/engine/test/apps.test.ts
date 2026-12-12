@@ -219,7 +219,11 @@ describe("a pass that runs in an app", () => {
       ["first", "completed"],
       ["$sleep", "pending"],
     ]);
-    expect(dispatchSpans(await run(runId).getTrace())).toHaveLength(2);
+    const trace = await run(runId).getTrace();
+    expect(dispatchSpans(trace)).toHaveLength(2);
+    // Each pass settled: the first parked, the second finished.
+    expect(trace.spans.filter((s) => s.kind === "interrupted")).toEqual([]);
+    expect(done.interrupted).toBeUndefined();
   });
 
   for (const [sdk, withoutAt] of [

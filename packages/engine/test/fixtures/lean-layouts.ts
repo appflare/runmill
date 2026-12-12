@@ -21,7 +21,7 @@ const V32_TABLES: Record<string, string[]> = {
     "CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
   ],
   run: [
-    "CREATE TABLE IF NOT EXISTS run ( id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, output TEXT, error TEXT, run_attempts INTEGER NOT NULL DEFAULT 0, run_format INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tags TEXT, dequeued_at INTEGER, started_at INTEGER, finished_at INTEGER, info TEXT, pass INTEGER, pass_lease TEXT, dispatch_lease INTEGER, attempt TEXT, version TEXT, duties TEXT, prune_at INTEGER, index_state TEXT ) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS run ( id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, output TEXT, error TEXT, run_attempts INTEGER NOT NULL DEFAULT 0, run_format INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tags TEXT, dequeued_at INTEGER, started_at INTEGER, finished_at INTEGER, info TEXT, pass INTEGER, pass_lease TEXT, dispatch_lease INTEGER, attempt TEXT, version TEXT, duties TEXT, prune_at INTEGER, index_state TEXT, pass_log TEXT ) WITHOUT ROWID",
   ],
   memo: [
     "CREATE TABLE IF NOT EXISTS memo ( key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, seq INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL, result TEXT, error TEXT, resume_at INTEGER, token_id TEXT, aborted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, body_attempt INTEGER, span TEXT, took TEXT, token_reg INTEGER ) WITHOUT ROWID",

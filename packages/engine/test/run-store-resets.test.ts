@@ -5,7 +5,9 @@
  * row when it ends (its result and its span together), one write to open a
  * pass (count, leases, attempt and code), one to settle (status, attempt end,
  * duty list), one when its duties are done (the empty list and retention),
- * and the live-tail counter only while someone listens. Each test here stops
+ * and the live-tail counter only while someone listens. A pass that opens
+ * after one a reset cut off records that one in its opening write, and
+ * writes each step's start as it goes. Each test here stops
  * the object at one of those points, resets it, and checks the run carries
  * on and reads as it should: nothing it had made durable is lost, and
  * nothing it had not is shown as if it were.
@@ -114,7 +116,19 @@ async function resetAt<T>(point: string, during: (stub: RunStub) => Promise<T>) 
   return { runId, key, seen, done, trace: await settled(() => runStub(runId).getTrace()) };
 }
 
+const stubEnqueue = (taskId: string) =>
+  (object(queueDOName(testEnv, "solo")) as unknown as QueueStub).enqueue({
+    env: testEnv,
+    queue: "solo",
+    taskId,
+    payload: superjson.stringify({ key: `${testEnv}:none` }),
+  });
+
 const stepSpans = (trace: RunTrace, name: string) => trace.spans.filter((s) => s.kind === "step" && s.name === name);
+
+/** The passes the trace shows cut off, as `[pass, status, parent]`. */
+const cutPasses = (trace: RunTrace) =>
+  trace.spans.filter((s) => s.kind === "interrupted").map((s) => [s.meta?.pass, s.status, s.parentId]);
 
 describe("a reset at a run store write", () => {
   it("after a pass opened, keeps the attempt that pass opened", async () => {
@@ -131,21 +145,78 @@ describe("a reset at a run store write", () => {
     expect(done.attempts?.[0]?.endedAt).toBeDefined();
     expect(done.startedAt).toBe(seen.startedAt);
     expect(superjson.parse(done.output!)).toBe(3);
+    // The pass the reset cut off, found by the pass after it.
+    expect(done.interrupted?.map((p) => [p.pass, p.attempt])).toEqual([[1, 1]]);
   });
 
-  it("inside a step, shows the step running while its pass lives, and once run to its end after", async () => {
-    const { key, trace } = await resetAt("in step one", async (stub) => {
+  it("inside a step, shows the step running while its pass lives, and the pass it cut off after", async () => {
+    const { key, trace, done } = await resetAt("in step one", async (stub) => {
       // Nothing about the running step is stored, so the live pass is what
       // shows it.
       const live = await stub.getTrace();
       expect(stepSpans(live, "one").map((s) => s.status)).toEqual(["running"]);
       expect((await stub.getState()).steps).toEqual([]);
     });
-    // The execution that died with the instance left nothing behind: no
-    // stale "running" span, one span for the execution that finished.
-    expect(stepSpans(trace, "one").map((s) => [s.status, s.attempt])).toEqual([["completed", 1]]);
+    // The execution that died with the instance left no span of its own;
+    // the pass it died in shows as cut off, from its start to the pass
+    // that found it, and the step once, run to its end by that pass.
+    expect(cutPasses(trace)).toEqual([[1, "failed", "attempt:1"]]);
+    const cut = trace.spans.find((s) => s.kind === "interrupted")!;
+    expect(done.interrupted).toEqual([{ pass: 1, attempt: 1, startedAt: cut.startedAt, foundAt: cut.endedAt }]);
+    expect(stepSpans(trace, "one").map((s) => [s.status, s.attempt, s.meta?.pass])).toEqual([["completed", 1, 2]]);
+    expect(cut.startedAt).toBeLessThanOrEqual(stepSpans(trace, "one")[0]!.startedAt);
     expect(stepSpans(trace, "two").map((s) => s.status)).toEqual(["completed"]);
     expect(resetHold.bodies.get(`${key}:one`)).toBe(2);
+  });
+
+  it("inside a step that cuts off the pass after it too, names the step that pass was in", async () => {
+    const runId: RunId = `run_store-reset-${uniq}`;
+    const key = `${testEnv}:${runId}`;
+    const name = runDOName(testEnv, runId);
+    const holdIn = () => {
+      let reached!: () => void;
+      const there = new Promise<void>((r) => (reached = r));
+      resetHold.holds.set(key, { at: "in step one", reached });
+      return there;
+    };
+    let there = holdIn();
+    void runStub(runId)
+      .start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) })
+      .catch(() => {});
+    await there;
+    await reset(name);
+    // Before any pass finds it, a read shows the pass the reset cut off.
+    expect((await settled(() => runStub(runId).getState())).interrupted?.map((p) => p.pass)).toEqual([1]);
+    // The pass after a cut one writes each step's start, so when it is cut
+    // off as well, the step it was in stays in the trace, as running.
+    there = holdIn();
+    void settled(() => runStub(runId).resume()).catch(() => {});
+    await there;
+    await reset(name);
+    const between = await settled(() => runStub(runId).getTrace());
+    // Pass 2 is over too, which a read can tell before a pass writes it down.
+    expect(cutPasses(between)).toEqual([
+      [1, "failed", "attempt:1"],
+      [2, "failed", "attempt:1"],
+    ]);
+    expect(stepSpans(between, "one").map((s) => [s.status, s.meta?.pass])).toEqual([["running", 2]]);
+    await settled(() => runStub(runId).resume());
+    await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    const trace = await settled(() => runStub(runId).getTrace());
+    expect(cutPasses(trace)).toEqual([
+      [1, "failed", "attempt:1"],
+      [2, "failed", "attempt:1"],
+    ]);
+    // The execution the second pass started is the one the third finished.
+    expect(stepSpans(trace, "one").map((s) => [s.status, s.meta?.pass])).toEqual([["completed", 2]]);
+    expect(resetHold.bodies.get(`${key}:one`)).toBe(3);
+  });
+
+  it("shows no pass as cut off on a run whose passes all settled", async () => {
+    const { runId } = await stubEnqueue("reset-points");
+    const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    expect(done.interrupted).toBeUndefined();
+    expect(cutPasses(await runStub(runId).getTrace())).toEqual([]);
   });
 
   it("after a step ended, keeps its result and its span, and never runs it again", async () => {
@@ -158,6 +229,7 @@ describe("a reset at a run store write", () => {
     expect(stepSpans(trace, "one")).toEqual([seen]);
     expect(resetHold.bodies.get(`${key}:one`)).toBe(1);
     expect(resetHold.bodies.get(`${key}:two`)).toBe(1);
+    expect(cutPasses(trace)).toEqual([[1, "failed", "attempt:1"]]);
   });
 
   describe("on a settled run's duties", () => {

@@ -1167,7 +1167,9 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE memo ADD COLUMN span TEXT`);
       sql.exec(`ALTER TABLE memo ADD COLUMN took TEXT`);
       sql.exec(`ALTER TABLE memo ADD COLUMN token_reg INTEGER`);
-      // 2. The run's start facts and bookkeeping on its row.
+      // 2. The run's start facts and bookkeeping on its row. `pass_log` is
+      //    new here and starts empty: a pass before it left no record of
+      //    settling, so no earlier pass can be called cut off.
       for (const column of [
         "info TEXT",
         "pass INTEGER",
@@ -1178,6 +1180,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
         "duties TEXT",
         "prune_at INTEGER",
         "index_state TEXT",
+        "pass_log TEXT",
       ]) {
         sql.exec(`ALTER TABLE run ADD COLUMN ${column}`);
       }

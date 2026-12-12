@@ -405,6 +405,7 @@ The `run` object has these `RunSnapshot` fields:
 | `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
 | `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. `version` is the code the pass ran on, and `previousVersion` the code the run ran on before its latest version change up to that pass, equal to `version` when the run had run on one version only. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `pendingVersion` | object? | Present while the run is `pending-version`: `{ since }`, when it parked. Its queue shard checks for the task, so the run has no check time of its own to report. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
+| `interrupted` | object[]? | Replay passes that ended without settling, oldest first and at most the latest 10: `{ pass, attempt, startedAt, foundAt }`, from the pass opening to the next pass finding it cut off. The run's object was reset while the pass ran (a deploy, an eviction, a crash), or the app running it went away. Absent for a run with none. See [Interrupted passes](/docs/concepts/observability#interrupted-passes) |
 
 The `steps` array contains `MemoEntry` objects:
 
@@ -503,7 +504,7 @@ version can add a level without breaking the shape.
 |---|---|---|
 | `id` | string | Stable within this trace only. No other route accepts it |
 | `parentId` | string? | Span this one sits under. Root spans omit it |
-| `kind` | string | `queue` \| `attempt` \| `retry-gap` \| `step` \| `wait` \| `child` |
+| `kind` | string | `queue` \| `attempt` \| `retry-gap` \| `dispatch` \| `interrupted` \| `step` \| `wait` \| `child` |
 | `name` | string | Step id, wait label, or attempt label |
 | `startedAt` | number | Epoch ms |
 | `endedAt` | number? | Epoch ms. Absent while the span is open, which is how a parked wait reads |
@@ -536,6 +537,13 @@ not a run id returns `400`. An authentication failure returns `401`.
 
 A run of an app-served task has one `dispatch` span per pass, from the engine's
 request to the app's first frame, under the attempt it belongs to.
+
+A pass that ended without settling has one `interrupted` span, `failed`, from
+the pass opening to the next pass finding it cut off, under the attempt it ran
+in, with its number in `meta.pass`. It carries no step: the step the pass was in
+is not stored. A pass that follows an interrupted one stores each step's start,
+so if it is cut off too, the step it was in stays in the trace as a `running`
+`step` span. See [Interrupted passes](/docs/concepts/observability#interrupted-passes).
 
 ## POST /api/runs/:id/cancel
 

@@ -6,6 +6,7 @@ import superjson from "superjson";
 import type {
   RunCodeVersions,
   RunDriftRecord,
+  RunInterruptedPass,
   RunPendingVersionInfo,
   RunSessionInfo,
 } from "@runmill/engine";
@@ -248,6 +249,11 @@ export interface RunDetail {
   drift?: RunDriftRecord[];
   /** Since when a `pending-version` run has waited for its task. Absent for every other status. */
   pendingVersion?: RunPendingVersionInfo;
+  /**
+   * Passes that ended without settling, oldest first: the run's object was
+   * reset while one ran, or its app went away. Absent for a run with none.
+   */
+  interrupted?: RunInterruptedPass[];
 }
 
 export interface LogLine {

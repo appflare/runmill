@@ -125,6 +125,8 @@ export interface RunSnapshot {
   drift?: RunDriftRecord[];
   /** Where a `pending-version` run stands. Absent for every other status. */
   pendingVersion?: RunPendingVersionInfo;
+  /** Passes that ended without settling, oldest first. Absent for a run with none. */
+  interrupted?: RunInterruptedPass[];
 }
 
 /** Where a `pending-version` run stands. */
@@ -545,7 +547,25 @@ export interface LogLine {
   at: number;
 }
 
-export type TraceSpanKind = "queue" | "attempt" | "retry-gap" | "dispatch" | "step" | "wait" | "child";
+export type TraceSpanKind =
+  | "queue"
+  | "attempt"
+  | "retry-gap"
+  | "dispatch"
+  | "interrupted"
+  | "step"
+  | "wait"
+  | "child";
+
+/** A replay pass that ended without settling: its object was reset, or its app went away. */
+export interface RunInterruptedPass {
+  pass: number;
+  attempt: number;
+  /** When the pass opened. */
+  startedAt: number;
+  /** When the next pass opened and found this one cut off. */
+  foundAt: number;
+}
 
 export type TraceSpanStatus = "running" | "waiting" | "completed" | "failed" | "canceled";
 

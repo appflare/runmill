@@ -12,6 +12,7 @@ import type {
   MemoEntry,
   RunCodeVersions,
   RunDriftRecord,
+  RunInterruptedPass,
   RunPendingVersionInfo,
   RunStatus,
   SerializedError,
@@ -42,6 +43,11 @@ export interface PublicRun<O = unknown> {
    * again. Absent for every other status.
    */
   pendingVersion?: RunPendingVersionInfo;
+  /**
+   * Passes that ended without settling, oldest first: the run's object was
+   * reset while one ran, or its app went away. Absent for a run with none.
+   */
+  interrupted?: RunInterruptedPass[];
 }
 
 export interface RunSubscriptionState<O = unknown> {
@@ -118,6 +124,7 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     version?: RunCodeVersions;
     drift?: RunDriftRecord[];
     pendingVersion?: RunPendingVersionInfo;
+    interrupted?: RunInterruptedPass[];
   };
   const metadata: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(snap.metadata ?? {})) metadata[k] = tryParse(v);
@@ -135,6 +142,7 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     ...(snap.version === undefined ? {} : { version: snap.version }),
     ...(snap.drift === undefined ? {} : { drift: snap.drift }),
     ...(snap.pendingVersion === undefined ? {} : { pendingVersion: snap.pendingVersion }),
+    ...(snap.interrupted === undefined ? {} : { interrupted: snap.interrupted }),
   };
 }
 
