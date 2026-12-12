@@ -172,6 +172,29 @@ describe("a connected runner", () => {
     expect(done.session).toMatchObject({ instance: "gpu-late", pass: 1 });
   });
 
+  it("calls no pass cut off that only waited at the pool for a runner", async () => {
+    // No runner is connected: each pass waits at the pool until its leash
+    // runs out, is marked lost, and the next pass waits in its place. None
+    // of them ran any code.
+    const runId = await trigger({ n: 6 });
+    await waitRun(runId, (r) => r.session?.state === "queued", "queued");
+    const run = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName("sdktest", runId as RunId))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+    for (const pass of [2, 3, 4]) {
+      await run.advanceClock(11 * 60_000);
+      await waitRun(runId, (r) => r.session?.pass === pass && r.session.state === "queued", `pass ${pass} queued`);
+    }
+    expect((await waitRun(runId, () => true, "read")).interrupted).toBeUndefined();
+    const runner = startRunner({ instance: "gpu-leash" });
+    await runner.ready();
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(done.interrupted).toBeUndefined();
+    const trace = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace?: RunTrace } & RunTrace;
+    const spans = (trace.trace ?? trace).spans;
+    expect(spans.filter((s) => s.kind === "interrupted")).toEqual([]);
+  });
+
   it("gives a lost pass to the next runner", async () => {
     const dying = startRunner({ instance: "gpu-dying" });
     await dying.ready();

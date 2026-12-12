@@ -3892,11 +3892,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Whether the latest pass, which has not settled, is over. A local pass
      * runs only in the instance that opened it, and that instance is running
-     * it while `#localPass` holds; an app's is over once its session is lost.
+     * it while `#localPass` holds; an app's is over once its session is lost,
+     * and was cut off only if it had attached: one that never did ran nothing.
      */
     #passOver(pass: number): boolean {
       const session = this.#sessionRow(pass);
-      return session === undefined ? !this.#localPass : session.state === "lost";
+      if (session === undefined) return !this.#localPass;
+      return session.attachedAt !== undefined && session.state === "lost";
     }
 
     /**
@@ -6029,12 +6031,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * local pass that has not settled is over when a later one opens: this
      * object runs one at a time. An app's is still settling when its session
      * reads `ended`, because the session ends before its outcome is applied
-     * and a dispatch can open the next pass in between; one that `failed`
-     * never reached the app, so nothing ran in it.
+     * and a dispatch can open the next pass in between. One that never
+     * attached never reached the app, so nothing ran in it: a dispatch that
+     * `failed`, or a pass that waited at the pool for a runner until its
+     * leash ran out and was marked lost.
      */
     #passCutOff(pass: number): boolean {
-      const state = this.#sessionRow(pass)?.state;
-      return state !== "ended" && state !== "failed";
+      const session = this.#sessionRow(pass);
+      if (session === undefined) return true;
+      return session.attachedAt !== undefined && session.state !== "ended";
     }
 
     /**
