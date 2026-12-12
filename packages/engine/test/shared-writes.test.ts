@@ -213,6 +213,53 @@ describe("runs enqueued together", () => {
   it("wait for the dispatch when one would not start, which admits them by priority", { timeout: 60_000 }, async () => {
     expect(await enqueueTogether("some", [0, 60_000, 30_000])).toEqual(["pending", "executing", "executing"]);
   });
+
+  it("on a rate-limited queue spend their tokens in one write, each at the time its item holds", { timeout: 60_000 }, async () => {
+    // "throttled" admits two runs per 10 s, with no concurrency limit.
+    const ns = env.RUNMILL;
+    const e = fresh("rate");
+    const name = touchQueue(queueDOName(e, "throttled"), ns);
+    const stub = () => stubIn<{ enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> }>(ns, name);
+    // The shard exists, so its writes can be watched from the first item.
+    await stub().enqueueMany({ env: e, queue: "throttled", items: [] }).catch(() => {});
+    // The rate window each write stores, and the token time each item holds.
+    const windows: number[][] = [];
+    const tokens: number[] = [];
+    await runInDurableObject(raw(ns, name), async (_i, state) => {
+      const sql = state.storage.sql as unknown as Record<string, unknown>;
+      const exec = (sql.exec as (...a: unknown[]) => unknown).bind(state.storage.sql);
+      Object.defineProperty(sql, "exec", {
+        configurable: true,
+        value: (query: string, ...bindings: unknown[]) => {
+          if (/^\s*INSERT INTO _rm_meta/i.test(query) && bindings[0] === "rate_admits") {
+            windows.push(JSON.parse(String(bindings[1])) as number[]);
+          }
+          if (/^\s*INSERT OR IGNORE INTO queue_item/i.test(query)) tokens.push(Number(bindings[18]));
+          return exec(query, ...bindings);
+        },
+      });
+    });
+    let runIds: RunId[];
+    try {
+      ({ runIds } = await stub().enqueueMany({
+        env: e,
+        queue: "throttled",
+        items: [0, 1].map((n) => ({ taskId: "simple", payload: payload({ n }) })),
+      }));
+    } finally {
+      await runInDurableObject(raw(ns, name), async (_i, state) => {
+        delete (state.storage.sql as unknown as Record<string, unknown>).exec;
+      });
+    }
+    // Both started as they were stored, each holding a token.
+    expect(tokens).toHaveLength(2);
+    expect(tokens.every((t) => t > 0)).toBe(true);
+    // One write of the window, with a token at the time each item holds, so
+    // a dispatch that runs no task code gives back the one it spent.
+    expect(windows).toHaveLength(1);
+    expect([...windows[0]!].sort()).toEqual([...tokens].sort());
+    for (const runId of runIds) await settled(ns, e, runId);
+  });
 });
 
 describe("a run's idempotency key", () => {

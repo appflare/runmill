@@ -8010,8 +8010,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * restrict a later admission, so older entries are dropped.
      */
     #rateSpend(now: number, count: number, rate: { max: number; per: number }): void {
+      this.#rateSpendAt(now, Array<number>(count).fill(now), rate);
+    }
+
+    /** Spend one token for each time in `at`, the times their items record. */
+    #rateSpendAt(now: number, at: readonly number[], rate: { max: number; per: number }): void {
       const window = this.#rateWindow(now, rate.per);
-      for (let i = 0; i < count; i++) window.push(now);
+      window.push(...at);
       this.#setMeta("rate_admits", JSON.stringify(window.slice(-rate.max)));
     }
 
@@ -8218,7 +8223,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
       const runIds: RunId[] = [];
-      const started: Array<{ runId: RunId; lease?: number; score: number }> = [];
+      const started: Array<{ runId: RunId; lease?: number; score: number; tokenAt?: number }> = [];
       // Runs whose items were here already, whose start may have been lost.
       const again: RunId[] = [];
       const spawned: Array<{
@@ -8244,8 +8249,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           now,
           args.chain
         );
+      // Items started together spend their rate tokens in one write after the
+      // loop. Nothing in the loop awaits when they are (no item goes to R2),
+      // so the items and the spend still commit together.
       const admitNow =
-        args.items.length === 1 ? { chain: args.chain } : together ? { chain: args.chain, checked: true } : undefined;
+        args.items.length === 1
+          ? { chain: args.chain }
+          : together
+            ? { chain: args.chain, checked: true, spendLater: true }
+            : undefined;
       for (const item of args.items) {
         // Awaiting between admissions lets other events interleave, so only an
         // item that has to reach R2 takes the asynchronous path.
@@ -8272,6 +8284,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
         }
       }
+      const tokens = started.flatMap((s) => (s.tokenAt === undefined ? [] : [s.tokenAt]));
+      const rate = tokens.length > 0 ? this.#rateLimit() : undefined;
+      if (rate) this.#rateSpendAt(this.#now(), tokens, rate);
       this.#notifyParents(spawned);
       // Started in admission order, as the dispatch would have: by score,
       // then by arrival.
@@ -8396,12 +8411,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchId?: BatchId;
       batchSettle?: boolean;
       scheduleTick?: ScheduleTick;
-    }, admitNow?: { chain?: number; checked?: boolean }): {
+    }, admitNow?: {
+      chain?: number;
+      checked?: boolean;
+      /** The caller spends the rate tokens of every item it started, once. */
+      spendLater?: boolean;
+    }): {
       runId: RunId;
       deduplicated: boolean;
       lease?: number;
       /** The run's item was here already: found by a key, or by its run id. */
       existed?: boolean;
+      /** The rate token the item holds, left for the caller to spend (`spendLater`). */
+      tokenAt?: number;
     } {
       validateRunLabels(item.tags, item.concurrencyKey);
       const now = this.#now();
@@ -8497,11 +8519,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         existed = inserted.rowsWritten === 0;
         if (shape.idemOnItem && existed && keys.length > 0) this.#addItemKeys(runId, keys);
         if (direct && inserted.rowsWritten > 0) {
-          if (rate) this.#rateSpend(now, 1, rate);
+          if (rate && admitNow?.spendLater !== true) this.#rateSpend(now, 1, rate);
           lease = now;
         }
       });
-      if (lease !== undefined) return { runId, deduplicated: false, lease };
+      if (lease !== undefined) {
+        return rate && admitNow?.spendLater === true
+          ? { runId, deduplicated: false, lease, tokenAt: now }
+          : { runId, deduplicated: false, lease };
+      }
       return existed ? { runId, deduplicated: false, existed } : { runId, deduplicated: false };
     }
 
