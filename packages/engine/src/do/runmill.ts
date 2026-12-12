@@ -3142,6 +3142,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub keeps digest windows, outbox retries, and watchdog sweeps on
       // its own clock, so an advance runs all three and rebuilds the alarm.
       else if (role === "alert") await this.#alertAlarm();
+      // A token's alarm carries a delivery on, retries owed offers and lets
+      // expired completions go; an advance that deleted it runs it and
+      // re-arms whatever is left.
+      else if (role === "token") await this.#tokenAlarm();
       // A batch drains on its own alarm, so an advance that deleted one runs
       // the tick it would have run and re-arms whatever is left.
       else if (role === "batch") await this.#batchAlarm();
