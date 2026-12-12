@@ -228,7 +228,7 @@ async function play(c: Case, e: string, off: boolean) {
         sql.exec(
           `INSERT INTO queue_lane (lane, executing, head, rhead) VALUES (?, 0, NULL, NULL)
              ON CONFLICT(lane) DO UPDATE SET executing = 0`,
-          laneKey(c.drift)
+          laneKey(c.drift ?? undefined)
         );
         set("lane_check_at", "0");
       }
