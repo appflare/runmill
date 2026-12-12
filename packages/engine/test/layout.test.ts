@@ -41,7 +41,7 @@ import {
   type RunId,
   type RunSnapshot,
 } from "../src/index";
-import { formatMeta } from "../src/do/schema";
+import { formatMeta, metaSet } from "../src/do/schema";
 import { legacyLayoutFor } from "../src/test-hooks";
 import {
   LEAN_FORMAT,
@@ -56,6 +56,7 @@ import {
 import { LANE_TRIGGERS } from "../src/do/lanes";
 import type { DORole } from "../src/do/naming";
 import { FROZEN_LEAN_LAYOUTS } from "./fixtures/lean-layouts";
+import { FROZEN_RUNS } from "./fixtures/frozen-runs";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -759,7 +760,10 @@ describe("a lean layout frozen at an earlier format", () => {
           const now = await runInDurableObject(scratch(), async (_i, state) => {
             const sql = state.storage.sql;
             createLeanLayout(sql, role);
-            for (const t of present) createLeanTable(sql, t as LeanTable);
+            // A lazy table a later rung dropped or renamed is not one this
+            // engine makes, so the shapes judge what the rung left instead
+            // of this side failing to build it.
+            for (const t of present) if (ROLE_TABLES[role].lazy.includes(t as LeanTable)) createLeanTable(sql, t as LeanTable);
             return shapeOf(sql);
           });
           expect(old, `${role} from format ${version} with lazy [${present.join(", ")}]`).toEqual(now);
@@ -801,6 +805,106 @@ describe("a lean layout frozen at an earlier format", () => {
     expect(full.logs).toContain("layout_test_rung");
     expect(full.format).toBe(String(next));
   });
+});
+
+describe("a run object frozen with its rows at an earlier format", () => {
+  type RunStub = {
+    getState(): Promise<RunSnapshot>;
+    logs(): Promise<unknown[]>;
+    resume(): Promise<unknown>;
+    advanceClock(ms: number): Promise<void>;
+  };
+
+  /** Retry a call that may land on an instance a reset just dropped. */
+  async function settledCall<T>(call: () => Promise<T>): Promise<T> {
+    let last: unknown;
+    for (let i = 0; i < 40; i++) {
+      try {
+        return await call();
+      } catch (err) {
+        last = err;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    throw last;
+  }
+
+  // Every rung from the frozen format on runs over rows, not only over empty
+  // tables: a rung that reads a row the layout lacks, fails only on data,
+  // renames the identity or drops a table's rows shows here.
+  for (const [version, frozen] of Object.entries(FROZEN_RUNS)) {
+    for (const layout of ["lean", "full"] as const) {
+      it(`at format ${version} on the ${layout} layout opens, reads and finishes on this engine`, async () => {
+        const name = `frozen-run-${version}-${layout}-${++seq}`;
+        await runInDurableObject(raw(name), async (_i, state) => {
+          const sql = state.storage.sql;
+          if (layout === "lean") {
+            // The tables the rows are in, as a lean object of that format
+            // made them; a lazy table it never wrote to is absent.
+            const tables = frozen === undefined ? [] : ["_rm_meta", ...Object.keys(frozen.rows).filter((t) => t !== "_rm_meta")];
+            const statements = tables.map((t) => FROZEN_LEAN_LAYOUTS[Number(version)]!.tables[t]!);
+            for (const st of statements) for (const each of st) sql.exec(each);
+            writeStoredObject(sql, { layout: "lean", role: "run", env: frozen.env, key: frozen.runId });
+          } else {
+            // The ladder's object at that format, named by its three rows.
+            ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, Number(version));
+            metaSet(sql, "do_env", frozen.env);
+            metaSet(sql, "do_role", "run");
+            metaSet(sql, "do_key", frozen.runId);
+          }
+          for (const [table, rows] of Object.entries(frozen.rows)) {
+            for (const row of rows) {
+              const cols = Object.keys(row);
+              sql.exec(
+                `INSERT OR REPLACE INTO "${table}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+                ...cols.map((c) => row[c]!)
+              );
+            }
+          }
+        });
+        // A fresh instance, so the next call climbs the ladder as a deploy would.
+        await runInDurableObject(raw(name), async (_i, state) => {
+          try {
+            state.abort("reset to open a frozen run");
+          } catch {
+            // abort() throws by design once it has scheduled the reset.
+          }
+        }).catch(() => {});
+
+        const run = () => stubOf<RunStub>(name);
+        const parked = await settledCall(() => run().getState());
+        expect(parked.status).toBe("waiting");
+        expect(parked.steps.map((e) => [e.kind, e.id, e.status])).toEqual([
+          ["token", "$token:$child:run_6p97yt3zvee1wrxt78q6vr0y18", "completed"],
+          ["step", "a", "completed"],
+          ["step", "$spawn", "completed"],
+          ["sleep", "$sleep", "pending"],
+        ]);
+        expect(parked.attempts?.map((a) => [a.attempt, a.error?.message])).toEqual([
+          [1, "first attempt fails"],
+          [2, undefined],
+        ]);
+        expect(parked.metadata).toEqual({ events: superjson.stringify(["child"]), stage: superjson.stringify("a") });
+        expect((await run().logs()).length).toBe(3);
+        const format = await runInDurableObject(raw(name), async (_i, state) =>
+          state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
+        );
+        expect(format).toBe(String(ENGINE_FORMAT_VERSION));
+
+        await run().advanceClock(3_600_000 + 1_000);
+        await settledCall(() => run().resume());
+        const deadline = Date.now() + 15_000;
+        let done = await run().getState();
+        while (done.status !== "completed" && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 25));
+          done = await run().getState();
+        }
+        expect(done.status).toBe("completed");
+        expect(superjson.parse(done.output!)).toBe("ab8");
+        expect(await run().logs()).toHaveLength(5);
+      });
+    }
+  }
 });
 
 /**
