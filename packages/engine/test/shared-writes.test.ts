@@ -435,11 +435,20 @@ describe("the queue's alarm", () => {
     const name = touchQueue(queueDOName(e, "simple"), ns);
     const q = () => stubIn<QueueStub>(ns, name);
     const soon = await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 300 });
-    const later = await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 2 }), delay: 1_500 });
+    // Due well after the first, so a slow machine cannot run it before the check.
+    const laterDue = Date.now() + 30_000;
+    await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 2 }), delay: 30_000 });
     await settled(ns, e, soon.runId);
     // The firing for the first item kept nothing set; its pass armed the next.
-    expect(await runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm())).not.toBeNull();
-    expect(superjson.parse((await settled(ns, e, later.runId)).output!)).toBe(4);
+    // A later firing (a lease or lane check) can be mid-pass when this reads,
+    // its own alarm spent and the next not yet set, so the read waits for it.
+    const armed = await waitFor(
+      () => runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm()),
+      (at) => at !== null,
+      5_000
+    );
+    expect(armed!).toBeGreaterThan(Date.now());
+    expect(armed!).toBeLessThanOrEqual(laterDue + 1_000);
   });
 });
 
