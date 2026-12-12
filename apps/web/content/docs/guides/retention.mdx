@@ -58,7 +58,9 @@ completed and canceled rows and once for failed rows, deleting the expired
 rows of the walk's kind and passing the rest. The 200 rows a write reads then
 include the active rows it passes, and each walk gets at least half of them
 while it has rows left to read, so one walk's backlog does not hold up the
-other. A walk with rows left to read records where it stopped, so it goes on
+other. A walk with rows left to read records where it stopped, a row written
+by each such walk on each cleanup while the backlog lasts (a walk that reaches
+its end past fewer than 100 active rows records nothing), so it goes on
 from there even if the index object restarts between writes: an expired row
 with `n` rows ahead of it in its walk is deleted within `n / 100 + 1`
 cleanups, rounded up. An active row is read once by each walk while the object

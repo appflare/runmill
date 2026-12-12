@@ -5,7 +5,10 @@
  * the enqueue would start it anyway (`#startsAtOnce`, `#allStartAtOnce`).
  * Here two shards are given the same random state: lanes with runs executing
  * and items waiting, a concurrency limit, a rate window part spent, a pause,
- * a `pending-version` check coming due, and a call chain at its limit or not.
+ * a `pending-version` check coming due, items come due since the last pass
+ * that nothing has admitted yet, a full lane whose record says it is empty
+ * on an instance that owes the lane check, and a call chain at its limit or
+ * not.
  * Both then take the same enqueue (one item, or several in one
  * `enqueueMany`), across concurrency keys, delays and priorities. One shard
  * decides as the engine does; on the other the decision is turned off
@@ -18,6 +21,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { queueDOName, setChaosInjector, type RunId } from "../src/index";
+import { laneKey } from "../src/do/admission";
 import { setDirectStartOff } from "../src/test-hooks";
 import { expectQueueLanesInStep } from "./lanes";
 
@@ -55,6 +59,18 @@ interface Case {
   /** The call: one item, or several in one `enqueueMany`. */
   items: Array<{ runId: string; concurrencyKey?: string; delay?: number; priority?: number }>;
   many: boolean;
+  /**
+   * Items come due since the last pass, which nothing has admitted yet (a
+   * delayed run whose alarm has not fired): they are ahead of the new items
+   * for a lane's slots and the rate budget.
+   */
+  late: Array<[string, string | null]>;
+  /**
+   * A lane whose record says none of its runs execute, with the shard's lane
+   * check due: an instance that comes up owes the check, and the check puts
+   * the record right before anything is admitted from it.
+   */
+  drift?: string | null;
 }
 
 function randomCase(seed: number): Case {
@@ -88,7 +104,7 @@ function randomCase(seed: number): Case {
       ...(rand() < 0.3 ? { priority: pick([30_000, 60_000, 120_000]) } : {}),
     };
   });
-  return {
+  const shared = {
     concurrency,
     rate,
     spent: rate ? Math.floor(rand() * (rate.max + 1)) : 0,
@@ -99,6 +115,18 @@ function randomCase(seed: number): Case {
     items,
     many,
   };
+  // Drawn from a second stream, so the cases above stay what they were.
+  const more = rng(seed * 40503 + 17);
+  const used = [...new Set(items.map((i) => i.concurrencyKey ?? null))];
+  const late: Case["late"] =
+    more() < 0.35
+      ? Array.from({ length: 1 + Math.floor(more() * 2) }, (_, i) => [`run_late${seed}x${i}`, used[Math.floor(more() * used.length)]!])
+      : [];
+  // A lane the new items use that is full: a record saying it is empty is
+  // the one that would let them start where the dispatch starts none.
+  const full = used.filter((lane) => rows.filter(([, l, st]) => l === lane && st === "executing").length >= concurrency);
+  const drift = full.length > 0 && more() < 0.4 ? full[Math.floor(more() * full.length)]! : undefined;
+  return { ...shared, late, ...(drift === undefined ? {} : { drift }) };
 }
 
 /** The shard's items by run id, and the tokens its window holds. */
@@ -116,12 +144,22 @@ async function outcome(stub: DurableObjectStub) {
   });
 }
 
+async function reset(stub: DurableObjectStub): Promise<void> {
+  await runInDurableObject(stub, async (_i, state) => {
+    try {
+      state.abort("reset");
+    } catch {
+      // abort() throws by design once it has scheduled the reset.
+    }
+  }).catch(() => {});
+}
+
 async function play(c: Case, e: string, off: boolean) {
   const ns = env.RUNMILL_LOST;
   const queue = "decide";
   const name = queueDOName(e, queue);
-  const stub = ns.get(ns.idFromName(name));
-  const q = stub as unknown as Stub;
+  let stub = ns.get(ns.idFromName(name));
+  let q = stub as unknown as Stub;
   setChaosInjector(e, { seed: 7, rate: 1, methods: ["start", "resume"], modes: ["before"], maxFaults: 1_000_000 });
   setDirectStartOff(e, off);
   try {
@@ -157,10 +195,10 @@ async function play(c: Case, e: string, off: boolean) {
       const set = (key: string, value: string) =>
         sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value);
       if (c.rate) set("rate_admits", JSON.stringify(Array.from({ length: c.spent }, (_, i) => now - 1_000 - i)));
+      const lean = sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`).toArray().length > 0;
       if (c.pvDue) {
         // Runs parked until their task is served, which it is now: the check
         // puts them back in line, due, ahead of anything enqueued after.
-        const lean = sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`).toArray().length > 0;
         [`run_pv${c.items[0]!.runId}a`, `run_pv${c.items[0]!.runId}b`]
           .slice(0, 1 + (c.items.length % 2))
           .forEach((runId, i) =>
@@ -175,7 +213,33 @@ async function play(c: Case, e: string, off: boolean) {
           );
         set("pv_check_at", String(now - 1));
       }
+      c.late.forEach(([runId, lane], i) =>
+        sql.exec(
+          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack${lean ? ", seq" : ""})
+             VALUES (?, 'simple', 'null', ?, 'pending', 0, ?, ?, 0${lean ? ", ?" : ""})`,
+          runId,
+          now - 2_000,
+          now - 62_000,
+          lane,
+          ...(lean ? [2e9 + i * 1024] : [])
+        )
+      );
+      if (c.drift !== undefined) {
+        sql.exec(
+          `INSERT INTO queue_lane (lane, executing, head, rhead) VALUES (?, 0, NULL, NULL)
+             ON CONFLICT(lane) DO UPDATE SET executing = 0`,
+          laneKey(c.drift ?? undefined)
+        );
+        set("lane_check_at", "0");
+      }
     });
+    // An instance that comes up reads the check's time from storage.
+    if (c.drift !== undefined) {
+      await reset(stub);
+      // A reset invalidates the stub as well.
+      stub = ns.get(ns.idFromName(name));
+      q = stub as unknown as Stub;
+    }
     if (c.paused) await q.pauseQueue!();
     const items = c.items.map((item) => ({ taskId: "simple", payload: "null", ...item }));
     if (c.many) await q.enqueueMany!({ env: e, queue, items, chain: c.chain });
@@ -197,7 +261,7 @@ async function play(c: Case, e: string, off: boolean) {
 
 describe("the enqueue decision", () => {
   it("starts exactly the runs the dispatch would have, with the same tokens spent", { timeout: 300_000 }, async () => {
-    const seen = { cases: 0, started: 0, waited: 0, startedTogether: 0 };
+    const seen = { cases: 0, started: 0, waited: 0, startedTogether: 0, late: 0, drift: 0 };
     for (let seed = 1; seed <= 120; seed++) {
       const c = randomCase(seed);
       const direct = await play(c, `decide-a${seed}`, false);
@@ -208,6 +272,8 @@ describe("the enqueue decision", () => {
         seen.started++;
         if (c.many) seen.startedTogether++;
       } else seen.waited++;
+      if (c.late.length > 0) seen.late++;
+      if (c.drift !== undefined) seen.drift++;
       seen.cases++;
     }
     console.log(`enqueue decision cases: ${JSON.stringify(seen)}`);

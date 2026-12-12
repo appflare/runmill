@@ -146,13 +146,40 @@ describe("a run started as it is enqueued", () => {
       expect(await q().enqueue(item)).toEqual({ runId, deduplicated: true });
       await sleep(100);
       expect(calls("run.start")).toBe(3);
-      // A repeat after a reset sends it again, before the check would ask.
+      // A repeat after a reset sends it again, before the check would ask;
+      // a second repeat on that instance sends no other.
       await reset(raw(ns, name));
       expect(await waitFor(() => q().enqueue(item), () => true)).toEqual({ runId, deduplicated: true });
+      expect(await q().enqueue(item)).toEqual({ runId, deduplicated: true });
       const done = await settled(ns, e, runId, 20_000);
       expect(superjson.parse(done.output!)).toBe(10);
       expect(calls("run.start")).toBe(4);
       expect(calls("run.checkDispatch")).toBe(0);
+    } finally {
+      setChaosInjector(e, undefined);
+    }
+  });
+
+  it("leaves a lost start to the lost-dispatch check when the repeat arrives at the chain limit", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL_LOST;
+    const e = fresh("restartdeep");
+    const name = touchQueue(queueDOName(e, "solo"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const item = { env: e, queue: "solo", taskId: "simple", payload: payload({ n: 5 }), idempotencyKey: "retry-deep" };
+    const calls = (method: string) => chaosMethodCounts(e)[method] ?? 0;
+    setChaosInjector(e, { seed: 1, rate: 1, methods: ["start"], modes: ["before"], maxFaults: 3 });
+    try {
+      const { runId } = await q().enqueue(item);
+      await waitFor(async () => calls("run.start"), (n) => n === 3, 5_000);
+      await reset(raw(ns, name));
+      // `DISPATCH_CHAIN_MAX` deep: this call starts no run, as no other path
+      // at this depth does. The check the alarm runs starts it instead.
+      expect(await waitFor(() => q().enqueue({ ...item, chain: 8 }), () => true)).toEqual({ runId, deduplicated: true });
+      await sleep(100);
+      expect(calls("run.start")).toBe(3);
+      const done = await settled(ns, e, runId, 20_000);
+      expect(superjson.parse(done.output!)).toBe(10);
+      expect(calls("run.checkDispatch")).toBeGreaterThanOrEqual(1);
     } finally {
       setChaosInjector(e, undefined);
     }
@@ -212,6 +239,63 @@ describe("runs enqueued together", () => {
 
   it("wait for the dispatch when one would not start, which admits them by priority", { timeout: 60_000 }, async () => {
     expect(await enqueueTogether("some", [0, 60_000, 30_000])).toEqual(["pending", "executing", "executing"]);
+  });
+
+  // What the call left: items by state, and the tokens the rate window holds.
+  const leftOn = (ns: DurableObjectNamespace, name: string) =>
+    runInDurableObject(raw(ns, name), async (_i, state) => {
+      const sql = state.storage.sql;
+      const items = sql.exec(`SELECT run_id, state FROM queue_item ORDER BY run_id`).toArray().map((r) => `${r.run_id}:${r.state}`);
+      const window = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'rate_admits'`).toArray()[0]?.value;
+      return { items, tokens: window === undefined ? 0 : (JSON.parse(String(window)) as number[]).length };
+    });
+
+  it("store none of a call whose later item is refused for its labels", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("badlabel");
+    const name = touchQueue(queueDOName(e, "throttled"), ns);
+    const stub = () => stubIn<{ enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> }>(ns, name);
+    await stub().enqueueMany({ env: e, queue: "throttled", items: [] }).catch(() => {});
+    // The raw queue API takes labels the SDK would have refused.
+    await expect(
+      stub().enqueueMany({
+        env: e,
+        queue: "throttled",
+        items: [
+          { taskId: "simple", payload: payload({ n: 1 }) },
+          { taskId: "simple", payload: payload({ n: 2 }), tags: [""] },
+        ],
+      })
+    ).rejects.toThrow(/invalid tag/);
+    expect(await leftOn(ns, name)).toEqual({ items: [], tokens: 0 });
+  });
+
+  it("store none of a call started together whose later item throws as it is stored", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("latethrow");
+    const name = touchQueue(queueDOName(e, "throttled"), ns);
+    type Q = { enqueue(a: unknown): Promise<{ runId: RunId }>; enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> };
+    const stub = () => stubIn<Q>(ns, name);
+    // A run held back an hour whose item holds the most keys it may.
+    const held = newRunId();
+    const keyed = (key: string, delay: number) => ({ taskId: "simple", payload: payload({ n: 1 }), runId: held, idempotencyKey: key, delay });
+    await stub().enqueue({ env: e, queue: "throttled", ...keyed("k0", 3_600_000) });
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
+    );
+    if (!lean) return;
+    for (let i = 1; i < 16; i++) await stub().enqueue({ env: e, queue: "throttled", ...keyed(`k${i}`, 3_600_000) });
+    const before = await leftOn(ns, name);
+    // Both items would start at once, and the second throws inside its own
+    // admission, after the first is stored executing.
+    await expect(
+      stub().enqueueMany({
+        env: e,
+        queue: "throttled",
+        items: [{ taskId: "simple", payload: payload({ n: 2 }) }, keyed("k16", 0)],
+      })
+    ).rejects.toThrow(/at most 16 idempotency keys/);
+    expect(await leftOn(ns, name)).toEqual(before);
   });
 
   it("on a rate-limited queue spend their tokens in one write, each at the time its item holds", { timeout: 60_000 }, async () => {
@@ -336,6 +420,28 @@ describe("a run's idempotency key", () => {
       expect(again.deduplicated, key).toBe(false);
       await settled(ns, e, again.runId);
     }
+  });
+
+  it("refuses a key past the cap a lean item holds, and binds nothing of that call", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("keycap");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const runId = newRunId();
+    const item = (key: string) => ({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), runId, idempotencyKey: key, delay: 60_000 });
+    await q().enqueue(item("k0"));
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
+    );
+    if (!lean) return;
+    for (let i = 1; i < 16; i++) expect(await q().enqueue(item(`k${i}`))).toEqual({ runId, deduplicated: false });
+    await expect(q().enqueue(item("k16"))).rejects.toThrow(/at most 16 idempotency keys/);
+    // The refused key names no run: a call with it alone makes a new one.
+    const fresh16 = await q().enqueue({ ...item("k16"), runId: undefined });
+    expect(fresh16.runId).not.toBe(runId);
+    expect(fresh16.deduplicated).toBe(false);
+    // The keys held still name the run.
+    expect(await q().enqueue({ ...item("k15"), runId: undefined })).toEqual({ runId, deduplicated: true });
   });
 
   it("is not stamped on the run once the shard no longer holds it for the run, as when it was read by run id", { timeout: 60_000 }, async () => {
@@ -481,7 +587,7 @@ describe("a lean index shard's retention walk across resets", () => {
       });
     // Out of the interval the first write started.
     await sleep(700);
-    return { ns, name, write, lean, old, id, failedLeft, meta };
+    return { ns, e, name, write, lean, old, id, failedLeft, meta };
   };
 
   it("prunes every expired row when each write lands in a fresh instance", { timeout: 90_000 }, async () => {
@@ -510,6 +616,41 @@ describe("a lean index shard's retention walk across resets", () => {
     await reset(raw(ns, name));
     await write();
     expect(await failedLeft()).toBe(0);
+  });
+
+  it("reads two late rows of one millisecond after a reset, whichever lands first", { timeout: 60_000 }, async () => {
+    const { ns, e, name, write, lean, old } = await setup("walklate", 0, 0);
+    if (!lean) return;
+    type Stub = Record<string, (a: unknown) => Promise<unknown>>;
+    const upsert = (r: IndexRow) => stubIn<Stub>(ns, name).upsertIndexRun!({ env: e, key: "1:0", row: r });
+    const stored = () =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'prune_from_done'`).toArray()[0]?.value
+      );
+    // The done walk's stored place is inside millisecond `old`; five live
+    // rows a millisecond on are few enough that passing them stores nothing.
+    await runInDurableObject(raw(ns, name), async (_i, state) => {
+      state.storage.sql.exec(`INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('prune_from_done', ?)`, JSON.stringify([old, "run_m"]));
+      for (let i = 0; i < 5; i++) state.storage.sql.exec(INDEX_ROW, `run_live${i}`, "running", old + 1, old + 1, old + 1, null);
+    });
+    await reset(raw(ns, name));
+    await write();
+    expect(JSON.parse(String(await stored()))).toEqual([old, "run_m"]);
+    // Two finished rows of millisecond `old` land late: one after the stored
+    // place, then one before it.
+    await upsert(indexRow("run_z", "completed", old));
+    await upsert(indexRow("run_a", "completed", old));
+    await reset(raw(ns, name));
+    const left = (id: string) =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM index_run WHERE run_id = ?`, id).toArray()[0]!.n)
+      );
+    for (let i = 0; i < 6 && (await left("run_a")) + (await left("run_z")) > 0; i++) {
+      await sleep(700);
+      await write();
+    }
+    expect(await left("run_z")).toBe(0);
+    expect(await left("run_a")).toBe(0);
   });
 });
 
@@ -621,6 +762,25 @@ describe("an alarm storage reports that will never fire", () => {
     expect(live).not.toBeNull();
     expect(live!).toBeGreaterThan(Date.now());
     await s().deleteSchedule();
+  });
+
+  it("is set again, once, by an instance that did not arm the one storage holds", { timeout: 60_000 }, async () => {
+    // Local workerd goes on reporting a persisted alarm after a restart and
+    // never fires it. A new instance cannot tell that one from a live one, so
+    // the first time it would keep a pending alarm it sets it instead.
+    const ns = env.RUNMILL;
+    const e = fresh("restartq");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 60_000 });
+    await reset(raw(ns, name));
+    const later = (n: number, delay: number) =>
+      alarmWrites(raw(ns, name), async () => {
+        await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n }), delay });
+      });
+    expect(await later(2, 120_000)).toBe(1);
+    // Now it is one this instance armed, and it is kept.
+    expect(await later(3, 180_000)).toBe(0);
   });
 
   it("leaves a live alarm set sooner as it is, without writing it again", { timeout: 60_000 }, async () => {
