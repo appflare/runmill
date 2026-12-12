@@ -30,7 +30,7 @@ import {
 } from "../src/index";
 import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 import { slotHold } from "./fixtures/worker";
-import { setDeadAlarm } from "../src/test-hooks";
+import { chaosMethodCounts, setDeadAlarm } from "../src/test-hooks";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -122,6 +122,37 @@ describe("a run started as it is enqueued", () => {
       await reset(raw(ns, name));
       const done = await settled(ns, e, runId, 20_000);
       expect(superjson.parse(done.output!)).toBe(8);
+    } finally {
+      setChaosInjector(e, undefined);
+    }
+  });
+
+  it("is started again by a retried enqueue that reaches a new instance, and not by one that reaches the same", { timeout: 60_000 }, async () => {
+    // RUNMILL_LOST's lost-dispatch check asks the run after 1 s
+    // (`run.checkDispatch`), then starts it again.
+    const ns = env.RUNMILL_LOST;
+    const e = fresh("restart");
+    const name = touchQueue(queueDOName(e, "solo"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const item = { env: e, queue: "solo", taskId: "simple", payload: payload({ n: 5 }), idempotencyKey: "retry-me" };
+    const calls = (method: string) => chaosMethodCounts(e)[method] ?? 0;
+    // Every attempt of the first start fails: the dispatch is lost. Later
+    // calls go through, and are counted.
+    setChaosInjector(e, { seed: 1, rate: 1, methods: ["start"], modes: ["before"], maxFaults: 3 });
+    try {
+      const { runId } = await q().enqueue(item);
+      await waitFor(async () => calls("run.start"), (n) => n === 3, 5_000);
+      // A repeat on the instance that sent the start sends no other.
+      expect(await q().enqueue(item)).toEqual({ runId, deduplicated: true });
+      await sleep(100);
+      expect(calls("run.start")).toBe(3);
+      // A repeat after a reset sends it again, before the check would ask.
+      await reset(raw(ns, name));
+      expect(await waitFor(() => q().enqueue(item), () => true)).toEqual({ runId, deduplicated: true });
+      const done = await settled(ns, e, runId, 20_000);
+      expect(superjson.parse(done.output!)).toBe(10);
+      expect(calls("run.start")).toBe(4);
+      expect(calls("run.checkDispatch")).toBe(0);
     } finally {
       setChaosInjector(e, undefined);
     }

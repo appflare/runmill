@@ -2646,6 +2646,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #pruneAfter = 0;
     /**
+     * Real time this instance was made. A dispatch leased before it was sent
+     * by an earlier instance, which a reset may have cut off before the call
+     * went out (see `#restartLostStart`).
+     */
+    readonly #bornAt = Date.now();
+    /**
      * How far a lean index or tag object's retention walk has got, per
      * retention class, as `(updated_at, run_id)`; read from `_rm_meta` once
      * per wake. See `#pruneByWalk`.
@@ -8119,8 +8125,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         ]);
       }
       if (admitted.lease !== undefined) this.#startAdmitted(admitted.runId, admitted.lease, item.chain);
+      else if (admitted.existed) this.#restartLostStart(admitted.runId, item.chain);
       await this.#dispatch(item.chain);
       return { runId: admitted.runId, deduplicated: admitted.deduplicated };
+    }
+
+    /**
+     * Send the start of a run again for a repeated enqueue, when the start
+     * the first one caused may have been lost: its item is executing, no pass
+     * has acknowledged the dispatch, and an earlier instance leased it. An
+     * enqueue retried because a reset cut off its reply has usually lost the
+     * start as well (the item is stored before the start goes out), and
+     * without this it would wait for the lost-dispatch check.
+     *
+     * The start carries the stored lease, so it is the same dispatch again:
+     * a run whose row landed without its pass runs that pass, and one that
+     * has a pass, or has settled, answers without running anything. A repeat
+     * reaching the instance that leased the item sends nothing, since that
+     * instance's own start is out; so a duplicate costs a start only when an
+     * instance came up between the two calls, and its dispatch was still
+     * unacknowledged. One read by primary key, and no write.
+     */
+    #restartLostStart(runId: RunId, chain: number | undefined): void {
+      const owed = this.#sql
+        .exec(
+          `SELECT leased_at, COALESCE(dispatch_lease, leased_at) AS lease FROM queue_item
+             WHERE run_id = ? AND state = 'executing' AND dispatch_ack = 0 AND leased_at IS NOT NULL`,
+          runId
+        )
+        .toArray()[0] as { leased_at: number; lease: number } | undefined;
+      if (owed === undefined || Number(owed.leased_at) - this.#clockOffset >= this.#bornAt) return;
+      const row = this.#loadItem(runId)!;
+      this.#kickAdmitted(runId, row, Number(owed.lease), Number(owed.leased_at), chain ?? 0, false);
     }
 
     /**
@@ -8183,6 +8219,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("queue", "enqueueMany");
       const runIds: RunId[] = [];
       const started: Array<{ runId: RunId; lease?: number; score: number }> = [];
+      // Runs whose items were here already, whose start may have been lost.
+      const again: RunId[] = [];
       const spawned: Array<{
         parentRunId: RunId;
         runId: RunId;
@@ -8219,6 +8257,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           started.push({ ...admitted, score: now + (item.delay ?? 0) - (item.priority ?? 0) });
         }
         runIds.push(admitted.runId);
+        if (admitted.existed) again.push(admitted.runId);
         if (
           item.parentRunId !== undefined &&
           !admitted.deduplicated &&
@@ -8238,6 +8277,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // then by arrival.
       started.sort((a, b) => a.score - b.score);
       for (const { runId, lease } of started) this.#startAdmitted(runId, lease!, args.chain);
+      for (const runId of new Set(again)) this.#restartLostStart(runId, args.chain);
       await this.#dispatch(args.chain);
       return { runIds };
     }
@@ -8356,7 +8396,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchId?: BatchId;
       batchSettle?: boolean;
       scheduleTick?: ScheduleTick;
-    }, admitNow?: { chain?: number; checked?: boolean }): { runId: RunId; deduplicated: boolean; lease?: number } {
+    }, admitNow?: { chain?: number; checked?: boolean }): {
+      runId: RunId;
+      deduplicated: boolean;
+      lease?: number;
+      /** The run's item was here already: found by a key, or by its run id. */
+      existed?: boolean;
+    } {
       validateRunLabels(item.tags, item.concurrencyKey);
       const now = this.#now();
       // A derived run this shard admitted before is the run a repeat of the
@@ -8366,7 +8412,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       for (const key of [derivedKey, item.idempotencyKey]) {
         if (key === undefined) continue;
         const hit = this.#keyedRun(item.taskId, key);
-        if (hit !== undefined) return { runId: hit, deduplicated: true };
+        if (hit !== undefined) return { runId: hit, deduplicated: true, existed: true };
       }
       const runId = item.runId ?? newRunId();
       const score = now + (item.delay ?? 0) - (item.priority ?? 0);
@@ -8379,6 +8425,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         (admitNow.checked === true || this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain));
       const rate = direct ? this.#rateLimit() : undefined;
       let lease: number | undefined;
+      let existed = false;
       // The deduplication key and the queue item are one transaction. The key is
       // a claim on a run that this statement pair is about to create, and it is
       // not reentrant: once it exists, a retried trigger reads it, reports the
@@ -8447,14 +8494,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // The run id's item was already here: the keys above are bound to its
         // run now, and a lean item keeps every key it holds, so its release
         // frees what a full shard's would (see `itemKeys`).
-        if (shape.idemOnItem && inserted.rowsWritten === 0 && keys.length > 0) this.#addItemKeys(runId, keys);
+        existed = inserted.rowsWritten === 0;
+        if (shape.idemOnItem && existed && keys.length > 0) this.#addItemKeys(runId, keys);
         if (direct && inserted.rowsWritten > 0) {
           if (rate) this.#rateSpend(now, 1, rate);
           lease = now;
         }
       });
       if (lease !== undefined) return { runId, deduplicated: false, lease };
-      return { runId, deduplicated: false };
+      return existed ? { runId, deduplicated: false, existed } : { runId, deduplicated: false };
     }
 
     /** This queue shard's storage shape (see `queue-shape.ts`). */
