@@ -60,6 +60,11 @@ export interface RunsWindow<R extends WindowRow = WindowRow> {
   tail: Tail;
   /** How many rows the window holds at most: what has been asked for so far. */
   size: number;
+  /**
+   * Set by a poll that could not read down to the rows the window held, and
+   * so let them go: how many went. The list says why it moved.
+   */
+  dropped?: number;
 }
 
 /** The part of the listing a read saw: rows in `(lo, hi]`, and `lo` itself when `loInclusive`. */
@@ -164,7 +169,9 @@ export async function refreshWindow<R extends WindowRow>(
   }
   if (!reached()) {
     const tail: Tail = page.next === undefined ? "end" : page.runs.length >= limit ? "full" : "cut";
-    return { runs: read, next: page.next, tail, size: win.size };
+    const readIds = new Set(read.map((r) => r.runId));
+    const dropped = win.runs.filter((r) => !readIds.has(r.runId)).length;
+    return { runs: read, next: page.next, tail, size: win.size, ...(dropped > 0 ? { dropped } : {}) };
   }
   let runs = mergeRead(win.runs, read, covered);
 
@@ -183,7 +190,10 @@ export async function refreshWindow<R extends WindowRow>(
       return patch === undefined ? [] : [{ ...r, ...patch }];
     });
   }
-  return bounded({ ...win, runs });
+  // A read that reached the list's last row read every row there is, so the
+  // tail the window had no longer resumes anything.
+  const ended = page.next === undefined;
+  return bounded({ runs, next: ended ? undefined : win.next, tail: ended ? "end" : win.tail, size: win.size });
 }
 
 /** The fields of a run's list row that a run's own read gives, for `FetchRun`. */

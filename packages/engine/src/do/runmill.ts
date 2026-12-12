@@ -1940,6 +1940,25 @@ const TOKEN_KEPT_END = `${TOKEN_KEPT_PREFIX}￿`;
  * answered true.
  */
 const TOKEN_KEPT_CAP = 10;
+/**
+ * How long a kept completion offered back to the run that took it stays that
+ * run's: longer than a registration's own retries (`retryDOCall`) take, so a
+ * retried registration of the same wait is handed what it took, not a
+ * completion that arrived since for another run.
+ */
+const TOKEN_HANDED_BACK_MS = 60_000;
+/**
+ * How far before a run's creation a kept completion may have arrived and
+ * still be the run's, on an id that has been used. Creation is stamped by
+ * the queue shard (or the run, on a direct start) and arrival by the token
+ * object, two objects that may run on two machines. The caller learns the
+ * run's id before it completes the token, so by one clock arrival comes
+ * after creation, but two clocks can disagree by a little. A tie goes to the
+ * run, and so does a completion stamped up to this much earlier. What that
+ * lets through: a completion meant for something else (a duplicate of an
+ * earlier one) that arrived less than this before the run was created.
+ */
+const TOKEN_CLOCK_SKEW_MS = 100;
 /** `_rm_meta` key prefix of a run registered on a token object. */
 const TOKEN_WAITER_PREFIX = "token_waiter:";
 /** End of the waiter key range. */
@@ -2023,12 +2042,21 @@ interface TokenDelivery {
 
 /** The head of a kept completion's row (see `TOKEN_KEPT_PREFIX`). */
 interface KeptHead {
-  /** When it arrived, in the object's clock. A run created after this may not take it on a used id. */
+  /**
+   * When it arrived, in the object's clock. On a used id, a run created more
+   * than `TOKEN_CLOCK_SKEW_MS` after this may not take it.
+   */
   at: number;
   /** The delivery that offered it to the runs waiting then, when there were any. */
   d?: string;
   /** The run and wait that took it, which are handed it again until they are past it. */
   by?: { runId: RunId; waitKey: string };
+  /**
+   * When it was offered back to the run that took it (`#handBackTaken`). It
+   * stays that run's for `TOKEN_HANDED_BACK_MS` more, for a registration of
+   * the same wait still being retried, and counts toward no cap.
+   */
+  handed?: number;
 }
 
 /** A kept completion's row, without its result. */
@@ -3114,6 +3142,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub keeps digest windows, outbox retries, and watchdog sweeps on
       // its own clock, so an advance runs all three and rebuilds the alarm.
       else if (role === "alert") await this.#alertAlarm();
+      // A token's alarm carries a delivery on, retries owed offers and lets
+      // expired completions go; an advance that deleted it runs it and
+      // re-arms whatever is left.
+      else if (role === "token") await this.#tokenAlarm();
       // A batch drains on its own alarm, so an advance that deleted one runs
       // the tick it would have run and re-arms whatever is left.
       else if (role === "batch") await this.#batchAlarm();
@@ -12328,7 +12360,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       this.#adoptLegacyTokenRun();
-      this.#adoptLegacyHeldResult(args.key);
+      // A completion moved over from older code's hold expires on this
+      // object's alarm, which nothing else on this call sets.
+      if (this.#adoptLegacyHeldResult(args.key) && this.#tokenDelivery() === undefined) await this.#armTokenAlarm();
       const used = this.#meta(TOKEN_USED) !== undefined;
       if (!used) this.#setMeta(TOKEN_USED, "1");
       const buffered = this.#takeKept(args.runId, args.waitKey, used ? args.createdAt : undefined);
@@ -12654,12 +12688,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Keep a completion no waiting run took, from `at`, the time it arrived,
      * for a run that registers later. With `TOKEN_KEPT_CAP` kept already it is
-     * refused. A delivery that outlived its call was already answered true
+     * not kept: it is refused, unless a waiting run whose offer failed in
+     * transport is still owed it, and so will get it, which makes it
+     * accepted. A delivery that outlived its call was already answered true
      * and cannot be refused now: at the cap it is let go, and said so.
+     *
+     * The cap cannot make room by dropping a kept completion no run will
+     * take: any run created before one arrived may still register, and the
+     * token object has no record of runs that have not.
      */
     async #keep(key: string, result: string, at: number, answered: boolean, delivery?: string): Promise<boolean> {
       const kept = this.#keptEntries();
-      if (kept.length >= TOKEN_KEPT_CAP) {
+      if (kept.filter((e) => e.handed === undefined).length >= TOKEN_KEPT_CAP) {
+        const owed = delivery !== undefined && this.#meta(`${TOKEN_OWED_PREFIX}${delivery}`) !== undefined;
+        if (owed) {
+          await this.#armTokenAlarm();
+          return true;
+        }
         if (answered) {
           console.warn(
             `[runmill] token "${key}": ${TOKEN_KEPT_CAP} completions are kept already; ` +
@@ -12669,11 +12714,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#armTokenAlarm();
         return answered;
       }
-      // Key order is arrival order, and two completions in one millisecond
-      // still get one each.
-      const newest = kept[kept.length - 1];
-      const keptAt = newest === undefined ? at : Math.max(at, newest.at + 1);
-      this.#writeKept(`${TOKEN_KEPT_PREFIX}${String(keptAt).padStart(16, "0")}`, { at: keptAt, d: delivery }, result);
+      // Key order is arrival order. Two completions in one millisecond keep
+      // that time, which a run's creation is compared with, and the second
+      // takes the next sequence number after it.
+      const stamp = `${TOKEN_KEPT_PREFIX}${String(at).padStart(16, "0")}`;
+      const seq = kept.filter((e) => e.metaKey.startsWith(stamp)).length;
+      this.#writeKept(`${stamp}:${String(seq).padStart(4, "0")}`, { at, d: delivery }, result);
       await this.#armTokenAlarm();
       // A completion with nobody waiting stays listed, as `buffered`: the
       // result is now owed to a run rather than by one, and someone reading
@@ -12783,10 +12829,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * (`token_result`, and `token_taken` for who took it) into a kept row, so
      * a run that registers after the upgrade still finds it.
      */
-    #adoptLegacyHeldResult(key: string): void {
-      if (!this.#has("token_result")) return;
+    #adoptLegacyHeldResult(key: string): boolean {
+      if (!this.#has("token_result")) return false;
       const row = this.#sql.exec(`SELECT result, completed_at FROM token_result WHERE key = ?`, key).toArray()[0];
-      if (row === undefined) return;
+      if (row === undefined) return false;
       const taker = this.#meta("token_taken");
       const at = Number(row.completed_at);
       this.#writeKept(
@@ -12796,11 +12842,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
       this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_taken'`);
+      return true;
     }
 
     /**
      * The completions kept now, oldest first, without their results. Expired
-     * ones are removed.
+     * ones, and ones handed back more than `TOKEN_HANDED_BACK_MS` ago, are
+     * removed.
      */
     #keptEntries(): KeptEntry[] {
       const now = this.#now();
@@ -12814,7 +12862,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         )
         .toArray()) {
         const entry = { ...(JSON.parse(String(row.head)) as KeptHead), metaKey: String(row.key) };
-        if (entry.at + TOKEN_BUFFER_TTL_MS <= now) this.#dropKept(entry.metaKey);
+        const over =
+          entry.at + TOKEN_BUFFER_TTL_MS <= now || (entry.handed !== undefined && now - entry.handed >= TOKEN_HANDED_BACK_MS);
+        if (over) this.#dropKept(entry.metaKey);
         else live.push(entry);
       }
       return live;
@@ -12840,8 +12890,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * A run that took one is handed it again for the same wait. Registering
      * another wait, it is past the one it took it for, which then goes, and
      * it looks again like any other run. Otherwise the run takes the oldest
-     * kept completion no run has taken that arrived after `createdAfter`
-     * (the run's creation on an id that has been used, none on a new id).
+     * kept completion no run has taken that arrived no earlier than
+     * `TOKEN_CLOCK_SKEW_MS` before `createdAfter` (the run's creation on an
+     * id that has been used, none on a new id).
      *
      * With `waitKey` the completion stays, marked with who took it, so the
      * same run and wait can register again and be handed it again. Without
@@ -12860,7 +12911,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#dropKept(mine.metaKey);
         kept = kept.filter((e) => e !== mine);
       }
-      const pick = kept.find((e) => e.by === undefined && (createdAfter === undefined || e.at > createdAfter));
+      const pick = kept.find(
+        (e) => e.by === undefined && (createdAfter === undefined || e.at >= createdAfter - TOKEN_CLOCK_SKEW_MS)
+      );
       if (pick === undefined) return undefined;
       const result = this.#keptResult(pick.metaKey);
       if (waitKey === undefined) this.#dropKept(pick.metaKey);
@@ -12869,25 +12922,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Offer each kept completion a run took to that run's wait again, and
-     * stop keeping it whatever the answer: the run takes it if the reply that
-     * carried it was lost, and is past that wait otherwise. One whose offer
-     * failed for a reason other than a missing run stays with its taker,
-     * which finds it again when it registers. True when there was any.
+     * Offer each kept completion a run took to that run's wait again: the run
+     * takes it if the reply that carried it was lost, and is past that wait
+     * otherwise. Offered, it stays the run's for `TOKEN_HANDED_BACK_MS`, so a
+     * registration of the same wait still being retried is handed it again,
+     * and then goes. One whose offer failed for a reason other than a missing
+     * run stays with its taker, which finds it again when it registers. True
+     * when any was offered.
      */
     async #handBackTaken(): Promise<boolean> {
-      const taken = this.#keptEntries().filter((e) => e.by !== undefined);
-      if (taken.length === 0) return false;
+      const offer = this.#keptEntries().filter((e) => e.by !== undefined && e.handed === undefined);
+      if (offer.length === 0) return false;
       const outcomes = await Promise.allSettled(
-        taken.map((e) => this.#offer(e.by!.runId, this.#keptResult(e.metaKey), { waitKey: e.by!.waitKey }))
+        offer.map((e) => this.#offer(e.by!.runId, this.#keptResult(e.metaKey), { waitKey: e.by!.waitKey }))
       );
       outcomes.forEach((outcome, i) => {
-        const entry = taken[i]!;
-        if (outcome.status === "rejected" && !isMissingRunError(outcome.reason)) {
-          console.error(`[runmill] token "${this.#who().key}": handing a kept completion back failed`, outcome.reason);
+        const entry = offer[i]!;
+        if (outcome.status === "rejected") {
+          if (isMissingRunError(outcome.reason)) this.#dropKept(entry.metaKey);
+          else console.error(`[runmill] token "${this.#who().key}": handing a kept completion back failed`, outcome.reason);
           return;
         }
-        this.#dropKept(entry.metaKey);
+        // Still there, and still that run's: a registration in between may
+        // have moved it on.
+        const value = this.#meta(entry.metaKey);
+        if (value === undefined) return;
+        const head = JSON.parse(value.slice(0, value.indexOf("\n"))) as KeptHead;
+        if (head.by?.runId !== entry.by!.runId || head.by.waitKey !== entry.by!.waitKey) return;
+        this.#writeKept(entry.metaKey, { ...head, handed: this.#now() }, value.slice(value.indexOf("\n") + 1));
       });
       return true;
     }

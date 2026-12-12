@@ -186,6 +186,8 @@ export interface TestEngineOptions {
 
 export class TestEngine {
   #offsetMs = 0;
+  /** Token ids `completeWaitpoint` completed, whose clocks `advance` moves too. */
+  readonly #tokens = new Set<string>();
   readonly #realStart = Date.now();
   readonly #tracked = new Map<RunId, TestRun<unknown>>();
   /** Run ids last read from the run index, and whether that read happened. */
@@ -409,6 +411,10 @@ export class TestEngine {
    * completion is refused (see `wait.complete`).
    */
   async completeWaitpoint(tokenId: string, payload: unknown): Promise<void> {
+    // The token stamps the completion's arrival on its own clock, which a
+    // run's creation, on the engine's virtual clock, is compared with.
+    this.#tokens.add(tokenId);
+    await this.#nudge(tokenDOName(this.doEnv, tokenId));
     const ok = await retryDOCall(() =>
       this.#stub<TokenDirStub>(tokenDOName(this.doEnv, tokenId)).completeTokenById({
         env: this.doEnv,
@@ -469,6 +475,8 @@ export class TestEngine {
     );
     const runIds = await this.#allRunIds(true);
     await Promise.all([...runIds].map((runId) => this.#nudge(runDOName(this.doEnv, runId))));
+    // Tokens this engine completed, so what they keep expires on time.
+    await Promise.all([...this.#tokens].map((tokenId) => this.#nudge(tokenDOName(this.doEnv, tokenId))));
   }
 
   async #nudge(doName: string): Promise<void> {

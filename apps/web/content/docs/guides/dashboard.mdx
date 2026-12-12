@@ -59,7 +59,8 @@ on screen below that page; it does not read the rest of what is loaded again,
 so a list scrolled thousands of rows deep costs a poll what its first page
 costs. When more runs changed between two polls than that page holds, the poll
 reads on, up to two pages of 300, until it meets the rows it had; past that it
-keeps only what it read, and scrolling reads the rest again. A loaded row
+keeps only what it read, the header says how many older rows it let go,
+and scrolling reads the rest again. A loaded row
 further down whose run has since left the filter (a run that finished, under a
 Running filter) is corrected when it scrolls into view, and is counted in the
 header until then.

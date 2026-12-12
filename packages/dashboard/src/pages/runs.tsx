@@ -589,6 +589,16 @@ export function RunsPage() {
             {clientFiltered ? `${rows.length} of ${fetched.length} loaded` : `${rows.length} loaded`}
           </span>
         )}
+        {runsState.data?.dropped !== undefined && (
+          // A poll that could not read down to the loaded rows let them go,
+          // and the list jumped back to the newest runs.
+          <span
+            className="text-xs text-muted-foreground"
+            title="More runs changed since the last poll than one poll reads, so the list restarted from the newest runs. Scroll down to read the older ones again."
+          >
+            {runsState.data.dropped} older rows let go: too many changes to keep the place
+          </span>
+        )}
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
           <StatusDot status="running" live />
           live

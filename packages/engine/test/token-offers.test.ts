@@ -383,6 +383,8 @@ describe("a held completion on an id that has been used", () => {
     // The caller's webhook fires again with the same body.
     expect(await complete(key, { note: "one" })).toBe(true);
 
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
     // A run created after it waits for its own.
     expect((await start(b, key)).status).toBe("waiting");
     // And the held one does not stand in the way of that.
@@ -402,9 +404,11 @@ describe("a held completion on an id that has been used", () => {
     expect(await complete(key, { note: "one" })).toBe(true);
 
     // The next run exists, and its own completion arrives before it parks.
-    await new Promise((r) => setTimeout(r, 5));
+    // Both steps are further apart than the allowance for clocks that
+    // disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
     const createdAt = Date.now();
-    await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 150));
     expect(await complete(key, { note: "two" })).toBe(true);
     const taken = await tokenObj(key).registerToken({ env: testEnv, key, runId: b, waitKey: "k", createdAt });
     expect(taken).toEqual({ buffered: superjson.stringify({ note: "two" }) });
@@ -420,6 +424,8 @@ describe("a held completion on an id that has been used", () => {
       s.exec(`INSERT INTO _rm_meta (key, value) VALUES ('token_run', ?)`, ghost);
     });
     expect(await complete(key, { note: "one" })).toBe(true);
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
     const next = "run_legacy-next" as RunId;
     expect((await start(next, key)).status).toBe("waiting");
     await waitFor(() => delivering(key), (d) => !d, 3_000);

@@ -138,6 +138,8 @@ describe("waitpoint token directory", () => {
     expect(output(snap)).toEqual({ token: key, decision: { note: "first" } });
     // The id is used now, and the second arrived before this run was
     // created, so it is not this run's.
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
     const next = await startGate("run_run-second", key);
     expect(next.status).toBe("waiting");
   });
@@ -174,6 +176,8 @@ describe("waitpoint token directory", () => {
       token: key,
       decision: { note: "one" },
     });
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
     // A run created after it, on an id runs have used, waits for its own.
     expect((await startGate("run_run-consumed-next", key)).status).toBe("waiting");
     // A run created before it takes it when its registration lands.

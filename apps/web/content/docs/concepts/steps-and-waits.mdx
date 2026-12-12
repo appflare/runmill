@@ -285,10 +285,19 @@ above is therefore race free: the approver can click before the task runs.
     the oldest stored one. The approver may click before the run even exists.
   - On an id a run has waited on before, a run gets the oldest stored
     completion that arrived after the run was created. One that arrived
-    earlier was sent before the run existed, so a duplicate (a webhook
-    delivered twice) of a completion an earlier run consumed is never handed to
+    earlier was sent before the run existed, so a stored duplicate (a webhook
+    delivered twice) of a completion an earlier run consumed is not handed to
     a later, unrelated run, and a run whose own completion arrives before it
-    parks gets that one even when a duplicate is stored too.
+    parks gets that one even when a duplicate is stored too. A duplicate that
+    arrives while a later run is parked on the id is not stored: it goes to
+    that run, like any completion.
+  - "After" is judged on two clocks: the run's creation is stamped where the
+    run was created (its queue shard) and the completion's arrival by the
+    token, which can be on another machine. A completion stamped in the same
+    millisecond as the creation, or up to 100 ms before it, counts as after,
+    so a run is not left waiting because two clocks disagree slightly. The
+    cost is that a completion meant for something else (a duplicate) that
+    arrived less than 100 ms before the run was created goes to that run.
 - A stored completion is single use. The run that receives it consumes it, and
   any later run on the same id waits for a new completion. A run keeps the
   result it resumed with whatever arrives after.
@@ -299,19 +308,32 @@ above is therefore race free: the approver can click before the task runs.
   right now. Over HTTP, `true` is `200` and `false` is `404`. Completing an id
   whose completion a run already consumed is accepted and stored, since a run
   created before it arrived may still park there; releases before this one
-  refused it with `false`.
+  refused it with `false`. Two answers are not what they seem:
+  - A completion whose delivery outlived its call was answered `true` before
+    the delivery ended. That happens when more than 50 runs were waiting, or
+    when the caller retried while it was out. If no run took it and ten are
+    stored already, it is let go, with a warning in the log.
+  - A completion with the same payload as one being delivered right now is
+    taken for the caller retrying that one. It answers `true` and is not a
+    second completion. A different payload in that window answers `false`.
 - One case no engine can tell apart: a completion delivered twice, the second
   time after another run was created on the id but before it parks, or before
   a later wait of the same run on the id. The second copy arrived after that
   run was created, exactly as the run's own early completion would, so that
   wait gets it. Use an id per wait where a completion may be delivered more
   than once.
-- The simplest way to never think about any of this is an id per wait, for
-  example `expense-${id}-${attempt}`, rather than an id reused across runs.
+- A sender that cannot tolerate any of this ambiguity should use a token id
+  per wait, for example `expense-${id}-${attempt}`, rather than an id reused
+  across runs.
 - A stored completion expires 30 days after it arrived. Past that it counts as
   absent, it is deleted and frees its place among the ten, and a run parking on
   the id waits for a new completion. A stored completion no run will take,
-  such as a duplicate, holds its place until then.
+  such as a duplicate, holds its place until then: the token cannot tell it
+  apart, since any run created before it arrived may still park on the id.
+  So ten such completions within 30 days make every early completion on that
+  id answer `false` until one expires. A completion that runs waiting on the
+  id were still owed when the ten were full (a run that could not be reached
+  for a moment, and is retried) answers `true`, since that run gets it.
 - A run whose wait ends without the token, because it timed out or the run was
   canceled or finished, is taken off the id, so a completion does not go to it.
 
@@ -330,10 +352,13 @@ const open = await waitpoints.list({ env });
 // [{ tokenId: "expense-42", runId, taskId, state: "outstanding", createdAt, timeoutAt }]
 ```
 
-A token leaves the directory when its completion is delivered, and a timed out
+A token leaves the directory when a completion is delivered, and a timed out
 wait or an expired stored completion is swept on the next read. `state` is
 `buffered` for a token whose completion is stored for a run that has not
-parked on it yet.
+parked on it yet. A run that takes a stored completion takes the token off
+the list even when more are stored for later runs, so a token with stored
+completions can be missing from the list; it still completes and hands them
+out by id.
 
 The directory exists to answer "what is still waiting", not to run anything. It
 is written best effort, off the path that executes a task, and keeps the newest

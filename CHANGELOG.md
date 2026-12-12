@@ -59,7 +59,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
   waited on, a run takes the oldest that arrived after the run was created.
   The published version stored one completion and answered `false` (`404`) to
   a second one, and to a completion of an id whose run had already consumed
-  one; both are now accepted and stored.
+  one; both are now accepted and stored. A `true` whose delivery outlived its
+  call can still be let go at the cap, and a payload identical to one being
+  delivered is taken for a retry of it; an id per wait avoids both.
 - **Cron expressions with a year field are refused**, and a stored one stops
   cleanly after its last run. Dynamic schedules are held to an interval floor
   (`schedules.minInterval`, one minute by default), and a cron is judged by

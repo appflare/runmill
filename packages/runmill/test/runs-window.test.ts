@@ -161,12 +161,38 @@ describe("the runs list's poll", () => {
     let win = await scrolledTo1900(listing);
     for (let i = 0; i < 1_000; i++) listing.add(`run_burst${String(i).padStart(4, "0")}`, 4_000 * MINUTE + i, "running");
     win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100);
-    // The first page and two pages of 300 on from it: nothing older is kept.
+    // The first page and two pages of 300 on from it: nothing older is kept,
+    // and the window says how many rows went, for the list to say why it moved.
     expect(win.runs).toHaveLength(700);
     expect(win.tail).toBe("full");
+    expect(win.dropped).toBe(1_900);
+    // The next poll that reaches the rows held says nothing.
+    expect((await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100)).dropped).toBeUndefined();
     // Scrolling on reads every row in order, the gap included.
     while (win.tail === "full") win = await loadTail(win, listing.fetchPage, 300);
     expect(win.runs.map((r) => r.runId)).toEqual(listing.rows.map((r) => r.runId));
+  });
+
+  it("ends the list when a read past a burst reaches its last row", async () => {
+    const listing = new Listing(0);
+    for (let i = 0; i < 500; i++) listing.add(`run_wait${String(i).padStart(3, "0")}`, i * MINUTE, "waiting");
+    listing.status = "waiting";
+    let win = await loadTail(undefined, listing.fetchPage, 100);
+    win = await loadTail(win, listing.fetchPage, 300);
+    expect(win.runs).toHaveLength(400);
+    expect(win.tail).toBe("full");
+
+    // 300 waiting runs finish and leave the filter, and 150 new ones arrive:
+    // more than the first page, and the read past it reaches the end.
+    for (let i = 0; i < 300; i++) listing.add(`run_wait${String(i).padStart(3, "0")}`, 600 * MINUTE + i, "completed");
+    for (let i = 0; i < 150; i++) listing.add(`run_new${String(i).padStart(3, "0")}`, 700 * MINUTE + i, "waiting");
+    win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100);
+    expect(win.runs.map((r) => r.runId)).toEqual(
+      listing.rows.filter((r) => r.status === "waiting").map((r) => r.runId)
+    );
+    // Nothing is left to read, so the footer offers no more.
+    expect(win.tail).toBe("end");
+    expect(win.next).toBeUndefined();
   });
 
   it("updates an unfinished run on screen below the first page that left the filter", async () => {

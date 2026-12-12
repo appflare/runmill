@@ -735,11 +735,17 @@ interface TokenOptions {
   it whatever is stored. A completion that no waiting run takes is stored, up
   to ten per id: on an id no run has waited on, for the first run that parks
   there; on an id runs have waited on before, for a run created before the
-  completion arrived, so a duplicate never resumes a later run. It returns
-  `true` when the completion was accepted (taken or stored) and `false` when it
-  was refused: ten completions of the id are stored already, or a different
-  one is still being delivered. An id per wait avoids these questions entirely. The method needs the environment from `withRunmill` or
-  `opts.env`.
+  completion arrived, so a stored duplicate is not handed to a run created
+  after it; one that arrives while a later run is parked resumes that run,
+  like any completion. It returns `true` when the completion was accepted
+  (taken or stored) and `false` when it was refused: ten completions of the id
+  are stored already, or a different one is still being delivered. Two
+  exceptions: a `true` whose delivery outlived the call is let go if no run
+  takes it and ten are stored, and a completion with the same payload as one
+  being delivered is taken for a retry of that call (see
+  [Completions that arrive before the wait](/docs/concepts/steps-and-waits#completions-that-arrive-before-the-wait)).
+  A sender that cannot tolerate this ambiguity should use a token id per wait.
+  The method needs the environment from `withRunmill` or `opts.env`.
 
 ```ts
 // in a task
