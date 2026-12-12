@@ -234,17 +234,32 @@ describe("index and tag objects", () => {
     await watch(stub);
     const expired = () =>
       count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_gone%'`);
+    // A lean tag object has no index of finished rows: its cleanup walks the
+    // rows in stamp order, so the live rows it passes share its batches.
+    const lean =
+      (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
     const left: number[] = [];
-    for (let i = 0; i < 3; i++) {
+    // Full: 450 expired rows. Lean: the 450 and the 300 live rows behind the
+    // first class's cutoff, then the 150 failed and the 300 live again for
+    // the second class's.
+    const passes = lean ? Math.ceil((450 + 300 + 150 + 300) / 200) : 3;
+    for (let i = 0; i < passes; i++) {
       await upsert();
       const r = await reads(stub);
-      // A batch is at most 200 expired rows, each read once to find and once
-      // to delete, whatever the table holds.
+      // A batch is at most 200 rows, each read once to find and an expired
+      // one once more to delete, whatever the table holds.
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 30);
       left.push(await expired());
     }
-    // 200 per write while a full batch says more is waiting.
-    expect(left).toEqual([250, 50, 0]);
+    if (lean) {
+      // Fewer left after every write while a full batch says more is
+      // waiting, and none after the passes the rows take.
+      expect(left.every((n, i) => i === 0 || n <= left[i - 1]!), JSON.stringify(left)).toBe(true);
+      expect(left.at(-1)).toBe(0);
+    } else {
+      // 200 per write while a full batch says more is waiting.
+      expect(left).toEqual([250, 50, 0]);
+    }
     expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_live%'`)).toBe(300);
     // With nothing left the next write does not clean again straight away.
     await upsert();

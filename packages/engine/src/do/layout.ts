@@ -404,11 +404,11 @@ export const LEAN_TABLES = {
       code_tag TEXT
     ) WITHOUT ROWID`,
     indexes: [
-      // Listings and the metrics sample, newest first in an `updated_at` window.
+      // Listings, the metrics sample, and the retention cleanup's walk (see
+      // `#pruneByWalk`), in `updated_at` order. The ladder's
+      // `index_run_expiry` is not here: it cost a row each time a run
+      // finished, and the walk reads each row about once instead.
       `CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)`,
-      // The retention cleanup; only finished rows, so live upserts skip it.
-      `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
-         WHERE status IN ('completed', 'canceled', 'failed')`,
       // The runs of one schedule; only rows a schedule started.
       `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
          WHERE schedule_key IS NOT NULL`,

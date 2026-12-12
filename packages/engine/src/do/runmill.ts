@@ -1954,6 +1954,27 @@ const QUEUE_DEPTH_EXACT_BELOW = 1_000;
 const READ_ROW_PRUNE_BATCH = 200;
 /** Real time between two retention cleanups of one index or tag object. */
 const READ_ROW_PRUNE_INTERVAL_MS = 60_000;
+
+/** The retention classes of index rows: finished well, and failed. */
+type PruneClass = "done" | "failed";
+const PRUNE_CLASSES: ReadonlyArray<[PruneClass, readonly RunStatus[]]> = [
+  ["done", ["completed", "canceled"]],
+  ["failed", ["failed"]],
+];
+const pruneClassOf = (status: RunStatus): PruneClass | undefined =>
+  status === "failed" ? "failed" : status === "completed" || status === "canceled" ? "done" : undefined;
+/** A point in `(updated_at, run_id)` order. */
+type PrunePoint = [number, string];
+const pointBefore = (a: PrunePoint, b: PrunePoint) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+/**
+ * A retention walk's place: where it has got (`at`), the place stored in
+ * `_rm_meta` (`saved`), and how many rows it kept between the two.
+ */
+interface PruneCursor {
+  at: PrunePoint;
+  saved: PrunePoint;
+  kept: number;
+}
 /**
  * Expired idempotency records one queue shard deletes per cleanup, and the
  * real time between cleanups that find fewer than that. A cleanup that fills
@@ -2622,6 +2643,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * did on every write before.
      */
     #pruneAfter = 0;
+    /**
+     * How far a lean index or tag object's retention walk has got, per
+     * retention class, as `(updated_at, run_id)`; read from `_rm_meta` once
+     * per wake. See `#pruneByWalk`.
+     */
+    #pruneFrom: Partial<Record<PruneClass, PruneCursor>> = {};
     #idemPurgeAfter = 0;
     /**
      * Expiry the current run of full purge batches has reached, so the next
@@ -10411,7 +10438,47 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.codeTag ?? null
       );
       cursor.toArray();
-      return cursor.rowsWritten > 0;
+      const kept = cursor.rowsWritten > 0;
+      if (kept && this.#object!.layout === "lean") this.#pruneRewind(r);
+      return kept;
+    }
+
+    /**
+     * A finished row written at or behind where its class's retention walk
+     * has got (a write that landed late, or a finish in the same millisecond
+     * as the live row the walk passed) puts the walk back to it, so the row is
+     * still read once it expires; behind the stored place, the stored place
+     * goes back too. Rare: a write normally lands well ahead of the walk,
+     * which stays a whole retention period behind the clock.
+     */
+    #pruneRewind(r: IndexRow): void {
+      const cls = pruneClassOf(r.status);
+      if (cls === undefined) return;
+      const cursor = this.#pruneCursor(cls);
+      const row: PrunePoint = [r.updatedAt, r.runId];
+      if (pointBefore(cursor.at, row)) return;
+      const back: PrunePoint = [r.updatedAt, ""];
+      if (pointBefore(cursor.saved, row)) {
+        cursor.at = back;
+        return;
+      }
+      this.#savePruneCursor(cls, { at: back, saved: back, kept: 0 });
+    }
+
+    #pruneCursor(cls: PruneClass): PruneCursor {
+      let cursor = this.#pruneFrom[cls];
+      if (cursor === undefined) {
+        const raw = this.#meta(`prune_from_${cls}`);
+        const saved = raw === undefined ? ([0, ""] as PrunePoint) : (JSON.parse(raw) as PrunePoint);
+        cursor = { at: saved, saved, kept: 0 };
+        this.#pruneFrom[cls] = cursor;
+      }
+      return cursor;
+    }
+
+    #savePruneCursor(cls: PruneClass, cursor: PruneCursor): void {
+      this.#setMeta(`prune_from_${cls}`, JSON.stringify(cursor.at));
+      this.#pruneFrom[cls] = { at: cursor.at, saved: cursor.at, kept: 0 };
     }
 
     /** Read one stored index or tag row back into its wire shape. */
@@ -10511,6 +10578,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #pruneReadRows(): void {
       const now = Date.now();
       if (now < this.#pruneAfter) return;
+      if (this.#object!.layout === "lean") return this.#pruneByWalk(now);
       let left = READ_ROW_PRUNE_BATCH;
       const cutoffs: Array<[RunStatus, number]> = [
         ["completed", now - retention.completedMs],
@@ -10537,6 +10605,66 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         left -= expired.length;
       }
       // A full batch may have left more behind, so the next write goes again.
+      this.#pruneAfter =
+        left === 0
+          ? 0
+          : now + Math.min(READ_ROW_PRUNE_INTERVAL_MS, retention.completedMs, retention.failedMs);
+    }
+
+    /**
+     * The retention cleanup of a lean index or tag object, which has no index
+     * of finished rows. Each retention class walks the rows in `updated_at`
+     * order (`index_run_updated`, by run id within a stamp) up to its cutoff,
+     * deleting the finished rows of its class and passing the rest.
+     *
+     * A row behind the walk needs no second read: a live row it passed is at
+     * the front once it is next written (its stamp is the time of that
+     * write), a finished row it passed is the other class's, and a finished
+     * row that lands behind it puts it back (`#pruneRewind`). So each row is
+     * read about once per class, and a pass reads at most
+     * `READ_ROW_PRUNE_BATCH` rows at the ladder cleanup's pace.
+     *
+     * The place is stored in `_rm_meta` once the walk has kept a batch of
+     * rows since it was last stored. Rows it deleted are never read again,
+     * so after a reset the walk reads at most one batch of rows it had
+     * passed, and a shard whose rows all expire in their turn stores nothing.
+     */
+    #pruneByWalk(now: number): void {
+      let left = READ_ROW_PRUNE_BATCH;
+      const cutoff: Record<PruneClass, number> = {
+        done: now - retention.completedMs,
+        failed: now - retention.failedMs,
+      };
+      for (const [cls, statuses] of PRUNE_CLASSES) {
+        if (left === 0) break;
+        const cursor = this.#pruneCursor(cls);
+        const [at, id] = cursor.at;
+        // The row value seeks the index straight to the place, however many
+        // rows share its stamp (entries are `(updated_at, run_id)`).
+        const rows = this.#sql
+          .exec(
+            `SELECT run_id, status, updated_at FROM index_run INDEXED BY index_run_updated
+               WHERE (updated_at, run_id) > (?, ?) AND updated_at < ?
+               ORDER BY updated_at, run_id LIMIT ?`,
+            at,
+            id,
+            cutoff[cls],
+            left
+          )
+          .toArray();
+        for (const row of rows) {
+          if (statuses.includes(row.status as RunStatus)) {
+            this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, row.run_id);
+          } else {
+            cursor.kept++;
+          }
+        }
+        left -= rows.length;
+        const last = rows[rows.length - 1];
+        if (last === undefined) continue;
+        cursor.at = [Number(last.updated_at), String(last.run_id)];
+        if (cursor.kept >= READ_ROW_PRUNE_BATCH) this.#savePruneCursor(cls, cursor);
+      }
       this.#pruneAfter =
         left === 0
           ? 0

@@ -89,7 +89,6 @@ const V32_TABLES: Record<string, string[]> = {
   index_run: [
     "CREATE TABLE IF NOT EXISTS index_run ( run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, queue TEXT, error_name TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, parent_run_id TEXT, concurrency_key TEXT, schedule_key TEXT, tags TEXT, attempts INTEGER, batch_key TEXT, drifted INTEGER, code_version TEXT, code_tag TEXT ) WITHOUT ROWID",
     "CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)",
-    "CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at) WHERE status IN ('completed', 'canceled', 'failed')",
     "CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
   ],
   queue_dir: [

@@ -67,16 +67,16 @@ const WAKE_RUN_ROW_READS = 12;
  * Lower as cuts land.
  */
 const SHARED_BUDGET: Record<string, Record<string, number>> = {
-  "trivial run": { queue: 5, index: 5 },
-  "5 steps": { queue: 5, index: 5 },
+  "trivial run": { queue: 5, index: 4 },
+  "5 steps": { queue: 5, index: 4 },
   // Parked on the queue for the sleep, and back.
-  "wait.for sleep": { queue: 11, index: 7 },
-  "token wait": { queue: 10, index: 7 },
+  "wait.for sleep": { queue: 11, index: 6 },
+  "token wait": { queue: 10, index: 6 },
   // Two runs, the parent parked while the child runs.
-  triggerAndWait: { queue: 17, index: 12 },
+  triggerAndWait: { queue: 17, index: 10 },
   // Two tags.
-  "tags + metadata": { queue: 5, index: 5, tag: 10 },
-  "schedule tick": { queue: 7, index: 7, schedule: 4 },
+  "tags + metadata": { queue: 5, index: 4, tag: 8 },
+  "schedule tick": { queue: 7, index: 6, schedule: 4 },
 };
 
 /**
@@ -87,11 +87,11 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
 const NEW_OBJECT_BUDGET: Record<string, number> = {
   run: 6,
   queue: 24,
-  index: 9,
+  index: 8,
   queuedir: 6,
   token: 4,
   tokendir: 7,
-  tag: 9,
+  tag: 8,
   schedule: 4,
   alert: 15,
   // Each also writes a `do_role` row for engines before format 32 (see

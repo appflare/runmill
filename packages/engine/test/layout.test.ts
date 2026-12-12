@@ -162,13 +162,14 @@ const catalogueShape = () =>
  * objects were released (see `layout.ts` and `queue-shape.ts`): it adds `seq`
  * in place of the rowid and `idem_key`, the key it was admitted under, and has
  * its own indexes and lane triggers. Its `idem` table has no index by run id,
- * which the item's key replaces. A full shard keeps the ladder's shape, and
- * the engine reads both.
+ * which the item's key replaces, and a lean `index_run` has no index of
+ * finished rows, which the retention walk replaces. A full object keeps the
+ * ladder's shape, and the engine reads both.
  */
 const LEAN_ONLY = {
   columns: { queue_item: ["seq", "idem_key"] } as Record<string, string[]>,
   /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
-  reshaped: ["queue_item", "idem"],
+  reshaped: ["queue_item", "idem", "index_run"],
 };
 
 describe("the lean layout's shapes", () => {
@@ -202,7 +203,7 @@ describe("the lean layout's shapes", () => {
     expect(kept(lean)).toEqual(kept(ladder));
   });
 
-  it("give the queue item one index per state it is read in, idem only its purge index, and the lean lane triggers", async () => {
+  it("give the queue item one index per state it is read in, idem and index_run no index the item or the walk replaces, and the lean lane triggers", async () => {
     const lean = await catalogueShape();
     const indexesOf = (table: string) =>
       Object.fromEntries(
@@ -211,6 +212,10 @@ describe("the lean layout's shapes", () => {
           .map(([n, i]) => [n, `(${i.columns.join(", ")})${i.where ? ` WHERE ${i.where}` : ""}`])
       );
     expect(indexesOf("idem")).toEqual({ idem_expiry: "(expires_at)" });
+    expect(indexesOf("index_run")).toEqual({
+      index_run_updated: "(updated_at)",
+      index_run_schedule: "(schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
+    });
     const indexes = indexesOf("queue_item");
     expect(indexes).toEqual({
       queue_item_lane: "(concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending'",
@@ -280,8 +285,8 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
     triggers: ["queue_lane_delete", "queue_lane_insert", "queue_lane_move", "queue_lane_update"],
     lazy: ["idem"],
   },
-  index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_expiry", "index_run_schedule", "index_run_updated"] },
-  tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_expiry", "index_run_schedule", "index_run_updated"] },
+  index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule", "index_run_updated"] },
+  tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule", "index_run_updated"] },
   queuedir: { tables: ["_rm_meta", "queue_dir"] },
   token: { tables: ["_rm_meta"], lazy: ["token_result"] },
   tokendir: { tables: ["_rm_meta", "token_directory"], indexes: ["token_directory_created"] },
