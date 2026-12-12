@@ -146,13 +146,40 @@ describe("a run started as it is enqueued", () => {
       expect(await q().enqueue(item)).toEqual({ runId, deduplicated: true });
       await sleep(100);
       expect(calls("run.start")).toBe(3);
-      // A repeat after a reset sends it again, before the check would ask.
+      // A repeat after a reset sends it again, before the check would ask;
+      // a second repeat on that instance sends no other.
       await reset(raw(ns, name));
       expect(await waitFor(() => q().enqueue(item), () => true)).toEqual({ runId, deduplicated: true });
+      expect(await q().enqueue(item)).toEqual({ runId, deduplicated: true });
       const done = await settled(ns, e, runId, 20_000);
       expect(superjson.parse(done.output!)).toBe(10);
       expect(calls("run.start")).toBe(4);
       expect(calls("run.checkDispatch")).toBe(0);
+    } finally {
+      setChaosInjector(e, undefined);
+    }
+  });
+
+  it("leaves a lost start to the lost-dispatch check when the repeat arrives at the chain limit", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL_LOST;
+    const e = fresh("restartdeep");
+    const name = touchQueue(queueDOName(e, "solo"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const item = { env: e, queue: "solo", taskId: "simple", payload: payload({ n: 5 }), idempotencyKey: "retry-deep" };
+    const calls = (method: string) => chaosMethodCounts(e)[method] ?? 0;
+    setChaosInjector(e, { seed: 1, rate: 1, methods: ["start"], modes: ["before"], maxFaults: 3 });
+    try {
+      const { runId } = await q().enqueue(item);
+      await waitFor(async () => calls("run.start"), (n) => n === 3, 5_000);
+      await reset(raw(ns, name));
+      // `DISPATCH_CHAIN_MAX` deep: this call starts no run, as no other path
+      // at this depth does. The check the alarm runs starts it instead.
+      expect(await waitFor(() => q().enqueue({ ...item, chain: 8 }), () => true)).toEqual({ runId, deduplicated: true });
+      await sleep(100);
+      expect(calls("run.start")).toBe(3);
+      const done = await settled(ns, e, runId, 20_000);
+      expect(superjson.parse(done.output!)).toBe(10);
+      expect(calls("run.checkDispatch")).toBeGreaterThanOrEqual(1);
     } finally {
       setChaosInjector(e, undefined);
     }

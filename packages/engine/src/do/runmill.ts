@@ -2653,6 +2653,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     readonly #bornAt = Date.now();
     /**
+     * Runs this instance has sent a lost start again for (see
+     * `#restartLostStart`): one each, however many repeats follow. A run is
+     * added only when a repeat finds its start lost, which is rare.
+     */
+    readonly #restarted = new Set<RunId>();
+    /**
      * How far a lean index or tag object's retention walk has got, per
      * retention class, as `(updated_at, run_id)`; read from `_rm_meta` once
      * per wake. See `#pruneByWalk`.
@@ -8148,11 +8154,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a run whose row landed without its pass runs that pass, and one that
      * has a pass, or has settled, answers without running anything. A repeat
      * reaching the instance that leased the item sends nothing, since that
-     * instance's own start is out; so a duplicate costs a start only when an
-     * instance came up between the two calls, and its dispatch was still
+     * instance's own start is out, and each later instance sends the start
+     * once, for the first repeat it takes while the dispatch is still
      * unacknowledged. One read by primary key, and no write.
+     *
+     * A repeat `DISPATCH_CHAIN_MAX` deep sends nothing, as no other call at
+     * that depth starts a run: the lost-dispatch check, whose alarm is armed
+     * for the item's unacknowledged lease, starts it from a chain of its own.
      */
     #restartLostStart(runId: RunId, chain: number | undefined): void {
+      if ((chain ?? 0) >= DISPATCH_CHAIN_MAX || this.#restarted.has(runId)) return;
       const owed = this.#sql
         .exec(
           `SELECT leased_at, COALESCE(dispatch_lease, leased_at) AS lease FROM queue_item
@@ -8161,6 +8172,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         )
         .toArray()[0] as { leased_at: number; lease: number } | undefined;
       if (owed === undefined || Number(owed.leased_at) - this.#clockOffset >= this.#bornAt) return;
+      this.#restarted.add(runId);
       const row = this.#loadItem(runId)!;
       this.#kickAdmitted(runId, row, Number(owed.lease), Number(owed.leased_at), chain ?? 0, false);
     }
