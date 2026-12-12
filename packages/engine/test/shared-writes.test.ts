@@ -241,6 +241,63 @@ describe("runs enqueued together", () => {
     expect(await enqueueTogether("some", [0, 60_000, 30_000])).toEqual(["pending", "executing", "executing"]);
   });
 
+  // What the call left: items by state, and the tokens the rate window holds.
+  const leftOn = (ns: DurableObjectNamespace, name: string) =>
+    runInDurableObject(raw(ns, name), async (_i, state) => {
+      const sql = state.storage.sql;
+      const items = sql.exec(`SELECT run_id, state FROM queue_item ORDER BY run_id`).toArray().map((r) => `${r.run_id}:${r.state}`);
+      const window = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'rate_admits'`).toArray()[0]?.value;
+      return { items, tokens: window === undefined ? 0 : (JSON.parse(String(window)) as number[]).length };
+    });
+
+  it("store none of a call whose later item is refused for its labels", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("badlabel");
+    const name = touchQueue(queueDOName(e, "throttled"), ns);
+    const stub = () => stubIn<{ enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> }>(ns, name);
+    await stub().enqueueMany({ env: e, queue: "throttled", items: [] }).catch(() => {});
+    // The raw queue API takes labels the SDK would have refused.
+    await expect(
+      stub().enqueueMany({
+        env: e,
+        queue: "throttled",
+        items: [
+          { taskId: "simple", payload: payload({ n: 1 }) },
+          { taskId: "simple", payload: payload({ n: 2 }), tags: [""] },
+        ],
+      })
+    ).rejects.toThrow(/invalid tag/);
+    expect(await leftOn(ns, name)).toEqual({ items: [], tokens: 0 });
+  });
+
+  it("store none of a call started together whose later item throws as it is stored", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("latethrow");
+    const name = touchQueue(queueDOName(e, "throttled"), ns);
+    type Q = { enqueue(a: unknown): Promise<{ runId: RunId }>; enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> };
+    const stub = () => stubIn<Q>(ns, name);
+    // A run held back an hour whose item holds the most keys it may.
+    const held = newRunId();
+    const keyed = (key: string, delay: number) => ({ taskId: "simple", payload: payload({ n: 1 }), runId: held, idempotencyKey: key, delay });
+    await stub().enqueue({ env: e, queue: "throttled", ...keyed("k0", 3_600_000) });
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
+    );
+    if (!lean) return;
+    for (let i = 1; i < 16; i++) await stub().enqueue({ env: e, queue: "throttled", ...keyed(`k${i}`, 3_600_000) });
+    const before = await leftOn(ns, name);
+    // Both items would start at once, and the second throws inside its own
+    // admission, after the first is stored executing.
+    await expect(
+      stub().enqueueMany({
+        env: e,
+        queue: "throttled",
+        items: [{ taskId: "simple", payload: payload({ n: 2 }) }, keyed("k16", 0)],
+      })
+    ).rejects.toThrow(/at most 16 idempotency keys/);
+    expect(await leftOn(ns, name)).toEqual(before);
+  });
+
   it("on a rate-limited queue spend their tokens in one write, each at the time its item holds", { timeout: 60_000 }, async () => {
     // "throttled" admits two runs per 10 s, with no concurrency limit.
     const ns = env.RUNMILL;

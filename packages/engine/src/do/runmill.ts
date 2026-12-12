@@ -8334,20 +8334,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           args.chain
         );
       // Items started together spend their rate tokens in one write after the
-      // loop. Nothing in the loop awaits when they are (no item goes to R2),
-      // so the items and the spend still commit together.
+      // loop, in the transaction that stores them (no item goes to R2 then,
+      // so nothing in it awaits).
       const admitNow =
         args.items.length === 1
           ? { chain: args.chain }
           : together
             ? { chain: args.chain, checked: true, spendLater: true }
             : undefined;
-      for (const item of args.items) {
-        // Awaiting between admissions lets other events interleave, so only an
-        // item that has to reach R2 takes the asynchronous path.
-        const admit = this.#needsSpill(item.payload)
-          ? await this.#spillTriggerPayload(item)
-          : item;
+      // A label the SDK would refuse can still come through the raw queue
+      // API; refuse the whole call before any item is stored.
+      for (const item of args.items) validateRunLabels(item.tags, item.concurrencyKey);
+      const admitOne = (item: (typeof args.items)[number], admit: (typeof args.items)[number]) => {
         const admitted = this.#admit(admit, admitNow);
         if (admitted.lease !== undefined) {
           started.push({ ...admitted, score: now + (item.delay ?? 0) - (item.priority ?? 0) });
@@ -8367,10 +8365,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             waited: item.waited,
           });
         }
+      };
+      if (together) {
+        // Items started together are stored, and their tokens spent, in one
+        // transaction: an item that throws as it is stored (past its key cap,
+        // or on a storage fault) takes the others back with it, rather than
+        // leaving them executing with no start sent and no token spent.
+        this.#tx(() => {
+          for (const item of args.items) admitOne(item, item);
+          const tokens = started.flatMap((s) => (s.tokenAt === undefined ? [] : [s.tokenAt]));
+          const rate = tokens.length > 0 ? this.#rateLimit() : undefined;
+          if (rate) this.#rateSpendAt(this.#now(), tokens, rate);
+        });
+      } else {
+        for (const item of args.items) {
+          // Awaiting between admissions lets other events interleave, so only
+          // an item that has to reach R2 takes the asynchronous path.
+          admitOne(item, this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item);
+        }
       }
-      const tokens = started.flatMap((s) => (s.tokenAt === undefined ? [] : [s.tokenAt]));
-      const rate = tokens.length > 0 ? this.#rateLimit() : undefined;
-      if (rate) this.#rateSpendAt(this.#now(), tokens, rate);
       this.#notifyParents(spawned);
       // Started in admission order, as the dispatch would have: by score,
       // then by arrival.
