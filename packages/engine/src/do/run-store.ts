@@ -736,15 +736,35 @@ export class SqliteMemoStore implements MemoStore {
       .map((row) => rowToEntry(row as Record<string, unknown>));
   }
 
+  /**
+   * Store an entry. A write that would leave the row as it is writes
+   * nothing: the executor persists an entry again whenever its view of it
+   * changes, some of which storage does not keep (a pre-created child wait's
+   * call position, see `checkDrift`), and a row rewritten unchanged is still
+   * a row written.
+   */
   put(e: MemoEntry): void {
     let span: StoredSpan | undefined;
     let history: StoredSpan | undefined;
-    let row: Record<string, unknown> | undefined;
     this.tables.need("memo");
+    const row = this.sql.exec(`SELECT * FROM memo WHERE key = ?`, e.key).toArray()[0] as
+      | Record<string, unknown>
+      | undefined;
     if (this.spans !== undefined) {
-      const existing = this.spans.log.memoRow(e.key);
-      row = existing.row;
-      ({ span, history } = this.spans.log.onPut(e, this.spans, existing));
+      ({ span, history } = this.spans.log.onPut(e, this.spans, { row, span: parseJson<StoredSpan>(row?.span) }));
+    }
+    const error = e.error ? JSON.stringify(e.error) : null;
+    if (
+      row !== undefined &&
+      row.status === e.status &&
+      Number(row.attempts) === e.attempts &&
+      row.result === (e.result ?? null) &&
+      row.error === error &&
+      row.resume_at === (e.resumeAt ?? null) &&
+      Number(row.aborted) === (e.aborted ? 1 : 0) &&
+      (span === undefined || row.span === JSON.stringify(span))
+    ) {
+      return;
     }
     this.sql.exec(
       `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at, body_attempt, span)
@@ -764,7 +784,7 @@ export class SqliteMemoStore implements MemoStore {
       e.status,
       e.attempts,
       e.result ?? null,
-      e.error ? JSON.stringify(e.error) : null,
+      error,
       e.resumeAt ?? null,
       e.tokenId ?? null,
       e.aborted ? 1 : 0,

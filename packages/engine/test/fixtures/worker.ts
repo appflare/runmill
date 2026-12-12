@@ -1351,6 +1351,19 @@ const meterTasks: TaskRegistry = {
       return child.ok;
     },
   },
+  // Children awaited one at a time.
+  "meter-children": {
+    id: "meter-children",
+    run: async (payload: { n: number }, ctx: TaskContext) => {
+      let ok = 0;
+      for (let i = 0; i < payload.n; i++) {
+        meterMark(`child ${i + 1}`);
+        if ((await ctx.triggerAndWait("meter-trivial", null)).ok) ok++;
+      }
+      meterMark("finish");
+      return ok;
+    },
+  },
   "meter-labels": {
     id: "meter-labels",
     run: async (_p: null, { step, metadata, logger }: TaskContext) => {

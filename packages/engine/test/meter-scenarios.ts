@@ -325,6 +325,19 @@ export async function wakeOfSteps(n: number, ns: Ns = env.RUNMILL_METER): Promis
   return meter.rows(e).slice(parkedAt).filter((r) => r.role === "run");
 }
 
+/**
+ * A parent that awaits `n` trivial children one after another: the rows its
+ * own object writes, children's objects left out.
+ */
+export async function sequentialChildren(n: number, ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`children${n}`);
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  await trigger(ns, e, "meter-children", { n }, { runId });
+  await settle(e, (rows) => retained(rows) >= n + 1, "parent and children");
+  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+}
+
 export async function pruneScenario(): Promise<Measurement[]> {
   const ns = env.RUNMILL_METER_PRUNE;
   const e = freshEnv("prune");

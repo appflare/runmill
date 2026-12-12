@@ -8,7 +8,7 @@
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
 import { describe, expect, it } from "vitest";
-import { formatMeasurement, IDENTITY_KEYS, scenarios, total, wakeOfSteps } from "./meter-scenarios";
+import { formatMeasurement, IDENTITY_KEYS, scenarios, sequentialChildren, total, wakeOfSteps } from "./meter-scenarios";
 import type { MeterRow } from "./meter";
 import { ROLE_TABLES } from "../src/do/layout";
 
@@ -36,6 +36,15 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
  * a sleep.
  */
 const PARKED_RUN_BUDGET = { sleep: 21, token: 21 };
+
+/**
+ * Memo rows a parent writes for each further child it awaits in turn: the
+ * spawn's step and the child's wait, the wait's completion, and the pass
+ * that sees it closing its span. Every pass re-persists each child wait
+ * created ahead of its await, and that write must cost nothing when it
+ * changes nothing, or the cost grows with the square of the children.
+ */
+const MEMO_ROWS_PER_SEQUENTIAL_CHILD = 4;
 
 /** Reads of the run row a wake may make: one per call into the object, and one after each write to it. */
 const WAKE_RUN_ROW_READS = 12;
@@ -112,6 +121,14 @@ describe("row-write budget", () => {
     const runSelects = rows.filter((r) => r.kind === "SELECT" && r.table === "run").length;
     expect(memoRead, `a wake of ${n} steps read ${memoRead} memo rows`).toBeLessThanOrEqual(4 * (n + 1) + 10);
     expect(runSelects, `a wake read the run row ${runSelects} times`).toBeLessThanOrEqual(WAKE_RUN_ROW_READS);
+  });
+
+  it("a parent awaiting children in turn writes the same memo rows for each further child", { timeout: 180_000 }, async () => {
+    const memoRows = async (n: number) => total(await sequentialChildren(n), (r) => r.table === "memo").written;
+    const four = await memoRows(4);
+    const eight = await memoRows(8);
+    const perChild = (eight - four) / 4;
+    expect(perChild, `4 children wrote ${four} memo rows, 8 wrote ${eight}`).toBeLessThanOrEqual(MEMO_ROWS_PER_SEQUENTIAL_CHILD);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {
