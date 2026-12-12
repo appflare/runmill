@@ -764,6 +764,25 @@ describe("an alarm storage reports that will never fire", () => {
     await s().deleteSchedule();
   });
 
+  it("is set again, once, by an instance that did not arm the one storage holds", { timeout: 60_000 }, async () => {
+    // Local workerd goes on reporting a persisted alarm after a restart and
+    // never fires it. A new instance cannot tell that one from a live one, so
+    // the first time it would keep a pending alarm it sets it instead.
+    const ns = env.RUNMILL;
+    const e = fresh("restartq");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 60_000 });
+    await reset(raw(ns, name));
+    const later = (n: number, delay: number) =>
+      alarmWrites(raw(ns, name), async () => {
+        await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n }), delay });
+      });
+    expect(await later(2, 120_000)).toBe(1);
+    // Now it is one this instance armed, and it is kept.
+    expect(await later(3, 180_000)).toBe(0);
+  });
+
   it("leaves a live alarm set sooner as it is, without writing it again", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;
     const e = (deadEnv = fresh("liveq"));

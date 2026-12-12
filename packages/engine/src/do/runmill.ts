@@ -2668,6 +2668,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Alarms this instance put back after a last retry failed, in a row. */
     #alarmGiveUps = 0;
     /**
+     * Whether the alarm storage reports is one this instance armed: it set or
+     * deleted an alarm, or one fired on it (the platform clears an alarm as
+     * it fires, so anything stored after is this instance's). Until then a
+     * stored alarm may be one that will never fire: local workerd goes on
+     * reporting a persisted alarm after a restart and never fires it. A guard
+     * that would keep a stored alarm instead sets it once when this is false,
+     * which costs a row at most once in an instance's life, and only when the
+     * instance finds an alarm pending that it would have kept.
+     */
+    #alarmArmedHere = false;
+    /**
      * Runs this instance has sent a lost start again for (see
      * `#restartLostStart`): one each, however many repeats follow. A run is
      * added only when a repeat finds its start lost, which is rare.
@@ -3165,6 +3176,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async alarm(info?: AlarmInvocationInfo): Promise<void> {
+      this.#alarmArmedHere = true;
       if (!(await this.#openForAlarm())) return;
       try {
         await this.#alarmWork();
@@ -3267,7 +3279,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
       const refusals = migrating ? await this.#formatRefusals() : undefined;
       if (refusals !== undefined) {
-        await this.ctx.storage.setAlarm(Date.now() + formatRetryDelay(refusals));
+        await this.#setAlarm(Date.now() + formatRetryDelay(refusals));
         await this.ctx.storage.sync();
       }
       try {
@@ -3280,11 +3292,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           err
         );
         await this.ctx.storage.put(FORMAT_RETRY_KEY, { n: n + 1, at: Date.now() });
-        if (refusals === undefined) await this.ctx.storage.setAlarm(Date.now() + delay);
+        if (refusals === undefined) await this.#setAlarm(Date.now() + delay);
         return false;
       }
       if (migrating) {
-        await this.ctx.storage.deleteAlarm();
+        await this.#deleteAlarm();
         if (refusals! > 0) await this.ctx.storage.delete(FORMAT_RETRY_KEY);
       }
       return true;
@@ -3321,14 +3333,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const now = Date.now();
       const target = Math.max(at, now + 1);
       const pending = await this.#storedAlarm();
-      if (pending !== null && pending > now && pending <= target) return;
+      if (pending !== null && pending > now && pending <= target) {
+        // Kept only if this instance armed it; else set again, once.
+        if (!this.#alarmArmedHere) await this.#setAlarm(pending);
+        return;
+      }
       await this.#setAlarm(pending !== null && pending <= now ? now + 1 : target);
     }
 
-    /** `setAlarm`, for the callers that read the stored alarm first. */
+    /**
+     * Every alarm this object sets or deletes goes through these two, so the
+     * instance knows whether the alarm storage reports is one it armed itself
+     * (`#alarmArmedHere`).
+     */
     async #setAlarm(at: number): Promise<void> {
       await this.ctx.storage.setAlarm(at);
+      this.#alarmArmedHere = true;
       noteAlarmLive(this.ctx.id.toString());
+    }
+
+    async #deleteAlarm(): Promise<void> {
+      await this.ctx.storage.deleteAlarm();
+      this.#alarmArmedHere = true;
     }
 
     /**
@@ -3348,7 +3374,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const pending = await this.ctx.storage.getAlarm();
       if (pending === null) return false;
-      await this.ctx.storage.deleteAlarm();
+      await this.#deleteAlarm();
       // Marked, so `advanceClock` can tell a lost alarm, which it leaves lost,
       // from one an earlier advance deleted and was cut off before it woke.
       noteAlarmDropped(this.ctx.id.toString(), true);
@@ -3366,7 +3392,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const pending = await this.ctx.storage.getAlarm();
       // An alarm set again since a drop (a kick re-arms) is no longer lost.
       if (pending !== null) noteAlarmDropped(this.ctx.id.toString(), false);
-      if (pending !== null) await this.ctx.storage.deleteAlarm();
+      if (pending !== null) await this.#deleteAlarm();
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
       // A schedule runs the wake its alarm was armed for. One whose alarm was
@@ -3648,7 +3674,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Drop a pending sleep or waitpoint alarm before the duty list arms its
       // own. The index write is the first duty, so it still runs before the
       // queue release, the parent notify, and retention, as it always did.
-      await this.ctx.storage.deleteAlarm();
+      await this.#deleteAlarm();
       await this.#driveDuties("wait");
       return { canceled: true, pending: false, taskId: run.taskId, status: "canceled" };
     }
@@ -5575,7 +5601,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // not the retry was still there: a pass that outlasts its retry finds
         // that alarm already fired and spent, and a finished run left with no
         // alarm is never pruned or archived. An earlier alarm is kept.
-        if ((await this.ctx.storage.getAlarm()) === retryAt) await this.ctx.storage.deleteAlarm();
+        if ((await this.ctx.storage.getAlarm()) === retryAt) await this.#deleteAlarm();
         await this.#armPruneAlarm();
         return false;
       }
@@ -5708,7 +5734,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (raw === undefined) return;
       const at = Number(raw);
       if (Date.now() < at) {
-        await this.ctx.storage.setAlarm(at);
+        await this.#setAlarm(at);
         return;
       }
       await this.#clearStorage();
@@ -5816,7 +5842,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * it, in case the isolate handles another request for the same name.
      */
     async #clearStorage(): Promise<void> {
-      await this.ctx.storage.deleteAlarm(); // deleteAll leaves alarms in place
+      await this.#deleteAlarm(); // deleteAll leaves alarms in place
       await this.ctx.storage.deleteAll();
       this.#ready = false;
       this.#stored = false;
@@ -6811,7 +6837,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (resumeAt !== undefined) {
             // Memo stores virtual time; alarms are real time.
             const realAt = Math.max(Date.now() + 1, resumeAt - this.#clockOffset);
-            await this.ctx.storage.setAlarm(realAt);
+            await this.#setAlarm(realAt);
           }
           await this.#indexWrite();
           // Waiting and retry backoffs release the run's queue slot, handing
@@ -10231,20 +10257,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * dead (see `#storedAlarm`). One about to fire is set again for a row,
      * which costs nothing in correctness; one that will never fire would
      * leave every delayed item, lease check and parked sweep waiting for
-     * unrelated traffic.
+     * unrelated traffic. Nor is one this instance did not arm, once (see
+     * `#alarmArmedHere`).
      */
     async #armQueueAlarm(at: number): Promise<void> {
       const pending = await this.#storedAlarm();
-      if (pending !== null && pending > Date.now() && pending <= at) return;
+      if (pending !== null && pending > Date.now() && pending <= at && this.#alarmArmedHere) return;
       await this.#setAlarm(at);
     }
 
     /**
      * The alarm time storage reports. It is not proof the alarm will fire:
-     * an alarm whose handler threw through all its retries can go on being
-     * reported, and local workerd reports a stored alarm it will not fire
-     * after a restart. A caller that skips `setAlarm` because of it keeps
-     * only a time still ahead of the clock.
+     * an alarm whose handler threw through all its retries goes on being
+     * reported at its old time, and local workerd reports a stored alarm it
+     * will not fire after a restart. A caller that skips `setAlarm` because
+     * of it keeps only a time still ahead of the clock, and only one this
+     * instance armed (`#alarmArmedHere`).
      */
     async #storedAlarm(): Promise<number | null> {
       const live = await this.ctx.storage.getAlarm();
@@ -11693,7 +11721,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             .catch((err) => console.error(`[runmill] deleting schedule payloads failed`, err))
         );
       }
-      await this.ctx.storage.deleteAlarm();
+      await this.#deleteAlarm();
       return { owners: [...owners] };
     }
 
@@ -11921,7 +11949,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const clearRaw = spec === undefined ? this.#meta("sched_clear_at") : undefined;
       if (at === undefined && clearRaw !== undefined) at = Number(clearRaw) - this.#clockOffset;
       if (at === undefined) {
-        await this.ctx.storage.deleteAlarm();
+        await this.#deleteAlarm();
         return;
       }
       const target = Math.max(Date.now() + 1, at);
@@ -11930,7 +11958,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // `target` is always ahead of the clock, so a reported time at or before
       // now, which may never fire (see `#storedAlarm`), is never kept.
       const pending = await this.#storedAlarm();
-      if (pending === target) return;
+      if (pending === target && this.#alarmArmedHere) return;
       await this.#setAlarm(target);
     }
 
@@ -12609,7 +12637,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // flushes digests and retries deliveries. `#armAlertAlarm` arms for the
       // soonest of those, so nothing a dead alarm was armed for is dropped.
       const pending = await this.#storedAlarm();
-      if (pending === null || pending <= Date.now()) await this.#armAlertAlarm();
+      if (pending === null || pending <= Date.now() || !this.#alarmArmedHere) await this.#armAlertAlarm();
     }
 
     /** The stored record of an occurrence key, or undefined for a new one. */
@@ -12915,7 +12943,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#flushDigests();
         await this.#drainOutbox();
         await this.#sweepSchedules();
-        await this.ctx.storage.setAlarm(Date.now() + 1);
+        await this.#setAlarm(Date.now() + 1);
         return;
       }
       await this.#flushDigests();
@@ -13436,7 +13464,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // later completion, which the first one beats.
         if (this.#meta(TOKEN_DELIVERY_RESULT) !== args.resultJson) return false;
         this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
-        await this.ctx.storage.setAlarm(Date.now());
+        await this.#setAlarm(Date.now());
         return true;
       }
       // A kept completion a run took may never have reached it: the reply
@@ -13467,7 +13495,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const step = await this.#stepDelivery(TOKEN_DELIVERY_BATCH);
       if (step.finished) return step.answer;
       if (this.#tokenDelivery() !== undefined) this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
-      await this.ctx.storage.setAlarm(Date.now());
+      await this.#setAlarm(Date.now());
       return true;
     }
 
@@ -13492,7 +13520,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #tokenAlarm(): Promise<void> {
       if (this.#tokenDelivery() !== undefined) {
         const step = await this.#stepDelivery(TOKEN_DELIVERY_ALARM_OFFERS);
-        if (!step.finished) await this.ctx.storage.setAlarm(Date.now());
+        if (!step.finished) await this.#setAlarm(Date.now());
         return;
       }
       await this.#retryOwed();
@@ -13528,11 +13556,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const oldest = this.#keptEntries()[0];
       if (oldest === undefined) {
-        await this.ctx.storage.deleteAlarm();
+        await this.#deleteAlarm();
         return;
       }
       // Kept in virtual time, as reads compare it; alarms are real time.
-      await this.ctx.storage.setAlarm(
+      await this.#setAlarm(
         Math.max(Date.now() + 1, oldest.at + TOKEN_BUFFER_TTL_MS - this.#clockOffset)
       );
     }
@@ -15169,7 +15197,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } else {
         at = this.#batchPruneAt();
       }
-      if (at !== undefined) await this.ctx.storage.setAlarm(at);
+      if (at !== undefined) await this.#setAlarm(at);
     }
 
     /**
@@ -15825,7 +15853,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // A tick may be in flight. It sees the flag before its next member and
         // stops; the alarm then finishes the action. Arming one here covers the
         // case where no tick is running at all.
-        await this.ctx.storage.setAlarm(Date.now() + 1);
+        await this.#setAlarm(Date.now() + 1);
         return this.#bulkView();
       }
       await this.#settleBulkIfDone();
@@ -16118,7 +16146,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const more =
         meta.status === "resolving" ||
         (meta.status === "acting" && this.#pendingBulkMembers() > 0);
-      if (more) await this.ctx.storage.setAlarm(Date.now() + 1);
+      if (more) await this.#setAlarm(Date.now() + 1);
     }
 
     /**
@@ -16696,7 +16724,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             DESTROY_FAIL_BACKOFF_MS[
               Math.min(attempts - 1, DESTROY_FAIL_BACKOFF_MS.length - 1)
             ]!;
-          await this.ctx.storage.setAlarm(now + backoff);
+          await this.#setAlarm(now + backoff);
           return;
         }
         console.error(`[runmill] destroy of ${this.#who().env} failed`, err);
@@ -17197,7 +17225,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #armDestroyAlarm(): Promise<void> {
       const meta = this.#destroyRow();
       if (meta === undefined || meta.status !== "running") return;
-      await this.ctx.storage.setAlarm(Date.now() + 1);
+      await this.#setAlarm(Date.now() + 1);
     }
 
     #destroyRow(): DestroyMetaRow | undefined {
