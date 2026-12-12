@@ -161,9 +161,13 @@ describe("the runs list's poll", () => {
     let win = await scrolledTo1900(listing);
     for (let i = 0; i < 1_000; i++) listing.add(`run_burst${String(i).padStart(4, "0")}`, 4_000 * MINUTE + i, "running");
     win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100);
-    // The first page and two pages of 300 on from it: nothing older is kept.
+    // The first page and two pages of 300 on from it: nothing older is kept,
+    // and the window says how many rows went, for the list to say why it moved.
     expect(win.runs).toHaveLength(700);
     expect(win.tail).toBe("full");
+    expect(win.dropped).toBe(1_900);
+    // The next poll that reaches the rows held says nothing.
+    expect((await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100)).dropped).toBeUndefined();
     // Scrolling on reads every row in order, the gap included.
     while (win.tail === "full") win = await loadTail(win, listing.fetchPage, 300);
     expect(win.runs.map((r) => r.runId)).toEqual(listing.rows.map((r) => r.runId));
