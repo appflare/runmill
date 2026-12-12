@@ -170,8 +170,11 @@ describe("HTTP handler", () => {
     const run = await pollRunDetail(runId, (r) => r.status === "completed");
     expect(superjson.parse(run.output!)).toEqual({ sent: true, to: "a@b.c" });
 
-    const list = await api(`/api/runs?task=send-receipt&status=completed&since=1h`);
-    const { runs } = (await list.json()) as { runs: Array<{ runId: string }> };
+    // The run's terminal index write is a duty sent after its status flips,
+    // so the listing can trail the run object by a moment.
+    const runs = await pollRunsList(`/api/runs?task=send-receipt&status=completed&since=1h`, (rows) =>
+      rows.some((r) => r.runId === runId)
+    );
     expect(runs.some((r) => r.runId === runId)).toBe(true);
   });
 
