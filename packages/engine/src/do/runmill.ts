@@ -261,6 +261,7 @@ import {
   ROLE_TABLES,
   createLeanLayout,
   createLeanTable,
+  createStoredObject,
   presentTables,
   readStoredObject,
   writeStoredObject,
@@ -2909,8 +2910,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Write an object's name where its layout keeps it: a lean object in its
-     * `object` row, a full one in the three `do_*` rows an engine before
+     * Write an object's name where its layout keeps it: a lean object on its
+     * format row, a full one in the three `do_*` rows an engine before
      * format 32 reads (all three, which also repairs an object that lost its
      * role row, as that engine did).
      */
@@ -2926,9 +2927,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * What an object's storage says about it. A lean object has its `object`
-     * row; an object the ladder built has none, and its name, when it has
-     * one, is in the `do_*` rows.
+     * What an object's storage says about it. A lean object carries it on its
+     * format row; an object the ladder built does not, and its name, when it
+     * has one, is in the `do_*` rows.
      */
     #readObject(): StoredObject {
       const lean = readStoredObject(this.#sql);
@@ -2946,7 +2947,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Create this object's storage, for `role`. The one place storage comes
      * into being, so the layout always knows the role: the role's lean
-     * tables, its format version and its `object` row, in one transaction.
+     * tables and its format row, which says what the object is, in one
+     * transaction.
      * A test can ask for the full layout instead (`setLegacyLayout`), which
      * runs the whole ladder the way an engine before format 32 created every
      * object, followed by the rungs since, and names it in the `do_*` rows.
@@ -2964,10 +2966,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ensureFormat(bootstrapMeta(this.#sql), this.#sql, DO_MIGRATIONS);
         } else {
           createLeanLayout(this.#sql, role);
-          metaSet(this.#sql, "format_version", String(ENGINE_FORMAT_VERSION));
+          createStoredObject(this.#sql, ENGINE_FORMAT_VERSION, o);
           if (role === "schedowner" || role === "schedshard") metaSet(this.#sql, "do_role", role);
         }
-        this.#recordName(o);
+        if (legacy) this.#recordName(o);
       });
       // A full object nothing named yet records nothing: its role is in no row.
       if (legacy && name === undefined) delete o.role;

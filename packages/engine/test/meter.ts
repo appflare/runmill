@@ -362,11 +362,12 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
 function identityOf(sql: SqlStorage): { env?: string; role?: string; key?: string } {
   try {
     const rows = sql
-      .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('object', 'do_env', 'do_role', 'do_key')`)
+      .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_env', 'do_role', 'do_key')`)
       .toArray();
     const get = (k: string) => rows.find((r) => r.key === k)?.value as string | undefined;
-    // From format 32 the identity is one JSON row; before, three rows.
-    const object = get("object");
+    // From format 32 the identity is JSON on the format row; before, three rows.
+    const format = rows.find((r) => r.key === "format_version")?.object;
+    const object = format === undefined || format === null ? undefined : String(format);
     if (object !== undefined) {
       const o = JSON.parse(object) as { env?: string; role?: string; key?: string };
       if (o.env !== undefined) return { env: o.env, role: o.role, key: o.key };
