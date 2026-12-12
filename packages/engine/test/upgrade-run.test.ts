@@ -1,0 +1,151 @@
+/**
+ * A run stored by an engine before format 32 moves to the run store and
+ * carries on. Format 32 keeps a run's start facts, bookkeeping, current
+ * attempt and code version on its row and each step's span on the step's
+ * memo row; an older object keeps them in `_rm_meta`, `run_attempt`,
+ * `run_version` and `run_span`. Its rung converts the object in place, and
+ * a reader must not be able to tell.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { describe, expect, it } from "vitest";
+import {
+  ENGINE_FORMAT_VERSION,
+  parseDuration,
+  runDOName,
+  setLegacyLayout,
+  type RunId,
+  type RunSnapshot,
+  type RunTrace,
+} from "../src/index";
+import { rebuildAtFormat } from "./legacy-run";
+
+interface RunStub {
+  start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
+  getState(): Promise<RunSnapshot>;
+  logs(): Promise<unknown[]>;
+  getTrace(): Promise<RunTrace>;
+  advanceClock(ms: number): Promise<void>;
+}
+
+const HOUR = parseDuration("1h");
+let seq = 0;
+
+/**
+ * A run row's moved columns, JSON parsed and with null members dropped: the
+ * rung builds its JSON in SQL, which spells an absent member as null.
+ */
+function movedColumns(row: Record<string, SqlStorageValue>): Record<string, unknown> {
+  const strip = (v: unknown): unknown =>
+    v !== null && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, strip(x)]))
+      : v;
+  return Object.fromEntries(
+    Object.entries(row).map(([k, v]) => [k, typeof v === "string" && v.startsWith("{") ? strip(JSON.parse(v)) : v])
+  );
+}
+
+/** Retry a call that may land on an instance a reset just dropped. */
+async function settled<T>(call: () => Promise<T>): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < 20; i++) {
+    try {
+      return await call();
+    } catch (err) {
+      last = err;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  throw last;
+}
+
+async function until(read: () => Promise<RunSnapshot>, ok: (s: RunSnapshot) => boolean, what: string) {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const s = await read();
+    if (ok(s)) return s;
+    if (Date.now() > deadline) throw new Error(`${what}: ${JSON.stringify(s)}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+describe("a run stored before format 32", () => {
+  for (const format of [25, 31]) {
+    it(`parked at format ${format} reads the same after the upgrade, and finishes`, { timeout: 60_000 }, async () => {
+      const envName = `upgrade-store${format}-${++seq}`;
+      // An object the ladder built: formats before 32 predate lean objects.
+      setLegacyLayout(envName, true);
+      const runId: RunId = `run_upgrade-${format}-${seq}`;
+      const ns = env.RUNMILL;
+      const stub = () => ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStub;
+      const key = `${envName}:${runId}`;
+
+      // The first attempt fails after step "a"; the second runs a child to
+      // completion and parks on an hour's sleep.
+      await stub().start({ env: envName, runId, taskId: "upgrade-mix", payload: superjson.stringify({ key }) });
+      await stub().advanceClock(2_000);
+      const before = await until(
+        () => stub().getState(),
+        (s) => s.status === "waiting" && s.steps.some((e) => e.kind === "sleep"),
+        "the run never parked on its sleep"
+      );
+      expect(before.attempts?.length).toBe(2);
+      expect(before.attempts?.[0]?.error?.message).toBe("first attempt fails");
+      // Step "a", the spawn, the child's wait and the sleep.
+      expect(before.steps.map((e) => e.kind).sort()).toEqual(["sleep", "step", "step", "token"]);
+      expect(before.metadata).toBeDefined();
+      const logsBefore = await stub().logs();
+      const traceBefore = await stub().getTrace();
+      expect(traceBefore.spans.length).toBeGreaterThanOrEqual(4);
+      // "past a", once per pass that reached it.
+      expect(logsBefore.length).toBe(3);
+
+      // Back to the way an engine at `format` left it, then a fresh instance,
+      // so the next call migrates the way a deploy would.
+      const moved = `SELECT info, pass, pass_lease, dispatch_lease, attempt, version, duties, prune_at,
+                            index_state, updated_at FROM run`;
+      const rowBefore = await runInDurableObject(stub() as unknown as DurableObjectStub, async (_i, state) => {
+        const row = movedColumns(state.storage.sql.exec(moved).one());
+        rebuildAtFormat(state.storage.sql, format);
+        const at = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value;
+        expect(at).toBe(String(format));
+        return row;
+      });
+      expect(Number(rowBefore.pass)).toBe(3);
+      await runInDurableObject(stub() as unknown as DurableObjectStub, async (_i, state) => {
+        try {
+          state.abort("reset to replay the upgrade");
+        } catch {
+          // abort() throws by design once it has scheduled the reset.
+        }
+      }).catch(() => {});
+
+      const after = await settled(() => stub().getState());
+      expect(after).toEqual(before);
+      expect(await stub().logs()).toEqual(logsBefore);
+      // The spans an engine before 32 kept in `run_span` read as they did on the memo rows.
+      expect(await stub().getTrace()).toEqual(traceBefore);
+      // The rung moved the run's bookkeeping back onto its row, as it was.
+      await runInDurableObject(stub() as unknown as DurableObjectStub, async (_i, state) => {
+        const sql = state.storage.sql;
+        expect(sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value).toBe(
+          String(ENGINE_FORMAT_VERSION)
+        );
+        expect(movedColumns(sql.exec(moved).one())).toEqual(rowBefore);
+        const left = sql
+          .exec(`SELECT key FROM _rm_meta WHERE key IN ('pass_count', 'pass_lease', 'dispatch_lease', 'index_stamp', 'index_at')`)
+          .toArray();
+        expect(left).toEqual([]);
+      });
+
+      await stub().advanceClock(HOUR + 1_000);
+      const done = await until(() => stub().getState(), (s) => s.status === "completed", "the run never finished");
+      expect(superjson.parse(done.output!)).toBe("ab8");
+      expect(done.attempts?.map((a) => [a.attempt, a.error?.message])).toEqual([
+        [1, "first attempt fails"],
+        [2, undefined],
+      ]);
+      expect((await stub().logs()).length).toBe(logsBefore.length + 2);
+    });
+  }
+});
