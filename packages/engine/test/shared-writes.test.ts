@@ -298,6 +298,37 @@ describe("runs enqueued together", () => {
     expect(await leftOn(ns, name)).toEqual(before);
   });
 
+  it("that wait for the dispatch still run the items stored before one that is refused", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("partial");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    type Q = { enqueue(a: unknown): Promise<{ runId: RunId }>; enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> };
+    const stub = () => stubIn<Q>(ns, name);
+    // A run held back an hour whose item holds the most keys it may; the
+    // shard's alarm is armed for it, an hour out.
+    const held = newRunId();
+    const keyed = (key: string, delay: number) => ({ taskId: "simple", payload: payload({ n: 1 }), runId: held, idempotencyKey: key, delay });
+    await stub().enqueue({ env: e, queue: "simple", ...keyed("k0", 3_600_000) });
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
+    );
+    if (!lean) return;
+    for (let i = 1; i < 16; i++) await stub().enqueue({ env: e, queue: "simple", ...keyed(`k${i}`, 3_600_000) });
+    // The first item is delayed a second, so the two are not started
+    // together: each is stored as it is admitted, and the second throws.
+    const first = newRunId();
+    await expect(
+      stub().enqueueMany({
+        env: e,
+        queue: "simple",
+        items: [{ taskId: "simple", payload: payload({ n: 2 }), runId: first, delay: 1_000 }, keyed("k16", 0)],
+      })
+    ).rejects.toThrow(/at most 16 idempotency keys/);
+    // The first is stored, and runs when it is due, not when the alarm for
+    // the held run comes round.
+    expect((await settled(ns, e, first, 10_000)).status).toBe("completed");
+  });
+
   it("on a rate-limited queue spend their tokens in one write, each at the time its item holds", { timeout: 60_000 }, async () => {
     // "throttled" admits two runs per 10 s, with no concurrency limit.
     const ns = env.RUNMILL;

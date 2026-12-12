@@ -8431,6 +8431,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
         }
       };
+      const settle = async () => {
+        this.#notifyParents(spawned);
+        // Started in admission order, as the dispatch would have: by score,
+        // then by arrival.
+        started.sort((a, b) => a.score - b.score);
+        for (const { runId, lease } of started) this.#startAdmitted(runId, lease!, args.chain);
+        for (const runId of new Set(again)) this.#restartLostStart(runId, args.chain);
+        await this.#dispatch(args.chain);
+      };
       if (together) {
         // Items started together are stored, and their tokens spent, in one
         // transaction: an item that throws as it is stored (past its key cap,
@@ -8443,19 +8452,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (rate) this.#rateSpendAt(this.#now(), tokens, rate);
         });
       } else {
-        for (const item of args.items) {
-          // Awaiting between admissions lets other events interleave, so only
-          // an item that has to reach R2 takes the asynchronous path.
-          admitOne(item, this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item);
+        try {
+          for (const item of args.items) {
+            // Awaiting between admissions lets other events interleave, so only
+            // an item that has to reach R2 takes the asynchronous path.
+            admitOne(item, this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item);
+          }
+        } catch (err) {
+          // Each of these items is stored as it is admitted, so the ones
+          // before the item that threw (past its key cap, or on a payload R2
+          // would not take) are in. They are settled as a call that ended
+          // there would be: left to the next pass, they would wait for
+          // whatever the shard's alarm happened to be armed for.
+          await settle().catch((settleErr) =>
+            console.error(`[runmill] queue ${this.#who().key}: settling the items stored before a refused one failed`, settleErr)
+          );
+          throw err;
         }
       }
-      this.#notifyParents(spawned);
-      // Started in admission order, as the dispatch would have: by score,
-      // then by arrival.
-      started.sort((a, b) => a.score - b.score);
-      for (const { runId, lease } of started) this.#startAdmitted(runId, lease!, args.chain);
-      for (const runId of new Set(again)) this.#restartLostStart(runId, args.chain);
-      await this.#dispatch(args.chain);
+      await settle();
       return { runIds };
     }
 
