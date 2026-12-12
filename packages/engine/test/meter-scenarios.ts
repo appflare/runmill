@@ -13,7 +13,7 @@
  * run object while it is measured, because a read can itself write (a read
  * re-drives a settled run's duties).
  */
-import { env, runDurableObjectAlarm } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import {
   DEFAULT_INDEX_SHARDS,
@@ -301,6 +301,30 @@ async function scheduleTicks(): Promise<Measurement[]> {
  * its prune, counted apart. Cold prunes the only run on its index shard;
  * warm prunes a second run on the same shard.
  */
+/**
+ * A run of `n` steps that sleeps and wakes, counted from its wake on: the
+ * rows the run object reads and writes from the alarm that ends the sleep
+ * to the end of the run.
+ */
+export async function wakeOfSteps(n: number, ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`wake${n}`);
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  await trigger(ns, e, "meter-steps-sleep", { n, ms: 500 }, { runId });
+  await settle(e, (rows) => rows.some((r) => r.role === "run" && r.mark === "park" && r.kind === "setAlarm"), "park");
+  // A parked run's instance is usually gone by its wake: start a fresh one.
+  await runInDurableObject(ns.get(ns.idFromName(runDOName(e, runId))), async (_i, state) => {
+    try {
+      state.abort("evicted while parked");
+    } catch {
+      // abort() throws by design once it has scheduled the reset.
+    }
+  }).catch(() => {});
+  const parkedAt = meter.rows(e).length;
+  await settle(e, (rows) => retained(rows) >= 1, "wake");
+  return meter.rows(e).slice(parkedAt).filter((r) => r.role === "run");
+}
+
 export async function pruneScenario(): Promise<Measurement[]> {
   const ns = env.RUNMILL_METER_PRUNE;
   const e = freshEnv("prune");

@@ -8,7 +8,7 @@
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
 import { describe, expect, it } from "vitest";
-import { formatMeasurement, IDENTITY_KEYS, scenarios, total } from "./meter-scenarios";
+import { formatMeasurement, IDENTITY_KEYS, scenarios, total, wakeOfSteps } from "./meter-scenarios";
 import type { MeterRow } from "./meter";
 import { ROLE_TABLES } from "../src/do/layout";
 
@@ -36,6 +36,9 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
  * a sleep.
  */
 const PARKED_RUN_BUDGET = { sleep: 21, token: 21 };
+
+/** Reads of the run row a wake may make: one per call into the object, and one after each write to it. */
+const WAKE_RUN_ROW_READS = 12;
 
 /**
  * Rows a new object of each role writes to create its storage and record its
@@ -96,6 +99,19 @@ describe("row-write budget", () => {
       const rows = total(m!.rows, (r) => r.role === "run").written;
       expect(rows, `${name} wrote ${rows} rows to its run object\n${formatMeasurement(m!)}`).toBeLessThanOrEqual(budget);
     }
+  });
+
+  it("a wake reads each step only as often as the replay does, and the run row a few times", { timeout: 120_000 }, async () => {
+    // The wake replays every step (`#replayMemo`) and three more places read
+    // the whole memo, as before format 32. Nothing else may scan it on the
+    // ordinary path: not a run that never parked on a token looking for
+    // registrations, not the span numbering of a fresh instance.
+    const n = 200;
+    const rows = await wakeOfSteps(n);
+    const memoRead = total(rows, (r) => r.table === "memo").read;
+    const runSelects = rows.filter((r) => r.kind === "SELECT" && r.table === "run").length;
+    expect(memoRead, `a wake of ${n} steps read ${memoRead} memo rows`).toBeLessThanOrEqual(4 * (n + 1) + 10);
+    expect(runSelects, `a wake read the run row ${runSelects} times`).toBeLessThanOrEqual(WAKE_RUN_ROW_READS);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

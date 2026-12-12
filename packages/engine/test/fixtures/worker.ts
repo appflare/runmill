@@ -1319,6 +1319,20 @@ const meterTasks: TaskRegistry = {
       return "slept";
     },
   },
+  // Many steps, then a sleep: the wake replays every one of them.
+  "meter-steps-sleep": {
+    id: "meter-steps-sleep",
+    run: async (payload: { n: number; ms: number }, { step, wait }: TaskContext) => {
+      let sum = 0;
+      for (let i = 1; i <= payload.n; i++) sum += await step.do(`s${i}`, () => i);
+      meterMark("park");
+      await wait.for(payload.ms);
+      meterMark("after wait");
+      sum += await step.do("after", () => 1);
+      meterMark("finish");
+      return sum;
+    },
+  },
   "meter-token": {
     id: "meter-token",
     run: async (payload: { token: string }, { wait }: TaskContext) => {

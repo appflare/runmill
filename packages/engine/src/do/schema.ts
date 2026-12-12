@@ -1195,9 +1195,6 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
         `UPDATE memo SET token_reg = 1
           WHERE key IN (SELECT substr(key, 11) FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
       );
-      sql.exec(
-        `DELETE FROM _rm_meta WHERE (key > 'token_took:' AND key < 'token_took;') OR (key > 'token_reg:' AND key < 'token_reg;')`
-      );
       // 4. The start facts and bookkeeping from `_rm_meta`, and the newest
       //    attempt and version from their tables.
       const facts = RUN_INFO_KEYS.map((k) => `'${k}'`).join(", ");
@@ -1225,6 +1222,15 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
           version = (
             SELECT json_object('pass', pass, 'version', version, 'tag', tag, 'source', source, 'app', app, 'at', at)
               FROM run_version ORDER BY pass DESC LIMIT 1)`);
+      // A run with a registered token wait is marked as one (see
+      // `#releaseEndedTokenWaits`), then the token keys go.
+      sql.exec(
+        `UPDATE run SET info = json_set(COALESCE(info, '{}'), '$.token_reg', '1')
+          WHERE EXISTS (SELECT 1 FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      sql.exec(
+        `DELETE FROM _rm_meta WHERE (key > 'token_took:' AND key < 'token_took;') OR (key > 'token_reg:' AND key < 'token_reg;')`
+      );
       sql.exec(`DELETE FROM run_attempt WHERE attempt = (SELECT MAX(attempt) FROM run_attempt)`);
       sql.exec(`DELETE FROM run_version WHERE pass = (SELECT MAX(pass) FROM run_version)`);
       sql.exec(

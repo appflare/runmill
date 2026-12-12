@@ -480,6 +480,14 @@ describe("a start whose run row landed without its first pass", () => {
            dispatch_lease = NULL, attempt = NULL, version = NULL`
       );
     });
+    // And the reset itself: the instance that ran the pass is gone.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort("reset between the run row and the first pass");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
 
     await runStub(runId).start(args);
     const snapshot = await waitFor(

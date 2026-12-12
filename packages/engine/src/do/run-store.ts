@@ -60,7 +60,11 @@ export const RUN_INFO_KEYS = [
   "batch_settle",
 ] as const;
 export type RunInfoKey = (typeof RUN_INFO_KEYS)[number];
-export type RunInfo = Partial<Record<RunInfoKey, string>>;
+/**
+ * The run row's `info`: its start facts, and `token_reg`, set once the run
+ * parks on a token (an object that may hold a row for one of its waits).
+ */
+export type RunInfo = Partial<Record<RunInfoKey | "token_reg", string>>;
 
 /** The run row's `attempt`: the current body attempt, as a `run_attempt` row. */
 export interface AttemptRow {
@@ -172,10 +176,19 @@ export function parseJson<T>(raw: unknown): T | undefined {
 // Steps and their spans
 
 /**
+ * Span numbers: a pass numbers its spans from its pass number times this,
+ * so no pass needs to read what an earlier one numbered. A pass may number
+ * this many spans, and a run may take 2^29 passes, before a number passes
+ * `Number.MAX_SAFE_INTEGER`; a run's spans are capped far below either.
+ * Spans stored before format 32 are numbered from 1 up, below every pass's.
+ */
+const PASS_SPANS = 2 ** 24;
+
+/**
  * A span as a memo row's `span` column holds it: the columns of a `run_span`
  * row that the memo row does not already say (its key, kind, name, child and
- * token). `seq` counts up across the run, shared with `run_span`, and orders
- * spans the way `run_span`'s did.
+ * token). `seq` grows across the run, shared with `run_span`, and orders
+ * spans the way `run_span`'s did (see `PASS_SPANS`).
  */
 export interface StoredSpan {
   seq: number;
@@ -273,7 +286,8 @@ function settledStatus(status: MemoEntry["status"]): SpanRow["status"] {
 export class SpanLog {
   /** Spans that are open and stored nowhere: steps running in a live pass. */
   readonly live = new Map<string, LiveSpan>();
-  #next: number | undefined;
+  /** Spans each pass this instance has seen has numbered. */
+  readonly #numbered = new Map<number, number>();
 
   constructor(
     private readonly sql: SqlStorage,
@@ -286,30 +300,49 @@ export class SpanLog {
   /** Forget everything held, for storage that was deleted. */
   reset(): void {
     this.live.clear();
-    this.#next = undefined;
+    this.#numbered.clear();
+  }
+
+  /** A pass opened here: it has numbered nothing yet. */
+  beginPass(pass: number): void {
+    this.#numbered.set(pass, 0);
   }
 
   /** Forget the spans of a pass that ended: what it left open never closes. */
   endPass(pass: number): void {
     for (const [k, s] of this.live) if (s.pass === pass) this.live.delete(k);
+    this.#numbered.delete(pass);
   }
 
   /**
-   * The next span number. Read once per instance from what is stored, then
-   * counted here: every span is numbered through this, and a number taken by
-   * a span that is never stored is only a gap.
+   * The next span number of `pass` (see `PASS_SPANS`). Counted here: every
+   * span is numbered through this, and a number taken by a span that is
+   * never stored is only a gap. A pass this instance did not open (an app's,
+   * going on after the instance before this one hibernated) is counted on
+   * from what it stored.
    */
-  #nextSeq(): number {
-    if (this.#next === undefined) {
+  #nextSeq(pass: number): number {
+    let n = this.#numbered.get(pass);
+    if (n === undefined) {
+      const from = pass * PASS_SPANS;
+      const to = from + PASS_SPANS;
       const memo = this.tables.has("memo")
-        ? this.sql.exec(`SELECT MAX(json_extract(span, '$.seq')) AS n FROM memo`).toArray()[0]?.n
+        ? this.sql
+            .exec(
+              `SELECT MAX(json_extract(span, '$.seq')) AS n FROM memo
+                WHERE json_extract(span, '$.seq') >= ? AND json_extract(span, '$.seq') < ?`,
+              from,
+              to
+            )
+            .toArray()[0]?.n
         : null;
       const spans = this.tables.has("run_span")
-        ? this.sql.exec(`SELECT MAX(seq) AS n FROM run_span`).toArray()[0]?.n
+        ? this.sql.exec(`SELECT MAX(seq) AS n FROM run_span WHERE seq >= ? AND seq < ?`, from, to).toArray()[0]?.n
         : null;
-      this.#next = Math.max(Number(memo ?? 0), Number(spans ?? 0)) + 1;
+      n = Math.max(Number(memo ?? from), Number(spans ?? from)) - from;
     }
-    return this.#next++;
+    this.#numbered.set(pass, n + 1);
+    return pass * PASS_SPANS + n + 1;
   }
 
   /** A memo row's identity columns and the span it carries. */
@@ -356,7 +389,7 @@ export class SpanLog {
       // `run_span`, where the event that closes it finds it.
       if (existing.row !== undefined) return {};
       const span: StoredSpan = {
-        seq: this.#nextSeq(),
+        seq: this.#nextSeq(ctx.pass),
         execution: 1,
         attempt: ctx.attempt,
         pass: ctx.pass,
@@ -428,7 +461,7 @@ export class SpanLog {
           key: ev.key,
           kind: ev.kind,
           name: ev.name,
-          seq: this.#nextSeq(),
+          seq: this.#nextSeq(ctx.pass),
           execution: ev.execution,
           attempt: ctx.attempt,
           pass: ctx.pass,
@@ -447,7 +480,7 @@ export class SpanLog {
     // result came after the pass suspended, or an app pass's step.
     this.live.delete(k);
     const span: StoredSpan = {
-      seq: live?.seq ?? this.#nextSeq(),
+      seq: live?.seq ?? this.#nextSeq(ctx.pass),
       execution: ev.execution,
       attempt: live?.attempt ?? ctx.attempt,
       pass: live?.pass ?? ctx.pass,
@@ -571,6 +604,14 @@ export class SpanLog {
 
 // The memo
 
+/** Call order of memo rows: see `SqliteMemoStore.all`. */
+function MEMO_ORDER(tables: TableAccess): string {
+  const fromSpans = tables.has("run_span")
+    ? `COALESCE(json_extract(span, '$.seq'), (SELECT MIN(s.seq) FROM run_span s WHERE s.memo_key = memo.key))`
+    : `json_extract(span, '$.seq')`;
+  return `seq, CASE WHEN seq < 0 THEN ${fromSpans} END, created_at, key`;
+}
+
 /**
  * Table access read from the object's schema, for a store made without the
  * object's own: every table it finds is there, and none is created.
@@ -633,11 +674,31 @@ export class SqliteMemoStore implements MemoStore {
     );
   }
 
-  /** The wait that took `delivery`, if one did. */
-  took(delivery: string): string | undefined {
+  /**
+   * The run's waits on token `tokenId`, in call order (as `all` orders
+   * them), with the delivery each took.
+   */
+  waitsOn(tokenId: string): Array<{ key: string; status: MemoEntry["status"]; took?: string }> {
+    if (!this.tables.has("memo")) return [];
+    return this.sql
+      .exec(
+        `SELECT key, status, took FROM memo WHERE kind = 'token' AND token_id = ?
+         ORDER BY ${MEMO_ORDER(this.tables)}`,
+        tokenId
+      )
+      .toArray()
+      .map((r) => ({
+        key: String(r.key),
+        status: r.status as MemoEntry["status"],
+        ...(r.took === null || r.took === undefined ? {} : { took: String(r.took) }),
+      }));
+  }
+
+  /** The token the entry under `key` waits on, if it is a wait on one. */
+  tokenOf(key: string): string | undefined {
     if (!this.tables.has("memo")) return undefined;
-    const row = this.sql.exec(`SELECT key FROM memo WHERE took = ?`, delivery).toArray()[0];
-    return row === undefined ? undefined : String(row.key);
+    const row = this.sql.exec(`SELECT token_id FROM memo WHERE key = ?`, key).toArray()[0];
+    return row?.token_id === null || row?.token_id === undefined ? undefined : String(row.token_id);
   }
 
   /** Token waits whose token object holds a row for them. */
@@ -669,14 +730,8 @@ export class SqliteMemoStore implements MemoStore {
    */
   all(): MemoEntry[] {
     if (!this.tables.has("memo")) return [];
-    const fromSpans = this.tables.has("run_span")
-      ? `COALESCE(json_extract(span, '$.seq'), (SELECT MIN(s.seq) FROM run_span s WHERE s.memo_key = memo.key))`
-      : `json_extract(span, '$.seq')`;
     return this.sql
-      .exec(
-        `SELECT * FROM memo
-         ORDER BY seq, CASE WHEN seq < 0 THEN ${fromSpans} END, created_at, key`
-      )
+      .exec(`SELECT * FROM memo ORDER BY ${MEMO_ORDER(this.tables)}`)
       .toArray()
       .map((row) => rowToEntry(row as Record<string, unknown>));
   }

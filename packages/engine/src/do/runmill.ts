@@ -1592,6 +1592,9 @@ const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
 
+/** A statement that may write the run row: anything but a read that names `run`. See `#runRow`. */
+const WRITES_RUN = /^(?!\s*SELECT\b)[\s\S]*\brun\b/i;
+
 /**
  * How far out an alarm puts itself back when it cannot open its object's
  * storage: written by a newer engine (a rollback), or a migration rung that
@@ -2655,10 +2658,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #spans: SpanLog | undefined;
     /** Live-tail sequence number, see `#broadcast`. */
     #eventSeq: number | undefined;
+    /**
+     * The run row as last read, `null` when there is none, unset when it must
+     * be read again (see `#loadRun`). Any statement through `#sql` that
+     * writes and names the `run` table drops it, as do a rolled-back
+     * transaction and a wipe.
+     */
+    #runRow: Record<string, unknown> | null | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env);
-      this.#sql = ctx.storage.sql;
+      const sql = ctx.storage.sql;
+      this.#sql = new Proxy(sql, {
+        get: (target, prop) => {
+          if (prop === "exec") {
+            return (query: string, ...bindings: SqlStorageValue[]) => {
+              if (this.#runRow !== undefined && WRITES_RUN.test(query)) this.#runRow = undefined;
+              return target.exec(query, ...bindings);
+            };
+          }
+          const value = Reflect.get(target, prop, target) as unknown;
+          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+        },
+      });
     }
 
     // Shared methods
@@ -2916,6 +2938,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return this.ctx.storage.transactionSync(apply);
       } catch (err) {
         this.#tables = undefined;
+        this.#runRow = undefined;
         throw err;
       }
     }
@@ -3606,8 +3629,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // the token object never heard the first answer, and nothing says the
       // alarm that runs the pass it owes was written either, so a run still
       // waiting has it armed again (a write only when no alarm is due).
+      const store = this.#memo();
+      // The run's waits on this token, in call order, read once.
+      const waits = store.waitsOn(tokenId);
       if (delivery !== undefined) {
-        const took = this.#memo().took(delivery);
+        const took = waits.find((w) => w.took === delivery)?.key;
         if (took !== undefined) {
           if (this.#loadRun()?.status === "waiting" && !this.#activeSession()) await this.#armAlarmAt(Date.now());
           return took;
@@ -3616,18 +3642,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A canceled run keeps its pending waitpoint rows. Completing one must
       // not wake it, so report that nothing was waiting.
       if (this.#loadRun()?.status === "canceled") return false;
-      const store = this.#memo();
       // The wait this completes, read before it stops being pending: a run can
       // wait on one id more than once, and the earlier waits are settled.
-      const key = store
-        .all()
-        .find(
-          (e) =>
-            e.kind === "token" &&
-            e.tokenId === tokenId &&
-            e.status === "pending" &&
-            (completeOpts?.waitKey === undefined || e.key === completeOpts.waitKey)
-        )?.key;
+      const key = waits.find(
+        (w) => w.status === "pending" && (completeOpts?.waitKey === undefined || w.key === completeOpts.waitKey)
+      )?.key;
       // One write: the result, the delivery taken, and the registration's end.
       const ok = key !== undefined && store.complete(key, resultJson, delivery);
       if (!ok) {
@@ -4763,9 +4782,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #loadRun(): RunRow | undefined {
       if (!this.#has("run")) return undefined;
-      const rows = this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray();
-      if (!rows.length) return undefined;
-      const r = rows[0] as Record<string, unknown>;
+      // Read once until something writes the row (see `#runRow`), and parsed
+      // afresh on every call, so no caller can change another's copy.
+      if (this.#runRow === undefined) {
+        this.#runRow = (this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray()[0] as Record<string, unknown>) ?? null;
+      }
+      const r = this.#runRow;
+      if (r === null) return undefined;
       const num = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
       return {
         id: String(r.id) as RunId,
@@ -4889,6 +4912,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       duties?: readonly RunDuty[];
       /** The body attempt this ends, with the error that ended it. */
       closeAttempt?: AttemptClose;
+      /**
+       * The run parks on a token, whose object may take a row for it: marks
+       * the run as one whose status writes look for registrations to undo
+       * (see `#releaseEndedTokenWaits`).
+       */
+      tokenWait?: boolean;
     }): void {
       // A terminal status is final, so this write refuses to leave one. Every
       // caller already checks, but every one of those checks is separated from
@@ -4926,7 +4955,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `UPDATE run SET status = ?, output = ?, error = ?,
              run_attempts = COALESCE(?, run_attempts), updated_at = MAX(?, updated_at + 1),
              finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
-             attempt = COALESCE(?, attempt), duties = COALESCE(?, duties)
+             attempt = COALESCE(?, attempt), duties = COALESCE(?, duties),
+             info = CASE WHEN ? THEN json_set(COALESCE(info, '{}'), '$.token_reg', '1') ELSE info END
            RETURNING updated_at`,
           fields.status,
           fields.output ?? null,
@@ -4936,7 +4966,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           terminal ? 1 : 0,
           now,
           attempt === undefined ? null : JSON.stringify(attempt),
-          duties
+          duties,
+          fields.tokenWait === true && before?.info.token_reg === undefined ? 1 : 0
         ).toArray()[0];
         if (row) updatedAt = row.updated_at;
         if (terminal) {
@@ -4975,10 +5006,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Best effort and never awaited: a row left behind costs the token one
      * offer, which this run answers by saying it is not waiting. Runs on
      * every status write, which is where a pass ends and where a cancel
-     * lands; a run with no steps reads nothing, and one with steps reads
-     * its memo rows for the ones marked registered (`token_reg`).
+     * lands. Only a run marked as one that parked on a token (`token_reg` in
+     * its `info`, set before any registration) reads its memo rows for the
+     * ones marked registered; any other reads nothing more.
      */
     #releaseEndedTokenWaits(): void {
+      if (this.#loadRun()?.info.token_reg === undefined) return;
       const store = this.#memo();
       const rows = store.registered();
       if (rows.length === 0) return;
@@ -5585,6 +5618,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#spilled.clear();
       this.#spans?.reset();
       this.#eventSeq = undefined;
+      this.#runRow = undefined;
     }
 
     /**
@@ -5890,6 +5924,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         JSON.stringify(attemptRow),
         version === undefined ? null : JSON.stringify(version)
       );
+      this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
       for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
@@ -6408,10 +6443,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
           // Only a body retry ends the attempt. A sleep, a token wait, and a
           // step backoff all happen inside the attempt that is running.
+          // A wait on a token a person or a Worker completes (a directory
+          // token) is one its token object may take a row for.
+          const parkedOn = outcome.reason === "token" && outcome.key !== undefined ? this.#memo().tokenOf(outcome.key) : undefined;
           this.#update({
             status,
             runAttempts: outcome.runAttempts,
             ...(outcome.reason === "run-retry" ? { closeAttempt: { attempt, error: outcome.error } } : {}),
+            tokenWait: parkedOn !== undefined && isDirectoryToken(parkedOn),
           });
           // Register a user-keyed token on every pass so `wait.complete(id)`
           // can find the parked run after a reset.
@@ -6545,6 +6584,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (isDirectoryToken(tokenId)) {
         let early: EarlyCompletion | undefined;
         let unreachable = false;
+        // The mark that makes a status write look for registrations to undo
+        // is stored before the token object can take one. A park writes it
+        // with its status; a pass resident on the wait registers before it
+        // writes any, and pays a row for it once.
+        if (this.#loadRun()?.info.token_reg === undefined) {
+          this.#sql.exec(`UPDATE run SET info = json_set(COALESCE(info, '{}'), '$.token_reg', '1')`);
+        }
         try {
           // The wait's memo key goes with the registration, so the token
           // object can hand a buffered completion to this wait again when
