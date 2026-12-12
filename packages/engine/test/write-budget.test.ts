@@ -13,6 +13,7 @@ import {
   appSteps,
   formatMeasurement,
   IDENTITY_KEYS,
+  phaseOf,
   scenarios,
   sequentialChildren,
   total,
@@ -77,6 +78,26 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
   // Two tags.
   "tags + metadata": { queue: 5, index: 4, tag: 8 },
   "schedule tick": { queue: 6, index: 6, schedule: 2 },
+  // A caller's idempotency key (its row and expiry entry) and a concurrency key.
+  "keyed run": { queue: 6, index: 4 },
+  // Waits on the queue (its item and a lane record) until the alarm admits it.
+  "delayed run": { queue: 12, index: 4 },
+  "rate-limited queue": { queue: 5, index: 4 },
+  // Waits while the queue is paused, and is admitted when it resumes.
+  "paused queue": { queue: 12, index: 4 },
+  // A parent and the three children it awaits, admitted as they are enqueued.
+  batch: { queue: 32, index: 18 },
+  "bulk replay": { queue: 5, index: 4 },
+};
+
+/**
+ * Rows a run's park and resume write to its queue shard, warm: the parked
+ * item and its index entry, then the item executing again with its two
+ * index entries.
+ */
+const PARK_RESUME_BUDGET: Record<string, number> = {
+  "wait.for sleep": 5,
+  "token wait": 5,
 };
 
 /**
@@ -190,6 +211,18 @@ describe("row-write budget", () => {
     }
     // Printed so a cut can lower the budgets to what it measures.
     console.log(`warm rows on shared objects: ${JSON.stringify(seen)}`);
+  });
+
+  it("a park and resume write to the queue within budget", async () => {
+    for (const [name, budget] of Object.entries(PARK_RESUME_BUDGET)) {
+      const warm = (await scenarios[name]!()).find((m) => m.temp === "warm")!;
+      const dutyEntered = new Set<number>();
+      const rows = warm.rows.filter(
+        (r) => r.role === "queue" && ["park", "resume"].includes(phaseOf(r, dutyEntered))
+      );
+      const written = total(rows).written;
+      expect(written, `${name}: park and resume wrote ${written} queue rows\n${formatMeasurement(warm)}`).toBeLessThanOrEqual(budget);
+    }
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {
