@@ -3828,6 +3828,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // lost, the same trick retention uses to start a period on an older run.
       // A run that owes nothing pays one key read for it.
       await this.#reDriveDuties();
+      this.#noteCutOff();
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       const metadata: Record<string, string> = {};
@@ -3876,20 +3877,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Passes cut off, oldest first; undefined for a run with none. The latest
-     * pass is among them as soon as a read can tell it is over without having
-     * settled, before the pass after it opens and writes it down: a run stuck
-     * after a reset shows why while it waits to be dispatched again.
+     * Passes cut off, oldest first; undefined for a run with none. A read
+     * writes the latest pass down first if it is over without having settled
+     * (`#noteCutOff`), so a run stuck after a reset shows why while it waits
+     * to be dispatched again.
      */
     #interruptedPasses(run: RunRow): RunInterruptedPass[] | undefined {
-      const log = run.passLog;
-      const cut = [...(log?.cut ?? [])];
-      const latest = isTerminalStatus(run.status) ? undefined : this.#cutOff(run, this.#now());
-      if (latest !== undefined) cut.push(latest);
-      if (cut.length === 0) return undefined;
-      return cut
-        .slice(-MAX_INTERRUPTED_PASSES)
-        .map((c) => ({ pass: c.pass, attempt: c.attempt, startedAt: c.at, foundAt: c.found }));
+      const cut = run.passLog?.cut;
+      if (cut === undefined || cut.length === 0) return undefined;
+      return cut.map((c) => ({ pass: c.pass, attempt: c.attempt, startedAt: c.at, foundAt: c.found }));
     }
 
     /**
@@ -3904,6 +3900,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async getTrace(opts: { logs?: number } = {}): Promise<RunTrace> {
       this.#assertRole("run", "getTrace");
       this.#ensure();
+      this.#noteCutOff();
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       const results = new Map<string, string>();
@@ -5018,11 +5015,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The pass this settles, as the latest settled. Read with the row
       // above and written in the same synchronous step, so nothing can have
       // raised it in between.
+      // A status that ends the run also writes down a pass cut off before
+      // it, which no later pass would: a run canceled, or failed by the
+      // lease watchdog, while it waited to be dispatched again after a reset.
       let passLog: PassLog | undefined;
       const log = before?.passLog;
       if (log !== undefined && fields.closesPass !== undefined && (log.end ?? 0) < fields.closesPass) {
         passLog = { ...log, end: fields.closesPass };
       }
+      const found = terminal && before ? this.#cutOff(before, now) : undefined;
+      if (found !== undefined) passLog = this.#withCut(passLog ?? log!, found);
       let updatedAt = now;
       this.#tx(() => {
         const row = this.#sql.exec<{ updated_at: number }>(
@@ -6009,9 +6011,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // so a reset costs nothing until then and a pass after a clean one pays
       // nothing at all.
       const log = current.passLog;
-      let cut = log?.cut;
-      const before = this.#cutOff(current, now);
-      if (before !== undefined) cut = [...(cut ?? []), before].slice(-MAX_INTERRUPTED_PASSES);
+      const found = this.#cutOff(current, now);
+      const cut = (found === undefined || log === undefined ? log : this.#withCut(log, found))?.cut;
       const passLog: PassLog = { pass, at: now, end: log?.end, cut };
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, and the
@@ -6043,7 +6044,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * that show it before any write has.
      *
      * A pass is not cut off while this instance runs or settles it, nor once
-     * it settled (`end`). A local pass runs only in the instance that opened
+     * it settled (`end`), and is found once: one already in `cut` is not
+     * found again. A local pass runs only in the instance that opened
      * it, so one that is not running here is over. An app pass is over once
      * its session is: lost, or ended without its settle written, which a
      * reset during the settle leaves (the session ends before the outcome is
@@ -6054,11 +6056,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #cutOff(run: RunRow, found: number): CutPass | undefined {
       const log = run.passLog;
       if (log === undefined || (log.end ?? 0) >= log.pass || this.#passesHere.has(log.pass)) return undefined;
+      // Written down already, by a read or a status write.
+      if (log.cut?.at(-1)?.pass === log.pass) return undefined;
       const session = this.#sessionRow(log.pass);
       if (session !== undefined && (session.attachedAt === undefined || isLiveSessionState(session.state))) {
         return undefined;
       }
       return { pass: log.pass, attempt: run.attempt?.attempt ?? run.runAttempts + 1, at: log.at, found };
+    }
+
+    /** `log` with `found` added to its cut-off passes, at most the latest `MAX_INTERRUPTED_PASSES`. */
+    #withCut(log: PassLog, found: CutPass): PassLog {
+      return { ...log, cut: [...(log.cut ?? []), found].slice(-MAX_INTERRUPTED_PASSES) };
+    }
+
+    /**
+     * Write the latest pass down as cut off if it is, for a read about to
+     * show it: from then on it shows with the time it was first found, and a
+     * run that settles before another pass opens keeps it. A run with no
+     * such pass, which is nearly every read, writes nothing.
+     */
+    #noteCutOff(): void {
+      const run = this.#loadRun();
+      if (!run || run.passLog === undefined || isTerminalStatus(run.status)) return;
+      const found = this.#cutOff(run, this.#now());
+      if (found === undefined) return;
+      this.#sql.exec(`UPDATE run SET pass_log = ?`, JSON.stringify(this.#withCut(run.passLog, found)));
     }
 
     /**

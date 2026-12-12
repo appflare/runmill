@@ -39,6 +39,7 @@ interface RunStub {
   advanceClock(ms: number): Promise<void>;
   getState(): Promise<RunSnapshot>;
   getTrace(): Promise<RunTrace>;
+  cancel(): Promise<unknown>;
   completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
   fetch(input: string, init?: RequestInit): Promise<Response>;
 }
@@ -210,6 +211,29 @@ describe("a reset at a run store write", () => {
     // The execution the second pass started is the one the third finished.
     expect(stepSpans(trace, "one").map((s) => [s.status, s.meta?.pass])).toEqual([["completed", 2]]);
     expect(resetHold.bodies.get(`${key}:one`)).toBe(3);
+  });
+
+  it("inside a step, keeps the pass it cut off, found once, when the run is canceled before another opens", async () => {
+    const runId: RunId = `run_store-reset-${uniq}`;
+    const key = `${testEnv}:${runId}`;
+    let reached!: () => void;
+    const there = new Promise<void>((r) => (reached = r));
+    resetHold.holds.set(key, { at: "in step one", reached });
+    void runStub(runId)
+      .start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) })
+      .catch(() => {});
+    await there;
+    await reset(runDOName(testEnv, runId));
+    const first = (await settled(() => runStub(runId).getState())).interrupted;
+    expect(first?.map((p) => p.pass)).toEqual([1]);
+    await runStub(runId).advanceClock(5_000);
+    // Read again later, it was still found when it was first found.
+    expect((await settled(() => runStub(runId).getState())).interrupted).toEqual(first);
+    await settled(() => runStub(runId).cancel());
+    const canceled = await settled(() => runStub(runId).getState());
+    expect(canceled.status).toBe("canceled");
+    expect(canceled.interrupted).toEqual(first);
+    expect(cutPasses(await settled(() => runStub(runId).getTrace()))).toEqual([[1, "failed", "attempt:1"]]);
   });
 
   it("shows no pass as cut off on a run whose passes all settled", async () => {
