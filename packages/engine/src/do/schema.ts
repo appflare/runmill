@@ -1154,28 +1154,19 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       //
       // A run keeps its steps and its bookkeeping in fewer rows from this
       // format on (see `run-store.ts`), and this rung moves a run object
-      // there. Every statement after the columns touches only an object that
-      // holds a run row, and each is one statement whatever the run holds:
-      // spans already in `run_span` and every attempt and version but the
-      // newest stay where they are, as history.
+      // there. Every object gets the columns. Only one that holds a run row
+      // has anything to move, so no other runs the statements that move it:
+      // the ladder builds every object of the full layout, and each
+      // statement is prepared and kept in that object's statement cache.
+      // Each is one statement whatever the run holds: spans already in
+      // `run_span` and every attempt and version but the newest stay where
+      // they are, as history.
       //
       // 1. A step's span on its memo row, and on a token wait's row the
       //    delivery it took and whether the token object holds a row for it.
       sql.exec(`ALTER TABLE memo ADD COLUMN span TEXT`);
       sql.exec(`ALTER TABLE memo ADD COLUMN took TEXT`);
       sql.exec(`ALTER TABLE memo ADD COLUMN token_reg INTEGER`);
-      sql.exec(
-        `UPDATE memo SET took = (SELECT substr(m.key, 12) FROM _rm_meta m
-                                  WHERE m.key > 'token_took:' AND m.key < 'token_took;' AND m.value = memo.key LIMIT 1)
-          WHERE key IN (SELECT value FROM _rm_meta WHERE key > 'token_took:' AND key < 'token_took;')`
-      );
-      sql.exec(
-        `UPDATE memo SET token_reg = 1
-          WHERE key IN (SELECT substr(key, 11) FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
-      );
-      sql.exec(
-        `DELETE FROM _rm_meta WHERE (key > 'token_took:' AND key < 'token_took;') OR (key > 'token_reg:' AND key < 'token_reg;')`
-      );
       // 2. The run's start facts and bookkeeping on its row.
       for (const column of [
         "info TEXT",
@@ -1190,6 +1181,23 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       ]) {
         sql.exec(`ALTER TABLE run ADD COLUMN ${column}`);
       }
+      if (sql.exec(`SELECT 1 FROM run LIMIT 1`).toArray().length === 0) return;
+      // 3. A token wait's delivery and registration, from the `_rm_meta`
+      //    keys that held them.
+      sql.exec(
+        `UPDATE memo SET took = (SELECT substr(m.key, 12) FROM _rm_meta m
+                                  WHERE m.key > 'token_took:' AND m.key < 'token_took;' AND m.value = memo.key LIMIT 1)
+          WHERE key IN (SELECT value FROM _rm_meta WHERE key > 'token_took:' AND key < 'token_took;')`
+      );
+      sql.exec(
+        `UPDATE memo SET token_reg = 1
+          WHERE key IN (SELECT substr(key, 11) FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      sql.exec(
+        `DELETE FROM _rm_meta WHERE (key > 'token_took:' AND key < 'token_took;') OR (key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      // 4. The start facts and bookkeeping from `_rm_meta`, and the newest
+      //    attempt and version from their tables.
       const facts = RUN_INFO_KEYS.map((k) => `'${k}'`).join(", ");
       const meta = (key: string) => `(SELECT value FROM _rm_meta WHERE key = '${key}')`;
       // The index row's stamp becomes the run row's `updated_at`, which
@@ -1215,16 +1223,11 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
           version = (
             SELECT json_object('pass', pass, 'version', version, 'tag', tag, 'source', source, 'app', app, 'at', at)
               FROM run_version ORDER BY pass DESC LIMIT 1)`);
-      sql.exec(
-        `DELETE FROM run_attempt WHERE attempt = (SELECT MAX(attempt) FROM run_attempt) AND EXISTS (SELECT 1 FROM run)`
-      );
-      sql.exec(
-        `DELETE FROM run_version WHERE pass = (SELECT MAX(pass) FROM run_version) AND EXISTS (SELECT 1 FROM run)`
-      );
+      sql.exec(`DELETE FROM run_attempt WHERE attempt = (SELECT MAX(attempt) FROM run_attempt)`);
+      sql.exec(`DELETE FROM run_version WHERE pass = (SELECT MAX(pass) FROM run_version)`);
       sql.exec(
         `DELETE FROM _rm_meta WHERE key IN (${facts}, 'pass_count', 'pass_lease', 'dispatch_lease',
-           'duties', 'prune_at', 'index_stamp', 'index_at', 'index_old', 'index_landed')
-         AND EXISTS (SELECT 1 FROM run)`
+           'duties', 'prune_at', 'index_stamp', 'index_at', 'index_old', 'index_landed')`
       );
     },
   },
