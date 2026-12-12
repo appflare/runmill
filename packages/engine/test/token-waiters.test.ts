@@ -246,6 +246,31 @@ describe("completions kept on an id that has been used", () => {
     expect(await register(key, "run_c", c)).toEqual(enc("two"));
   });
 
+  it("hands a retried registration the completion it took, whatever arrived in between", async () => {
+    const key = "retry-after-handback";
+    await used(key);
+    const b = await created();
+    expect(await complete(key, { note: "two" })).toBe(true);
+    // B takes it, and the reply carrying it is lost.
+    expect(await register(key, "run_b", b)).toEqual(enc("two"));
+    const c = await created();
+    // C's own early completion arrives. The kept one is offered back to B,
+    // which answers without taking it: it is still registering.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, "run_b" as RunId)],
+      modes: ["unreached"],
+      maxFaults: 1,
+    });
+    expect(await complete(key, { note: "three" })).toBe(true);
+    setChaosInjector(testEnv, undefined);
+    // B's registration of the same wait is retried, and gets what it took.
+    expect(await register(key, "run_b", b)).toEqual(enc("two"));
+    expect(await register(key, "run_c", c)).toEqual(enc("three"));
+  });
+
   it("refuses a completion beyond the ten it keeps", async () => {
     const key = "kept-cap";
     await used(key);
