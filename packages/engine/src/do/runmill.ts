@@ -11094,7 +11094,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // Worked out before anything is stored, so a cron with no future run is
       // refused rather than saved.
-      const heldRaw = keepsTick && prev.active ? this.#meta("next_tick") : undefined;
+      const heldRaw = keepsTick && prev.active ? this.#tickMeta("next") : undefined;
       const next = !spec.active
         ? undefined
         : heldRaw !== undefined
@@ -11107,8 +11107,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             this.#oweDirectoryState(spec, prev);
           }
           this.#setMeta("schedule_spec", JSON.stringify(spec));
-          if (next !== undefined) this.#setMeta("next_tick", String(next));
-          else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+          this.#setTicks({ next: next ?? null });
           this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
           // A tick that was failing is one this change replaced, unless it kept it.
           if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
@@ -11256,7 +11255,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // state still owes is settled here: the alarm, the hub's lease and the
         // directories. A reset after that change committed and before it
         // finished leaves them owed, and the caller's retry lands here.
-        const nextRaw = this.#meta("next_tick");
+        const nextRaw = this.#tickMeta("next");
         await this.#settleSchedule(
           !prev.active
             ? "drop"
@@ -11278,8 +11277,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         spec.version = this.#nextScheduleVersion(now);
         this.#oweDirectoryState(spec, prev);
         this.#setMeta("schedule_spec", JSON.stringify(spec));
-        if (next !== undefined) this.#setMeta("next_tick", String(next));
-        else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+        this.#setTicks({ next: next ?? null });
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
         return next === undefined ? "drop" : { taskId: spec.taskId, next, force: true };
       });
@@ -11304,8 +11302,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       const pending = Object.keys(this.#loadDirOwed()?.ops ?? {}).some((target) => !target.startsWith("spill:"));
       if (!spec) return pending ? { active: false, directoryPending: true } : { active: false };
-      const nextRaw = this.#meta("next_tick");
-      const lastRaw = this.#meta("last_tick");
+      const nextRaw = this.#tickMeta("next");
+      const lastRaw = this.#tickMeta("last");
       return {
         active: spec.active,
         taskId: spec.taskId,
@@ -11347,7 +11345,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
           this.#owePayloadDrop(spec?.payloadJson);
           this.#sql.exec(
-            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail', 'sched_payload_missing')`
+            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_ticks', 'sched_tick_fail', 'sched_payload_missing')`
           );
           // What is left is the version a later create must stay above, for as
           // long as a directory may hold this removal's tombstone. After that
@@ -11381,7 +11379,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (target.startsWith("spill:")) copies.add(target.slice("spill:".length));
       }
       this.#sql.exec(
-        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease', 'sched_tick_fail', 'sched_payload_missing')`
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_ticks', 'sched_dir_owed', 'hub_lease', 'sched_tick_fail', 'sched_payload_missing')`
       );
       // Nothing is left to retry these, so they are sent once, as the
       // destroyer's own sweep of the environment's copies would be.
@@ -11496,7 +11494,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         err
       );
       const spec = this.#loadScheduleSpec();
-      const nextRaw = this.#meta("next_tick");
+      const nextRaw = this.#tickMeta("next");
       const alert =
         !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
         now - fail.since >= SCHEDULE_GRACE_MS;
@@ -11521,6 +11519,47 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
         }
       };
+    }
+
+    /**
+     * The schedule's next or last tick as stored, a number in text. A full
+     * schedule object keeps them in two rows, `next_tick` and `last_tick`; a
+     * lean one in one, `sched_ticks`, so a tick that moves both writes one
+     * row.
+     */
+    #tickMeta(which: "next" | "last"): string | undefined {
+      if (this.#object?.layout !== "lean") return this.#meta(which === "next" ? "next_tick" : "last_tick");
+      const raw = this.#meta("sched_ticks");
+      if (raw === undefined) return undefined;
+      const at = (JSON.parse(raw) as { n?: number; l?: number })[which === "next" ? "n" : "l"];
+      return at === undefined ? undefined : String(at);
+    }
+
+    /** Set (a number) or clear (null) the next and last tick; one left out stays. */
+    #setTicks(change: { next?: number | null; last?: number | null }): void {
+      if (this.#object?.layout !== "lean") {
+        for (const [which, key] of [["next", "next_tick"], ["last", "last_tick"]] as const) {
+          const at = change[which];
+          if (at === undefined) continue;
+          if (at === null) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, key);
+          else this.#setMeta(key, String(at));
+        }
+        return;
+      }
+      const pick = (which: "next" | "last") => {
+        const at = change[which];
+        if (at === null) return undefined;
+        if (at !== undefined) return at;
+        const held = this.#tickMeta(which);
+        return held === undefined ? undefined : Number(held);
+      };
+      const n = pick("next");
+      const l = pick("last");
+      if (n === undefined && l === undefined) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_ticks'`);
+        return;
+      }
+      this.#setMeta("sched_ticks", JSON.stringify({ ...(n !== undefined ? { n } : {}), ...(l !== undefined ? { l } : {}) }));
     }
 
     /** A tick went through: forget the failures before it. */
@@ -11567,7 +11606,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #armScheduleAlarm(): Promise<void> {
       let at: number | undefined;
       const spec = this.#loadScheduleSpec();
-      const nextRaw = this.#meta("next_tick");
+      const nextRaw = this.#tickMeta("next");
       if (spec?.active && nextRaw !== undefined) {
         // A tick that failed is due already; its retry is what comes next.
         at = this.#loadTickFail()?.at ?? Number(nextRaw) - this.#clockOffset;
@@ -11906,7 +11945,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!spec?.active) return undefined;
       const now = this.#now();
       const nextOf = (from: number) => this.#nextTickOrEnd(spec, from);
-      const storedRaw = this.#meta("next_tick");
+      const storedRaw = this.#tickMeta("next");
       const stored = storedRaw !== undefined ? Number(storedRaw) : nextOf(now);
       // However far behind, one run fires, for the latest due tick, and the
       // rest expire: a schedule woken days late does not fire once per
@@ -11929,7 +11968,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           spec.queue,
           shardIndexFor(spec.concurrencyKey ?? idempotencyKey, shardsOf(spec.queue))
         );
-        const lastRaw = this.#meta("last_tick");
+        const lastRaw = this.#tickMeta("last");
         const scheduleTick: ScheduleTick = {
           id: spec.id ?? who.key,
           key: who.key,
@@ -12003,7 +12042,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#meta("schedule_spec") !== specRaw) {
         const current = this.#loadScheduleSpec();
         if (fired !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
-          this.#setMeta("last_tick", String(fired.last));
+          this.#setTicks({ last: fired.last });
         }
         return undefined;
       }
@@ -12014,8 +12053,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub is awaiting a tick it kicked, so it is told nothing: it reads
       // the lease from the kick's answer.
       await this.#commitSchedule(() => {
-        if (fired !== undefined) this.#setMeta("last_tick", String(fired.last));
-        this.#setMeta("next_tick", String(next));
+        this.#setTicks({ next, ...(fired !== undefined ? { last: fired.last } : {}) });
         return tickOpts.viaHub ? undefined : { taskId: spec.taskId, next };
       }, { tick: true });
       if (!tickOpts.viaHub) return undefined;
@@ -12074,8 +12112,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#oweDirectoryState(ended, spec);
         }
         this.#setMeta("schedule_spec", JSON.stringify(ended));
-        if (lastTick !== undefined) this.#setMeta("last_tick", String(lastTick));
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('next_tick', 'sched_tick_fail')`);
+        this.#setTicks({ next: null, ...(lastTick !== undefined ? { last: lastTick } : {}) });
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
         // A kick from the hub learns it from the answer, and drops the row.
         return tickOpts.viaHub ? undefined : "drop";
       });

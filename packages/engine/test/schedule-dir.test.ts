@@ -747,15 +747,23 @@ describe("a change while a tick is enqueuing", () => {
     alertDeliveries.filter(
       (d) => d.delivery.env === testEnv && (d.delivery as AlertDelivery).event.type === "schedule.missed"
     );
+  /** The tick rows and the lease, as a full schedule keeps them (a lean one's `sched_ticks` read as those). */
   const meta = (id: string) =>
-    runInDurableObject(s(id) as unknown as DurableObjectStub, async (_i, state) =>
-      Object.fromEntries(
-        state.storage.sql
-          .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('next_tick', 'last_tick', 'hub_lease')`)
-          .toArray()
-          .map((r) => [r.key, r.value])
-      )
-    );
+    runInDurableObject(s(id) as unknown as DurableObjectStub, async (_i, state) => {
+      const out: Record<string, string> = {};
+      for (const r of state.storage.sql
+        .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('next_tick', 'last_tick', 'sched_ticks', 'hub_lease')`)
+        .toArray()) {
+        if (r.key !== "sched_ticks") {
+          out[String(r.key)] = String(r.value);
+          continue;
+        }
+        const t = JSON.parse(String(r.value)) as { n?: number; l?: number };
+        if (t.n !== undefined) out.next_tick = String(t.n);
+        if (t.l !== undefined) out.last_tick = String(t.l);
+      }
+      return out;
+    });
   /** Fire the next tick with its enqueue held, and run `during` meanwhile. */
   const tickWith = async (id: string, during: () => Promise<unknown>) => {
     setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["enqueue"], modes: ["delay"], delayMs: 800, maxFaults: 1 });

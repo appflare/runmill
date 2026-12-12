@@ -19,6 +19,7 @@ import {
   newRunId,
   queueDOName,
   runDOName,
+  scheduleDOName,
   setChaosInjector,
   tagDOName,
   type IndexRow,
@@ -338,5 +339,41 @@ describe("the queue's alarm", () => {
     // The firing for the first item kept nothing set; its pass armed the next.
     expect(await runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm())).not.toBeNull();
     expect(superjson.parse((await settled(ns, e, later.runId)).output!)).toBe(4);
+  });
+});
+
+describe("a lean schedule's tick times", () => {
+  it("are one row, and read back after a reset as the next tick and the last", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("ticks");
+    const key = "simple::every";
+    type Stub = {
+      configureSchedule(a: unknown): Promise<unknown>;
+      scheduleState(): Promise<{ nextTick?: number; lastTick?: number; active: boolean }>;
+      advanceClock(ms: number): Promise<void>;
+      deleteSchedule(): Promise<boolean>;
+    };
+    const s = () => stubIn<Stub>(ns, scheduleDOName(e, key));
+    await s().configureSchedule({ env: e, key, taskId: "simple", queue: "simple", everyMs: 60_000, payloadJson: payload({ n: 1 }) });
+    const before = await s().scheduleState();
+    await s().advanceClock(61_000);
+    const ticked = await s().scheduleState();
+    expect(ticked.lastTick).toBe(before.nextTick);
+    expect(ticked.nextTick).toBe(before.nextTick! + 60_000);
+    const rows = await runInDurableObject(raw(ns, scheduleDOName(e, key)), async (_i, state) =>
+      state.storage.sql
+        .exec(`SELECT key FROM _rm_meta WHERE key IN ('next_tick', 'last_tick', 'sched_ticks') ORDER BY key`)
+        .toArray()
+        .map((r) => r.key)
+    );
+    const lean = rows.includes("sched_ticks");
+    expect(rows).toEqual(lean ? ["sched_ticks"] : ["last_tick", "next_tick"]);
+    await reset(raw(ns, scheduleDOName(e, key)));
+    const after = await waitFor(() => s().scheduleState(), () => true);
+    expect([after.nextTick, after.lastTick]).toEqual([ticked.nextTick, ticked.lastTick]);
+    // The alarm is still set for the next tick.
+    const alarm = await runInDurableObject(raw(ns, scheduleDOName(e, key)), async (_i, state) => state.storage.getAlarm());
+    expect(alarm).not.toBeNull();
+    await s().deleteSchedule();
   });
 });

@@ -120,7 +120,10 @@ describe("a cron with a year field", () => {
       const spec = JSON.parse(String(row.value));
       spec.cron = oneOff(at);
       state.storage.sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'schedule_spec'`, JSON.stringify(spec));
+      // A full schedule keeps its next tick in its own row, a lean one with
+      // its last tick in `sched_ticks`.
       state.storage.sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'next_tick'`, String(at));
+      state.storage.sql.exec(`UPDATE _rm_meta SET value = json_set(value, '$.n', ?) WHERE key = 'sched_ticks'`, at);
     });
     await s.advanceClock(parseDuration("3h"));
     await until(runs, (r) => r.length === 1, "the last run");

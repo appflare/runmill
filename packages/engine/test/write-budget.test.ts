@@ -76,7 +76,7 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
   triggerAndWait: { queue: 16, index: 10 },
   // Two tags.
   "tags + metadata": { queue: 5, index: 4, tag: 8 },
-  "schedule tick": { queue: 6, index: 6, schedule: 3 },
+  "schedule tick": { queue: 6, index: 6, schedule: 2 },
 };
 
 /**
