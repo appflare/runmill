@@ -50,6 +50,19 @@ interface RunStub {
   resume(): Promise<unknown>;
 }
 
+/**
+ * Poll until the park of a run that has just parked has landed in `bucket`:
+ * the status is written before the park's index write is sent, so a fault
+ * set up after the status alone could catch that write.
+ */
+async function parkedIn(bucket: string, runId: RunId): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!(await rowsIn(bucket, runId)).includes("waiting")) {
+    if (Date.now() > deadline) throw new Error(`the park never landed in ${bucket}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 /** Poll a run until its status is `status`. */
 async function statusOf(run: RunStub, status: string): Promise<void> {
   const deadline = Date.now() + 5_000;
@@ -353,7 +366,7 @@ describe("index rows the run must not lose or leave behind", () => {
     const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `lost-${testEnv}` }) };
     const first = run.start(startArgs);
     const slowBucket = (await faults(1))[0]!.target;
-    await statusOf(run, "waiting");
+    await parkedIn(slowBucket, runId);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
     // From here every index write fails, retries included: the pass's write
     // into the newer bucket.
@@ -399,8 +412,7 @@ describe("index rows the run must not lose or leave behind", () => {
     });
     const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `undo-${testEnv}` }) };
     const first = run.start(startArgs);
-    await faults(1);
-    await statusOf(run, "waiting");
+    await parkedIn((await faults(1))[0]!.target, runId);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
     // The pass's `waiting` write into the newer bucket hangs and fails.
     setChaosInjector(testEnv, {
@@ -453,7 +465,7 @@ describe("index rows the run must not lose or leave behind", () => {
     const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `older-${testEnv}` }) };
     const first = run.start(startArgs);
     const oldBucket = (await faults(1))[0]!.target;
-    await statusOf(run, "waiting");
+    await parkedIn(oldBucket, runId);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
     setChaosInjector(testEnv, {
       seed: 2,
