@@ -134,10 +134,13 @@ async function seedFakes(key: string, n: number, delayMs?: number): Promise<stri
   return ids;
 }
 
-/** Whether a delivery is in progress on `key`'s token object. */
+/**
+ * Whether a delivery is in progress on `key`'s token object: its state row,
+ * `token_used`, holds one, and `1` when there is none.
+ */
 const delivering = (key: string): Promise<boolean> =>
   runInDurableObject(tokenDO(key), async (_i, state) =>
-    state.storage.sql.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_delivery'`).toArray().length > 0
+    state.storage.sql.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_used' AND value <> '1'`).toArray().length > 0
   );
 
 async function abort(key: string): Promise<void> {
@@ -236,6 +239,53 @@ describe("a delivery larger than one wave", () => {
     // Nobody took it, so it ends held.
     await waitFor(() => delivering(key), (out) => !out);
     expect(await registerEarly(key, "run_next")).toEqual({ buffered: superjson.stringify({ note: "first" }) });
+  });
+});
+
+describe("the token object's state row", () => {
+  it("finishes a delivery an engine before this one began in two rows", async () => {
+    const key = "legacy-rows";
+    const runId = "run_legacy1" as RunId;
+    expect((await start(runId, key)).status).toBe("waiting");
+    // What that engine left when it was cut off before its first offer: the
+    // delivery and its result in rows of their own, and the id marked used.
+    await runInDurableObject(tokenDO(key), async (_i, state) => {
+      const sql = state.storage.sql;
+      const put = (k: string, v: string) =>
+        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, k, v);
+      put("token_delivery", JSON.stringify({ id: "legacy-delivery", at: Date.now(), cursor: "token_waiter:", accepted: false }));
+      put("token_delivery_result", superjson.stringify({ note: "old" }));
+      put("token_used", "1");
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    expect(await delivering(key)).toBe(false);
+    expect(await runDurableObjectAlarm(tokenDO(key))).toBe(true);
+    const done = await waitFor(() => runStub(runId).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "old" } });
+    const rows = await runInDurableObject(tokenDO(key), async (_i, state) =>
+      state.storage.sql
+        .exec(`SELECT key, value FROM _rm_meta WHERE key LIKE 'token_%' ORDER BY key`)
+        .toArray()
+        .map((r) => [r.key, r.value])
+    );
+    expect(rows).toEqual([["token_used", "1"]]);
+  });
+
+  it("keeps the id used once its only waiter row goes without a delivery", async () => {
+    const key = "used-after-unregister";
+    const token = tokenObj(key) as unknown as TokenStub & {
+      unregisterToken(a: { env: string; key: string; runId: RunId; waitKey: string }): Promise<void>;
+    };
+    // A run registers and its wait ends without the token: no row of it is left.
+    await token.registerToken({ env: testEnv, key, runId: "run_first" as RunId, waitKey: "k" });
+    await token.unregisterToken({ env: testEnv, key, runId: "run_first" as RunId, waitKey: "k" });
+    expect(await waiterRows(key)).toEqual([]);
+    // A completion nobody waits for is kept. A run created after it arrived
+    // does not take it on an id a run has used.
+    expect(await complete(key, { note: "for someone else" })).toBe(true);
+    expect(
+      await token.registerToken({ env: testEnv, key, runId: "run_later" as RunId, waitKey: "k", createdAt: Date.now() + 60_000 })
+    ).toEqual({});
   });
 });
 

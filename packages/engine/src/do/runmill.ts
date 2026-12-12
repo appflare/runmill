@@ -2136,16 +2136,31 @@ const TOKEN_DELIVERY_ALARM_OFFERS = 400;
  */
 const TOKEN_DELIVERY_BACKSTOP_MS = 5_000;
 /**
- * `_rm_meta` keys of the delivery in progress, of the result it carries, and
- * of the mark that its completing call has been answered, so it cannot be
- * refused now. The mark is a row of its own because a retried call writes it
- * while the delivery's own step may be writing the delivery.
+ * `_rm_meta` key of a token object's state row: there once a run's
+ * registration on the id has to be remembered past the run's own waiter row,
+ * and holding the delivery in progress, with the result it carries, while
+ * there is one (see `#tokenState`). One row, so a delivery costs one write to
+ * begin and one to end, and the id counts as used from the first delivery on
+ * without a write of its own. A run that registers and finds no state row is
+ * known by its waiter row (see `#tokenUsed`).
+ */
+const TOKEN_USED = "token_used";
+/** The state row's value when no delivery is in progress. */
+const TOKEN_IDLE = "1";
+/**
+ * Where an engine before this one kept the delivery in progress and its
+ * result, in two rows. Read until a step of the delivery moves it into the
+ * state row, and removed when it finishes.
  */
 const TOKEN_DELIVERY = "token_delivery";
 const TOKEN_DELIVERY_RESULT = "token_delivery_result";
+/**
+ * `_rm_meta` key of the mark that a delivery's completing call has been
+ * answered, so it cannot be refused now. The mark is a row of its own
+ * because a retried call writes it while the delivery's own step may be
+ * writing the delivery.
+ */
 const TOKEN_DELIVERY_ANSWERED = "token_delivery_answered";
-/** `_rm_meta` key a token object holds once any run has registered on it. */
-const TOKEN_USED = "token_used";
 /** `_rm_meta` key prefix of a delivery's result while a waiter row still owes it. */
 const TOKEN_OWED_PREFIX = "token_owed:";
 const TOKEN_OWED_END = `${TOKEN_OWED_PREFIX}\uffff`;
@@ -13554,10 +13569,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A completion moved over from older code's hold expires on this
       // object's alarm, which nothing else on this call sets.
       if (this.#adoptLegacyHeldResult(args.key) && this.#tokenDelivery() === undefined) await this.#armTokenAlarm();
-      const used = this.#meta(TOKEN_USED) !== undefined;
-      if (!used) this.#setMeta(TOKEN_USED, "1");
+      const used = this.#tokenUsed();
       const buffered = this.#takeKept(args.runId, args.waitKey, used ? args.createdAt : undefined);
-      if (buffered !== undefined) return { buffered };
+      if (buffered !== undefined) {
+        // A run handed a result leaves no waiter row to say it registered.
+        if (!used) this.#setMeta(TOKEN_USED, TOKEN_IDLE);
+        return { buffered };
+      }
+      // Its waiter row says the id is used from here on (`#tokenUsed`).
       const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
       // The same wait registering again (a retried call, a later pass) keeps
       // what its row already says; a new wait of the run starts clean.
@@ -13611,7 +13630,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // caller retrying after a reset or a lost reply: the delivery is its
         // completion, and the alarm carries it on. Any other result is a
         // later completion, which the first one beats.
-        if (this.#meta(TOKEN_DELIVERY_RESULT) !== args.resultJson) return false;
+        if (current.result !== args.resultJson) return false;
         this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
         await this.#setAlarm(Date.now());
         return true;
@@ -13636,8 +13655,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         cursor: TOKEN_WAITER_PREFIX,
         accepted: false,
       };
-      this.#setMeta(TOKEN_DELIVERY_RESULT, args.resultJson);
-      this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
+      this.#writeTokenDelivery(delivery, args.resultJson);
       // Nothing resumes a delivery its caller abandoned but this alarm. One
       // due sooner (an owed offer's retry) does that as well, and stays.
       await this.#armAlarmAt(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
@@ -13660,6 +13678,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // does not speak for.
       if (this.#waiterRow(metaKey)?.w !== args.waitKey) return;
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, metaKey);
+      // The id stays used once its last waiter row goes (see `#tokenUsed`).
+      if (!this.#tokenUsed()) this.#setMeta(TOKEN_USED, TOKEN_IDLE);
     }
 
     /**
@@ -13714,9 +13734,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
     }
 
-    #tokenDelivery(): TokenDelivery | undefined {
+    /**
+     * The delivery in progress and the result it carries: in the state row
+     * (`TOKEN_USED`, as `<delivery JSON>\n<result>`), or in the two rows an
+     * engine before this one kept them in.
+     */
+    #tokenDelivery(): (TokenDelivery & { result: string }) | undefined {
+      const state = this.#meta(TOKEN_USED);
+      if (state !== undefined && state !== TOKEN_IDLE) {
+        const cut = state.indexOf("\n");
+        return { ...(JSON.parse(state.slice(0, cut)) as TokenDelivery), result: state.slice(cut + 1) };
+      }
       const raw = this.#meta(TOKEN_DELIVERY);
-      return raw === undefined ? undefined : (JSON.parse(raw) as TokenDelivery);
+      if (raw === undefined) return undefined;
+      return { ...(JSON.parse(raw) as TokenDelivery), result: this.#meta(TOKEN_DELIVERY_RESULT)! };
+    }
+
+    /** Write the delivery in progress, with its result, to the state row: one row. */
+    #writeTokenDelivery(delivery: TokenDelivery, result: string): void {
+      const { id, at, cursor, accepted } = delivery;
+      this.#setMeta(TOKEN_USED, `${JSON.stringify({ id, at, cursor, accepted } satisfies TokenDelivery)}\n${result}`);
+    }
+
+    /**
+     * Whether a run has registered on this id: the state row, written once
+     * a delivery begins, a waiter row goes with no delivery to follow, or a
+     * run is handed a kept result, or else a waiter row, which a registering
+     * run writes. Every waiter row's removal is one of those cases or happens
+     * while a delivery holds the state row, so the answer never turns false.
+     */
+    #tokenUsed(): boolean {
+      if (this.#meta(TOKEN_USED) !== undefined) return true;
+      return (
+        this.#sql
+          .exec(`SELECT 1 FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_WAITER_PREFIX, TOKEN_WAITER_END)
+          .toArray().length > 0
+      );
     }
 
     #waiterRow(metaKey: string): TokenWaiterRow | undefined {
@@ -13766,11 +13819,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * lost by repeating a wave.
      */
     async #deliveryStepOnce(budget: number): Promise<DeliveryStep> {
-      const stored = this.#tokenDelivery();
-      if (stored === undefined) return { finished: true, answer: true };
-      const delivery = { ...stored };
+      const found = this.#tokenDelivery();
+      if (found === undefined) return { finished: true, answer: true };
+      const { result, ...stored } = found;
+      const delivery: TokenDelivery = { ...stored };
       const { key } = this.#who();
-      const result = this.#meta(TOKEN_DELIVERY_RESULT)!;
       const owes = (row: TokenWaiterRow) => row.done !== delivery.id && row.owe === undefined;
       let offered = 0;
       // The last page was short, so the sweep is through without reading on.
@@ -13809,7 +13862,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }))
           .filter((w) => owes(w.row));
         if (waiters.length > 0 && JSON.stringify(delivery) !== JSON.stringify(stored)) {
-          this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
+          this.#writeTokenDelivery(delivery, result);
         }
         delivery.cursor = String(rows[rows.length - 1]!.key);
         if (waiters.length === 0) continue;
@@ -13846,7 +13899,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         });
         offered += waiters.length;
       }
-      this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
+      this.#writeTokenDelivery(delivery, result);
       return { finished: false };
     }
 
@@ -13856,6 +13909,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #finishDelivery(key: string, delivery: TokenDelivery, result: string): Promise<DeliveryStep> {
       const answered = this.#meta(TOKEN_DELIVERY_ANSWERED) !== undefined;
+      // The state row stays, as the mark that the id is used. The other rows
+      // are there only when the call was answered meanwhile, or when an
+      // engine before this one began the delivery.
+      this.#setMeta(TOKEN_USED, TOKEN_IDLE);
       this.#sql.exec(
         `DELETE FROM _rm_meta WHERE key IN (?, ?, ?)`,
         TOKEN_DELIVERY,
@@ -14004,14 +14061,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Turn the single `token_run` an object written by older code holds into
      * a waiter row, so a run that registered before the upgrade is still
-     * reached by the completion, and count the id as used.
+     * reached by the completion. The row counts the id as used (`#tokenUsed`).
      */
     #adoptLegacyTokenRun(): void {
       const legacy = this.#meta("token_run");
       if (legacy === undefined) return;
       const metaKey = `${TOKEN_WAITER_PREFIX}${legacy}`;
       if (this.#meta(metaKey) === undefined) this.#setMeta(metaKey, "{}");
-      this.#setMeta(TOKEN_USED, "1");
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_run'`);
     }
 
