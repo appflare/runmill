@@ -4078,12 +4078,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Send `event` to every live-tail subscriber, numbered one past the last.
      *
      * The number only has to grow for a subscriber, from the snapshot it was
-     * sent on connecting. So it is counted in memory, and stored only while
-     * someone is subscribed: a subscriber's socket outlives this instance
-     * (the Hibernation API), and the next one must count on from it. A
-     * subscriber's snapshot stores the number it carries (see `#tailSeq`), so
-     * events nobody heard may be counted again after a reset without any
-     * subscriber seeing a number go back.
+     * sent on connecting, and never name two different states. So it is
+     * counted in memory, and stored only while someone is subscribed: a
+     * subscriber's socket outlives this instance (the Hibernation API), and
+     * the next one must count on from it. A subscriber's snapshot stores the
+     * number it carries (see `#tailSeq`). Events nobody heard are not stored,
+     * so after a reset the count may stand at a number a subscriber was sent
+     * with an older state: the first snapshot of a new instance takes the
+     * next number instead (see `#tailSeq`).
      */
     #broadcast(event: Record<string, unknown>): void {
       const subscribers = this.ctx.getWebSockets().filter((ws) => {
@@ -4109,9 +4111,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.#eventSeq ?? Number(this.#meta("event_seq") ?? 0);
     }
 
-    /** The number a new subscriber's snapshot carries, stored so later events count on from it. */
+    /**
+     * The number a new subscriber's snapshot carries, stored so later events
+     * count on from it. An instance that has counted nothing yet cannot know
+     * whether the run changed since the stored number was last sent (events
+     * with nobody listening are not stored, and a reset forgets them), so it
+     * takes the next number: a number is never sent with two different
+     * states, though one may be skipped.
+     */
     #tailSeq(): number {
-      const seq = this.#currentSeq();
+      if (this.#eventSeq === undefined) this.#eventSeq = Number(this.#meta("event_seq") ?? 0) + 1;
+      const seq = this.#eventSeq;
       if (this.#meta("event_seq") !== String(seq)) this.#setMeta("event_seq", String(seq));
       return seq;
     }

@@ -318,6 +318,30 @@ describe("a reset at a run store write", () => {
       ws.close();
     });
 
+    it("never gives a reconnect after a reset the number an earlier snapshot of another state had", async () => {
+      const runId: RunId = `run_tail-${uniq}`;
+      const stub = runStub(runId);
+      expect((await stub.start({ env: testEnv, runId, taskId: "approval", payload: superjson.stringify(null) })).status).toBe("waiting");
+      // A subscriber sees the run waiting, and leaves.
+      const first = await tail(stub);
+      const seen = Math.max(...first.seqs);
+      first.ws.close();
+      await until(
+        () => runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) => state.getWebSockets().length),
+        (n) => n === 0,
+        "the subscriber never left"
+      );
+      // The run completes with nobody listening, and the object resets.
+      await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: true, by: "reset" })));
+      await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+      await reset(runDOName(testEnv, runId));
+      // The snapshot a reconnect gets shows the completed run: a client that
+      // drops what it has seen by number must not take it for the old one.
+      const second = await tail(runStub(runId));
+      expect(second.seqs[0]).toBeGreaterThan(seen);
+      second.ws.close();
+    });
+
     it("never numbers an event at or below one a subscriber was sent before the reset", async () => {
       const runId: RunId = `run_tail-${uniq}`;
       const stub = runStub(runId);

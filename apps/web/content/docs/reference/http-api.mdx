@@ -2188,10 +2188,13 @@ non-GET requests outside the API.
 ## WebSocket protocols
 
 Both streams are read-only and ignore client messages. Every server frame has
-a monotonically increasing `seq`. Runmill stores the sequence for each run or
-tag so it survives hibernation. The initial snapshot contains the current
-value, and each delta increments it. Clients should ignore deltas received
-before the initial snapshot.
+a `seq`, and a connection's `seq` only increases: the initial snapshot carries
+the current value, and each delta increments it. Runmill stores the sequence
+for each run or tag while someone is connected, so it survives hibernation.
+A number is never sent with two different states, but numbers can be skipped:
+after the object restarts, a new connection's snapshot carries the next number
+even when nothing changed. Clients should ignore deltas received before the
+initial snapshot.
 
 ### Run stream
 
