@@ -10,6 +10,9 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  bootstrapMeta,
+  DO_MIGRATIONS,
+  ensureFormat,
   ENGINE_FORMAT_VERSION,
   parseDuration,
   runDOName,
@@ -214,5 +217,52 @@ describe("a token wait stored before format 32", () => {
     expect(
       await settled(() => stub().completeWaitpoint("tok-1", superjson.stringify({ ok: false }), { delivery: String(taken.took) }))
     ).toBe(wait.key);
+  });
+});
+
+describe("rung 32 on a run that took many deliveries", () => {
+  it("moves each taken delivery onto its wait in reads that grow with their number, not its square", async () => {
+    const ns = env.RUNMILL;
+    const stub = ns.get(ns.idFromName(runDOName(`upgrade-took-${++seq}`, "run_upgrade-took" as RunId)));
+    const n = 3_000;
+    await runInDurableObject(stub, async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 31);
+      sql.exec(
+        `INSERT INTO run (id, task_id, status, payload, run_attempts, run_format, created_at, updated_at)
+         VALUES ('run_upgrade-took', 'approval', 'waiting', '{}', 0, 1, 1, 1)`
+      );
+      for (let i = 0; i < n; i++) {
+        sql.exec(
+          `INSERT INTO memo (key, id, kind, seq, status, attempts, token_id, created_at)
+           VALUES (?, 'approval', 'token', ?, 'completed', 1, 'tok', 1)`,
+          `wait-${i}`,
+          i
+        );
+        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, `token_took:delivery-${i}`, `wait-${i}`);
+      }
+      // Count what the rung reads, statement by statement.
+      const cursors: Array<{ rowsRead: number }> = [];
+      const counted = new Proxy(sql, {
+        get(target, prop) {
+          if (prop === "exec") {
+            return (query: string, ...bindings: SqlStorageValue[]) => {
+              const cursor = target.exec(query, ...bindings);
+              cursors.push(cursor);
+              return cursor;
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      ensureFormat(bootstrapMeta(counted), counted, DO_MIGRATIONS);
+      const read = cursors.reduce((total, c) => total + c.rowsRead, 0);
+      // A few reads of each delivery and each wait; the square would be millions.
+      expect(read).toBeLessThan(20 * n);
+      expect(sql.exec(`SELECT took FROM memo WHERE key = 'wait-1234'`).one().took).toBe("delivery-1234");
+      expect(sql.exec(`SELECT COUNT(*) AS c FROM memo WHERE took IS NOT NULL`).one().c).toBe(n);
+      expect(sql.exec(`SELECT COUNT(*) AS c FROM _rm_meta WHERE key LIKE 'token_took:%'`).one().c).toBe(0);
+    });
   });
 });

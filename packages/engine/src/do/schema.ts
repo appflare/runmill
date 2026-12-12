@@ -1184,10 +1184,12 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       if (sql.exec(`SELECT 1 FROM run LIMIT 1`).toArray().length === 0) return;
       // 3. A token wait's delivery and registration, from the `_rm_meta`
       //    keys that held them.
+      // A join, so each delivery finds its wait by the wait's key: one read
+      // of the deliveries and one lookup each, however many there are.
       sql.exec(
-        `UPDATE memo SET took = (SELECT substr(m.key, 12) FROM _rm_meta m
-                                  WHERE m.key > 'token_took:' AND m.key < 'token_took;' AND m.value = memo.key LIMIT 1)
-          WHERE key IN (SELECT value FROM _rm_meta WHERE key > 'token_took:' AND key < 'token_took;')`
+        `UPDATE memo SET took = substr(m.key, 12)
+           FROM (SELECT key, value FROM _rm_meta WHERE key > 'token_took:' AND key < 'token_took;') AS m
+          WHERE memo.key = m.value`
       );
       sql.exec(
         `UPDATE memo SET token_reg = 1
