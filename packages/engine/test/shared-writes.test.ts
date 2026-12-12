@@ -15,6 +15,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  batchDOName,
   indexDOName,
   newRunId,
   queueDOName,
@@ -375,5 +376,32 @@ describe("a lean schedule's tick times", () => {
     const alarm = await runInDurableObject(raw(ns, scheduleDOName(e, key)), async (_i, state) => state.storage.getAlarm());
     expect(alarm).not.toBeNull();
     await s().deleteSchedule();
+  });
+});
+
+describe("an empty call to an object that holds nothing", () => {
+  it("makes no storage: enqueueMany with no items, appendBatchMembers with no members", async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("empty");
+    const tables = (name: string) =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name NOT LIKE '_cf_%'`).toArray().length
+      );
+    const queue = queueDOName(e, "simple");
+    type Stub = Record<string, (a: unknown) => Promise<unknown>>;
+    expect(await stubIn<Stub>(ns, queue).enqueueMany!({ env: e, queue: "simple", items: [] })).toEqual({ runIds: [] });
+    expect(await tables(queue)).toBe(0);
+    const batchId = "batch_empty1";
+    const batch = batchDOName(e, batchId as never);
+    expect(await stubIn<Stub>(ns, batch).appendBatchMembers!({ env: e, batchId, start: 0, members: [] })).toEqual({
+      appended: 0,
+    });
+    expect(await tables(batch)).toBe(0);
+    // A shard that exists still answers an empty call, as before.
+    const { runId } = (await stubIn<Stub>(ns, queue).enqueue!({
+      env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }),
+    })) as { runId: RunId };
+    await settled(ns, e, runId);
+    expect(await stubIn<Stub>(ns, queue).enqueueMany!({ env: e, queue: "simple", items: [] })).toEqual({ runIds: [] });
   });
 });

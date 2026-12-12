@@ -8174,6 +8174,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       chain?: number;
     }): Promise<{ runIds: RunId[] }> {
       this.#ensure();
+      // Nothing to enqueue on a shard that holds nothing: no storage is made
+      // for it. One that exists still runs its dispatch pass below.
+      if (args.items.length === 0 && !this.#hasStorage()) return { runIds: [] };
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
       const runIds: RunId[] = [];
@@ -13862,6 +13865,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       members: BatchMemberSpec[];
     }): Promise<{ appended: number }> {
       this.#ensure();
+      // No members for a batch that holds nothing: no storage is made for it.
+      if (args.members.length === 0 && !this.#hasStorage()) return { appended: 0 };
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "appendBatchMembers");
       const now = this.#now();
