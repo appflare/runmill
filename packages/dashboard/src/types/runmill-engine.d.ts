@@ -557,13 +557,13 @@ export type TraceSpanKind =
   | "wait"
   | "child";
 
-/** A replay pass that ended without settling: its object was reset, or its app went away. */
+/** A replay pass that ended without settling. */
 export interface RunInterruptedPass {
   pass: number;
   attempt: number;
   /** When the pass opened. */
   startedAt: number;
-  /** When the next pass opened and found this one cut off. */
+  /** When it was first found cut off: by a read, the next pass opening, or the write that ended the run. */
   foundAt: number;
 }
 

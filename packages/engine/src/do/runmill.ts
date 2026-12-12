@@ -539,8 +539,9 @@ export interface RunSnapshot {
   drift?: RunDriftRecord[];
   /**
    * Passes that ended without settling, oldest first and at most the latest
-   * `MAX_INTERRUPTED_PASSES`: the run's object was reset while one ran (a
-   * deploy, an eviction, a crash), or the app running it went away. Absent
+   * `MAX_INTERRUPTED_PASSES`. Most often the run's object was reset while one
+   * ran (a deploy, an eviction, a crash) or the app running it went away; an
+   * error in the engine before the settle leaves one too. Absent
    * for a run with none.
    */
   interrupted?: RunInterruptedPass[];

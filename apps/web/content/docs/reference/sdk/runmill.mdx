@@ -2501,13 +2501,18 @@ interface RunInterruptedPass {
   attempt: number;
   /** When the pass opened. */
   startedAt: number;
-  /** When the next pass opened and found it cut off. */
+  /**
+   * When it was first found cut off: by a read of the run, by the next pass
+   * opening, or by the write that ended the run.
+   */
   foundAt: number;
 }
 ```
 
-A pass is interrupted when the run's object was reset while it ran (a deploy,
-an eviction, a crash) or the app running it went away. See
+A pass is interrupted when it ended without settling. Most often the run's
+object was reset while it ran (a deploy, an eviction, a crash) or the app
+running it went away; an error in the engine before the settle leaves one too.
+See
 [Interrupted passes](/docs/concepts/observability#interrupted-passes).
 
 ```ts

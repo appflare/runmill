@@ -44,8 +44,8 @@ export interface PublicRun<O = unknown> {
    */
   pendingVersion?: RunPendingVersionInfo;
   /**
-   * Passes that ended without settling, oldest first: the run's object was
-   * reset while one ran, or its app went away. Absent for a run with none.
+   * Passes that ended without settling, oldest first. Absent for a run with
+   * none.
    */
   interrupted?: RunInterruptedPass[];
 }

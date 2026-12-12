@@ -176,13 +176,17 @@ that writes more drops the oldest and reports `truncated: true` on the trace.
 
 ### Interrupted passes
 
-A pass can end without settling: the run's Durable Object was reset while the
-pass ran (a deploy, an eviction, an out-of-memory crash), or the app running it
-went away. The run carries on with the next pass, which replays the steps that
-finished and runs the one that was cut off again. That next pass also records
-the cut-off pass, and the trace shows it as an `interrupted` span from the
-pass's start to the moment the next pass found it. The pass died somewhere
-along that bar, not at its end. The run snapshot lists the same passes as
+A pass can end without settling. Most often the run's Durable Object was reset
+while the pass ran (a deploy, an eviction, an out-of-memory crash) or the app
+running it went away; an error in the engine before the settle does it too. The
+run carries on with the next pass, which replays the steps that finished and
+runs the one that was cut off again.
+
+The trace shows such a pass as an `interrupted` span, from the pass's start to
+the moment it was first found cut off: by a read of the run, by the next pass
+opening, or by the write that ended the run. The pass ended somewhere along
+that bar, not at its end. A pass that waited for an app and never reached it
+ran nothing, and is not shown. The run snapshot lists the same passes as
 `interrupted`, and a run keeps its latest 10.
 
 A running step's start is not stored, because storing it would cost a row

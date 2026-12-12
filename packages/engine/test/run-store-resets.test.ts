@@ -163,6 +163,8 @@ describe("a reset at a run store write", () => {
     // that found it, and the step once, run to its end by that pass.
     expect(cutPasses(trace)).toEqual([[1, "failed", "attempt:1"]]);
     const cut = trace.spans.find((s) => s.kind === "interrupted")!;
+    // What is known, not a guess at why.
+    expect(cut.error).toEqual({ name: "PassInterrupted", message: "the pass ended without settling" });
     expect(done.interrupted).toEqual([{ pass: 1, attempt: 1, startedAt: cut.startedAt, foundAt: cut.endedAt }]);
     expect(stepSpans(trace, "one").map((s) => [s.status, s.attempt, s.meta?.pass])).toEqual([["completed", 1, 2]]);
     expect(cut.startedAt).toBeLessThanOrEqual(stepSpans(trace, "one")[0]!.startedAt);

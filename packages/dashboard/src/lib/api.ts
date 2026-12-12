@@ -250,8 +250,8 @@ export interface RunDetail {
   /** Since when a `pending-version` run has waited for its task. Absent for every other status. */
   pendingVersion?: RunPendingVersionInfo;
   /**
-   * Passes that ended without settling, oldest first: the run's object was
-   * reset while one ran, or its app went away. Absent for a run with none.
+   * Passes that ended without settling, oldest first. Absent for a run with
+   * none.
    */
   interrupted?: RunInterruptedPass[];
 }

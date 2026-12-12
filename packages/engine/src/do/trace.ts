@@ -21,10 +21,11 @@ export type TraceSpanKind =
   /** Time between the engine asking an app for a pass and the app answering. */
   | "dispatch"
   /**
-   * A replay pass that ended without settling: the run's object was reset
-   * while it ran (a deploy, an eviction, a crash), or the app running it went
-   * away. From the pass's start to when the next pass found it cut off; it
-   * died somewhere in between.
+   * A replay pass that ended without settling. Most often the run's object
+   * was reset while it ran (a deploy, an eviction, a crash) or the app
+   * running it went away; an error in the engine before the settle does it
+   * too. From the pass's start to when it was found cut off; it ended
+   * somewhere in between.
    */
   | "interrupted"
   | "step"
@@ -120,7 +121,10 @@ export interface RunInterruptedPass {
   attempt: number;
   /** When the pass opened. */
   startedAt: number;
-  /** When the next pass opened and found this one cut off. */
+  /**
+   * When it was first found cut off: by a read of the run, by the next pass
+   * opening, or by the write that ended the run.
+   */
   foundAt: number;
 }
 
@@ -327,7 +331,7 @@ export function buildTrace(input: {
       status: "failed",
       error: {
         name: "PassInterrupted",
-        message: "the pass ended without settling: its object was reset, or the app running it went away",
+        message: "the pass ended without settling",
       },
       meta,
     });
