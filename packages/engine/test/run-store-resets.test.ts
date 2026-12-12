@@ -264,6 +264,18 @@ describe("a reset at a run store write", () => {
   it("fails a read once a write went around the run object's SQL handle", async () => {
     const { runId } = await stubEnqueue("reset-points");
     await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    // The settle's duties write the row once more as they land, and that write
+    // drops the copy. A run started at enqueue can read as completed before
+    // they do, so wait for them, then read once to hold the row again.
+    await until(
+      () =>
+        runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) =>
+          String(state.storage.sql.exec(`SELECT duties FROM run`).one().duties)
+        ),
+      (duties) => (JSON.parse(duties) as { p: string[] }).p.length === 0,
+      "the duties never drained"
+    );
+    await runStub(runId).getState();
     // The instance holds the run row now; this write does not tell it so.
     await runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) => {
       state.storage.sql.exec(`UPDATE run SET tags = '["raw"]'`);
