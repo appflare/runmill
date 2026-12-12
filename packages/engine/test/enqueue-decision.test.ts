@@ -184,6 +184,12 @@ async function play(c: Case, e: string, off: boolean) {
     await expectQueueLanesInStep(name, ns);
     return out;
   } finally {
+    // Every case opens two shards; left with their rows, a few hundred of
+    // them ran the test process out of SQLite memory late in a full run.
+    await runInDurableObject(stub, async (_i, state) => {
+      await state.storage.deleteAlarm();
+      await state.storage.deleteAll();
+    });
     setDirectStartOff(e, false);
     setChaosInjector(e, undefined);
   }
