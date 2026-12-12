@@ -28,7 +28,7 @@ export function recomputeLanes(sql: SqlStorage): LaneRow[] {
   return lean ? all.filter((r) => r.head !== null || r.executing >= 2) : all;
 }
 
-function recomputeAllLanes(sql: SqlStorage): LaneRow[] {
+export function recomputeAllLanes(sql: SqlStorage): LaneRow[] {
   const lanes = new Map<string, LaneRow>();
   for (const r of sql
     .exec(`SELECT concurrency_key AS k, state, score, started, metered FROM queue_item`)

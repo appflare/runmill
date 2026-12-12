@@ -19,7 +19,7 @@ import { admitDue, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } 
 import { createLeanLayout } from "../src/do/layout";
 import { FULL_QUEUE, LEAN_QUEUE } from "../src/do/queue-shape";
 import { bootstrapMeta, DO_MIGRATIONS, ENGINE_FORMAT_VERSION, ensureFormat, type RunId } from "../src/index";
-import { expectLanesInStep, recomputeLanes, storedLanes } from "./lanes";
+import { expectLanesInStep, recomputeAllLanes, recomputeLanes, storedLanes } from "./lanes";
 
 let seq = 0;
 
@@ -40,7 +40,13 @@ function legacyAdmitDue(
   now: number,
   limit: number,
   budget: number,
-  executingIn: Map<Lane, number>
+  executingIn: Map<Lane, number>,
+  /**
+   * How equal scores are ordered. The old read on a full shard took them as
+   * its index gave them; a lean shard's rows are given the same order
+   * (`dispatch_ack`, `leased_at`, then arrival) explicitly.
+   */
+  tie = ""
 ): Array<{ runId: RunId; fresh: boolean }> {
   const executing = new Map(executingIn);
   const waiting = new Map<Lane, Array<{ runId: RunId; fresh: boolean }>>();
@@ -48,7 +54,7 @@ function legacyAdmitDue(
     .exec(
       `SELECT run_id, concurrency_key, started, metered FROM queue_item
          WHERE state = 'pending' AND score <= ?${budget === 0 ? " AND started = 1 AND metered IS NULL" : ""}
-       ORDER BY score ASC`,
+       ORDER BY score ASC${tie}`,
       now
     )
     .toArray()) {
@@ -102,6 +108,12 @@ const MANY_LANES: Lane[] = [undefined, ...Array.from({ length: 40 }, (_, i) => `
 
 /** Fill `queue_item` with a random queue state and return the admission inputs. */
 function randomState(sql: SqlStorage, seed: number): Case {
+  // A lean shard records arrival in `seq`, where a full one has the rowid.
+  const lean = sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`).toArray().length > 0;
+  let arrival = 0;
+  const withSeq = (insert: string) =>
+    lean ? insert.replace(/\)\s+VALUES \(/, ", seq) VALUES (").replace(/\)$/, ", ?)") : insert;
+  const seqArg = () => (lean ? [++arrival * 1024] : []);
   const rand = rng(seed);
   const pick = <T>(xs: readonly T[]): T => xs[Math.floor(rand() * xs.length)]!;
   const now = 1_000_000;
@@ -120,13 +132,14 @@ function randomState(sql: SqlStorage, seed: number): Case {
     if (running > 0) executing.set(lane, running);
     for (let i = 0; i < running; i++) {
       sql.exec(
-        `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at)
-           VALUES (?, 't', 'null', ?, 'executing', 1, ?, ?, 1, ?)`,
+        withSeq(`INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at)
+           VALUES (?, 't', 'null', ?, 'executing', 1, ?, ?, 1, ?)`),
         `run_x${seed}e${n++}`,
         now - 10,
         now - 10,
         lane ?? null,
-        now
+        now,
+        ...seqArg()
       );
     }
   }
@@ -139,8 +152,8 @@ function randomState(sql: SqlStorage, seed: number): Case {
     const metered = started === 1 && rand() < 0.3 ? 1 : null;
     const state = rand() < 0.92 ? "pending" : pick(["parked", "executing"]);
     sql.exec(
-      `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at)
-         VALUES (?, ?, 'null', ?, ?, ?, ?, ?, ?, ?, ?)`,
+      withSeq(`INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at)
+         VALUES (?, ?, 'null', ?, ?, ?, ?, ?, ?, ?, ?)`),
       `run_${Math.floor(rand() * 1e9).toString(36)}s${seed}i${i}`,
       pick(["t0", "t1", "t2"]),
       now - 8 + Math.floor(rand() * 12),
@@ -153,7 +166,8 @@ function randomState(sql: SqlStorage, seed: number): Case {
       // they vary independently of anything else, including combinations a
       // live queue would not produce.
       rand() < 0.7 ? started : 1 - started,
-      state === "executing" ? now : rand() < 0.5 ? null : now - Math.floor(rand() * 4)
+      state === "executing" ? now : rand() < 0.5 ? null : now - Math.floor(rand() * 4),
+      ...seqArg()
     );
   }
   // Executing items above were drawn into lanes at random too; count them
@@ -325,18 +339,26 @@ const MOVES = {
   bulkCancel: `DELETE FROM queue_item WHERE task_id = ? AND state != 'executing'`,
   enqueue: `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key)
               VALUES (?, ?, 'null', ?, 'pending', 0, ?, ?)`,
+  enqueueLean: `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, seq)
+              VALUES (?, ?, 'null', ?, 'pending', 0, ?, ?, ?)`,
   renew: `UPDATE queue_item SET leased_at = ?, dispatch_ack = 1 WHERE run_id = ? AND state = 'executing'`,
   rekick: `UPDATE queue_item SET leased_at = ?, dispatch_lease = ?, token_at = NULL, dispatch_ack = 0 WHERE run_id = ?`,
 } as const;
 
 describe("lane records kept by the triggers", () => {
-  it("agree with the items after every change, and admission still matches the old one", async () => {
+  for (const layout of ["full", "lean"] as const) {
+  it(`agree with the items after every change, and admission still matches the old one (${layout} shard)`, async () => {
     const ns = env.RUNMILL;
-    const stub = ns.get(ns.idFromName(`admission-steps-${++seq}`));
+    const stub = ns.get(ns.idFromName(`admission-steps-${layout}-${++seq}`));
+    const lean = layout === "lean";
+    const shape = lean ? LEAN_QUEUE : FULL_QUEUE;
     const outcome = await runInDurableObject(stub, async (_instance, state) => {
       const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
+      if (lean) createLeanLayout(sql, "queue");
+      else ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
       const rung26 = DO_MIGRATIONS.find((m) => m.to === 26)!;
+      // Arrival order for the items the walk enqueues on a lean shard.
+      let arrival = 1e9;
       const seen = { admitted: 0, steps: 0, fullLanes: 0, overLimit: 0, manyLanes: 0, moves: 0 };
       for (let seed = 1; seed <= 200; seed++) {
         const rand = rng(seed * 7919);
@@ -361,13 +383,21 @@ describe("lane records kept by the triggers", () => {
           const records = storedLanes(sql);
           if (records.some((r) => r.executing === limit && r.head !== null)) seen.fullLanes++;
           if (records.some((r) => r.executing > limit)) seen.overLimit++;
-          // The old read on the old plan; see the first test.
-          for (const index of V26_INDEXES) sql.exec(`DROP INDEX IF EXISTS ${index}`);
           const executing = new Map<Lane, number>();
-          for (const r of records) executing.set(r.lane === "" ? undefined : r.lane.slice(1), r.executing);
-          const before = legacyAdmitDue(sql, now, limit, budget, executing);
-          rung26.up(sql);
-          const after = admitDue(sql, now, { limit, budget }, FULL_QUEUE);
+          let before: Array<{ runId: RunId; fresh: boolean }>;
+          if (lean) {
+            // A lean shard keeps no record below its floor: the old read
+            // counted every lane's executing items, as the recount does.
+            for (const r of recomputeAllLanes(sql)) executing.set(r.lane === "" ? undefined : r.lane.slice(1), r.executing);
+            before = legacyAdmitDue(sql, now, limit, budget, executing, ", dispatch_ack, leased_at, seq");
+          } else {
+            // The old read on the old plan; see the first test.
+            for (const index of V26_INDEXES) sql.exec(`DROP INDEX IF EXISTS ${index}`);
+            for (const r of records) executing.set(r.lane === "" ? undefined : r.lane.slice(1), r.executing);
+            before = legacyAdmitDue(sql, now, limit, budget, executing);
+            rung26.up(sql);
+          }
+          const after = admitDue(sql, now, { limit, budget }, shape);
           if (JSON.stringify(after) !== JSON.stringify(before)) {
             return { label, before, after, limit, budget, records };
           }
@@ -404,8 +434,9 @@ describe("lane records kept by the triggers", () => {
                 // `acquire` asks the lane's record, then moves the item.
                 const lane = laneOf(item.k);
                 const recount = recomputeLanes(sql).find((r) => r.lane === (lane === undefined ? "" : `.${lane}`));
-                expect(laneExecuting(sql, lane, FULL_QUEUE), label).toBe(recount?.executing ?? 0);
-                sql.exec(MOVES.setState, laneExecuting(sql, lane, FULL_QUEUE) < limit ? "executing" : "pending", item.run_id);
+                const counted = recomputeAllLanes(sql).find((r) => r.lane === (lane === undefined ? "" : `.${lane}`));
+                expect(laneExecuting(sql, lane, shape), label).toBe((lean ? counted : recount)?.executing ?? 0);
+                sql.exec(MOVES.setState, laneExecuting(sql, lane, shape) < limit ? "executing" : "pending", item.run_id);
                 break;
               }
               case "requeue":
@@ -422,7 +453,9 @@ describe("lane records kept by the triggers", () => {
                 const runId =
                   move === "enqueueAgain" && pending.length ? String(pick(pending).run_id) : `run_n${seed}s${step}n${n++}`;
                 const lanes = rand() < 0.5 ? MANY_LANES : [undefined, "a", "b", "new-lane"];
-                sql.exec(MOVES.enqueue, runId, pick(["t0", "t1", "t2"]), now - 3 + Math.floor(rand() * 8), now, pick(lanes) ?? null);
+                const args = [runId, pick(["t0", "t1", "t2"]), now - 3 + Math.floor(rand() * 8), now, pick(lanes) ?? null];
+                if (lean) sql.exec(MOVES.enqueueLean, ...args, ++arrival * 1024);
+                else sql.exec(MOVES.enqueue, ...args);
                 break;
               }
               case "renew":
@@ -462,7 +495,7 @@ describe("lane records kept by the triggers", () => {
           now += Math.floor(rand() * 4);
         }
         // The engine's own check finds nothing to correct.
-        const check = repairLanes(sql, FULL_QUEUE);
+        const check = repairLanes(sql, shape);
         if (check.fixed.length > 0) return { label: `seed ${seed} check`, fixed: check.fixed };
       }
       sql.exec(`DELETE FROM queue_item`);
@@ -476,6 +509,7 @@ describe("lane records kept by the triggers", () => {
     expect(seen.manyLanes).toBeGreaterThan(20);
     expect(seen.moves).toBeGreaterThan(0);
   });
+  }
 
   it("finds and corrects records that disagree with the items", async () => {
     const ns = env.RUNMILL;
