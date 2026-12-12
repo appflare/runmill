@@ -183,7 +183,10 @@ export async function refreshWindow<R extends WindowRow>(
       return patch === undefined ? [] : [{ ...r, ...patch }];
     });
   }
-  return bounded({ ...win, runs });
+  // A read that reached the list's last row read every row there is, so the
+  // tail the window had no longer resumes anything.
+  const ended = page.next === undefined;
+  return bounded({ runs, next: ended ? undefined : win.next, tail: ended ? "end" : win.tail, size: win.size });
 }
 
 /** The fields of a run's list row that a run's own read gives, for `FetchRun`. */
