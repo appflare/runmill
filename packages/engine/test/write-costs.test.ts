@@ -8,7 +8,8 @@
  * the cursors gave (which is what makes the layout prices trustworthy). The
  * budget that fails a build lives in `write-budget.test.ts`.
  */
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { setRunRowCheck } from "../src/index";
 import {
   IDENTITY_KEYS,
   dropIndexes,
@@ -25,6 +26,11 @@ import {
   withoutRowid,
   type Measurement,
 } from "./meter-scenarios";
+
+// The run row check (see `setup-checks.ts`) reads the row again on every use,
+// and this file counts reads as a deployment makes them.
+beforeAll(() => setRunRowCheck(false));
+afterAll(() => setRunRowCheck(true));
 
 describe("write costs", () => {
   it("prints the rows written by every scenario, and leaner layouts priced by replay", async () => {

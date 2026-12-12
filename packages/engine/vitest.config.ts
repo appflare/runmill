@@ -16,12 +16,15 @@ export default defineWorkersConfig({
     // after the other: side by side they double the load on one workerd
     // and the slowest tests time out.
     projects: [
-      { extends: true, test: { name: "lean", sequence: { groupOrder: 0 } } },
+      {
+        extends: true,
+        test: { name: "lean", setupFiles: ["./test/setup-checks.ts"], sequence: { groupOrder: 0 } },
+      },
       {
         extends: true,
         test: {
           name: "full",
-          setupFiles: ["./test/setup-full-layout.ts"],
+          setupFiles: ["./test/setup-checks.ts", "./test/setup-full-layout.ts"],
           sequence: { groupOrder: 1 },
         },
       },
@@ -53,6 +56,7 @@ export default defineWorkersConfig({
             RUNMILL_ALERT: { className: "TestRunmillAlert", useSQLite: true },
             RUNMILL_APPS: { className: "TestRunmillApps", useSQLite: true },
             RUNMILL_APPS_LOST: { className: "TestRunmillAppsLost", useSQLite: true },
+            RUNMILL_APPS_METER: { className: "TestRunmillAppsMeter", useSQLite: true },
             RUNMILL_PENDING: { className: "TestRunmillPending", useSQLite: true },
             RUNMILL_SPILL: { className: "TestRunmillSpill", useSQLite: true },
             RUNMILL_SPILL_PRUNE: { className: "TestRunmillSpillPrune", useSQLite: true },

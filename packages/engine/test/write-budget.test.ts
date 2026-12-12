@@ -7,19 +7,56 @@
  * lower each one to the new measurement as cuts land, so a change that adds
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
-import { describe, expect, it } from "vitest";
-import { formatMeasurement, IDENTITY_KEYS, scenarios, total } from "./meter-scenarios";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { setRunRowCheck } from "../src/index";
+import {
+  appSteps,
+  formatMeasurement,
+  IDENTITY_KEYS,
+  scenarios,
+  sequentialChildren,
+  total,
+  wakeOfSteps,
+} from "./meter-scenarios";
 import type { MeterRow } from "./meter";
 import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 82, or 83 when the run's dispatch opens a new queue depth bucket
+ * Measured 40, or 41 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 83;
+const WARM_BUDGET = 41;
 /** The first run in an environment: every object it touches is created. Lower as cuts land. */
-const COLD_BUDGET = 131;
+const COLD_BUDGET = 89;
+
+/**
+ * Rows the run object itself writes, schema and alarms included. Lower as
+ * cuts land. A 5-step run: its schema and identity (6), the `memo` table its
+ * first step creates (2), the start (1), the pass's opening (1), one row per
+ * step (5), the settle (1), the duty list's last write (1) and two alarms.
+ */
+const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
+
+/**
+ * Rows the run object writes for a run that parks once and resumes, schema and
+ * alarms included. A token wait keeps the delivery it took and whether the
+ * token object holds it on the wait's own memo row, so it costs no more than
+ * a sleep.
+ */
+const PARKED_RUN_BUDGET = { sleep: 21, token: 21 };
+
+/**
+ * Memo rows a parent writes for each further child it awaits in turn: the
+ * spawn's step and the child's wait, the wait's completion, and the pass
+ * that sees it closing its span. Every pass re-persists each child wait
+ * created ahead of its await, and that write must cost nothing when it
+ * changes nothing, or the cost grows with the square of the children.
+ */
+const MEMO_ROWS_PER_SEQUENTIAL_CHILD = 4;
+
+/** Reads of the run row a wake may make: one per call into the object, and one after each write to it. */
+const WAKE_RUN_ROW_READS = 12;
 
 /**
  * Rows a new object of each role writes to create its storage and record its
@@ -27,7 +64,7 @@ const COLD_BUDGET = 131;
  * object row. A lazy table, created when first written, is not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
-  run: 15,
+  run: 6,
   queue: 29,
   index: 9,
   queuedir: 6,
@@ -42,6 +79,11 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   schedshard: 10,
 };
 
+// The run row check (see `setup-checks.ts`) reads the row again on every use,
+// and this file counts reads as a deployment makes them.
+beforeAll(() => setRunRowCheck(false));
+afterAll(() => setRunRowCheck(true));
+
 describe("row-write budget", () => {
   it("a 5-step run stays within its rows-written budget", async () => {
     const [cold, warm] = await scenarios["5 steps"]!();
@@ -50,6 +92,65 @@ describe("row-write budget", () => {
     const report = `\n${formatMeasurement(cold!)}\n\n${formatMeasurement(warm!)}`;
     expect(warmRows, `warm 5-step run wrote ${warmRows} rows${report}`).toBeLessThanOrEqual(WARM_BUDGET);
     expect(coldRows, `cold 5-step run wrote ${coldRows} rows${report}`).toBeLessThanOrEqual(COLD_BUDGET);
+  });
+
+  it("a run object writes one row per step on top of what a run needs to exist", async () => {
+    const runRows = (rows: MeterRow[]) => total(rows, (r) => r.role === "run").written;
+    const warm = async (name: string) => {
+      const [, m] = await scenarios[name]!();
+      return { rows: runRows(m!.rows), report: formatMeasurement(m!) };
+    };
+    const trivial = await warm("trivial run");
+    const five = await warm("5 steps");
+    const ten = await warm("10 steps");
+    expect(trivial.rows, `a run with no steps wrote ${trivial.rows} rows to its object\n${trivial.report}`).toBeLessThanOrEqual(
+      RUN_OBJECT_BUDGET.trivial
+    );
+    expect(five.rows, `a 5-step run wrote ${five.rows} rows to its object\n${five.report}`).toBeLessThanOrEqual(
+      RUN_OBJECT_BUDGET.fiveSteps
+    );
+    const perStep = (ten.rows - five.rows) / 5;
+    expect(perStep, `each step past five cost ${perStep} rows\n${ten.report}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
+  });
+
+  it("a run that parks on a sleep or a token writes no row beyond its wait to its object", async () => {
+    for (const [name, budget] of [
+      ["wait.for sleep", PARKED_RUN_BUDGET.sleep],
+      ["token wait", PARKED_RUN_BUDGET.token],
+    ] as const) {
+      const [, m] = await scenarios[name]!();
+      const rows = total(m!.rows, (r) => r.role === "run").written;
+      expect(rows, `${name} wrote ${rows} rows to its run object\n${formatMeasurement(m!)}`).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  it("a wake reads each step only as often as the replay does, and the run row a few times", { timeout: 120_000 }, async () => {
+    // The wake replays every step (`#replayMemo`) and three more places read
+    // the whole memo, as before format 32. Nothing else may scan it on the
+    // ordinary path: not a run that never parked on a token looking for
+    // registrations, not the span numbering of a fresh instance.
+    const n = 200;
+    const rows = await wakeOfSteps(n);
+    const memoRead = total(rows, (r) => r.table === "memo").read;
+    const runSelects = rows.filter((r) => r.kind === "SELECT" && r.table === "run").length;
+    expect(memoRead, `a wake of ${n} steps read ${memoRead} memo rows`).toBeLessThanOrEqual(4 * (n + 1) + 10);
+    expect(runSelects, `a wake read the run row ${runSelects} times`).toBeLessThanOrEqual(WAKE_RUN_ROW_READS);
+  });
+
+  it("a parent awaiting children in turn writes the same memo rows for each further child", { timeout: 180_000 }, async () => {
+    const memoRows = async (n: number) => total(await sequentialChildren(n), (r) => r.table === "memo").written;
+    const four = await memoRows(4);
+    const eight = await memoRows(8);
+    const perChild = (eight - four) / 4;
+    expect(perChild, `4 children wrote ${four} memo rows, 8 wrote ${eight}`).toBeLessThanOrEqual(MEMO_ROWS_PER_SEQUENTIAL_CHILD);
+  });
+
+  it("an app writes one memo row per step, as an in-process run does", { timeout: 120_000 }, async () => {
+    const memoRows = async (n: number) => total(await appSteps(n), (r) => r.table === "memo").written;
+    const five = await memoRows(5);
+    const fifteen = await memoRows(15);
+    const perStep = (fifteen - five) / 10;
+    expect(perStep, `5 steps wrote ${five} memo rows, 15 wrote ${fifteen}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

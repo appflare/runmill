@@ -698,10 +698,12 @@ interface PublicRun<O = unknown> {
   drift?: RunDriftRecord[];
   /** Present while the run is `pending-version`: `{ since }`, when it parked. */
   pendingVersion?: RunPendingVersionInfo;
+  /** Replay passes that ended without settling, oldest first. Absent when none did. */
+  interrupted?: RunInterruptedPass[];
 }
 ```
 
-`version`, `drift` and `pendingVersion` have the shapes documented under
+`version`, `drift`, `pendingVersion` and `interrupted` have the shapes documented under
 [`RunSnapshot`](/docs/reference/sdk/runmill#runsnapshot).
 
 `PublicRun` contains decoded output and metadata. The lower-level

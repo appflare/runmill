@@ -13,9 +13,10 @@
  * run object while it is measured, because a read can itself write (a read
  * re-drives a settled run's duties).
  */
-import { env, runDurableObjectAlarm } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import {
+  appsDOName,
   DEFAULT_INDEX_SHARDS,
   newRunId,
   queueDOName,
@@ -24,14 +25,17 @@ import {
   setLegacyLayout,
   shardOf,
   tokenDOName,
+  type AppManifest,
   type RunId,
 } from "../src/index";
+import { appControl } from "./fixtures/worker";
 import { meter, type MeterRow } from "./meter";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL_METER: DurableObjectNamespace;
     RUNMILL_METER_PRUNE: DurableObjectNamespace;
+    RUNMILL_APPS_METER: DurableObjectNamespace;
   }
 }
 
@@ -83,9 +87,32 @@ async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: stri
   }
 }
 
+/**
+ * A write that starts a run's retention: `prune_at` set on the run row (from
+ * format 32), or the `_rm_meta` key an older engine kept it in.
+ */
+export const setsPruneAt = (r: MeterRow): boolean =>
+  r.metaKey === "prune_at" ||
+  (r.table === "run" &&
+    r.kind === "UPDATE" &&
+    /\bprune_at = /.test(r.sql) &&
+    typeof r.bindings?.[r.bindings.length - 1] === "number");
+
+/**
+ * A write that commits a settled run's duty list: the terminal status flip on
+ * the run row (from format 32), or the `_rm_meta` key an older engine kept it
+ * in.
+ */
+export const commitsDuties = (r: MeterRow): boolean =>
+  (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") ||
+  (r.table === "run" &&
+    r.kind === "UPDATE" &&
+    /\bduties = COALESCE/.test(r.sql) &&
+    (r.bindings ?? []).some((b) => typeof b === "string" && b.startsWith('{"p":[')));
+
 /** Runs whose retention alarm is armed, which is the last duty of a settled run. */
 const retained = (rows: MeterRow[]) =>
-  new Set(rows.filter((r) => r.role === "run" && r.metaKey === "prune_at").map((r) => r.obj)).size;
+  new Set(rows.filter((r) => r.role === "run" && setsPruneAt(r)).map((r) => r.obj)).size;
 
 function stub<T>(ns: Ns, name: string): T {
   return ns.get(ns.idFromName(name)) as unknown as T;
@@ -260,7 +287,7 @@ async function scheduleTicks(): Promise<Measurement[]> {
       const born = new Set(
         rows.filter((r) => r.role === "run" && (r.metaKey === "object" || r.metaKey === "do_role")).map((r) => r.obj)
       );
-      return rows.some((r) => r.metaKey === "prune_at" && born.has(r.obj));
+      return rows.some((r) => setsPruneAt(r) && born.has(r.obj));
     };
     await settle(e, whole, `schedule ${temp} tick`, 300);
     await fireQueueAlarms(e, ns);
@@ -278,6 +305,72 @@ async function scheduleTicks(): Promise<Measurement[]> {
  * its prune, counted apart. Cold prunes the only run on its index shard;
  * warm prunes a second run on the same shard.
  */
+/**
+ * A run of `n` steps that sleeps and wakes, counted from its wake on: the
+ * rows the run object reads and writes from the alarm that ends the sleep
+ * to the end of the run.
+ */
+export async function wakeOfSteps(n: number, ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`wake${n}`);
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  await trigger(ns, e, "meter-steps-sleep", { n, ms: 500 }, { runId });
+  await settle(e, (rows) => rows.some((r) => r.role === "run" && r.mark === "park" && r.kind === "setAlarm"), "park");
+  // A parked run's instance is usually gone by its wake: start a fresh one.
+  await runInDurableObject(ns.get(ns.idFromName(runDOName(e, runId))), async (_i, state) => {
+    try {
+      state.abort("evicted while parked");
+    } catch {
+      // abort() throws by design once it has scheduled the reset.
+    }
+  }).catch(() => {});
+  const parkedAt = meter.rows(e).length;
+  await settle(e, (rows) => retained(rows) >= 1, "wake");
+  return meter.rows(e).slice(parkedAt).filter((r) => r.role === "run");
+}
+
+/**
+ * A run of `n` steps in an app, which runs it over a pass connection: the
+ * rows its run object writes.
+ */
+export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`app${n}`);
+  appControl.mode = "normal";
+  appControl.ns = ns;
+  appControl.stepsWithoutAt = false;
+  const manifest: AppManifest = {
+    version: 1,
+    app: "meter",
+    url: "https://meter.test/api/runmill",
+    deploymentId: "dpl_meter",
+    tasks: [{ id: "app-n-steps", kind: "task", queue: "app-n-steps", hasSchema: false }],
+    queues: {},
+  };
+  await stub<{ registerApp(a: unknown): Promise<unknown> }>(ns, appsDOName(e)).registerApp({
+    env: e,
+    manifest,
+    bypass: "byp",
+  });
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  await trigger(ns, e, "app-n-steps", { n }, { runId });
+  await settle(e, (rows) => retained(rows) >= 1, "app run");
+  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+}
+
+/**
+ * A parent that awaits `n` trivial children one after another: the rows its
+ * own object writes, children's objects left out.
+ */
+export async function sequentialChildren(n: number, ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`children${n}`);
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  await trigger(ns, e, "meter-children", { n }, { runId });
+  await settle(e, (rows) => retained(rows) >= n + 1, "parent and children");
+  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+}
+
 export async function pruneScenario(): Promise<Measurement[]> {
   const ns = env.RUNMILL_METER_PRUNE;
   const e = freshEnv("prune");
@@ -343,7 +436,7 @@ export function phaseOf(r: MeterRow, dutyEntered: Set<number>): string {
       return r.label === "running" || r.label === "waiting" || r.label === "pending" ? "start" : "duties";
     case "run": {
       if (dutyEntered.has(r.entryId)) return "duties";
-      if (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") {
+      if (commitsDuties(r)) {
         // The commit of the list ends "finish"; later writes in this call are duties.
         dutyEntered.add(r.entryId);
         return "finish";

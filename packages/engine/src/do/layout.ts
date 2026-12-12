@@ -131,7 +131,17 @@ export const LEAN_TABLES = {
       tags TEXT,
       dequeued_at INTEGER,
       started_at INTEGER,
-      finished_at INTEGER
+      finished_at INTEGER,
+      info TEXT,
+      pass INTEGER,
+      pass_lease TEXT,
+      dispatch_lease INTEGER,
+      attempt TEXT,
+      version TEXT,
+      duties TEXT,
+      prune_at INTEGER,
+      index_state TEXT,
+      pass_log TEXT
     ) WITHOUT ROWID`,
   },
   memo: {
@@ -148,7 +158,10 @@ export const LEAN_TABLES = {
       token_id TEXT,
       aborted INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
-      body_attempt INTEGER
+      body_attempt INTEGER,
+      span TEXT,
+      took TEXT,
+      token_reg INTEGER
     ) WITHOUT ROWID`,
   },
   run_attempt: {
@@ -707,12 +720,26 @@ export type LeanTable = keyof typeof LEAN_TABLES;
  * as an empty table would). `_rm_meta` is every role's and always eager.
  */
 export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: readonly LeanTable[] }> = {
-  // Every run writes these. The rest are features a run may not use: logs,
-  // metadata, streams, children, app sessions, drift findings, and
-  // completions that arrive before their wait.
+  // Every run writes its row (see `run-store.ts`). The rest are features a
+  // run may not use: steps (a body that runs none never creates `memo`),
+  // earlier body attempts, earlier code versions and spans a step's row no
+  // longer carries, logs, metadata, streams, children, app sessions, drift
+  // findings, and completions that arrive before their wait.
   run: {
-    eager: ["run", "memo", "run_attempt", "run_span", "run_version"],
-    lazy: ["logs", "run_metadata", "stream_chunk", "run_child", "run_session", "run_drift", "kept_completion"],
+    eager: ["run"],
+    lazy: [
+      "memo",
+      "run_attempt",
+      "run_span",
+      "run_version",
+      "logs",
+      "run_metadata",
+      "stream_chunk",
+      "run_child",
+      "run_session",
+      "run_drift",
+      "kept_completion",
+    ],
   },
   queue: { eager: ["queue_lane", "queue_item", "idem", "queue_depth"], lazy: [] },
   index: { eager: ["index_run"], lazy: [] },

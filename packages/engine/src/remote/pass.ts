@@ -77,7 +77,8 @@ class FrameMemoStore implements MemoStore {
   #entries = new Map<string, MemoEntry>();
   constructor(
     entries: MemoEntry[],
-    private readonly emit: (frame: PassFrame) => void
+    private readonly emit: (frame: PassFrame) => void,
+    private readonly now: () => number
   ) {
     for (const e of entries) this.#entries.set(e.key, { ...e });
   }
@@ -86,7 +87,7 @@ class FrameMemoStore implements MemoStore {
   }
   put(entry: MemoEntry): void {
     this.#entries.set(entry.key, { ...entry });
-    this.emit({ t: "step", entry: { ...entry } });
+    this.emit({ t: "step", entry: { ...entry }, at: this.now() });
   }
 }
 
@@ -196,7 +197,7 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         }
         resolveDone(outcome);
       };
-      const store = new FrameMemoStore(begin.memo, emit);
+      const store = new FrameMemoStore(begin.memo, emit, now);
       executeReplay({
         run: opts.run as ReplayOptions["run"],
         payload: begin.payload,

@@ -2484,12 +2484,36 @@ interface RunSnapshot {
    * shard checks for the task, so the run has no check time of its own.
    */
   pendingVersion?: RunPendingVersionInfo;
+  /**
+   * Replay passes that ended without settling, oldest first, at most the
+   * latest 10. Absent for a run with none.
+   */
+  interrupted?: RunInterruptedPass[];
 }
 
 interface RunPendingVersionInfo {
   since: number;
 }
+
+interface RunInterruptedPass {
+  pass: number;
+  /** Body attempt the pass ran in. */
+  attempt: number;
+  /** When the pass opened. */
+  startedAt: number;
+  /**
+   * When it was first found cut off: by a read of the run, by the next pass
+   * opening, or by the write that ended the run.
+   */
+  foundAt: number;
+}
 ```
+
+A pass is interrupted when it ended without settling. Most often the run's
+object was reset while it ran (a deploy, an eviction, a crash) or the app
+running it went away; an error in the engine before the settle leaves one too.
+See
+[Interrupted passes](/docs/concepts/observability#interrupted-passes).
 
 ```ts
 interface CodeVersion {

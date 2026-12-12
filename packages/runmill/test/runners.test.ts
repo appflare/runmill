@@ -172,6 +172,29 @@ describe("a connected runner", () => {
     expect(done.session).toMatchObject({ instance: "gpu-late", pass: 1 });
   });
 
+  it("calls no pass cut off that only waited at the pool for a runner", async () => {
+    // No runner is connected: each pass waits at the pool until its leash
+    // runs out, is marked lost, and the next pass waits in its place. None
+    // of them ran any code.
+    const runId = await trigger({ n: 6 });
+    await waitRun(runId, (r) => r.session?.state === "queued", "queued");
+    const run = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName("sdktest", runId as RunId))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+    for (const pass of [2, 3, 4]) {
+      await run.advanceClock(11 * 60_000);
+      await waitRun(runId, (r) => r.session?.pass === pass && r.session.state === "queued", `pass ${pass} queued`);
+    }
+    expect((await waitRun(runId, () => true, "read")).interrupted).toBeUndefined();
+    const runner = startRunner({ instance: "gpu-leash" });
+    await runner.ready();
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(done.interrupted).toBeUndefined();
+    const trace = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace?: RunTrace } & RunTrace;
+    const spans = (trace.trace ?? trace).spans;
+    expect(spans.filter((s) => s.kind === "interrupted")).toEqual([]);
+  });
+
   it("gives a lost pass to the next runner", async () => {
     const dying = startRunner({ instance: "gpu-dying" });
     await dying.ready();
@@ -217,8 +240,8 @@ describe("a connected runner's pass on a queue", () => {
     });
   const passLeaseOf = (runId: string) =>
     runInDurableObject(doStub(runDOName(DO_ENV, runId as RunId)), async (_i, state) => {
-      const v = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pass_lease'`).toArray()[0]?.value;
-      return v === undefined ? undefined : Number(String(v).split(":")[1]);
+      const v = state.storage.sql.exec(`SELECT pass_lease FROM run`).toArray()[0]?.pass_lease;
+      return v === undefined || v === null ? undefined : Number(String(v).split(":")[1]);
     });
 
   it("serves the re-dispatch of a pass that outlived its lease, and parks under that lease", async () => {

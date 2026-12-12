@@ -30,6 +30,7 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
+import { rebuildAtFormat } from "./legacy-run";
 import {
   alertDeliveries,
   appControl,
@@ -497,37 +498,11 @@ describe("upgrading a run stored at v22", () => {
     const run = freshRun(env.RUNMILL, envName);
     expect((await run.start()).status).toBe("waiting");
 
-    // Put the object back the way an engine at v22 left it: rebuild it
-    // through the real rungs to v22, and copy back what the run stored in
-    // the columns v22 has; tables and columns from later rungs are gone,
-    // and the format stamp says v22. Then drop the instance, so the next
-    // call migrates the way a fresh deploy would. Built this way, it holds
-    // for whatever rungs come after.
+    // Put the object back the way an engine at v22 left it (see
+    // `rebuildAtFormat`). Then drop the instance, so the next call migrates
+    // the way a fresh deploy would.
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
-      const sql = state.storage.sql;
-      const names = (type: string) =>
-        sql
-          .exec(`SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%'`, type)
-          .toArray()
-          .map((r) => String(r.name));
-      const kept = new Map(
-        names("table").map((t) => [t, sql.exec(`SELECT * FROM "${t}"`).toArray() as Record<string, SqlStorageValue>[]])
-      );
-      for (const trigger of names("trigger")) sql.exec(`DROP TRIGGER "${trigger}"`);
-      for (const table of names("table")) sql.exec(`DROP TABLE "${table}"`);
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 22);
-      for (const table of names("table")) {
-        const columns = new Set(sql.exec(`PRAGMA table_info("${table}")`).toArray().map((c) => String(c.name)));
-        for (const row of kept.get(table) ?? []) {
-          if (table === "_rm_meta" && row.key === "format_version") continue;
-          const cols = Object.keys(row).filter((c) => columns.has(c));
-          sql.exec(
-            `INSERT OR REPLACE INTO "${table}" (${cols.map((c) => `"${c}"`).join(", ")})
-             VALUES (${cols.map(() => "?").join(", ")})`,
-            ...cols.map((c) => row[c]!)
-          );
-        }
-      }
+      rebuildAtFormat(state.storage.sql, 22);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
       try {

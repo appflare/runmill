@@ -128,11 +128,11 @@ const itemOf = (runId: RunId) =>
     if (row === undefined) return undefined;
     return { state: String(row.state), lease: num(row.dispatch_lease)!, ack: num(row.dispatch_ack)! };
   });
-/** The run's `pass_lease` record: the pass number and the lease it holds. */
+/** The run row's `pass_lease`: the pass number and the lease it holds. */
 const passLeaseOf = (runId: RunId) =>
   runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
-    const v = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pass_lease'`).toArray()[0]?.value;
-    if (v === undefined) return undefined;
+    const v = state.storage.sql.exec(`SELECT pass_lease AS value FROM run`).toArray()[0]?.value;
+    if (v === undefined || v === null) return undefined;
     const [pass, lease] = String(v).split(":");
     return { pass: Number(pass), lease: lease ? Number(lease) : undefined };
   });

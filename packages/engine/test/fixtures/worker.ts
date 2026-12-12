@@ -61,6 +61,30 @@ export const passHold: {
 } = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined };
 
 /**
+ * Points in the `reset-points` body where a test can stop a pass, by the
+ * `key` in its payload: `reached` fires when the pass gets there, and the
+ * pass then never goes on, so the test can reset the object at that point.
+ * Each hold is taken once. `bodies` counts the runs of each step body.
+ */
+export const resetHold: {
+  holds: Map<string, { at: string; reached: () => void }>;
+  bodies: Map<string, number>;
+} = { holds: new Map(), bodies: new Map() };
+
+const holdAt = async (key: string, point: string): Promise<void> => {
+  const hold = resetHold.holds.get(key);
+  if (hold?.at !== point) return;
+  resetHold.holds.delete(key);
+  hold.reached();
+  await new Promise<never>(() => {});
+};
+
+const countBody = (key: string, step: string) => {
+  const k = `${key}:${step}`;
+  resetHold.bodies.set(k, (resetHold.bodies.get(k) ?? 0) + 1);
+};
+
+/**
  * Latch for `hold-slot`. A cancel aimed at a backlog needs a run that is
  * genuinely occupying a narrow queue, and a task that parks on a waitpoint
  * cannot provide one: parking releases the slot, which is the opposite of what
@@ -463,6 +487,51 @@ export const registry: TaskRegistry = {
     run: async (payload: { key: string }) => {
       if (bump(`retry-once.${payload.key}`) < 2) throw new Error("first attempt fails");
       return `ok:${payload.key}`;
+    },
+  },
+
+  /**
+   * Leaves a run parked holding a bit of everything a run object stores:
+   * completed steps, a failed body attempt, logs, metadata and a finished
+   * child, then sleeps an hour. For the tests that move a run stored at an
+   * earlier format to this one.
+   */
+  "upgrade-mix": {
+    id: "upgrade-mix",
+    retry: { maxAttempts: 3, minDelay: "1s" },
+    run: async (_payload: { key: string }, ctx: TaskContext) => {
+      const { step, logger, metadata, wait } = ctx;
+      const a = await step.do("a", () => "a");
+      logger.info("past a", { a });
+      metadata.set("stage", "a");
+      // By the attempt number the run stores, so a frozen run replays the
+      // same way in a runtime that never saw its first attempt.
+      if (ctx.run.attempt === 1) throw new Error("first attempt fails");
+      const child = await ctx.triggerAndWait("simple", { n: 4 });
+      metadata.append("events", "child");
+      await wait.for("1h");
+      const b = await step.do("b", () => "b");
+      logger.warn("past b");
+      return child.ok ? `${a}${b}${child.output}` : "child failed";
+    },
+  },
+
+  /** Two steps, with places to stop the pass between them (see `resetHold`). */
+  "reset-points": {
+    id: "reset-points",
+    run: async (payload: { key: string }, { step }: TaskContext) => {
+      await holdAt(payload.key, "pass open");
+      const one = await step.do("one", async () => {
+        countBody(payload.key, "one");
+        await holdAt(payload.key, "in step one");
+        return 1;
+      });
+      await holdAt(payload.key, "after step one");
+      const two = await step.do("two", () => {
+        countBody(payload.key, "two");
+        return 2;
+      });
+      return one + two;
     },
   },
 
@@ -1250,6 +1319,20 @@ const meterTasks: TaskRegistry = {
       return "slept";
     },
   },
+  // Many steps, then a sleep: the wake replays every one of them.
+  "meter-steps-sleep": {
+    id: "meter-steps-sleep",
+    run: async (payload: { n: number; ms: number }, { step, wait }: TaskContext) => {
+      let sum = 0;
+      for (let i = 1; i <= payload.n; i++) sum += await step.do(`s${i}`, () => i);
+      meterMark("park");
+      await wait.for(payload.ms);
+      meterMark("after wait");
+      sum += await step.do("after", () => 1);
+      meterMark("finish");
+      return sum;
+    },
+  },
   "meter-token": {
     id: "meter-token",
     run: async (payload: { token: string }, { wait }: TaskContext) => {
@@ -1266,6 +1349,19 @@ const meterTasks: TaskRegistry = {
       const child = await ctx.triggerAndWait("meter-trivial", null);
       meterMark("finish");
       return child.ok;
+    },
+  },
+  // Children awaited one at a time.
+  "meter-children": {
+    id: "meter-children",
+    run: async (payload: { n: number }, ctx: TaskContext) => {
+      let ok = 0;
+      for (let i = 0; i < payload.n; i++) {
+        meterMark(`child ${i + 1}`);
+        if ((await ctx.triggerAndWait("meter-trivial", null)).ok) ok++;
+      }
+      meterMark("finish");
+      return ok;
     },
   },
   "meter-labels": {
@@ -1414,6 +1510,8 @@ export const appControl: {
   calls: PassBegin[];
   /** Deployment id the fake app reports in its first frame. */
   deploymentId?: string;
+  /** Leave the clock off step frames, as an app on an SDK before it does. */
+  stepsWithoutAt?: boolean;
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
@@ -1438,6 +1536,15 @@ export const appRegistry: TaskRegistry = {
       };
       await Promise.all([branch("a"), branch("b")]);
       return "done";
+    },
+  },
+  /** `n` steps in a row. */
+  "app-n-steps": {
+    id: "app-n-steps",
+    run: async (payload: { n: number }, { step }: TaskContext) => {
+      let sum = 0;
+      for (let i = 1; i <= payload.n; i++) sum += await step.do(`s${i}`, () => i);
+      return sum;
     },
   },
   "app-observant": {
@@ -1637,7 +1744,30 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
         }),
     },
   });
-  return new Response(frames, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+  const sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+}
+
+/** Frames as an older SDK sends them: a step frame without its clock. */
+function withoutStepAt(): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  return new TransformStream({
+    transform(chunk, c) {
+      buffered += decoder.decode(chunk, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop()!;
+      for (const line of lines) {
+        const frame = line ? (JSON.parse(line) as { t: string; at?: number }) : undefined;
+        if (frame?.t === "step") delete frame.at;
+        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
+      }
+    },
+    flush(c) {
+      if (buffered) c.enqueue(encoder.encode(buffered));
+    },
+  });
 }
 
 /**
@@ -1653,6 +1783,14 @@ export const TestRunmillApps = defineRunmill(
     queues: { "app-q": { concurrency: 2 } },
     apps: { fetch: appFetch, sessionGraceMs: 1_500 },
   }
+);
+
+/** App passes counted by the write meter. */
+export const TestRunmillAppsMeter = metered(
+  defineRunmill(
+    { simple: registry.simple! },
+    { binding: "RUNMILL_APPS_METER", apps: { fetch: appFetch, sessionGraceMs: 5_000 } }
+  )
 );
 
 /**

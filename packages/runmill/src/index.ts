@@ -164,6 +164,7 @@ export {
   type TaskDurationStats,
   type RunSnapshot,
   type RunDriftRecord,
+  type RunInterruptedPass,
   type RunPendingVersionInfo,
   type ReplayDriftKind,
   type CodeVersion,

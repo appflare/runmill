@@ -5,7 +5,7 @@
  * passes, children and batches from an app pass, loss, refusal, cancel,
  * deadline detach, and ticket fencing.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -63,6 +63,7 @@ beforeEach(() => {
   appControl.residentMs = 5_000;
   appControl.calls = [];
   appControl.ns = env.RUNMILL_APPS;
+  appControl.stepsWithoutAt = false;
   appHold.release = undefined;
   appHold.reached = undefined;
 });
@@ -218,7 +219,57 @@ describe("a pass that runs in an app", () => {
       ["first", "completed"],
       ["$sleep", "pending"],
     ]);
-    expect(dispatchSpans(await run(runId).getTrace())).toHaveLength(2);
+    const trace = await run(runId).getTrace();
+    expect(dispatchSpans(trace)).toHaveLength(2);
+    // Each pass settled: the first parked, the second finished.
+    expect(trace.spans.filter((s) => s.kind === "interrupted")).toEqual([]);
+    expect(done.interrupted).toBeUndefined();
+  });
+
+  for (const [sdk, withoutAt] of [
+    ["stamps its step frames", false],
+    ["sends step frames without a clock, as an older SDK does", true],
+  ] as const) {
+    it(`closes each step's and wait's span when the app ${sdk}`, async () => {
+      await registerApp();
+      appControl.residentMs = 0;
+      appControl.stepsWithoutAt = withoutAt;
+      const runId = await trigger("app-sleeper", { n: 1 });
+      await waitFor(runId, (s) => s.status === "waiting", "waiting");
+      await run(runId).advanceClock(2_000);
+      await waitFor(runId, (s) => s.status === "completed", "completed");
+      const spans = (await run(runId).getTrace()).spans.filter((s) => s.kind === "step" || s.kind === "wait");
+      expect(spans.map((s) => [s.kind, s.name, s.status])).toEqual([
+        ["step", "first", "completed"],
+        ["wait", "$sleep", "completed"],
+        ["step", "second", "completed"],
+      ]);
+      for (const s of spans) expect(s.endedAt, s.name).toBeGreaterThanOrEqual(s.startedAt);
+    });
+  }
+
+  it("shows a pass cut off between its session ending and its settle", async () => {
+    await registerApp();
+    appControl.residentMs = 0;
+    const runId = await trigger("app-sleeper", { n: 1 });
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    // What a reset during an app pass's settle leaves (an output being
+    // spilled, say): the session ended, which comes first, and nothing of
+    // the settle written, so the pass log has not recorded it as settled.
+    const object = stub<DurableObjectStub>(runDOName(testEnv, runId));
+    await runInDurableObject(object, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET status = 'running', pass_log = json_remove(pass_log, '$.end')`);
+    });
+    await runInDurableObject(object, async (_i, state) => {
+      try {
+        state.abort("reset during the settle");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    const seen = await waitFor(runId, () => true, "read");
+    expect(seen.session?.state).toBe("ended");
+    expect(seen.interrupted?.map((p) => p.pass)).toEqual([1]);
   });
 
   it("spawns children in the Worker and in the app, and settles on both", async () => {

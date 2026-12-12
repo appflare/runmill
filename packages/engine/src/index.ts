@@ -59,6 +59,7 @@ export {
   setCoupledWriteInjector,
   coupledWriteInjector,
   setFormatRefusal,
+  setRunRowCheck,
   formatRefusalEnv,
   setLegacyLayout,
   legacyLayoutFor,
@@ -236,6 +237,8 @@ export {
   type RunTraceHeader,
   type RunAttemptRecord,
   type RunChildRef,
+  type RunInterruptedPass,
+  MAX_INTERRUPTED_PASSES,
   type TraceSpan,
   type TraceSpanKind,
   type TraceSpanStatus,
@@ -349,7 +352,7 @@ export {
   type RunsSeriesPoint,
   type TaskDurationStats,
 } from "./read/metrics-plane";
-export { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta } from "./do/schema";
+export { DO_MIGRATIONS, bootstrapMeta } from "./do/schema";
 export { MAX_DRIFT_STEP_IDS, MAX_SPAWN_MISSES, UNORDERED_SEQ } from "./replay/types";
 export {
   appCodeVersion,

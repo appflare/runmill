@@ -273,8 +273,8 @@ describe("a duty pass in flight", () => {
     const read = () =>
       runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) => ({
         alarm: await state.storage.getAlarm(),
-        duties: state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'duties'`).toArray()[0]?.value,
-        pruneAt: Number(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'prune_at'`).toArray()[0]?.value),
+        duties: state.storage.sql.exec(`SELECT duties FROM run`).toArray()[0]?.duties,
+        pruneAt: Number(state.storage.sql.exec(`SELECT prune_at FROM run`).toArray()[0]?.prune_at),
       }));
     const deadline = Date.now() + 10_000;
     while (JSON.parse(String((await read()).duties ?? "{}")).p?.length !== 0) {

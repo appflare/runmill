@@ -1,7 +1,6 @@
 import { LANE_OF, LANE_TRIGGERS, RESUMABLE } from "./lanes";
 import type { Migration, FormatMeta } from "../storage/format";
-import type { MemoEntry, MemoStore } from "../replay/types";
-import type { SerializedError } from "../serialize";
+import { RUN_INFO_KEYS } from "./run-store";
 import { LANE_CHECK_MS } from "./admission";
 
 /**
@@ -1143,16 +1142,104 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 32,
-    describe: "new objects are lean; an object the ladder built keeps its layout and its rows",
-    up: () => {
+    describe: "new objects are lean; a run's steps and bookkeeping move onto its rows",
+    up: (sql) => {
       // Every object that climbs to this rung was built by the ladder and
-      // keeps everything it has: every table, and its name in the three
-      // `do_*` rows, where an engine before this format reads it. The rung
-      // only moves the format number, which is what makes such an engine
-      // refuse the object from here on. Objects created from here on are
-      // lean (see `layout.ts`) and start at this format or a later one, so
-      // this rung never runs on one. From the next rung on, a rung runs on
-      // both kinds of object: see `ifTable` in `layout.ts`.
+      // keeps every table, and its name in the three `do_*` rows, where an
+      // engine before this format reads it. Moving the format number is what
+      // makes such an engine refuse the object from here on. Objects created
+      // from here on are lean (see `layout.ts`) and start at this format or
+      // a later one, so this rung never runs on one. From the next rung on,
+      // a rung runs on both kinds of object: see `ifTable` in `layout.ts`.
+      //
+      // A run keeps its steps and its bookkeeping in fewer rows from this
+      // format on (see `run-store.ts`), and this rung moves a run object
+      // there. Every object gets the columns. Only one that holds a run row
+      // has anything to move, so no other runs the statements that move it:
+      // the ladder builds every object of the full layout, and each
+      // statement is prepared and kept in that object's statement cache.
+      // Each is one statement whatever the run holds: spans already in
+      // `run_span` and every attempt and version but the newest stay where
+      // they are, as history.
+      //
+      // 1. A step's span on its memo row, and on a token wait's row the
+      //    delivery it took and whether the token object holds a row for it.
+      sql.exec(`ALTER TABLE memo ADD COLUMN span TEXT`);
+      sql.exec(`ALTER TABLE memo ADD COLUMN took TEXT`);
+      sql.exec(`ALTER TABLE memo ADD COLUMN token_reg INTEGER`);
+      // 2. The run's start facts and bookkeeping on its row. `pass_log` is
+      //    new here and starts empty: a pass before it left no record of
+      //    settling, so no earlier pass can be called cut off.
+      for (const column of [
+        "info TEXT",
+        "pass INTEGER",
+        "pass_lease TEXT",
+        "dispatch_lease INTEGER",
+        "attempt TEXT",
+        "version TEXT",
+        "duties TEXT",
+        "prune_at INTEGER",
+        "index_state TEXT",
+        "pass_log TEXT",
+      ]) {
+        sql.exec(`ALTER TABLE run ADD COLUMN ${column}`);
+      }
+      if (sql.exec(`SELECT 1 FROM run LIMIT 1`).toArray().length === 0) return;
+      // 3. A token wait's delivery and registration, from the `_rm_meta`
+      //    keys that held them.
+      // A join, so each delivery finds its wait by the wait's key: one read
+      // of the deliveries and one lookup each, however many there are.
+      sql.exec(
+        `UPDATE memo SET took = substr(m.key, 12)
+           FROM (SELECT key, value FROM _rm_meta WHERE key > 'token_took:' AND key < 'token_took;') AS m
+          WHERE memo.key = m.value`
+      );
+      sql.exec(
+        `UPDATE memo SET token_reg = 1
+          WHERE key IN (SELECT substr(key, 11) FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      // 4. The start facts and bookkeeping from `_rm_meta`, and the newest
+      //    attempt and version from their tables.
+      const facts = RUN_INFO_KEYS.map((k) => `'${k}'`).join(", ");
+      const meta = (key: string) => `(SELECT value FROM _rm_meta WHERE key = '${key}')`;
+      // The index row's stamp becomes the run row's `updated_at`, which
+      // never goes back, so a write after the upgrade is never older than
+      // one sent before it.
+      sql.exec(`
+        UPDATE run SET
+          info = (SELECT json_group_object(key, value) FROM _rm_meta WHERE key IN (${facts})),
+          pass = CAST(${meta("pass_count")} AS INTEGER),
+          pass_lease = ${meta("pass_lease")},
+          dispatch_lease = CAST(${meta("dispatch_lease")} AS INTEGER),
+          duties = ${meta("duties")},
+          prune_at = CAST(${meta("prune_at")} AS INTEGER),
+          updated_at = MAX(updated_at, COALESCE(CAST(${meta("index_stamp")} AS INTEGER), 0)),
+          index_state = (
+            SELECT CASE WHEN COUNT(*) = 0 THEN NULL ELSE json_group_object(
+                     CASE key WHEN 'index_at' THEN 'at' WHEN 'index_old' THEN 'old' ELSE 'landed' END,
+                     CASE key WHEN 'index_old' THEN json(value) ELSE value END) END
+              FROM _rm_meta WHERE key IN ('index_at', 'index_old', 'index_landed')),
+          attempt = (
+            SELECT json_object('attempt', attempt, 'started_at', started_at, 'ended_at', ended_at, 'error', error)
+              FROM run_attempt ORDER BY attempt DESC LIMIT 1),
+          version = (
+            SELECT json_object('pass', pass, 'version', version, 'tag', tag, 'source', source, 'app', app, 'at', at)
+              FROM run_version ORDER BY pass DESC LIMIT 1)`);
+      // A run with a registered token wait is marked as one (see
+      // `#releaseEndedTokenWaits`), then the token keys go.
+      sql.exec(
+        `UPDATE run SET info = json_set(COALESCE(info, '{}'), '$.token_reg', '1')
+          WHERE EXISTS (SELECT 1 FROM _rm_meta WHERE key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      sql.exec(
+        `DELETE FROM _rm_meta WHERE (key > 'token_took:' AND key < 'token_took;') OR (key > 'token_reg:' AND key < 'token_reg;')`
+      );
+      sql.exec(`DELETE FROM run_attempt WHERE attempt = (SELECT MAX(attempt) FROM run_attempt)`);
+      sql.exec(`DELETE FROM run_version WHERE pass = (SELECT MAX(pass) FROM run_version)`);
+      sql.exec(
+        `DELETE FROM _rm_meta WHERE key IN (${facts}, 'pass_count', 'pass_lease', 'dispatch_lease',
+           'duties', 'prune_at', 'index_stamp', 'index_at', 'index_old', 'index_landed')`
+      );
     },
   },
 ];
@@ -1189,73 +1276,3 @@ export function metaSet(sql: SqlStorage, key: string, value: string): void {
   );
 }
 
-/** MemoStore over the DO's synchronous SQLite. */
-export class SqliteMemoStore implements MemoStore {
-  constructor(private sql: SqlStorage) {}
-
-  /**
-   * In call order. A token created ahead of its await (a child's, a
-   * batch's) has no call position yet (`seq` -1); those come in the order
-   * they were created, which the span each one opened records (`run_span`'s
-   * `seq` counts up), on either layout. Spans can be trimmed, so the time
-   * and the key settle what is left.
-   */
-  all(): MemoEntry[] {
-    return this.sql
-      .exec(
-        `SELECT * FROM memo
-         ORDER BY seq,
-                  CASE WHEN seq < 0 THEN (SELECT MIN(s.seq) FROM run_span s WHERE s.memo_key = memo.key) END,
-                  created_at, key`
-      )
-      .toArray()
-      .map((row) => rowToEntry(row as Record<string, unknown>));
-  }
-
-  put(e: MemoEntry): void {
-    this.sql.exec(
-      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at, body_attempt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET
-         status = excluded.status,
-         attempts = excluded.attempts,
-         result = excluded.result,
-         error = excluded.error,
-         resume_at = excluded.resume_at,
-         aborted = excluded.aborted`,
-      e.key,
-      e.id,
-      e.kind,
-      e.seq,
-      e.status,
-      e.attempts,
-      e.result ?? null,
-      e.error ? JSON.stringify(e.error) : null,
-      e.resumeAt ?? null,
-      e.tokenId ?? null,
-      e.aborted ? 1 : 0,
-      e.createdAt,
-      e.bodyAttempt ?? null
-    );
-  }
-}
-
-function rowToEntry(row: Record<string, unknown>): MemoEntry {
-  return {
-    key: String(row.key),
-    id: String(row.id),
-    kind: row.kind as MemoEntry["kind"],
-    seq: Number(row.seq),
-    status: row.status as MemoEntry["status"],
-    attempts: Number(row.attempts),
-    result: row.result === null ? undefined : String(row.result),
-    error: row.error === null ? undefined : (JSON.parse(String(row.error)) as SerializedError),
-    resumeAt: row.resume_at === null ? undefined : Number(row.resume_at),
-    tokenId: row.token_id === null ? undefined : String(row.token_id),
-    aborted: !!row.aborted,
-    createdAt: Number(row.created_at),
-    ...(row.body_attempt === null || row.body_attempt === undefined
-      ? {}
-      : { bodyAttempt: Number(row.body_attempt) }),
-  };
-}

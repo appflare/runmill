@@ -435,18 +435,18 @@ describe("a late release from an earlier lease", () => {
     runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) =>
       num(state.storage.sql.exec(`SELECT dispatch_ack FROM queue_item WHERE run_id = ?`, runId).toArray()[0]?.dispatch_ack)
     );
-  /** The run's `pass_lease` record: the pass number and the lease it holds. */
+  /** The run row's `pass_lease`: the pass number and the lease it holds. */
   const passLeaseOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
-      const v = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pass_lease'`).toArray()[0]?.value;
-      if (v === undefined) return undefined;
+      const v = state.storage.sql.exec(`SELECT pass_lease AS value FROM run`).toArray()[0]?.value;
+      if (v === undefined || v === null) return undefined;
       const [pass, lease] = String(v).split(":");
       return { pass: Number(pass), lease: lease ? Number(lease) : undefined };
     });
   /** The highest lease the run has noted a dispatch for. */
   const notedOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
-      num(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'dispatch_lease'`).toArray()[0]?.value)
+      num(state.storage.sql.exec(`SELECT dispatch_lease AS value FROM run`).toArray()[0]?.value)
     );
   /** Stop the run's pass numbered `pass` inside the `gate-hold` body. */
   const holdPassAt = (pass: number) => {

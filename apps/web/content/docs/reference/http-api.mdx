@@ -405,6 +405,7 @@ The `run` object has these `RunSnapshot` fields:
 | `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
 | `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. `version` is the code the pass ran on, and `previousVersion` the code the run ran on before its latest version change up to that pass, equal to `version` when the run had run on one version only. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `pendingVersion` | object? | Present while the run is `pending-version`: `{ since }`, when it parked. Its queue shard checks for the task, so the run has no check time of its own to report. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
+| `interrupted` | object[]? | Replay passes that ended without settling, oldest first and at most the latest 10: `{ pass, attempt, startedAt, foundAt }`, from the pass opening to when it was first found cut off: by a read of the run, by the next pass opening, or by the write that ended the run. Most often the run's object was reset while the pass ran (a deploy, an eviction, a crash) or the app running it went away; an error in the engine before the settle leaves one too. Absent for a run with none. See [Interrupted passes](/docs/concepts/observability#interrupted-passes) |
 
 The `steps` array contains `MemoEntry` objects:
 
@@ -480,8 +481,9 @@ Response `200`:
 ```
 
 `truncated` is `true` when the run passed the span cap (`trace.keep`, 20,000 by
-default) and the oldest span rows were dropped. The spans that remain are the
-newest, so the waterfall is complete only at its right edge.
+default) and the oldest span rows were dropped, or found more than 10
+interrupted passes and dropped the oldest of those. What remains is the newest,
+so the waterfall is complete only at its right edge.
 
 The `trace.run` object carries the run header:
 
@@ -503,7 +505,7 @@ version can add a level without breaking the shape.
 |---|---|---|
 | `id` | string | Stable within this trace only. No other route accepts it |
 | `parentId` | string? | Span this one sits under. Root spans omit it |
-| `kind` | string | `queue` \| `attempt` \| `retry-gap` \| `step` \| `wait` \| `child` |
+| `kind` | string | `queue` \| `attempt` \| `retry-gap` \| `dispatch` \| `interrupted` \| `step` \| `wait` \| `child` |
 | `name` | string | Step id, wait label, or attempt label |
 | `startedAt` | number | Epoch ms |
 | `endedAt` | number? | Epoch ms. Absent while the span is open, which is how a parked wait reads |
@@ -536,6 +538,13 @@ not a run id returns `400`. An authentication failure returns `401`.
 
 A run of an app-served task has one `dispatch` span per pass, from the engine's
 request to the app's first frame, under the attempt it belongs to.
+
+A pass that ended without settling has one `interrupted` span, `failed`, from
+the pass opening to when it was first found cut off, under the attempt it ran
+in, with its number in `meta.pass`. It carries no step: the step the pass was in
+is not stored. A pass that follows an interrupted one stores each step's start,
+so if it is cut off too, the step it was in stays in the trace as a `running`
+`step` span. See [Interrupted passes](/docs/concepts/observability#interrupted-passes).
 
 ## POST /api/runs/:id/cancel
 
@@ -2188,10 +2197,13 @@ non-GET requests outside the API.
 ## WebSocket protocols
 
 Both streams are read-only and ignore client messages. Every server frame has
-a monotonically increasing `seq`. Runmill stores the sequence for each run or
-tag so it survives hibernation. The initial snapshot contains the current
-value, and each delta increments it. Clients should ignore deltas received
-before the initial snapshot.
+a `seq`, and a connection's `seq` only increases: the initial snapshot carries
+the current value, and each delta increments it. Runmill stores the sequence
+for each run or tag while someone is connected, so it survives hibernation.
+A number is never sent with two different states, but numbers can be skipped:
+after the object restarts, a new connection's snapshot carries the next number
+even when nothing changed. Clients should ignore deltas received before the
+initial snapshot.
 
 ### Run stream
 
