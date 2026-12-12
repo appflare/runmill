@@ -2289,7 +2289,6 @@ const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
  *   `notify`         the waiting parent's waitpoint, or the batch member settle
  *   `cancel-batches` unwind batches this run was still waiting on (cancel only)
  *   `alert`          the `run.failed` alert (failure only)
- *   `prune`          arm retention
  *
  * Every one of them is idempotent, which is what lets the list be retried:
  *
@@ -2303,31 +2302,29 @@ const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
  *      not settled and re-runs only the completion check;
  *   `cancel-batches` calls `cancelBatch`, which seals and unwinds a batch that
  *      is already sealed or unwinding without changing it;
- *   `alert` re-emits an event the hub deduplicates on its own throttle;
- *   `prune` writes `prune_at` once and then only re-arms the alarm.
+ *   `alert` re-emits an event the hub deduplicates on its own throttle.
+ *
+ * Retention is not a duty: the first pass over the list starts it, whatever
+ * else that pass lands, so a duty that never lands does not keep the run
+ * forever. A list recorded by an earlier engine can still name `prune`, its
+ * old duty for that; a pass drops the name.
  */
-type RunDuty = "index" | "finish" | "notify" | "cancel-batches" | "alert" | "prune";
+type RunDuty = "index" | "finish" | "notify" | "cancel-batches" | "alert";
 
 /** Duties a run owes on each of the three ways it can reach a terminal state. */
-const DUTIES_COMPLETED: readonly RunDuty[] = ["index", "finish", "notify", "prune"];
-const DUTIES_FAILED: readonly RunDuty[] = ["index", "finish", "notify", "alert", "prune"];
-const DUTIES_CANCELED: readonly RunDuty[] = [
-  "index",
-  "finish",
-  "notify",
-  "cancel-batches",
-  "prune",
-];
+const DUTIES_COMPLETED: readonly RunDuty[] = ["index", "finish", "notify"];
+const DUTIES_FAILED: readonly RunDuty[] = ["index", "finish", "notify", "alert"];
+const DUTIES_CANCELED: readonly RunDuty[] = ["index", "finish", "notify", "cancel-batches"];
 
 /**
  * Duties reconstructed for a run that reached a terminal state under an engine
  * that did not record a list. That engine re-issued `queue.finish` and re-armed
  * retention every time a terminal run was touched, and nothing else, so this is
- * exactly what it owed. Seeding it once, rather than on every touch, is the
- * only difference: a `finish` that lands clears the duty, and one that does not
- * stays on the list.
+ * exactly what it owed (retention starts with any pass). Seeding it once,
+ * rather than on every touch, is the only difference: a `finish` that lands
+ * clears the duty, and one that does not stays on the list.
  */
-const DUTIES_LEGACY: readonly RunDuty[] = ["finish", "prune"];
+const DUTIES_LEGACY: readonly RunDuty[] = ["finish"];
 
 /** Outstanding duties and the retries spent on them, as stored in run meta. */
 interface DutyRecord {
@@ -5328,8 +5325,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const record = this.#loadDuties(run);
       if (record.p.length === 0) return false;
       const status = run.status as "completed" | "failed" | "canceled";
-      // When retention starts, if the `prune` duty is on this pass's list.
-      let pruneAt: number | undefined;
+      // Retention starts with the first pass; a later one keeps its time.
+      const pruneAt = Date.now() + this.#retentionMs(status);
       // Arm the retry before the work, not after it. The alarm that started
       // this pass is already spent, and a re-drive returns before the pass
       // ends, so an object reset while a duty is out would otherwise leave
@@ -5339,16 +5336,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const remaining: RunDuty[] = [];
       for (let i = 0; i < record.p.length; i++) {
         const duty = record.p[i]!;
+        // An earlier engine's name for starting retention, which this pass does.
+        if ((duty as string) === "prune") continue;
         let done = false;
         try {
-          if (duty === "prune") {
-            // Retention starts now. It is written with the list below, and
-            // the alarm for it is armed once nothing else is owed.
-            pruneAt = Date.now() + this.#retentionMs(status);
-            done = true;
-          } else {
-            done = await this.#runDuty(duty, run, status);
-          }
+          done = await this.#runDuty(duty, run, status);
         } catch (err) {
           // Containment per duty. A duty that throws past its own retries is
           // one this run still owes; the ones after it on the list are not.
@@ -5359,12 +5351,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A run deleted while a duty was out (`destroy`) has nothing to write to.
       if (this.#wiping) return false;
       if (remaining.length === 0) {
-        // One write: the list is empty, and retention has its time. A list
-        // without `prune` (none has one today) starts retention here too.
+        // One write: the list is empty, and retention has its time.
         this.#sql.exec(
           `UPDATE run SET duties = ?, prune_at = COALESCE(prune_at, ?)`,
           JSON.stringify({ p: [], a: 0 } satisfies DutyRecord),
-          pruneAt ?? Date.now() + this.#retentionMs(status)
+          pruneAt
         );
         // Nothing is owed, so the retry armed above goes, if it is still the
         // alarm, and retention takes its place. Retention is armed whether or
@@ -5379,7 +5370,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#sql.exec(
         `UPDATE run SET duties = ?, prune_at = COALESCE(prune_at, ?)`,
         JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord),
-        pruneAt ?? null
+        pruneAt
       );
       await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
       return true;
@@ -5411,9 +5402,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return this.#cancelOpenBatches();
         case "alert":
           return this.#alertRunFailed(run, run.error ?? CANCEL_ERROR);
-        case "prune":
-          // Taken by the pass itself, see `#dutyPassOnce`.
-          return true;
       }
     }
 
