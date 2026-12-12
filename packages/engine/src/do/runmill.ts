@@ -10699,17 +10699,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * order (`index_run_updated`, by run id within a stamp) up to its cutoff,
      * deleting the finished rows of its class and passing the rest.
      *
-     * A row behind the walk needs no second read: a live row it passed is at
-     * the front once it is next written (its stamp is the time of that
-     * write), a finished row it passed is the other class's, and a finished
-     * row that lands behind it puts it back (`#pruneRewind`). So each row is
-     * read about once per class, and a pass reads at most
-     * `READ_ROW_PRUNE_BATCH` rows at the ladder cleanup's pace.
+     * A row behind the walk needs no second read while the instance lives: a
+     * live row it passed is at the front once it is next written (its stamp
+     * is the time of that write), a finished row it passed is the other
+     * class's, and a finished row that lands behind it puts it back
+     * (`#pruneRewind`).
      *
-     * The place is stored in `_rm_meta` once the walk has kept a batch of
-     * rows since it was last stored. Rows it deleted are never read again,
-     * so after a reset the walk reads at most one batch of rows it had
-     * passed, and a shard whose rows all expire in their turn stores nothing.
+     * A pass reads at most `READ_ROW_PRUNE_BATCH` rows, and each class still
+     * walking gets an equal share of them, so one class's backlog never stops
+     * the other: a share a class leaves unread, because it reached its
+     * cutoff, goes to the classes that still have rows to read.
+     *
+     * The place is stored in `_rm_meta` at the end of a pass that leaves the
+     * class with rows still to read, if it passed a row since it was last
+     * stored (a pass that only deleted rows has nothing to read again), and
+     * once the walk has kept a batch of rows since it was last stored. So a
+     * class that is not caught up moves its stored place on by at least its
+     * share of a batch on every pass, however often the instance is reset,
+     * and a shard whose rows all expire in their turn stores nothing.
+     *
+     * The bound, for any pattern of resets: a row of a class expired behind
+     * `k` rows its walk must pass or delete first is gone after at most
+     * `ceil(k / (READ_ROW_PRUNE_BATCH / 2)) + 1` passes. A pass runs on a
+     * write when the last one filled its batch, or an interval after it.
      */
     #pruneByWalk(now: number): void {
       let left = READ_ROW_PRUNE_BATCH;
@@ -10717,38 +10729,52 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         done: now - retention.completedMs,
         failed: now - retention.failedMs,
       };
-      for (const [cls, statuses] of PRUNE_CLASSES) {
-        if (left === 0) break;
-        const cursor = this.#pruneCursor(cls);
-        const [at, id] = cursor.at;
-        // The row value seeks the index straight to the place, however many
-        // rows share its stamp (entries are `(updated_at, run_id)`).
-        const rows = this.#sql
-          .exec(
-            `SELECT run_id, status, updated_at FROM index_run INDEXED BY index_run_updated
-               WHERE (updated_at, run_id) > (?, ?) AND updated_at < ?
-               ORDER BY updated_at, run_id LIMIT ?`,
-            at,
-            id,
-            cutoff[cls],
-            left
-          )
-          .toArray();
-        for (const row of rows) {
-          if (statuses.includes(row.status as RunStatus)) {
-            this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, row.run_id);
-          } else {
-            cursor.kept++;
+      const open = new Map(PRUNE_CLASSES);
+      while (left > 0 && open.size > 0) {
+        const share = Math.max(1, Math.floor(left / open.size));
+        for (const [cls, statuses] of [...open]) {
+          const take = Math.min(share, left);
+          if (take === 0) break;
+          const cursor = this.#pruneCursor(cls);
+          const [at, id] = cursor.at;
+          // The row value seeks the index straight to the place, however many
+          // rows share its stamp (entries are `(updated_at, run_id)`).
+          const rows = this.#sql
+            .exec(
+              `SELECT run_id, status, updated_at FROM index_run INDEXED BY index_run_updated
+                 WHERE (updated_at, run_id) > (?, ?) AND updated_at < ?
+                 ORDER BY updated_at, run_id LIMIT ?`,
+              at,
+              id,
+              cutoff[cls],
+              take
+            )
+            .toArray();
+          for (const row of rows) {
+            if (statuses.includes(row.status as RunStatus)) {
+              this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, row.run_id);
+            } else {
+              cursor.kept++;
+            }
           }
+          left -= rows.length;
+          const last = rows[rows.length - 1];
+          if (last !== undefined) cursor.at = [Number(last.updated_at), String(last.run_id)];
+          // Short of what it was given: it has reached its cutoff.
+          if (rows.length < take) open.delete(cls);
         }
-        left -= rows.length;
-        const last = rows[rows.length - 1];
-        if (last === undefined) continue;
-        cursor.at = [Number(last.updated_at), String(last.run_id)];
-        if (cursor.kept >= READ_ROW_PRUNE_BATCH) this.#savePruneCursor(cls, cursor);
       }
+      for (const [cls] of PRUNE_CLASSES) {
+        const cursor = this.#pruneCursor(cls);
+        // Rows passed since the place was stored would be read again after a
+        // reset; a class with rows still to read stores it, so the next pass
+        // starts past them whatever happens to the instance.
+        const behind = open.has(cls) && cursor.kept > 0;
+        if (behind || cursor.kept >= READ_ROW_PRUNE_BATCH) this.#savePruneCursor(cls, cursor);
+      }
+      // A class still walking may have more expired rows, so the next write goes again.
       this.#pruneAfter =
-        left === 0
+        open.size > 0
           ? 0
           : now + Math.min(READ_ROW_PRUNE_INTERVAL_MS, retention.completedMs, retention.failedMs);
     }

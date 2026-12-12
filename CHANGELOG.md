@@ -115,7 +115,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - The retention cleanup of an index shard or tag object created at format 32
   walks its rows in update order from where it last stopped, deleting expired
   completed and canceled rows on one walk and expired failed rows on another,
-  still at most 200 rows read per write. See
+  still at most 200 rows read per write. Each walk gets at least half of
+  them while it has rows left, and records where it stopped whenever it has,
+  so it makes progress even when the object restarts between writes. See
   [Retention](apps/web/content/docs/guides/retention.mdx).
 - Run listings accept any window. One request reads at most the read budget
   of index objects, newest bucket first, and answers the rows found with a

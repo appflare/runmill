@@ -305,17 +305,16 @@ describe("a lean index or tag object's retention walk", () => {
         );
       // Out of the interval the first write started.
       await sleep(700);
-      // The first pass reads a batch of live rows, passes them, and stores
-      // its place: a batch it kept is what a reset would read again.
+      // The first pass gives each class half a batch. The done walk passes
+      // 100 live rows and, with more to read, stores its place: rows it
+      // kept are what a reset would read again.
       await write();
-      if (lean) expect(await place()).toEqual([old, id("a", 199)]);
+      if (lean) expect(await place()).toEqual([old, id("a", 99)]);
       await reset(raw(ns, name));
-      // After the reset the walk goes on from that place, not the front: the
-      // pass reads the last 100 live rows and deletes 100 expired ones. It
-      // kept fewer than a batch, so the stored place stays.
+      // After the reset the walk goes on from that place, not the front.
       await write();
       if (lean) {
-        expect(await count("run_b%")).toBe(200);
+        expect(await count("run_b%")).toBe(300);
         expect(await place()).toEqual([old, id("a", 199)]);
       }
       for (let i = 0; i < 8 && (await count("run_b%")) > 0; i++) await write();
@@ -335,6 +334,74 @@ describe("a lean index or tag object's retention walk", () => {
       expect(await count("run_a%")).toBe(300);
     });
   }
+});
+
+describe("a lean index shard's retention walk across resets", () => {
+  // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
+  const setup = async (tag: string, live: number, failed: number) => {
+    const ns = env.RUNMILL_PRUNE;
+    const e = fresh(tag);
+    const key = "1:0";
+    const name = indexDOName(e, 1, 0);
+    type Stub = Record<string, (a: unknown) => Promise<unknown>>;
+    const write = () =>
+      waitFor(
+        () => stubIn<Stub>(ns, name).upsertIndexRun!({ env: e, key, row: indexRow(newRunId(), "running", Date.now()) }),
+        () => true
+      );
+    await write();
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
+    );
+    // Old live rows, then expired failed rows stamped after them.
+    const old = Date.now() - 3_600_000;
+    const id = (p: string, i: number) => `run_${p}${String(i).padStart(4, "0")}`;
+    await runInDurableObject(raw(ns, name), async (_i, state) => {
+      state.storage.transactionSync(() => {
+        for (let i = 0; i < live; i++) state.storage.sql.exec(INDEX_ROW, id("a", i), "running", old, old, old, null);
+        for (let i = 0; i < failed; i++) state.storage.sql.exec(INDEX_ROW, id("f", i), "failed", old + 1, old + 1, old + 1, old + 1);
+      });
+    });
+    const failedLeft = () =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_f%'`).toArray()[0]!.n)
+      );
+    const meta = (k: string, v: string) =>
+      runInDurableObject(raw(ns, name), async (_i, state) => {
+        state.storage.sql.exec(`INSERT OR REPLACE INTO _rm_meta (key, value) VALUES (?, ?)`, k, v);
+      });
+    // Out of the interval the first write started.
+    await sleep(700);
+    return { ns, name, write, lean, old, id, failedLeft, meta };
+  };
+
+  it("prunes every expired row when each write lands in a fresh instance", { timeout: 90_000 }, async () => {
+    const { ns, name, write, lean, failedLeft } = await setup("walkcold", 300, 50);
+    // Each class reads at least half a batch past its stored place on every
+    // pass and stores the place it reached, so 300 live rows ahead of the
+    // failed ones take ceil(300 / 100) passes and the next one deletes them.
+    let writes = 0;
+    while ((await failedLeft()) > 0 && writes < 12) {
+      await reset(raw(ns, name));
+      await write();
+      writes++;
+    }
+    expect(await failedLeft()).toBe(0);
+    if (lean) expect(writes).toBeLessThanOrEqual(Math.ceil(300 / 100) + 1);
+  });
+
+  it("does not hold one class back while the other walks a long way", { timeout: 90_000 }, async () => {
+    const { ns, name, write, lean, old, id, failedLeft, meta } = await setup("walkshare", 1_000, 10);
+    if (!lean) return;
+    // The failed walk is already past the live rows; the done walk is at the
+    // front with all 1,000 still to pass.
+    await meta("prune_from_failed", JSON.stringify([old, id("a", 999)]));
+    await meta("prune_from_done", JSON.stringify([0, ""]));
+    // A new instance reads both places from storage.
+    await reset(raw(ns, name));
+    await write();
+    expect(await failedLeft()).toBe(0);
+  });
 });
 
 describe("the queue's alarm", () => {
