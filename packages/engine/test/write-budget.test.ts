@@ -85,6 +85,12 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
   "rate-limited queue": { queue: 5, index: 4 },
   // Waits while the queue is paused, and is admitted when it resumes.
   "paused queue": { queue: 12, index: 4 },
+  // Two runs on a one-slot queue, enqueued together: neither starts as it is
+  // stored. The first is stored waiting with its lane's record (5), admitted
+  // by the dispatch, moving the record's head to the second (5), and finishes
+  // with the record counting it out (3); the second is stored behind it (3),
+  // admitted when the slot frees, which drops the record (4), and finishes (1).
+  "waits for a slot": { queue: 21, index: 8 },
   // A parent and the three children it awaits, admitted as they are enqueued.
   batch: { queue: 32, index: 18 },
   "bulk replay": { queue: 5, index: 4 },

@@ -273,6 +273,27 @@ export const scenarios: Record<string, () => Promise<Measurement[]>> = {
       }
       await simpleRun("meter-trivial", null)(e, ns, round);
     }),
+  // Two runs enqueued together on a queue with one slot: neither starts as
+  // it is stored. The dispatch admits the first, and the second waits for
+  // its slot until the first finishes.
+  "waits for a slot": () =>
+    coldWarm("waits for a slot", async (e, ns, round) => {
+      const q = stub<{ configureQueue(a: unknown): Promise<void>; enqueueMany(a: unknown): Promise<unknown> }>(
+        ns,
+        queueDOName(e, "meter-trivial")
+      );
+      if (round === 0) await q.configureQueue({ env: e, queue: "meter-trivial", config: { concurrency: 1 } });
+      await q.enqueueMany({
+        env: e,
+        queue: "meter-trivial",
+        items: [runIdFor(e, round), newRunId()].map((runId) => ({
+          taskId: "meter-trivial",
+          payload: superjson.stringify(null),
+          runId,
+        })),
+      });
+      await settle(e, (rows) => retained(rows) >= 2, "two runs on one slot");
+    }),
   // Triggered while the queue is paused, then the queue is resumed.
   "paused queue": () =>
     coldWarm("paused queue", async (e, ns, round) => {
