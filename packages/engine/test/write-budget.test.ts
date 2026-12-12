@@ -8,7 +8,15 @@
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
 import { describe, expect, it } from "vitest";
-import { formatMeasurement, IDENTITY_KEYS, scenarios, sequentialChildren, total, wakeOfSteps } from "./meter-scenarios";
+import {
+  appSteps,
+  formatMeasurement,
+  IDENTITY_KEYS,
+  scenarios,
+  sequentialChildren,
+  total,
+  wakeOfSteps,
+} from "./meter-scenarios";
 import type { MeterRow } from "./meter";
 import { ROLE_TABLES } from "../src/do/layout";
 
@@ -129,6 +137,14 @@ describe("row-write budget", () => {
     const eight = await memoRows(8);
     const perChild = (eight - four) / 4;
     expect(perChild, `4 children wrote ${four} memo rows, 8 wrote ${eight}`).toBeLessThanOrEqual(MEMO_ROWS_PER_SEQUENTIAL_CHILD);
+  });
+
+  it("an app writes one memo row per step, as an in-process run does", { timeout: 120_000 }, async () => {
+    const memoRows = async (n: number) => total(await appSteps(n), (r) => r.table === "memo").written;
+    const five = await memoRows(5);
+    const fifteen = await memoRows(15);
+    const perStep = (fifteen - five) / 10;
+    expect(perStep, `5 steps wrote ${five} memo rows, 15 wrote ${fifteen}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

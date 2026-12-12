@@ -63,6 +63,7 @@ beforeEach(() => {
   appControl.residentMs = 5_000;
   appControl.calls = [];
   appControl.ns = env.RUNMILL_APPS;
+  appControl.stepsWithoutAt = false;
   appHold.release = undefined;
   appHold.reached = undefined;
 });
@@ -220,6 +221,28 @@ describe("a pass that runs in an app", () => {
     ]);
     expect(dispatchSpans(await run(runId).getTrace())).toHaveLength(2);
   });
+
+  for (const [sdk, withoutAt] of [
+    ["stamps its step frames", false],
+    ["sends step frames without a clock, as an older SDK does", true],
+  ] as const) {
+    it(`closes each step's and wait's span when the app ${sdk}`, async () => {
+      await registerApp();
+      appControl.residentMs = 0;
+      appControl.stepsWithoutAt = withoutAt;
+      const runId = await trigger("app-sleeper", { n: 1 });
+      await waitFor(runId, (s) => s.status === "waiting", "waiting");
+      await run(runId).advanceClock(2_000);
+      await waitFor(runId, (s) => s.status === "completed", "completed");
+      const spans = (await run(runId).getTrace()).spans.filter((s) => s.kind === "step" || s.kind === "wait");
+      expect(spans.map((s) => [s.kind, s.name, s.status])).toEqual([
+        ["step", "first", "completed"],
+        ["wait", "$sleep", "completed"],
+        ["step", "second", "completed"],
+      ]);
+      for (const s of spans) expect(s.endedAt, s.name).toBeGreaterThanOrEqual(s.startedAt);
+    });
+  }
 
   it("spawns children in the Worker and in the app, and settles on both", async () => {
     await registerApp();

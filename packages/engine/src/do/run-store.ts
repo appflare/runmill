@@ -219,10 +219,10 @@ export interface PassSpans {
   attempt: number;
   now(): number;
   /**
-   * Whether the write that settles an execution also closes its span. True
-   * for a pass run here, which reports the span's end right after that write
-   * and on the same clock. An app pass reports its own end time in a frame of
-   * its own, so its spans are closed by that frame.
+   * Whether the write that settles an execution also closes its span, at
+   * `now()`. True for a pass run here and for an app that stamps its step
+   * frames; false for an app on an SDK that does not, whose spans close with
+   * the span frame that reports their end.
    */
   closeOnPut: boolean;
 }

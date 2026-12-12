@@ -1510,6 +1510,8 @@ export const appControl: {
   calls: PassBegin[];
   /** Deployment id the fake app reports in its first frame. */
   deploymentId?: string;
+  /** Leave the clock off step frames, as an app on an SDK before it does. */
+  stepsWithoutAt?: boolean;
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
@@ -1534,6 +1536,15 @@ export const appRegistry: TaskRegistry = {
       };
       await Promise.all([branch("a"), branch("b")]);
       return "done";
+    },
+  },
+  /** `n` steps in a row. */
+  "app-n-steps": {
+    id: "app-n-steps",
+    run: async (payload: { n: number }, { step }: TaskContext) => {
+      let sum = 0;
+      for (let i = 1; i <= payload.n; i++) sum += await step.do(`s${i}`, () => i);
+      return sum;
     },
   },
   "app-observant": {
@@ -1733,7 +1744,30 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
         }),
     },
   });
-  return new Response(frames, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+  const sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+}
+
+/** Frames as an older SDK sends them: a step frame without its clock. */
+function withoutStepAt(): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  return new TransformStream({
+    transform(chunk, c) {
+      buffered += decoder.decode(chunk, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop()!;
+      for (const line of lines) {
+        const frame = line ? (JSON.parse(line) as { t: string; at?: number }) : undefined;
+        if (frame?.t === "step") delete frame.at;
+        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
+      }
+    },
+    flush(c) {
+      if (buffered) c.enqueue(encoder.encode(buffered));
+    },
+  });
 }
 
 /**
@@ -1749,6 +1783,14 @@ export const TestRunmillApps = defineRunmill(
     queues: { "app-q": { concurrency: 2 } },
     apps: { fetch: appFetch, sessionGraceMs: 1_500 },
   }
+);
+
+/** App passes counted by the write meter. */
+export const TestRunmillAppsMeter = metered(
+  defineRunmill(
+    { simple: registry.simple! },
+    { binding: "RUNMILL_APPS_METER", apps: { fetch: appFetch, sessionGraceMs: 5_000 } }
+  )
 );
 
 /**

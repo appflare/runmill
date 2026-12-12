@@ -16,6 +16,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import {
+  appsDOName,
   DEFAULT_INDEX_SHARDS,
   newRunId,
   queueDOName,
@@ -24,14 +25,17 @@ import {
   setLegacyLayout,
   shardOf,
   tokenDOName,
+  type AppManifest,
   type RunId,
 } from "../src/index";
+import { appControl } from "./fixtures/worker";
 import { meter, type MeterRow } from "./meter";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL_METER: DurableObjectNamespace;
     RUNMILL_METER_PRUNE: DurableObjectNamespace;
+    RUNMILL_APPS_METER: DurableObjectNamespace;
   }
 }
 
@@ -323,6 +327,35 @@ export async function wakeOfSteps(n: number, ns: Ns = env.RUNMILL_METER): Promis
   const parkedAt = meter.rows(e).length;
   await settle(e, (rows) => retained(rows) >= 1, "wake");
   return meter.rows(e).slice(parkedAt).filter((r) => r.role === "run");
+}
+
+/**
+ * A run of `n` steps in an app, which runs it over a pass connection: the
+ * rows its run object writes.
+ */
+export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`app${n}`);
+  appControl.mode = "normal";
+  appControl.ns = ns;
+  appControl.stepsWithoutAt = false;
+  const manifest: AppManifest = {
+    version: 1,
+    app: "meter",
+    url: "https://meter.test/api/runmill",
+    deploymentId: "dpl_meter",
+    tasks: [{ id: "app-n-steps", kind: "task", queue: "app-n-steps", hasSchema: false }],
+    queues: {},
+  };
+  await stub<{ registerApp(a: unknown): Promise<unknown> }>(ns, appsDOName(e)).registerApp({
+    env: e,
+    manifest,
+    bypass: "byp",
+  });
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  await trigger(ns, e, "app-n-steps", { n }, { runId });
+  await settle(e, (rows) => retained(rows) >= 1, "app run");
+  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
 }
 
 /**

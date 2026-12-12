@@ -141,7 +141,13 @@ export interface PassBegin {
 
 export type PassFrame =
   | { t: "hello"; deploymentId?: string; region?: string; sdk?: string; deadline?: number; instance?: string }
-  | { t: "step"; entry: MemoEntry }
+  /**
+   * A memo write. `at` is the app's clock when it was made, which is when the
+   * execution it settles ended: the engine closes that execution's span in
+   * the same write. An app that does not send it closes the span with the
+   * `span` frame that follows.
+   */
+  | { t: "step"; entry: MemoEntry; at?: number }
   | { t: "span"; span: SpanEvent }
   | { t: "log"; level: LogLevel; message: string; data?: string }
   | { t: "metadata"; op: "set" | "append"; key: string; value: string }

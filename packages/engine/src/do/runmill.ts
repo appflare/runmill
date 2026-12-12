@@ -4853,11 +4853,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * The pass an app frame belongs to, for the memo and span writes it
-     * makes. An app reports a span's end in a frame of its own, on its own
-     * clock, so the memo write before it leaves the span open.
+     * makes. A step frame carries the app's clock (`at`), and its write closes
+     * the span it settles at that time, as a pass run here does; the `span`
+     * frame that follows then finds the span closed and writes nothing. An app
+     * on an SDK before `at` closes its spans with that frame alone.
      */
-    #appSpans(pass: number, attempt: number): PassSpans {
-      return { log: this.#spanLog(), pass, attempt, now: () => this.#now(), closeOnPut: false };
+    #appSpans(pass: number, attempt: number, at?: number): PassSpans {
+      return {
+        log: this.#spanLog(),
+        pass,
+        attempt,
+        now: () => at ?? this.#now(),
+        closeOnPut: at !== undefined,
+      };
     }
 
     /** The spans of this run (see `run-store.ts`), one log per instance. */
@@ -7105,7 +7113,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               return true;
             }
           }
-          this.#memo(this.#appSpans(pass, attempt)).put(entry);
+          this.#memo(this.#appSpans(pass, attempt, typeof frame.at === "number" ? frame.at : undefined)).put(entry);
           return false;
         }
         case "span":
