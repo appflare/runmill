@@ -217,8 +217,8 @@ describe("a connected runner's pass on a queue", () => {
     });
   const passLeaseOf = (runId: string) =>
     runInDurableObject(doStub(runDOName(DO_ENV, runId as RunId)), async (_i, state) => {
-      const v = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pass_lease'`).toArray()[0]?.value;
-      return v === undefined ? undefined : Number(String(v).split(":")[1]);
+      const v = state.storage.sql.exec(`SELECT pass_lease FROM run`).toArray()[0]?.pass_lease;
+      return v === undefined || v === null ? undefined : Number(String(v).split(":")[1]);
     });
 
   it("serves the re-dispatch of a pass that outlived its lease, and parks under that lease", async () => {
