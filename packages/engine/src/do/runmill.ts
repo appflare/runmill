@@ -12688,12 +12688,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Keep a completion no waiting run took, from `at`, the time it arrived,
      * for a run that registers later. With `TOKEN_KEPT_CAP` kept already it is
-     * refused. A delivery that outlived its call was already answered true
+     * not kept: it is refused, unless a waiting run whose offer failed in
+     * transport is still owed it, and so will get it, which makes it
+     * accepted. A delivery that outlived its call was already answered true
      * and cannot be refused now: at the cap it is let go, and said so.
+     *
+     * The cap cannot make room by dropping a kept completion no run will
+     * take: any run created before one arrived may still register, and the
+     * token object has no record of runs that have not.
      */
     async #keep(key: string, result: string, at: number, answered: boolean, delivery?: string): Promise<boolean> {
       const kept = this.#keptEntries();
       if (kept.filter((e) => e.handed === undefined).length >= TOKEN_KEPT_CAP) {
+        const owed = delivery !== undefined && this.#meta(`${TOKEN_OWED_PREFIX}${delivery}`) !== undefined;
+        if (owed) {
+          await this.#armTokenAlarm();
+          return true;
+        }
         if (answered) {
           console.warn(
             `[runmill] token "${key}": ${TOKEN_KEPT_CAP} completions are kept already; ` +

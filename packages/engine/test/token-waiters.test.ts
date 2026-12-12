@@ -249,6 +249,25 @@ describe("completions kept on an id that has been used", () => {
     expect(await register(key, "run_c", c)).toEqual(enc("two"));
   });
 
+  it("answers true at the cap for a completion still owed to a waiting run", async () => {
+    const key = "kept-cap-owed";
+    await used(key);
+    for (let i = 0; i < 10; i++) expect(await complete(key, { note: `n${i}` })).toBe(true);
+    // A run waits, created after all ten, and its offer fails in transport:
+    // it is owed the completion and retried.
+    const x = "run_cap-owed";
+    expect(await register(key, x, await created())).toEqual({});
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, x as RunId)],
+      modes: ["before"],
+      maxFaults: 1,
+    });
+    expect(await complete(key, { note: "for x" })).toBe(true);
+  });
+
   it("hands a retried registration the completion it took, whatever arrived in between", async () => {
     const key = "retry-after-handback";
     await used(key);

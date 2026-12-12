@@ -318,7 +318,12 @@ above is therefore race free: the approver can click before the task runs.
 - A stored completion expires 30 days after it arrived. Past that it counts as
   absent, it is deleted and frees its place among the ten, and a run parking on
   the id waits for a new completion. A stored completion no run will take,
-  such as a duplicate, holds its place until then.
+  such as a duplicate, holds its place until then: the token cannot tell it
+  apart, since any run created before it arrived may still park on the id.
+  So ten such completions within 30 days make every early completion on that
+  id answer `false` until one expires. A completion that runs waiting on the
+  id were still owed when the ten were full (a run that could not be reached
+  for a moment, and is retried) answers `true`, since that run gets it.
 - A run whose wait ends without the token, because it timed out or the run was
   canceled or finished, is taken off the id, so a completion does not go to it.
 
