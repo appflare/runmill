@@ -28,8 +28,11 @@ import { ROLE_TABLES } from "../src/do/layout";
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
 const WARM_BUDGET = 29;
-/** The first run in an environment: every object it touches is created. Lower as cuts land. */
-const COLD_BUDGET = 71;
+/**
+ * The first run in an environment: every object it touches is created. Lower as cuts land.
+ * Measured 71, or 72 when the clock opens a second queue depth bucket while it runs.
+ */
+const COLD_BUDGET = 72;
 
 /**
  * Rows the run object itself writes, schema and alarms included. Lower as
