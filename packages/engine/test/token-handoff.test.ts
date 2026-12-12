@@ -260,6 +260,10 @@ describe("who a taken completion belongs to", () => {
     });
     // The run that took it is handed it again; nobody else is.
     expect(await register(key, b, "$token:held-before#1")).toEqual({});
+    // Moved over on that call, it has an alarm for its expiry.
+    expect(
+      await runInDurableObject(tokenObj(key) as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm())
+    ).not.toBeNull();
     expect(await register(key, a, "$token:held-before#0")).toEqual({
       buffered: superjson.stringify({ note: "held" }),
     });

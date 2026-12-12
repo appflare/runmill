@@ -12356,7 +12356,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       this.#adoptLegacyTokenRun();
-      this.#adoptLegacyHeldResult(args.key);
+      // A completion moved over from older code's hold expires on this
+      // object's alarm, which nothing else on this call sets.
+      if (this.#adoptLegacyHeldResult(args.key) && this.#tokenDelivery() === undefined) await this.#armTokenAlarm();
       const used = this.#meta(TOKEN_USED) !== undefined;
       if (!used) this.#setMeta(TOKEN_USED, "1");
       const buffered = this.#takeKept(args.runId, args.waitKey, used ? args.createdAt : undefined);
@@ -12812,10 +12814,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * (`token_result`, and `token_taken` for who took it) into a kept row, so
      * a run that registers after the upgrade still finds it.
      */
-    #adoptLegacyHeldResult(key: string): void {
-      if (!this.#has("token_result")) return;
+    #adoptLegacyHeldResult(key: string): boolean {
+      if (!this.#has("token_result")) return false;
       const row = this.#sql.exec(`SELECT result, completed_at FROM token_result WHERE key = ?`, key).toArray()[0];
-      if (row === undefined) return;
+      if (row === undefined) return false;
       const taker = this.#meta("token_taken");
       const at = Number(row.completed_at);
       this.#writeKept(
@@ -12825,6 +12827,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
       this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_taken'`);
+      return true;
     }
 
     /**
