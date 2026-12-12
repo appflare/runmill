@@ -134,6 +134,24 @@ export function laneCheckFaultEnvName(): string | undefined {
   return laneCheckFaultEnv;
 }
 
+const deadAlarms = new Map<string, number>();
+
+/**
+ * Make one environment's objects read `at` as their stored alarm whenever no
+ * alarm is live, as an alarm whose handler threw through every retry can go
+ * on reporting its old time while it will never fire again (and as local
+ * workerd reports an alarm it will not fire after a restart). `undefined`
+ * clears it. Production never sets this.
+ */
+export function setDeadAlarm(env: string, at: number | undefined): void {
+  if (at === undefined) deadAlarms.delete(env);
+  else deadAlarms.set(env, at);
+}
+
+export function deadAlarmAt(env: string): number | undefined {
+  return deadAlarms.size === 0 ? undefined : deadAlarms.get(env);
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam

@@ -103,6 +103,7 @@ import {
   chaosArmed,
   chaosWrap,
   coupledWriteInjector,
+  deadAlarmAt,
   formatRefusalEnv,
   laneCheckFaultEnvName,
   legacyLayoutFor,
@@ -10016,17 +10017,37 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Arm the queue's alarm for `at`, unless one is already set for then or
-     * sooner. A wake that comes early is a dispatch pass with nothing due
-     * yet: it reads what is due and arms again for the next thing, so the
-     * alarm a pass wants is always reached. A queue taking runs faster than
-     * its nearest check comes due keeps the alarm it has instead of moving
-     * it out on every dispatch, a row written each time. The alarm a firing
-     * runs for is no longer set while it runs, so its own pass arms anew.
+     * sooner and is still ahead of the clock. A wake that comes early is a
+     * dispatch pass with nothing due yet: it reads what is due and arms again
+     * for the next thing, so the alarm a pass wants is always reached. A
+     * queue taking runs faster than its nearest check comes due keeps the
+     * alarm it has instead of moving it out on every dispatch, a row written
+     * each time. The alarm a firing runs for is no longer set while it runs,
+     * so its own pass arms anew.
+     *
+     * An alarm at or before now is not kept: it is overdue, and it may be
+     * dead (see `#storedAlarm`). One about to fire is set again for a row,
+     * which costs nothing in correctness; one that will never fire would
+     * leave every delayed item, lease check and parked sweep waiting for
+     * unrelated traffic.
      */
     async #armQueueAlarm(at: number): Promise<void> {
-      const pending = await this.ctx.storage.getAlarm();
-      if (pending !== null && pending <= at) return;
+      const pending = await this.#storedAlarm();
+      if (pending !== null && pending > Date.now() && pending <= at) return;
       await this.ctx.storage.setAlarm(at);
+    }
+
+    /**
+     * The alarm time storage reports. It is not proof the alarm will fire:
+     * an alarm whose handler threw through all its retries can go on being
+     * reported, and local workerd reports a stored alarm it will not fire
+     * after a restart. A caller that skips `setAlarm` because of it keeps
+     * only a time still ahead of the clock.
+     */
+    async #storedAlarm(): Promise<number | null> {
+      const live = await this.ctx.storage.getAlarm();
+      if (live !== null || !this.#named()) return live;
+      return deadAlarmAt(this.#who().env) ?? null;
     }
 
     /**
@@ -11673,7 +11694,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const target = Math.max(Date.now() + 1, at);
       // A tick commits and arms, then its wake arms again for the same time:
       // an alarm already set for then is left as it is, not written again.
-      if ((await this.ctx.storage.getAlarm()) === target) return;
+      // Only one still ahead of the clock: a reported time at or before now
+      // may never fire (see `#storedAlarm`). `target` is always ahead, so the
+      // comparison says so already; the check keeps it so if `target` changes.
+      const pending = await this.#storedAlarm();
+      if (pending === target && pending > Date.now()) return;
       await this.ctx.storage.setAlarm(target);
     }
 

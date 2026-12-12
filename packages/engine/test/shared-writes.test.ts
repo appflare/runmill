@@ -30,6 +30,7 @@ import {
 } from "../src/index";
 import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 import { slotHold } from "./fixtures/worker";
+import { setDeadAlarm } from "../src/test-hooks";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -372,6 +373,83 @@ describe("the queue's alarm", () => {
     // The firing for the first item kept nothing set; its pass armed the next.
     expect(await runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm())).not.toBeNull();
     expect(superjson.parse((await settled(ns, e, later.runId)).output!)).toBe(4);
+  });
+});
+
+/**
+ * Count the `setAlarm` calls an object makes while `body` runs. The engine
+ * reads `ctx.storage` on every call, so wrapping the method on the instance's
+ * storage sees each one.
+ */
+async function alarmWrites(stub: DurableObjectStub, body: () => Promise<void>): Promise<number> {
+  const counter = { n: 0 };
+  await runInDurableObject(stub, async (_i, state) => {
+    const storage = state.storage as unknown as Record<string, unknown>;
+    const set = (storage.setAlarm as (...a: unknown[]) => Promise<void>).bind(state.storage);
+    Object.defineProperty(storage, "setAlarm", {
+      configurable: true,
+      value: (...a: unknown[]) => {
+        counter.n++;
+        return set(...a);
+      },
+    });
+  });
+  try {
+    await body();
+  } finally {
+    await runInDurableObject(stub, async (_i, state) => {
+      delete (state.storage as unknown as Record<string, unknown>).setAlarm;
+    });
+  }
+  return counter.n;
+}
+
+describe("an alarm storage reports that will never fire", () => {
+  // An alarm whose handler threw through every retry can go on being
+  // reported at its old time; local workerd reports one it will not fire
+  // after a restart. `setDeadAlarm` makes storage report such a time.
+  let deadEnv = "";
+  afterEach(() => setDeadAlarm(deadEnv, undefined));
+
+  it("does not stop a queue setting its alarm: a delayed run is admitted when due", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = (deadEnv = fresh("deadq"));
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const alarm = () => runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm());
+    // Storage reports an alarm 134 s overdue, and none is live.
+    setDeadAlarm(e, Date.now() - 134_000);
+    const { runId } = await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 1_000 });
+    expect(await alarm()).not.toBeNull();
+    expect(superjson.parse((await settled(ns, e, runId, 10_000)).output!)).toBe(2);
+  });
+
+  it("does not stop a schedule setting its alarm for its next tick", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = (deadEnv = fresh("deads"));
+    const key = "simple::every";
+    type Stub = { configureSchedule(a: unknown): Promise<unknown>; deleteSchedule(): Promise<boolean> };
+    const s = () => stubIn<Stub>(ns, scheduleDOName(e, key));
+    setDeadAlarm(e, Date.now() - 134_000);
+    await s().configureSchedule({ env: e, key, taskId: "simple", queue: "simple", everyMs: 60_000, payloadJson: payload({ n: 1 }) });
+    const live = await runInDurableObject(raw(ns, scheduleDOName(e, key)), async (_i, state) => state.storage.getAlarm());
+    expect(live).not.toBeNull();
+    expect(live!).toBeGreaterThan(Date.now());
+    await s().deleteSchedule();
+  });
+
+  it("leaves a live alarm set sooner as it is, without writing it again", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = (deadEnv = fresh("liveq"));
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 60_000 });
+    // A dead time is reported only while no alarm is live, so it changes nothing here.
+    setDeadAlarm(e, Date.now() - 134_000);
+    const writes = await alarmWrites(raw(ns, name), async () => {
+      await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 2 }), delay: 120_000 });
+    });
+    expect(writes).toBe(0);
   });
 });
 
