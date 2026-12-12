@@ -139,6 +139,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
   being dropped after Cloudflare's retries. The count lives in the object's
   key-value storage, which no engine version uses otherwise. A migration
   that runs out of CPU ends before it is counted, and retries every minute.
+- An alarm whose handler fails through the last of Cloudflare's retries logs
+  the object and the error and puts itself back, a minute out the first time
+  and twice as far each time in a row, up to an hour, instead of never firing
+  again. That count lives in the object's key-value storage too. An object no
+  longer keeps an alarm storage reports at a time already past, which may
+  never fire.
 - A queued run canceled through `runs.cancel` is settled as canceled, so its
   parent and batch hear of it.
 - The dashboard's runs page polls only the first page of the list, not every

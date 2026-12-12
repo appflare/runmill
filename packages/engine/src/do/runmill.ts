@@ -1669,6 +1669,24 @@ const ALARM_PLATFORM_RETRIES = 6;
 const ALARM_GIVE_UP_MS = 60_000;
 /** The longest delay of the alarm put back after the last retry failed. */
 const ALARM_GIVE_UP_MAX_MS = 3_600_000;
+/**
+ * How long after the alarm put back was due the next give-up still counts as
+ * one in the same row: the platform's retries of it take a little over two
+ * minutes, and an alarm can fire late.
+ */
+const ALARM_GIVE_UP_WINDOW_MS = 600_000;
+/**
+ * Where an object counts the alarms it put back in a row: a key of its
+ * key-value storage, like `FORMAT_RETRY_KEY` and reserved the same way. An
+ * instance's memory does not last from one give-up to the next: an idle
+ * object is evicted long before the alarm put back fires. `{ n, at }`:
+ * give-ups so far and when the last was.
+ */
+const ALARM_GIVE_UP_KEY = "runmill:alarm_give_up";
+/** How far out the alarm goes after `giveUps` give-ups in a row before this one. */
+function alarmGiveUpDelay(giveUps: number): number {
+  return Math.min(ALARM_GIVE_UP_MS * 2 ** Math.min(giveUps, 10), ALARM_GIVE_UP_MAX_MS);
+}
 const FORMAT_RETRY_MAX_MS = 900_000;
 /**
  * Where a refused alarm counts its refusals in a row: a key of the Durable
@@ -2665,8 +2683,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * went out (see `#restartLostStart`).
      */
     readonly #bornAt = Date.now();
-    /** Alarms this instance put back after a last retry failed, in a row. */
-    #alarmGiveUps = 0;
     /**
      * Whether the alarm storage reports is one this instance armed: it set or
      * deleted an alarm, or one fired on it (the platform clears an alarm as
@@ -3181,38 +3197,61 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         await this.#alarmWork();
       } catch (err) {
-        if ((info?.retryCount ?? 0) >= ALARM_PLATFORM_RETRIES) await this.#armAfterLastRetry();
-        throw err;
+        if ((info?.retryCount ?? 0) < ALARM_PLATFORM_RETRIES) throw err;
+        // The last retry. With a later alarm in place the handler returns:
+        // what an alarm set by a handler that then throws does is not
+        // documented, and one set by a handler that returns fires.
+        if (!(await this.#armAfterLastRetry(err))) throw err;
       }
-      this.#alarmGiveUps = 0;
     }
 
     /**
      * Put a later alarm back when the platform's last retry of this one has
      * failed, so whatever it was armed for is tried again instead of waiting
      * for something else to touch the object (for a finished run's retention,
-     * nothing ever does).
+     * nothing ever does). Reports whether an alarm is in place.
      *
      * The platform retries a handler that throws `ALARM_PLATFORM_RETRIES`
      * times, then gives up on the alarm, and `getAlarm()` goes on reporting
-     * its spent time. A handler that sets an alarm and then throws gets no
-     * retries: the alarm it set fires instead, with the platform's retries
-     * behind it (pinned workerd, probed). So this sets nothing before the
-     * last retry, and nothing when the failed pass already armed an alarm:
-     * the platform's own retries are left as they are. The delay doubles
-     * from `ALARM_GIVE_UP_MS` to `ALARM_GIVE_UP_MAX_MS` while this instance
-     * keeps failing, counted in memory, so a pass that succeeds writes
-     * nothing for it.
+     * its spent time. So this sets nothing before the last retry, which
+     * leaves the platform's own retries as they are, and nothing when the
+     * failed pass already armed an alarm.
+     *
+     * The delay doubles from `ALARM_GIVE_UP_MS` to `ALARM_GIVE_UP_MAX_MS`
+     * while the object keeps failing. The give-ups in a row are counted under
+     * `ALARM_GIVE_UP_KEY`, read and written only here, so a pass that
+     * succeeds reads and writes nothing for it. A give-up that comes long
+     * after the alarm the last one put back was due starts a new row: that
+     * alarm went through, and this is a later failure.
      */
-    async #armAfterLastRetry(): Promise<void> {
+    async #armAfterLastRetry(failure: unknown): Promise<boolean> {
+      let who = "an object";
       try {
-        if ((await this.ctx.storage.getAlarm()) !== null) return;
-        const delay = Math.min(ALARM_GIVE_UP_MAX_MS, ALARM_GIVE_UP_MS * 2 ** this.#alarmGiveUps);
-        this.#alarmGiveUps++;
-        await this.#setAlarm(Date.now() + delay);
+        if (this.#named()) who = `${this.#who().role} ${this.#who().key}`;
+      } catch {
+        // Reported without its name.
+      }
+      try {
+        if ((await this.ctx.storage.getAlarm()) !== null) {
+          console.error(`[runmill] ${who}: its alarm failed through the platform's last retry; the alarm the pass set stands`, failure);
+          return true;
+        }
+        const last = await this.ctx.storage.get<{ n: number; at: number }>(ALARM_GIVE_UP_KEY);
+        const now = Date.now();
+        const n =
+          last !== undefined && now - last.at <= alarmGiveUpDelay(last.n - 1) + ALARM_GIVE_UP_WINDOW_MS ? last.n : 0;
+        const delay = alarmGiveUpDelay(n);
+        await this.ctx.storage.put(ALARM_GIVE_UP_KEY, { n: n + 1, at: now });
+        await this.#setAlarm(now + delay);
+        console.error(
+          `[runmill] ${who}: its alarm failed through the platform's last retry (${n + 1} in a row); it fires again in ${delay / 1000}s`,
+          failure
+        );
+        return true;
       } catch (err) {
         // The error the pass threw is the one worth reporting.
-        console.error(`[runmill] could not arm the alarm after its last retry failed`, err);
+        console.error(`[runmill] ${who}: could not arm the alarm after its last retry failed`, err);
+        return false;
       }
     }
 

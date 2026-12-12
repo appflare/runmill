@@ -155,14 +155,17 @@ describe("an alarm handler that fails", () => {
         .then(() => false, () => true)
     );
     setAlarmFault(undefined);
-    expect(thrown).toBe(true);
-    return runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => state.storage.getAlarm());
+    const at = await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => state.storage.getAlarm());
+    return { thrown, at, inS: at === null ? undefined : Math.round((at - Date.now()) / 1000) };
   };
 
-  it("leaves a later alarm armed when the platform's last retry fails", { timeout: 30_000 }, async () => {
+  it("leaves a later alarm armed when the platform's last retry fails, and returns", { timeout: 30_000 }, async () => {
     const e = fresh("lasttry");
     const runId = await parkedRun(env.RUNMILL, e);
-    const at = await fail(e, runId, 6);
+    const { thrown, at } = await fail(e, runId, 6);
+    // With the alarm in place the handler returns: one set by a handler that
+    // returns is sure to fire.
+    expect(thrown).toBe(false);
     expect(at).not.toBeNull();
     expect(at! - Date.now()).toBeGreaterThan(30_000);
     expect(at! - Date.now()).toBeLessThanOrEqual(60_000);
@@ -174,6 +177,35 @@ describe("an alarm handler that fails", () => {
   it("sets nothing on an earlier failure, which the platform retries itself", { timeout: 30_000 }, async () => {
     const e = fresh("earlytry");
     const runId = await parkedRun(env.RUNMILL, e);
-    expect(await fail(e, runId, 2)).toBeNull();
+    expect(await fail(e, runId, 2)).toMatchObject({ thrown: true, at: null });
+  });
+
+  it("puts the alarm back twice as far each time in a row, across a new instance", { timeout: 30_000 }, async () => {
+    // An idle object is evicted long before the alarm put back fires, so a
+    // count held in memory would start at a minute every time.
+    const e = fresh("backoff");
+    const runId = await parkedRun(env.RUNMILL, e);
+    const name = runDOName(e, runId);
+    expect((await fail(e, runId, 6)).inS).toBe(60);
+    await reset(env.RUNMILL, name);
+    expect((await fail(e, runId, 6)).inS).toBe(120);
+    await reset(env.RUNMILL, name);
+    expect((await fail(e, runId, 6)).inS).toBe(240);
+  });
+
+  it("starts at a minute again once an alarm put back has long since gone through", { timeout: 30_000 }, async () => {
+    const e = fresh("newrow");
+    const runId = await parkedRun(env.RUNMILL, e);
+    const name = runDOName(e, runId);
+    expect((await fail(e, runId, 6)).inS).toBe(60);
+    expect((await fail(e, runId, 6)).inS).toBe(120);
+    // The last give-up was an hour ago: its alarm, due two minutes after
+    // it, went through, and this failure is a new one.
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
+      const last = (await state.storage.get<{ n: number; at: number }>("runmill:alarm_give_up"))!;
+      expect(last.n).toBe(2);
+      await state.storage.put("runmill:alarm_give_up", { n: last.n, at: Date.now() - 3_600_000 });
+    });
+    expect((await fail(e, runId, 6)).inS).toBe(60);
   });
 });
