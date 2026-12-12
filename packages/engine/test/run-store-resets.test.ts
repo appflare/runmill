@@ -150,6 +150,42 @@ describe("a reset at a run store write", () => {
     expect(done.interrupted?.map((p) => [p.pass, p.attempt])).toEqual([[1, 1]]);
   });
 
+  it("while a start's index write is out, after the row was stored with its first pass open, runs the body once", async () => {
+    // A new run is stored with its first pass open, in one write, and its
+    // index write goes out before the body runs. Hold that index write and
+    // reset the object there.
+    const runId: RunId = `run_store-reset-${uniq}`;
+    const key = `${testEnv}:${runId}`;
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      modes: ["delay"],
+      delayMs: 5_000,
+      methods: ["upsertIndexRun"],
+      maxFaults: 1,
+    });
+    const start = () =>
+      runStub(runId).start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) });
+    void start().catch(() => {});
+    const held = await until(() => runStub(runId).getState(), (s) => s.status === "running", "the run was never stored");
+    expect(held.attempts?.map((a) => [a.attempt, a.endedAt])).toEqual([[1, undefined]]);
+    expect(resetHold.bodies.get(`${key}:one`)).toBeUndefined();
+    setChaosInjector(testEnv, undefined);
+    await reset(runDOName(testEnv, runId));
+    // What the queue's lease watchdog sends: the start again, which finds the
+    // pass stored and serves nothing, then a resume, which runs the body.
+    expect((await settled(start)).status).toBe("running");
+    expect(resetHold.bodies.get(`${key}:one`)).toBeUndefined();
+    await settled(() => runStub(runId).resume());
+    const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    expect(superjson.parse(done.output!)).toBe(3);
+    expect(resetHold.bodies.get(`${key}:one`)).toBe(1);
+    expect(resetHold.bodies.get(`${key}:two`)).toBe(1);
+    // The pass the reset cut off, in the same body attempt as the one after it.
+    expect(done.attempts?.length).toBe(1);
+    expect(done.interrupted?.map((p) => [p.pass, p.attempt])).toEqual([[1, 1]]);
+  });
+
   it("inside a step, shows the step running while its pass lives, and the pass it cut off after", async () => {
     const { key, trace, done } = await resetAt("in step one", async (stub) => {
       // Nothing about the running step is stored, so the live pass is what
