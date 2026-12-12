@@ -11927,11 +11927,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const target = Math.max(Date.now() + 1, at);
       // A tick commits and arms, then its wake arms again for the same time:
       // an alarm already set for then is left as it is, not written again.
-      // Only one still ahead of the clock: a reported time at or before now
-      // may never fire (see `#storedAlarm`). `target` is always ahead, so the
-      // comparison says so already; the check keeps it so if `target` changes.
+      // `target` is always ahead of the clock, so a reported time at or before
+      // now, which may never fire (see `#storedAlarm`), is never kept.
       const pending = await this.#storedAlarm();
-      if (pending === target && pending > Date.now()) return;
+      if (pending === target) return;
       await this.#setAlarm(target);
     }
 
