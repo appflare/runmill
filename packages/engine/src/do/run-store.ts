@@ -613,21 +613,6 @@ function MEMO_ORDER(tables: TableAccess): string {
 }
 
 /**
- * Table access read from the object's schema, for a store made without the
- * object's own: every table it finds is there, and none is created.
- */
-function schemaTables(sql: SqlStorage): TableAccess {
-  const has = (table: string) =>
-    sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, table).toArray().length > 0;
-  return {
-    has,
-    need: (table) => {
-      if (!has(table)) throw new Error(`no table "${table}"`);
-    },
-  };
-}
-
-/**
  * MemoStore over the DO's synchronous SQLite. The `memo` table is created by
  * the first entry written, so a run with no steps never has one; reads before
  * then answer empty. A store a pass writes through (`spans` given) also keeps
@@ -635,15 +620,11 @@ function schemaTables(sql: SqlStorage): TableAccess {
  * completion applied) leaves the span as it is.
  */
 export class SqliteMemoStore implements MemoStore {
-  private readonly tables: TableAccess;
-
   constructor(
-    private sql: SqlStorage,
-    tables?: TableAccess,
-    private spans?: PassSpans
-  ) {
-    this.tables = tables ?? schemaTables(sql);
-  }
+    private readonly sql: SqlStorage,
+    private readonly tables: TableAccess,
+    private readonly spans?: PassSpans
+  ) {}
 
   /** The status of one entry, or undefined when there is none. */
   status(key: string): MemoEntry["status"] | undefined {

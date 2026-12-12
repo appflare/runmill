@@ -5,4 +5,4 @@
  * app-side pass runner load in Node.js and the edge runtimes alike.
  */
 export { defineRunmill } from "./runmill";
-export { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta } from "./schema";
+export { DO_MIGRATIONS, bootstrapMeta } from "./schema";
