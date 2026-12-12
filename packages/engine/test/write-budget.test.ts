@@ -14,12 +14,20 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 82, or 83 when the run's dispatch opens a new queue depth bucket
+ * Measured 40, or 41 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 83;
+const WARM_BUDGET = 41;
 /** The first run in an environment: every object it touches is created. Lower as cuts land. */
-const COLD_BUDGET = 131;
+const COLD_BUDGET = 89;
+
+/**
+ * Rows the run object itself writes, schema and alarms included. Lower as
+ * cuts land. A 5-step run: its schema and identity (6), the `memo` table its
+ * first step creates (2), the start (1), the pass's opening (1), one row per
+ * step (5), the settle (1), the duty list's last write (1) and two alarms.
+ */
+const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
 
 /**
  * Rows a new object of each role writes to create its storage and record its
@@ -27,7 +35,7 @@ const COLD_BUDGET = 131;
  * object row. A lazy table, created when first written, is not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
-  run: 15,
+  run: 6,
   queue: 29,
   index: 9,
   queuedir: 6,
@@ -50,6 +58,25 @@ describe("row-write budget", () => {
     const report = `\n${formatMeasurement(cold!)}\n\n${formatMeasurement(warm!)}`;
     expect(warmRows, `warm 5-step run wrote ${warmRows} rows${report}`).toBeLessThanOrEqual(WARM_BUDGET);
     expect(coldRows, `cold 5-step run wrote ${coldRows} rows${report}`).toBeLessThanOrEqual(COLD_BUDGET);
+  });
+
+  it("a run object writes one row per step on top of what a run needs to exist", async () => {
+    const runRows = (rows: MeterRow[]) => total(rows, (r) => r.role === "run").written;
+    const warm = async (name: string) => {
+      const [, m] = await scenarios[name]!();
+      return { rows: runRows(m!.rows), report: formatMeasurement(m!) };
+    };
+    const trivial = await warm("trivial run");
+    const five = await warm("5 steps");
+    const ten = await warm("10 steps");
+    expect(trivial.rows, `a run with no steps wrote ${trivial.rows} rows to its object\n${trivial.report}`).toBeLessThanOrEqual(
+      RUN_OBJECT_BUDGET.trivial
+    );
+    expect(five.rows, `a 5-step run wrote ${five.rows} rows to its object\n${five.report}`).toBeLessThanOrEqual(
+      RUN_OBJECT_BUDGET.fiveSteps
+    );
+    const perStep = (ten.rows - five.rows) / 5;
+    expect(perStep, `each step past five cost ${perStep} rows\n${ten.report}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {
