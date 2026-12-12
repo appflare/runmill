@@ -2341,10 +2341,12 @@ const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
  *      is already sealed or unwinding without changing it;
  *   `alert` re-emits an event the hub deduplicates on its own throttle.
  *
- * Retention is not a duty: the first pass over the list starts it, whatever
- * else that pass lands, so a duty that never lands does not keep the run
- * forever. A list recorded by an earlier engine can still name `prune`, its
- * old duty for that; a pass drops the name.
+ * Retention is not a duty: the first pass over the list writes `prune_at`,
+ * whatever else that pass lands. The run is not pruned while any duty is
+ * owed, though: its alarm drives the list first and returns while the list
+ * still has work, and the list retries without a cap, so a duty that never
+ * lands keeps the run. A list recorded by an earlier engine can still name
+ * `prune`, its old duty for that; a pass drops the name.
  */
 type RunDuty = "index" | "finish" | "notify" | "cancel-batches" | "alert";
 
@@ -3112,7 +3114,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Terminal duties first. Retention sits days out, so letting the prune
         // arm run first would push the single run alarm past the duty retry and
         // the duties would never drain. `#driveDuties` owns the alarm while it
-        // still has work, and re-arming retention is the last duty on the list.
+        // still has work, and arms retention once the list is empty.
         if (await this.#driveDuties("redrive")) return;
         if (await this.#maybePrune()) return;
         if (await this.#sessionWatchdog()) return;
