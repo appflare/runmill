@@ -17,7 +17,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { admitDue, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "../src/do/admission";
 import { createLeanLayout } from "../src/do/layout";
-import { LEAN_QUEUE } from "../src/do/queue-shape";
+import { FULL_QUEUE, LEAN_QUEUE } from "../src/do/queue-shape";
 import { bootstrapMeta, DO_MIGRATIONS, ENGINE_FORMAT_VERSION, ensureFormat, type RunId } from "../src/index";
 import { expectLanesInStep, recomputeLanes, storedLanes } from "./lanes";
 
@@ -175,6 +175,22 @@ function dropLaneRecords(sql: SqlStorage): void {
   sql.exec(`DROP TABLE IF EXISTS queue_lane`);
 }
 
+describe("the shape a shard's admission reads", () => {
+  it("is required: a call without it would read a lean shard as a full one", () => {
+    // Type checks only: a lean shard read as full counts no executing items
+    // for a lane without a record, and the slots it reports are wrong.
+    const calls = (sql: SqlStorage) => [
+      // @ts-expect-error the shard's shape is required
+      () => laneExecuting(sql, null),
+      // @ts-expect-error the shard's shape is required
+      () => admitDue(sql, 0, { limit: 1, budget: 1 }),
+      // @ts-expect-error the shard's shape is required
+      () => repairLanes(sql),
+    ];
+    expect(calls).toBeTypeOf("function");
+  });
+});
+
 describe("admission against the admission it replaced", () => {
   it("admits the same items in the same order, and wakes at the same time", async () => {
     const ns = env.RUNMILL;
@@ -210,7 +226,7 @@ describe("admission against the admission it replaced", () => {
         rung30.up(sql);
         const label = `seed ${seed}`;
         expectLanesInStep(sql, label);
-        const after = admitDue(sql, c.now, { limit: c.limit, budget: c.budget });
+        const after = admitDue(sql, c.now, { limit: c.limit, budget: c.budget }, FULL_QUEUE);
         const wake = waitingWake(sql, c.now);
         if (JSON.stringify(after) !== JSON.stringify(before)) {
           const rows = sql
@@ -351,7 +367,7 @@ describe("lane records kept by the triggers", () => {
           for (const r of records) executing.set(r.lane === "" ? undefined : r.lane.slice(1), r.executing);
           const before = legacyAdmitDue(sql, now, limit, budget, executing);
           rung26.up(sql);
-          const after = admitDue(sql, now, { limit, budget });
+          const after = admitDue(sql, now, { limit, budget }, FULL_QUEUE);
           if (JSON.stringify(after) !== JSON.stringify(before)) {
             return { label, before, after, limit, budget, records };
           }
@@ -388,8 +404,8 @@ describe("lane records kept by the triggers", () => {
                 // `acquire` asks the lane's record, then moves the item.
                 const lane = laneOf(item.k);
                 const recount = recomputeLanes(sql).find((r) => r.lane === (lane === undefined ? "" : `.${lane}`));
-                expect(laneExecuting(sql, lane), label).toBe(recount?.executing ?? 0);
-                sql.exec(MOVES.setState, laneExecuting(sql, lane) < limit ? "executing" : "pending", item.run_id);
+                expect(laneExecuting(sql, lane, FULL_QUEUE), label).toBe(recount?.executing ?? 0);
+                sql.exec(MOVES.setState, laneExecuting(sql, lane, FULL_QUEUE) < limit ? "executing" : "pending", item.run_id);
                 break;
               }
               case "requeue":
@@ -446,7 +462,7 @@ describe("lane records kept by the triggers", () => {
           now += Math.floor(rand() * 4);
         }
         // The engine's own check finds nothing to correct.
-        const check = repairLanes(sql);
+        const check = repairLanes(sql, FULL_QUEUE);
         if (check.fixed.length > 0) return { label: `seed ${seed} check`, fixed: check.fixed };
       }
       sql.exec(`DELETE FROM queue_item`);
@@ -468,7 +484,7 @@ describe("lane records kept by the triggers", () => {
       const sql = state.storage.sql;
       ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
       randomState(sql, 44);
-      const clean = repairLanes(sql).fixed.length;
+      const clean = repairLanes(sql, FULL_QUEUE).fixed.length;
       const lanes = storedLanes(sql);
       // A count too high, a head lost, a record missing, and one for a lane
       // that holds nothing.
@@ -476,7 +492,7 @@ describe("lane records kept by the triggers", () => {
       sql.exec(`UPDATE queue_lane SET head = NULL, rhead = NULL WHERE lane = ?`, lanes[1]!.lane);
       sql.exec(`DELETE FROM queue_lane WHERE lane = ?`, lanes[2]!.lane);
       sql.exec(`INSERT INTO queue_lane (lane, executing, head, rhead) VALUES ('.ghost', 1, NULL, NULL)`);
-      const { fixed, rowsRead } = repairLanes(sql);
+      const { fixed, rowsRead } = repairLanes(sql, FULL_QUEUE);
       return { clean, fixed: fixed.length, rowsRead, stored: storedLanes(sql), expected: recomputeLanes(sql) };
     });
     expect(outcome.clean).toBe(0);

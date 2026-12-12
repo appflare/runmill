@@ -24,6 +24,7 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { setLaneCheckFault } from "../src/test-hooks";
+import { FULL_QUEUE } from "../src/do/queue-shape";
 import { alertDeliveries } from "./fixtures/worker";
 import { expectLanesInStep, expectQueueLanesInStep, recomputeLanes, storedLanes } from "./lanes";
 
@@ -103,7 +104,7 @@ function sweep(sql: SqlStorage, budget: number): { shares: number[]; fixed: Lane
   const fixed: LaneFix[] = [];
   let after: string | undefined;
   do {
-    const r = checkLaneRange(sql, after, budget);
+    const r = checkLaneRange(sql, after, budget, FULL_QUEUE);
     shares.push(r.rowsRead);
     fixed.push(...r.fixed);
     after = r.next;

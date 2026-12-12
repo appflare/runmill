@@ -41,7 +41,7 @@
  * columns after `score`, and every read here orders by `ADMISSION_ORDER`.
  */
 import type { RunId } from "../id";
-import { FULL_QUEUE, type QueueShape } from "./queue-shape";
+import { type QueueShape } from "./queue-shape";
 
 /**
  * Concurrency lane of a queue item. Every distinct concurrency key is its own
@@ -96,7 +96,7 @@ function laneOfKey(key: unknown): Lane {
  * that is one or none, counted through `queue_item_executing` in at most two
  * rows.
  */
-export function laneExecuting(sql: SqlStorage, lane: Lane, shape: QueueShape = FULL_QUEUE): number {
+export function laneExecuting(sql: SqlStorage, lane: Lane, shape: QueueShape): number {
   const row = sql.exec(`SELECT executing FROM queue_lane WHERE lane = ?`, laneKey(lane)).toArray()[0];
   if (row !== undefined) return Number(row.executing);
   if (shape.recordFloor <= 1) return 0;
@@ -338,7 +338,7 @@ export function admitDue(
   sql: SqlStorage,
   now: number,
   args: { limit: number; budget: number },
-  shape: QueueShape = FULL_QUEUE
+  shape: QueueShape
 ): Array<{ runId: RunId; fresh: boolean }> {
   const { limit, budget } = args;
   // Nothing due, nothing to read: a backlog that is all in the future costs
@@ -499,7 +499,7 @@ export function checkLaneRange(
   sql: SqlStorage,
   after: string | undefined,
   budget: number,
-  shape: QueueShape = FULL_QUEUE
+  shape: QueueShape
 ): { next: string | undefined; rowsRead: number; fixed: LaneFix[] } {
   let rowsRead = 0;
   const exec: Exec = (query, ...bindings) => {
@@ -542,7 +542,7 @@ export function checkLaneRange(
  * Every lane, checked in one go: `checkLaneRange` from the start to the end.
  * For tests and tools; the queue checks a budget at a time.
  */
-export function repairLanes(sql: SqlStorage, shape: QueueShape = FULL_QUEUE): { fixed: LaneFix[]; rowsRead: number } {
+export function repairLanes(sql: SqlStorage, shape: QueueShape): { fixed: LaneFix[]; rowsRead: number } {
   const fixed: LaneFix[] = [];
   let rowsRead = 0;
   let after: string | undefined;
