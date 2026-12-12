@@ -152,21 +152,31 @@ export function directStartIsOff(env: string): boolean {
 }
 
 const deadAlarms = new Map<string, number>();
+const deadAlarmReplaced = new Set<string>();
 
 /**
  * Make one environment's objects read `at` as their stored alarm whenever no
  * alarm is live, as an alarm whose handler threw through every retry can go
  * on reporting its old time while it will never fire again (and as local
- * workerd reports an alarm it will not fire after a restart). `undefined`
- * clears it. Production never sets this.
+ * workerd reports an alarm it will not fire after a restart). An object stops
+ * reading it once it sets an alarm itself or finds one live, as the dead one
+ * is gone then (`noteAlarmLive`). `undefined` clears it. Production never
+ * sets this.
  */
 export function setDeadAlarm(env: string, at: number | undefined): void {
   if (at === undefined) deadAlarms.delete(env);
   else deadAlarms.set(env, at);
+  deadAlarmReplaced.clear();
 }
 
-export function deadAlarmAt(env: string): number | undefined {
-  return deadAlarms.size === 0 ? undefined : deadAlarms.get(env);
+export function deadAlarmAt(env: string, objectId: string): number | undefined {
+  if (deadAlarms.size === 0 || deadAlarmReplaced.has(objectId)) return undefined;
+  return deadAlarms.get(env);
+}
+
+/** An object set an alarm, or found one live: a dead one it had is gone. */
+export function noteAlarmLive(objectId: string): void {
+  if (deadAlarms.size > 0) deadAlarmReplaced.add(objectId);
 }
 
 // Chaos injection at the cross-Durable-Object call boundary.

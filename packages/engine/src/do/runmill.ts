@@ -109,6 +109,7 @@ import {
   laneCheckFaultEnvName,
   legacyLayoutFor,
   noteAlarmDropped,
+  noteAlarmLive,
   runRowCheckOn,
   stepFailureInjector,
   testEnvName,
@@ -3252,12 +3253,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * terminal duty retry, and retention. Whoever needs the soonest wake wins
      * the alarm, and `alarm()` decides in order what is actually due, so a wake
      * that arrives for one concern still services the others.
+     *
+     * Only an alarm still ahead of the clock is kept. One storage reports at
+     * or before now is overdue, and may never fire (see `#storedAlarm`): an
+     * alarm whose handler threw through the platform's retries goes on being
+     * reported at its old time. Setting `target` in its place could drop the
+     * sooner concern it was armed for, so it is set for now instead, and
+     * `alarm()` does what is due and arms for the rest.
      */
     async #armAlarmAt(at: number): Promise<void> {
-      const target = Math.max(at, Date.now() + 1);
-      const pending = await this.ctx.storage.getAlarm();
-      if (pending !== null && pending <= target) return;
-      await this.ctx.storage.setAlarm(target);
+      const now = Date.now();
+      const target = Math.max(at, now + 1);
+      const pending = await this.#storedAlarm();
+      if (pending !== null && pending > now && pending <= target) return;
+      await this.#setAlarm(pending !== null && pending <= now ? now + 1 : target);
+    }
+
+    /** `setAlarm`, for the callers that read the stored alarm first. */
+    async #setAlarm(at: number): Promise<void> {
+      await this.ctx.storage.setAlarm(at);
+      noteAlarmLive(this.ctx.id.toString());
     }
 
     /**
@@ -10141,7 +10156,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #armQueueAlarm(at: number): Promise<void> {
       const pending = await this.#storedAlarm();
       if (pending !== null && pending > Date.now() && pending <= at) return;
-      await this.ctx.storage.setAlarm(at);
+      await this.#setAlarm(at);
     }
 
     /**
@@ -10153,8 +10168,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #storedAlarm(): Promise<number | null> {
       const live = await this.ctx.storage.getAlarm();
+      if (live !== null) noteAlarmLive(this.ctx.id.toString());
       if (live !== null || !this.#named()) return live;
-      return deadAlarmAt(this.#who().env) ?? null;
+      return deadAlarmAt(this.#who().env, this.ctx.id.toString()) ?? null;
     }
 
     /**
@@ -11836,7 +11852,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // comparison says so already; the check keeps it so if `target` changes.
       const pending = await this.#storedAlarm();
       if (pending === target && pending > Date.now()) return;
-      await this.ctx.storage.setAlarm(target);
+      await this.#setAlarm(target);
     }
 
     /**
@@ -12508,7 +12524,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         },
       });
       record({ at, done: true });
-      if ((await this.ctx.storage.getAlarm()) === null) await this.#armAlertAlarm();
+      // An alarm already set is kept only while it is ahead of the clock: one
+      // storage reports at or before now may never fire (see `#storedAlarm`),
+      // and the hub's alarm is the only thing that expires occurrences,
+      // flushes digests and retries deliveries. `#armAlertAlarm` arms for the
+      // soonest of those, so nothing a dead alarm was armed for is dropped.
+      const pending = await this.#storedAlarm();
+      if (pending === null || pending <= Date.now()) await this.#armAlertAlarm();
     }
 
     /** The stored record of an occurrence key, or undefined for a new one. */
@@ -12836,9 +12858,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#nextOccurrenceExpiry(),
       ].filter((value): value is number => value !== undefined);
       if (at.length === 0) return;
-      await this.ctx.storage.setAlarm(
-        Math.max(Date.now() + 1, Math.min(...at) - this.#clockOffset)
-      );
+      await this.#setAlarm(Math.max(Date.now() + 1, Math.min(...at) - this.#clockOffset));
     }
 
     /** Next watchdog sweep, or undefined while no schedule is registered. */
