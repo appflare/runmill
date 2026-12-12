@@ -24,12 +24,12 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 40, or 41 when the run's dispatch opens a new queue depth bucket
+ * Measured 28, or 29 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 41;
+const WARM_BUDGET = 29;
 /** The first run in an environment: every object it touches is created. Lower as cuts land. */
-const COLD_BUDGET = 89;
+const COLD_BUDGET = 71;
 
 /**
  * Rows the run object itself writes, schema and alarms included. Lower as
