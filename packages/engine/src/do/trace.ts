@@ -98,9 +98,10 @@ export interface RunTrace {
   logs: LogLine[];
   children: RunChildRef[];
   /**
-   * True when the run passed the span cap and the oldest rows were dropped.
-   * The spans that remain are the newest ones, so the waterfall is complete
-   * only at its right edge.
+   * True when the run passed the span cap and the oldest rows were dropped,
+   * or found more cut-off passes than it keeps (`MAX_INTERRUPTED_PASSES`) and
+   * dropped the oldest of those. What remains is the newest, so the waterfall
+   * is complete only at its right edge.
    */
   truncated: boolean;
   /**

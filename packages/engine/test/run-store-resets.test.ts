@@ -238,6 +238,29 @@ describe("a reset at a run store write", () => {
     expect(cutPasses(await settled(() => runStub(runId).getTrace()))).toEqual([[1, "failed", "attempt:1"]]);
   });
 
+  it("reports the trace truncated once it keeps fewer cut-off passes than were found", async () => {
+    const runId: RunId = `run_store-reset-${uniq}`;
+    const key = `${testEnv}:${runId}`;
+    const name = runDOName(testEnv, runId);
+    let reached!: () => void;
+    const there = new Promise<void>((r) => (reached = r));
+    resetHold.holds.set(key, { at: "in step one", reached });
+    void runStub(runId)
+      .start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) })
+      .catch(() => {});
+    await there;
+    // Ten passes already found cut off, and an eleventh the reset ends.
+    const cut = Array.from({ length: 10 }, (_, i) => ({ pass: i + 1, attempt: 1, at: 1_000 + i, found: 1_001 + i }));
+    await runInDurableObject(object(name), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET pass = 11, pass_log = ?`, JSON.stringify({ pass: 11, at: 2_000, cut }));
+    });
+    await reset(name);
+    const trace = await settled(() => runStub(runId).getTrace());
+    expect(cutPasses(trace).map(([pass]) => pass)).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    // The span of a step a dropped pass started could name that pass.
+    expect(trace.truncated).toBe(true);
+  });
+
   it("shows no pass as cut off on a run whose passes all settled", async () => {
     const { runId } = await stubEnqueue("reset-points");
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");

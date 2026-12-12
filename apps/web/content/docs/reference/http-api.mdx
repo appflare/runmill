@@ -481,8 +481,9 @@ Response `200`:
 ```
 
 `truncated` is `true` when the run passed the span cap (`trace.keep`, 20,000 by
-default) and the oldest span rows were dropped. The spans that remain are the
-newest, so the waterfall is complete only at its right edge.
+default) and the oldest span rows were dropped, or found more than 10
+interrupted passes and dropped the oldest of those. What remains is the newest,
+so the waterfall is complete only at its right edge.
 
 The `trace.run` object carries the run header:
 

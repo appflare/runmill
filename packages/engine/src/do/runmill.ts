@@ -909,6 +909,8 @@ interface PassLog {
   end?: number;
   /** Passes cut off, newest last, at most `MAX_INTERRUPTED_PASSES`. */
   cut?: CutPass[];
+  /** Set once `cut` dropped its oldest: the trace then reads as truncated. */
+  trimmed?: true;
 }
 
 /** A pass cut off: its number, attempt, start, and when it was found. */
@@ -3933,7 +3935,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         spans,
         logs: await this.logs({ limit: opts.logs ?? 500 }),
         children: this.#childRows(),
-        truncated,
+        // A cut-off pass the run no longer lists can still be the pass a
+        // step's span names, so a trimmed list truncates the trace too.
+        truncated: truncated || run.passLog?.trimmed === true,
         sessions: this.#sessionRows().map(({ ticket: _ticket, ...info }) => info),
         versions: this.#versionRows(),
         interrupted: this.#interruptedPasses(run),
@@ -6015,8 +6019,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // nothing at all.
       const log = current.passLog;
       const found = this.#cutOff(current, now);
-      const cut = (found === undefined || log === undefined ? log : this.#withCut(log, found))?.cut;
-      const passLog: PassLog = { pass, at: now, end: log?.end, cut };
+      const kept = found === undefined || log === undefined ? log : this.#withCut(log, found);
+      const passLog: PassLog = { pass, at: now, end: log?.end, cut: kept?.cut, trimmed: kept?.trimmed };
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, and the
       // pass log.
@@ -6070,7 +6074,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** `log` with `found` added to its cut-off passes, at most the latest `MAX_INTERRUPTED_PASSES`. */
     #withCut(log: PassLog, found: CutPass): PassLog {
-      return { ...log, cut: [...(log.cut ?? []), found].slice(-MAX_INTERRUPTED_PASSES) };
+      const cut = [...(log.cut ?? []), found];
+      if (cut.length <= MAX_INTERRUPTED_PASSES) return { ...log, cut };
+      return { ...log, cut: cut.slice(-MAX_INTERRUPTED_PASSES), trimmed: true };
     }
 
     /**
