@@ -907,7 +907,15 @@ interface PassLog {
   /** The latest pass that settled. */
   end?: number;
   /** Passes cut off, newest last, at most `MAX_INTERRUPTED_PASSES`. */
-  cut?: Array<{ pass: number; attempt: number; at: number; found: number }>;
+  cut?: CutPass[];
+}
+
+/** A pass cut off: its number, attempt, start, and when it was found. */
+interface CutPass {
+  pass: number;
+  attempt: number;
+  at: number;
+  found: number;
 }
 
 /** A body attempt a status write ends: `attempt`, or without it whichever is open. */
@@ -2608,6 +2616,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #idemPurgeFrom = 0;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
+    /** Passes this instance is running or settling (see `#passHere`). */
+    #passesHere = new Set<number>();
     /**
      * How many engine calls separate the call that last began work on this
      * run (a `start`, a `resume`, a parent's wake by its child's notify) from
@@ -3874,31 +3884,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #interruptedPasses(run: RunRow): RunInterruptedPass[] | undefined {
       const log = run.passLog;
       const cut = [...(log?.cut ?? [])];
-      if (
-        log !== undefined &&
-        (log.end ?? 0) < log.pass &&
-        !isTerminalStatus(run.status) &&
-        this.#passOver(log.pass)
-      ) {
-        const attempt = run.attempt?.attempt ?? run.runAttempts + 1;
-        cut.push({ pass: log.pass, attempt, at: log.at, found: this.#now() });
-      }
+      const latest = isTerminalStatus(run.status) ? undefined : this.#cutOff(run, this.#now());
+      if (latest !== undefined) cut.push(latest);
       if (cut.length === 0) return undefined;
       return cut
         .slice(-MAX_INTERRUPTED_PASSES)
         .map((c) => ({ pass: c.pass, attempt: c.attempt, startedAt: c.at, foundAt: c.found }));
-    }
-
-    /**
-     * Whether the latest pass, which has not settled, is over. A local pass
-     * runs only in the instance that opened it, and that instance is running
-     * it while `#localPass` holds; an app's is over once its session is lost,
-     * and was cut off only if it had attached: one that never did ran nothing.
-     */
-    #passOver(pass: number): boolean {
-      const session = this.#sessionRow(pass);
-      if (session === undefined) return !this.#localPass;
-      return session.attachedAt !== undefined && session.state === "lost";
     }
 
     /**
@@ -5910,14 +5901,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         closeOnPut: true,
         durableStarts: this.#followsCut(pass),
       };
-      let outcome: ReplayOutcome;
+      return this.#passHere(pass, async () => {
+        let outcome: ReplayOutcome;
+        try {
+          outcome = await this.#executePass(run, task, signal, who, env, version, pass, attempt, initialMetadata, spans);
+        } finally {
+          // A step this pass left running is not running any more.
+          spans.log.endPass(pass);
+        }
+        return this.#settlePass(run, attempt, outcome, pass);
+      });
+    }
+
+    /**
+     * Run `body` while this instance runs or settles `pass`: until it ends, the
+     * pass is not cut off (see `#cutOff`), whatever storage says of it.
+     */
+    async #passHere<T>(pass: number, body: () => Promise<T>): Promise<T> {
+      this.#passesHere.add(pass);
       try {
-        outcome = await this.#executePass(run, task, signal, who, env, version, pass, attempt, initialMetadata, spans);
+        return await body();
       } finally {
-        // A step this pass left running is not running any more.
-        spans.log.endPass(pass);
+        this.#passesHere.delete(pass);
       }
-      return this.#settlePass(run, attempt, outcome, pass);
     }
 
     async #executePass(
@@ -5998,10 +6004,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // nothing at all.
       const log = current.passLog;
       let cut = log?.cut;
-      if (log !== undefined && (log.end ?? 0) < log.pass && this.#passCutOff(log.pass)) {
-        const entry = { pass: log.pass, attempt: current.attempt?.attempt ?? attempt, at: log.at, found: now };
-        cut = [...(cut ?? []), entry].slice(-MAX_INTERRUPTED_PASSES);
-      }
+      const before = this.#cutOff(current, now);
+      if (before !== undefined) cut = [...(cut ?? []), before].slice(-MAX_INTERRUPTED_PASSES);
       const passLog: PassLog = { pass, at: now, end: log?.end, cut };
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, and the
@@ -6027,19 +6031,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Whether a pass that never settled is over without having settled. A
-     * local pass that has not settled is over when a later one opens: this
-     * object runs one at a time. An app's is still settling when its session
-     * reads `ended`, because the session ends before its outcome is applied
-     * and a dispatch can open the next pass in between. One that never
-     * attached never reached the app, so nothing ran in it: a dispatch that
-     * `failed`, or a pass that waited at the pool for a runner until its
-     * leash ran out and was marked lost.
+     * The run's latest pass as a cut-off pass found at `found`, when it is
+     * over without having settled; undefined otherwise. The one rule for
+     * whether a pass was cut off, for the writes that record it and the reads
+     * that show it before any write has.
+     *
+     * A pass is not cut off while this instance runs or settles it, nor once
+     * it settled (`end`). A local pass runs only in the instance that opened
+     * it, so one that is not running here is over. An app pass is over once
+     * its session is: lost, or ended without its settle written, which a
+     * reset during the settle leaves (the session ends before the outcome is
+     * applied). One whose session never attached ran nothing, whatever state
+     * it ended in: a dispatch that failed, or a wait at the runner pool whose
+     * leash ran out.
      */
-    #passCutOff(pass: number): boolean {
-      const session = this.#sessionRow(pass);
-      if (session === undefined) return true;
-      return session.attachedAt !== undefined && session.state !== "ended";
+    #cutOff(run: RunRow, found: number): CutPass | undefined {
+      const log = run.passLog;
+      if (log === undefined || (log.end ?? 0) >= log.pass || this.#passesHere.has(log.pass)) return undefined;
+      const session = this.#sessionRow(log.pass);
+      if (session !== undefined && (session.attachedAt === undefined || isLiveSessionState(session.state))) {
+        return undefined;
+      }
+      return { pass: log.pass, attempt: run.attempt?.attempt ?? run.runAttempts + 1, at: log.at, found };
     }
 
     /**
@@ -7211,18 +7224,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               // A result the engine cannot store fails the run, as it does for
               // a pass run here. The app is told by the request closing.
               this.#passAbort?.abort();
-              this.#markSession(pass, { state: "ended", endedAt: now });
-              await this.#settlePass(
-                run,
-                attempt,
-                {
-                  type: "failed",
-                  error: serializeError(err),
-                  aborted: false,
-                  runAttempts: run.runAttempts,
-                },
-                pass
-              );
+              await this.#passHere(pass, async () => {
+                this.#markSession(pass, { state: "ended", endedAt: now });
+                await this.#settlePass(
+                  run,
+                  attempt,
+                  {
+                    type: "failed",
+                    error: serializeError(err),
+                    aborted: false,
+                    runAttempts: run.runAttempts,
+                  },
+                  pass
+                );
+              });
               return true;
             }
           }
@@ -7270,8 +7285,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           await this.#indexWrite();
           return false;
         case "outcome": {
-          this.#markSession(pass, { state: "ended", endedAt: now });
-          const rewake = await this.#settlePass(run, attempt, frame.outcome, pass);
+          const rewake = await this.#passHere(pass, async () => {
+            this.#markSession(pass, { state: "ended", endedAt: now });
+            return this.#settlePass(run, attempt, frame.outcome, pass);
+          });
           await this.#afterPass(rewake);
           return true;
         }

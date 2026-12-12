@@ -5,7 +5,7 @@
  * passes, children and batches from an app pass, loss, refusal, cancel,
  * deadline detach, and ticket fencing.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -247,6 +247,30 @@ describe("a pass that runs in an app", () => {
       for (const s of spans) expect(s.endedAt, s.name).toBeGreaterThanOrEqual(s.startedAt);
     });
   }
+
+  it("shows a pass cut off between its session ending and its settle", async () => {
+    await registerApp();
+    appControl.residentMs = 0;
+    const runId = await trigger("app-sleeper", { n: 1 });
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    // What a reset during an app pass's settle leaves (an output being
+    // spilled, say): the session ended, which comes first, and nothing of
+    // the settle written, so the pass log has not recorded it as settled.
+    const object = stub<DurableObjectStub>(runDOName(testEnv, runId));
+    await runInDurableObject(object, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET status = 'running', pass_log = json_remove(pass_log, '$.end')`);
+    });
+    await runInDurableObject(object, async (_i, state) => {
+      try {
+        state.abort("reset during the settle");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    const seen = await waitFor(runId, () => true, "read");
+    expect(seen.session?.state).toBe("ended");
+    expect(seen.interrupted?.map((p) => p.pass)).toEqual([1]);
+  });
 
   it("spawns children in the Worker and in the app, and settles on both", async () => {
     await registerApp();
