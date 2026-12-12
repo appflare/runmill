@@ -1,0 +1,309 @@
+/**
+ * A reset at each point where the run store dropped or merged a write.
+ *
+ * From format 32 a run object writes less: nothing when a step starts, one
+ * row when it ends (its result and its span together), one write to open a
+ * pass (count, leases, attempt and code), one to settle (status, attempt end,
+ * duty list), one when its duties are done (the empty list and retention),
+ * and the live-tail counter only while someone listens. Each test here stops
+ * the object at one of those points, resets it, and checks the run carries
+ * on and reads as it should: nothing it had made durable is lost, and
+ * nothing it had not is shown as if it were.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  chaosFaults,
+  queueDOName,
+  runDOName,
+  setChaosInjector,
+  type RunId,
+  type RunSnapshot,
+  type RunTrace,
+} from "../src/index";
+import { deployedShape, resetHold } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+  }
+}
+
+interface RunStub {
+  start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
+  resume(): Promise<unknown>;
+  advanceClock(ms: number): Promise<void>;
+  getState(): Promise<RunSnapshot>;
+  getTrace(): Promise<RunTrace>;
+  completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean | string>;
+  fetch(input: string, init?: RequestInit): Promise<Response>;
+}
+interface QueueStub {
+  enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `storereset${++uniq}`;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
+});
+
+const object = (name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name));
+const runStub = (runId: RunId) => object(runDOName(testEnv, runId)) as unknown as RunStub;
+
+/** Retry a call that may land on an instance a reset just dropped. */
+async function settled<T>(call: () => Promise<T>): Promise<T> {
+  let last: unknown;
+  for (let i = 0; i < 40; i++) {
+    try {
+      return await call();
+    } catch (err) {
+      last = err;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+  throw last;
+}
+
+async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string, ms = 15_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const v = await settled(read);
+    if (ok(v)) return v;
+    if (Date.now() > deadline) throw new Error(`${what}: ${JSON.stringify(v)}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** Reset the object: its instance goes, and every call after it gets a new one. */
+async function reset(name: string): Promise<void> {
+  await runInDurableObject(object(name), async (_i, state) => {
+    try {
+      state.abort("reset at a run store write");
+    } catch {
+      // abort() throws by design once it has scheduled the reset.
+    }
+  }).catch(() => {});
+}
+
+/**
+ * Start a `reset-points` run that stops at `point`, run `during` while it is
+ * stopped there, reset the object, and resume the run to its end.
+ */
+async function resetAt<T>(point: string, during: (stub: RunStub) => Promise<T>) {
+  const runId: RunId = `run_store-reset-${uniq}`;
+  const key = `${testEnv}:${runId}`;
+  let reached!: () => void;
+  const there = new Promise<void>((r) => (reached = r));
+  resetHold.holds.set(key, { at: point, reached });
+  const stub = runStub(runId);
+  // The start does not return: its pass stops at the point for good.
+  void stub
+    .start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) })
+    .catch(() => {});
+  await there;
+  const seen = await during(stub);
+  await reset(runDOName(testEnv, runId));
+  await settled(() => runStub(runId).resume());
+  const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+  return { runId, key, seen, done, trace: await settled(() => runStub(runId).getTrace()) };
+}
+
+const stepSpans = (trace: RunTrace, name: string) => trace.spans.filter((s) => s.kind === "step" && s.name === name);
+
+describe("a reset at a run store write", () => {
+  it("after a pass opened, keeps the attempt that pass opened", async () => {
+    const { seen, done } = await resetAt("pass open", async (stub) => {
+      const state = await stub.getState();
+      expect(state.status).toBe("running");
+      expect(state.attempts?.map((a) => [a.attempt, a.endedAt])).toEqual([[1, undefined]]);
+      return state;
+    });
+    // The pass after the reset is the same body attempt: it keeps the start
+    // the opening wrote, and ends it.
+    expect(done.attempts?.length).toBe(1);
+    expect(done.attempts?.[0]?.startedAt).toBe(seen.attempts?.[0]?.startedAt);
+    expect(done.attempts?.[0]?.endedAt).toBeDefined();
+    expect(done.startedAt).toBe(seen.startedAt);
+    expect(superjson.parse(done.output!)).toBe(3);
+  });
+
+  it("inside a step, shows the step running while its pass lives, and once run to its end after", async () => {
+    const { key, trace } = await resetAt("in step one", async (stub) => {
+      // Nothing about the running step is stored, so the live pass is what
+      // shows it.
+      const live = await stub.getTrace();
+      expect(stepSpans(live, "one").map((s) => s.status)).toEqual(["running"]);
+      expect((await stub.getState()).steps).toEqual([]);
+    });
+    // The execution that died with the instance left nothing behind: no
+    // stale "running" span, one span for the execution that finished.
+    expect(stepSpans(trace, "one").map((s) => [s.status, s.attempt])).toEqual([["completed", 1]]);
+    expect(stepSpans(trace, "two").map((s) => s.status)).toEqual(["completed"]);
+    expect(resetHold.bodies.get(`${key}:one`)).toBe(2);
+  });
+
+  it("after a step ended, keeps its result and its span, and never runs it again", async () => {
+    const { key, seen, trace } = await resetAt("after step one", async (stub) => {
+      const spans = stepSpans(await stub.getTrace(), "one");
+      expect(spans.map((s) => s.status)).toEqual(["completed"]);
+      return spans[0]!;
+    });
+    // The result and the span were one write; the reset kept both.
+    expect(stepSpans(trace, "one")).toEqual([seen]);
+    expect(resetHold.bodies.get(`${key}:one`)).toBe(1);
+    expect(resetHold.bodies.get(`${key}:two`)).toBe(1);
+  });
+
+  describe("on a settled run's duties", () => {
+    /**
+     * Run a queued run to its end with the queue's `finish` held for a
+     * while, and reset the run object while the duty pass waits on it. The
+     * settle already committed the status, the attempt's end and the duty
+     * list; the pass had landed the index write and written nothing since.
+     */
+    async function resetMidDuties() {
+      setChaosInjector(testEnv, { seed: 1, rate: 1, roles: ["queue"], methods: ["finish"], modes: ["delay"], delayMs: 1_500, maxFaults: 1 });
+      const queue = object(queueDOName(testEnv, "solo")) as unknown as QueueStub;
+      const { runId } = await queue.enqueue({ env: testEnv, queue: "solo", taskId: "simple", payload: superjson.stringify({ n: 3 }) });
+      await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the finish was never held");
+      const settledState = await settled(() => runStub(runId).getState());
+      expect(settledState.status).toBe("completed");
+      await reset(runDOName(testEnv, runId));
+      return { runId, settledState };
+    }
+    const rowOf = (runId: RunId) =>
+      runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) => {
+        const row = state.storage.sql.exec(`SELECT duties, prune_at FROM run`).one();
+        return {
+          duties: JSON.parse(String(row.duties)) as { p: string[]; a: number },
+          pruneAt: row.prune_at === null ? undefined : Number(row.prune_at),
+          alarm: await state.storage.getAlarm(),
+        };
+      });
+
+    it("drives them again from the list the settle wrote, and arms retention once they land", async () => {
+      const { runId, settledState } = await resetMidDuties();
+      // The run's retry alarm, armed before the duties, brings the pass back.
+      const after = await until(() => rowOf(runId), (r) => r.duties.p.length === 0, "the duties never drained");
+      expect(after.pruneAt).toBeDefined();
+      expect(after.alarm).toBe(after.pruneAt);
+      // The attempt's end went with the status, so the reset did not reopen it.
+      const state = await settled(() => runStub(runId).getState());
+      expect(state.attempts).toEqual(settledState.attempts);
+      expect(state.attempts?.[0]?.endedAt).toBeDefined();
+      expect(state.finishedAt).toBe(settledState.finishedAt);
+    });
+
+    it("releases the queue slot the run held", async () => {
+      const { runId } = await resetMidDuties();
+      await until(() => rowOf(runId), (r) => r.duties.p.length === 0, "the duties never drained");
+      const item = await runInDurableObject(object(queueDOName(testEnv, "solo")), async (_i, state) =>
+        state.storage.sql.exec(`SELECT state FROM queue_item WHERE run_id = ?`, runId).toArray()
+      );
+      expect(item).toEqual([]);
+    });
+  });
+
+  it("while it removes the row a run left in an older index bucket, finishes the removal after", async () => {
+    // Park in one hour's bucket, then finish two hours on, in another. The
+    // write to the new bucket lands and records so (`landed`) before it
+    // deletes the old row; the delete is held, and the object reset under it.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      roles: ["index"],
+      methods: ["deleteIndexRun"],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
+    const runId: RunId = `run_bucket-${uniq}`;
+    const key = `${testEnv}:${runId}`;
+    deployedShape.set(key, "v1");
+    const name = runDOName(testEnv, runId);
+    const parked = await runStub(runId).start({ env: testEnv, runId, taskId: "drift-shape", payload: superjson.stringify({ key }) });
+    expect(parked.status).toBe("waiting");
+    const indexState = () =>
+      runInDurableObject(object(name), async (_i, state) =>
+        JSON.parse(String(state.storage.sql.exec(`SELECT index_state FROM run`).one().index_state)) as {
+          at: string;
+          old?: string[];
+          landed?: string;
+        }
+      );
+    const first = (await indexState()).at;
+    void runStub(runId).advanceClock(2 * 3_600_000).catch(() => {});
+    await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the old row's delete was never held");
+    const moving = await settled(indexState);
+    expect(moving.at).not.toBe(first);
+    expect(moving.old).toEqual([first]);
+    expect(moving.landed).toBe(moving.at);
+    await reset(name);
+
+    // The duty pass comes back on its retry alarm, writes the current row
+    // again, and deletes the old one.
+    const after = await until(indexState, (s) => (s.old ?? []).length === 0, "the old bucket was never cleared");
+    expect(after.at).toBe(moving.at);
+    expect((await settled(() => runStub(runId).getState())).status).toBe("completed");
+    const rowIn = (index: string) =>
+      runInDurableObject(object(index), async (_i, state) =>
+        state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
+      );
+    expect(await rowIn(first)).toEqual([]);
+    expect(await rowIn(after.at)).toEqual([{ status: "completed" }]);
+  });
+
+  describe("on the live-tail counter", () => {
+    /** Open a run's live tail and collect what it sends. */
+    async function tail(stub: RunStub) {
+      const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket" } });
+      expect(res.status).toBe(101);
+      const ws = res.webSocket!;
+      ws.accept();
+      const seqs: number[] = [];
+      ws.addEventListener("message", (evt) => {
+        seqs.push((JSON.parse(String((evt as MessageEvent).data)) as { seq: number }).seq);
+      });
+      await until(async () => seqs.length, (n) => n >= 1, "no snapshot");
+      return { ws, seqs };
+    }
+
+    it("numbers a new subscriber's events on from its snapshot, though nobody was listening before the reset", async () => {
+      const runId: RunId = `run_tail-${uniq}`;
+      const stub = runStub(runId);
+      // A sleep and a wake, with no subscriber: events counted in memory only.
+      expect((await stub.start({ env: testEnv, runId, taskId: "approval", payload: superjson.stringify(null) })).status).toBe("waiting");
+      await reset(runDOName(testEnv, runId));
+      const { ws, seqs } = await tail(runStub(runId));
+      const snapshot = seqs[0]!;
+      await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: true, by: "reset" })));
+      await until(async () => seqs.length, (n) => n >= 2, "no event after the snapshot");
+      for (const seq of seqs.slice(1)) expect(seq).toBeGreaterThan(snapshot);
+      ws.close();
+    });
+
+    it("never numbers an event at or below one a subscriber was sent before the reset", async () => {
+      const runId: RunId = `run_tail-${uniq}`;
+      const stub = runStub(runId);
+      expect((await stub.start({ env: testEnv, runId, taskId: "approval", payload: superjson.stringify(null) })).status).toBe("waiting");
+      // The run's start and park were counted with nobody listening; the
+      // snapshot carries that count, and connecting stores it.
+      const first = await tail(stub);
+      const seen = Math.max(...first.seqs);
+      expect(seen).toBeGreaterThan(0);
+      await reset(runDOName(testEnv, runId));
+      const second = await tail(runStub(runId));
+      expect(second.seqs[0]).toBeGreaterThanOrEqual(seen);
+      await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: true, by: "reset" })));
+      await until(async () => second.seqs.length, (n) => n >= 2, "no event after the snapshot");
+      expect(second.seqs[1]).toBeGreaterThan(seen);
+      first.ws.close();
+      second.ws.close();
+    });
+  });
+});

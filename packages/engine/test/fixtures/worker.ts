@@ -61,6 +61,30 @@ export const passHold: {
 } = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined };
 
 /**
+ * Points in the `reset-points` body where a test can stop a pass, by the
+ * `key` in its payload: `reached` fires when the pass gets there, and the
+ * pass then never goes on, so the test can reset the object at that point.
+ * Each hold is taken once. `bodies` counts the runs of each step body.
+ */
+export const resetHold: {
+  holds: Map<string, { at: string; reached: () => void }>;
+  bodies: Map<string, number>;
+} = { holds: new Map(), bodies: new Map() };
+
+const holdAt = async (key: string, point: string): Promise<void> => {
+  const hold = resetHold.holds.get(key);
+  if (hold?.at !== point) return;
+  resetHold.holds.delete(key);
+  hold.reached();
+  await new Promise<never>(() => {});
+};
+
+const countBody = (key: string, step: string) => {
+  const k = `${key}:${step}`;
+  resetHold.bodies.set(k, (resetHold.bodies.get(k) ?? 0) + 1);
+};
+
+/**
  * Latch for `hold-slot`. A cancel aimed at a backlog needs a run that is
  * genuinely occupying a narrow queue, and a task that parks on a waitpoint
  * cannot provide one: parking releases the slot, which is the opposite of what
@@ -487,6 +511,25 @@ export const registry: TaskRegistry = {
       const b = await step.do("b", () => "b");
       logger.warn("past b");
       return child.ok ? `${a}${b}${child.output}` : "child failed";
+    },
+  },
+
+  /** Two steps, with places to stop the pass between them (see `resetHold`). */
+  "reset-points": {
+    id: "reset-points",
+    run: async (payload: { key: string }, { step }: TaskContext) => {
+      await holdAt(payload.key, "pass open");
+      const one = await step.do("one", async () => {
+        countBody(payload.key, "one");
+        await holdAt(payload.key, "in step one");
+        return 1;
+      });
+      await holdAt(payload.key, "after step one");
+      const two = await step.do("two", () => {
+        countBody(payload.key, "two");
+        return 2;
+      });
+      return one + two;
     },
   },
 
