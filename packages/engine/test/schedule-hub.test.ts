@@ -360,6 +360,12 @@ describe("the lease each schedule holds on the hub", () => {
     { what: "a cron", spec: { cron: "* * * * *", timezone: "America/New_York" } },
   ])("$what woken three days late fires one run for the latest tick and reports the rest", async ({ spec }) => {
     useNs = env.RUNMILL_ALERT;
+    // The schedule's alarm is real: a tick that comes due while this runs
+    // fires a run of its own, rightly, and a cron's ticks fall on the real
+    // minute. So the test starts clear of the minute's turn, and wakes the
+    // schedule just past one of its ticks.
+    const intoMinute = Date.now() % 60_000;
+    if (intoMinute > 55_000) await new Promise((r) => setTimeout(r, 60_000 - intoMinute + 100));
     const id = `late-${spec.cron ? "cron" : "every"}`;
     const created = await scheduleStub(`tick-log::${id}`).configureSchedule({
       env: testEnv,
@@ -371,7 +377,10 @@ describe("the lease each schedule holds on the hub", () => {
       ...spec,
     });
     const s = scheduleStub(`tick-log::${id}`);
-    await s.advanceClock(parseDuration("3d"));
+    // Two seconds past a tick by the schedule's clock, so its next one is
+    // most of a minute of real time away.
+    const pastTick = (((created.nextTick! + 2_000 - Date.now()) % 60_000) + 60_000) % 60_000;
+    await s.advanceClock(parseDuration("3d") + pastTick);
     // Settled: the next tick is in the schedule's future again.
     const after = await until(
       () => s.scheduleState(),
