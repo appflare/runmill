@@ -738,7 +738,9 @@ Response:
   object stored it. On an id no run has waited on, the first run that parks
   there gets the oldest stored completion. On an id runs have waited on
   before, a run gets the oldest stored completion that arrived after the run
-  was created, so a duplicate request never resumes a later, unrelated run.
+  was created, so a stored duplicate is not handed to a run created after it.
+  A duplicate that arrives while a later run is parked on the id resumes that
+  run, like any completion.
   Up to ten completions are stored per id, each single use and kept for 30
   days. Completing an id whose completion a run already consumed answers
   `200` and stores it; releases before this one answered `404`.
@@ -747,8 +749,13 @@ Response:
   completion of the id is being handed to the runs waiting on it right now.
   Waiting runs always get a new completion, whatever is stored.
 
-An id per wait (for example `approval-42-attempt-2`) avoids these questions
-entirely.
+Two answers are not what they seem. A `200` can be followed by the completion
+being let go: when its delivery outlived the request (more than 50 runs were
+waiting, or the request was retried mid-delivery), no run took it, and ten are
+stored already. And a completion with the same body as one being delivered
+right now is taken for a retry of that request: it answers `200` and is not a
+second completion. A sender that cannot tolerate this ambiguity should use a
+token id per wait (for example `approval-42-attempt-2`).
 
 ## POST /api/alerts/test
 
