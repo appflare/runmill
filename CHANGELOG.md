@@ -104,12 +104,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Changed
 
-- Queue shards, index shards, tag objects and schedules created at format 32
-  write fewer rows, which is what Cloudflare bills SQLite storage by. Measured
-  locally per warm run: a queue shard 16 rows to 4 or 5 for a run that starts
-  when it is triggered (a queue with room and nothing waiting), an index shard
-  5 to 4, a tag object 1 fewer per tag, a schedule 4 to 2 per tick, and a new
-  queue shard's schema 29 to 24. Objects created before keep their layout and
+- Run objects, queue shards, index shards, tag objects, token objects and
+  schedules created at format 32 write fewer rows, which is what Cloudflare
+  bills SQLite storage by. Measured locally per warm run: a run object 2 fewer
+  (12 to 10 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
+  run that starts when it is triggered (a queue with room and nothing
+  waiting), an index shard 5 to 4, a tag object 1 fewer per tag, a schedule 4
+  to 2 per tick, and a token wait 21 to 17 on its run object, 12 to 8 on the
+  token object and 3 to 2 on the token directory. A new object's schema and
+  identity cost one row fewer (its identity is kept on its format row), and a
+  new queue shard's 29 to 23. Objects created before keep their layout and
   their costs. Such a run is stored already started and is started by the
   trigger call itself; a run that has to wait is queued as before.
 - The retention cleanup of an index shard or tag object created at format 32

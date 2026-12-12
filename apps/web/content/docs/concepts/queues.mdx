@@ -332,10 +332,12 @@ exists but no pass opened for the dispatch, the queue resumes it.
 That last case is two failures with the same cure. A run woken while its lane
 was full waits in line and is resumed when a slot frees, and that resume can be
 lost like a first start; the run existed all along, so existence proves nothing
-about the resume. And a start can land its run record without its first pass,
-if the object resets in between; a repeated start then runs that pass. Both are
-recovered in the same five seconds as a lost first start, not after the full
-lease timeout.
+about the resume. And a start of an app's task can land its run record without
+its first pass, if the object resets in between; a repeated start then runs
+that pass. Both are recovered in the same five seconds as a lost first start,
+not after the full lease timeout. A task the Worker serves itself has no such
+gap: its run is stored with the first pass already open, so a reset after that
+write is a pass in flight, recovered by the stale-lease sweep like any other.
 
 A queue whose dispatches are landing does no work here at all. Runs that finish
 or park inside that window are gone from the table before the check can see
