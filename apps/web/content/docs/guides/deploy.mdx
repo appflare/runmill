@@ -109,7 +109,7 @@ Every object pays something once, on its first access after a deploy that
 raises the storage format. Measured locally (not yet on Cloudflare):
 
 - An object upgraded from v25 with nothing in the tables the newer migrations
-  touch writes about 39 rows and grows its storage by about 90 KB, mostly
+  touch writes about 51 rows and grows its storage by about 90 KB, mostly
   index and table definitions.
 - v26 adds indexes over run index rows, idempotency keys and queue items, each
   built in one pass over its table. Over a million rows in each of the three
@@ -118,6 +118,10 @@ raises the storage format. Measured locally (not yet on Cloudflare):
   one scan of `queue_item`: about 75 ms per 100,000 items.
 - v31 rewrites every row of the alert hub's schedule registry (one row per
   schedule in the environment) to fill a new column.
+- v32 adds twelve columns to every object, a row each. On a run object that
+  holds a run it also moves the run's bookkeeping out of its key-value rows
+  and onto the run's own rows, in a fixed number of statements whatever the
+  run holds: a run parked on a sleep wrote 20 rows in all.
 
 A Durable Object gets 30 seconds of CPU per invocation by default. If a
 migration runs out of CPU, its transaction is rolled back, the object stays at
