@@ -99,7 +99,6 @@ const V32_TABLES: Record<string, string[]> = {
   ],
   token_directory: [
     "CREATE TABLE IF NOT EXISTS token_directory ( token_id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL, timeout_at INTEGER, updated_at INTEGER NOT NULL ) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS token_directory_created ON token_directory (created_at)",
   ],
   alert_group: [
     "CREATE TABLE IF NOT EXISTS alert_group ( key TEXT PRIMARY KEY, rule_idx INTEGER NOT NULL, window_start INTEGER NOT NULL, suppressed INTEGER NOT NULL, last_event TEXT NOT NULL, digest_at INTEGER NOT NULL, acked INTEGER DEFAULT 0, snoozed_until INTEGER ) WITHOUT ROWID",

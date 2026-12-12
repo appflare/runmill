@@ -454,7 +454,11 @@ export const LEAN_TABLES = {
     ) WITHOUT ROWID`,
   },
 
-  // Waitpoint tokens and their directory.
+  // Waitpoint tokens and their directory. The directory has no index by
+  // `created_at`, which the ladder's has: it holds at most
+  // `WAITPOINT_DIRECTORY_CAP` (2,000) rows, so a listing or a trim sorts at
+  // most that many rows read, and an index would cost a row written for
+  // every token that parks a run.
   token_result: {
     table: `CREATE TABLE IF NOT EXISTS token_result (
       key TEXT PRIMARY KEY,
@@ -473,7 +477,6 @@ export const LEAN_TABLES = {
       timeout_at INTEGER,
       updated_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
-    indexes: [`CREATE INDEX IF NOT EXISTS token_directory_created ON token_directory (created_at)`],
   },
 
   // The alert hub.
