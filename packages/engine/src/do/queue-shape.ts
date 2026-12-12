@@ -17,9 +17,9 @@
  *   with only one item executing (`LEAN_RECORD_FLOOR`). Below the floor a
  *   lane's executing count is read from `queue_item_executing`, at most
  *   `recordFloor - 1` rows (see `laneExecuting`).
- * - Where an item's idempotency key is found again by run id. A full shard
- *   looks it up through `idem_run`; a lean one has no such index and keeps
- *   the key on the item (`idem_key`).
+ * - Where an item's idempotency keys are found again by run id. A full
+ *   shard looks them up through `idem_run`; a lean one has no such index and
+ *   keeps them on the item (`idem_key`, see `itemKeys`).
  */
 import { LEAN_RECORD_FLOOR } from "./lanes";
 
@@ -41,6 +41,24 @@ export const LEAN_QUEUE: QueueShape = { lean: true, tie: "seq", recordFloor: LEA
 
 export function queueShapeOf(layout: "full" | "lean"): QueueShape {
   return layout === "lean" ? LEAN_QUEUE : FULL_QUEUE;
+}
+
+/**
+ * The keys a lean item holds, from its `idem_key`. Nearly always one key, or
+ * none, kept as it is. A later enqueue of the same run id with a key the item
+ * does not hold binds that key to the run as well (as a full shard's
+ * `idem_run` would find it), and the item then keeps a JSON list of its keys
+ * in the order they were bound. A stored key starts with `task:`, `child:`
+ * or `sched:`, never `[`, so the two cannot be confused.
+ */
+export function itemKeys(raw: string | undefined): string[] {
+  if (raw === undefined) return [];
+  return raw.startsWith("[") ? (JSON.parse(raw) as string[]) : [raw];
+}
+
+/** `idem_key` for a lean item holding `keys` (see `itemKeys`). */
+export function itemKeysText(keys: readonly string[]): string | null {
+  return keys.length === 0 ? null : keys.length === 1 ? keys[0]! : JSON.stringify(keys);
 }
 
 /**

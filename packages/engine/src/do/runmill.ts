@@ -41,7 +41,7 @@ import {
   type Lane,
 } from "./admission";
 import { completeToken } from "../replay/memory-store";
-import { nextSeq, queueShapeOf, type QueueShape } from "./queue-shape";
+import { itemKeys, itemKeysText, nextSeq, queueShapeOf, type QueueShape } from "./queue-shape";
 import type {
   MemoEntry,
   MemoStore,
@@ -8444,6 +8444,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         inserted.toArray();
         if (seq !== undefined) this.#seqLast = seq;
+        // The run id's item was already here: the keys above are bound to its
+        // run now, and a lean item keeps every key it holds, so its release
+        // frees what a full shard's would (see `itemKeys`).
+        if (shape.idemOnItem && inserted.rowsWritten === 0 && keys.length > 0) this.#addItemKeys(runId, keys);
         if (direct && inserted.rowsWritten > 0) {
           if (rate) this.#rateSpend(now, 1, rate);
           lease = now;
@@ -8562,12 +8566,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * admitted without a key.
      */
     #heldItemKey(runId: RunId, row: QueueRow): string | undefined {
-      if (row.idemKey === undefined) return undefined;
+      const keys = itemKeys(row.idemKey);
+      if (keys.length === 0) return undefined;
       const held = (key: string) =>
         this.#read("idem", `SELECT 1 AS n FROM idem WHERE key = ? AND run_id = ?`, key, runId).length > 0;
-      if (held(row.idemKey)) return row.idemKey;
+      for (const key of keys) if (!key.startsWith(CHILD_KEY_PREFIX) && held(key)) return key;
       const child = childIdemKey(runId);
-      return row.idemKey !== child && held(child) ? child : undefined;
+      return held(child) ? child : undefined;
+    }
+
+    /**
+     * Add to a lean item the keys an enqueue just bound to its run that it
+     * does not hold yet. A write only when there is one: a retried enqueue
+     * with the keys it was admitted under changes nothing.
+     */
+    #addItemKeys(runId: RunId, keys: readonly string[]): void {
+      const row = this.#loadItem(runId);
+      if (row === undefined) return;
+      const held = itemKeys(row.idemKey);
+      const added = keys.filter((k) => !held.includes(k));
+      if (added.length === 0) return;
+      this.#sql.exec(`UPDATE queue_item SET idem_key = ? WHERE run_id = ?`, itemKeysText([...held, ...added]), runId);
     }
 
     /**
@@ -9046,12 +9065,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Delete the keys a run holds, except the `child:` key of a derived run. */
     #releaseCallerKeys(runId: RunId): void {
       if (this.#queueShape().idemOnItem) {
-        // The only key of its own a lean item can hold besides its `child:`
-        // key is the one it keeps (see `#admit`); a key a later run took over
-        // after it expired is that run's now, and stays.
-        const key = this.#loadItem(runId)?.idemKey;
-        if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || !this.#has("idem")) return;
-        this.#sql.exec(`DELETE FROM idem WHERE key = ? AND run_id = ?`, key, runId);
+        // The keys of its own a lean item can hold besides its `child:` key
+        // are the ones it keeps (see `#admit` and `itemKeys`); a key a later
+        // run took over after it expired is that run's now, and stays.
+        const keys = itemKeys(this.#loadItem(runId)?.idemKey).filter((k) => !k.startsWith(CHILD_KEY_PREFIX));
+        if (keys.length === 0 || !this.#has("idem")) return;
+        for (const key of keys) this.#sql.exec(`DELETE FROM idem WHERE key = ? AND run_id = ?`, key, runId);
         return;
       }
       this.#sql.exec(

@@ -229,6 +229,37 @@ describe("a run's idempotency key", () => {
     await settled(ns, e, retried.runId);
   });
 
+  it("bound by a second enqueue of the same run id is freed with the first when the run fails", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("keys2");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const runId = newRunId();
+    const item = (key: string) => ({ env: e, queue: "simple", taskId: "boom", payload: payload(null), runId, idempotencyKey: key, delay: 400 });
+    // The raw queue API can send a run id whose item is already here with
+    // another key; both keys then name the run, as a full shard's index of
+    // keys by run finds them.
+    expect(await q().enqueue(item("first"))).toEqual({ runId, deduplicated: false });
+    expect(await q().enqueue(item("second"))).toEqual({ runId, deduplicated: false });
+    for (const key of ["first", "second"]) {
+      const hit = await q().enqueue({ ...item(key), runId: undefined });
+      expect(hit, key).toEqual({ runId, deduplicated: true });
+    }
+    await reset(raw(ns, name));
+    const failed = await settled(ns, e, runId);
+    expect(failed.status).toBe("failed");
+    // The key bound first is the one the run is stamped with.
+    expect(failed.idempotencyKey).toBe("first");
+    // The run reports its status before its finish reaches the queue.
+    await waitFor(() => q().stats(), (s) => s.executing === 0 && s.pending === 0);
+    // A failed run gives back every caller's key it held.
+    for (const key of ["first", "second"]) {
+      const again = await waitFor(() => q().enqueue({ ...item(key), runId: undefined, delay: 0 }), () => true);
+      expect(again.deduplicated, key).toBe(false);
+      await settled(ns, e, again.runId);
+    }
+  });
+
   it("is not stamped on the run once the shard no longer holds it for the run, as when it was read by run id", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;
     const e = fresh("gone");
