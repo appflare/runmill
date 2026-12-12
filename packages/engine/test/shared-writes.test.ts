@@ -151,6 +151,38 @@ describe("a run started as it is enqueued", () => {
   });
 });
 
+describe("runs enqueued together", () => {
+  /** Enqueue runs on "duo" (two slots) in one call, with every start lost, and read their items. A priority is milliseconds taken off the score. */
+  async function enqueueTogether(tag: string, priorities: number[]) {
+    const ns = env.RUNMILL_LOST;
+    const e = fresh(tag);
+    const name = touchQueue(queueDOName(e, "duo"), ns);
+    setChaosInjector(e, { seed: 3, rate: 1, methods: ["start"], modes: ["before"], maxFaults: 1_000 });
+    const { runIds } = await stubIn<{ enqueueMany(a: unknown): Promise<{ runIds: RunId[] }> }>(ns, name).enqueueMany({
+      env: e,
+      queue: "duo",
+      items: priorities.map((priority, i) => ({ taskId: "simple", payload: payload({ n: i }), priority })),
+    });
+    const states = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      runIds.map((runId) =>
+        String(state.storage.sql.exec(`SELECT state FROM queue_item WHERE run_id = ?`, runId).toArray()[0]!.state)
+      )
+    );
+    setChaosInjector(e, undefined);
+    // The lost-dispatch check starts what was admitted, and the rest follow.
+    for (const runId of runIds) await settled(ns, e, runId, 30_000);
+    return states;
+  }
+
+  it("are all started as they are stored when the dispatch would start every one", { timeout: 60_000 }, async () => {
+    expect(await enqueueTogether("all", [0, 0])).toEqual(["executing", "executing"]);
+  });
+
+  it("wait for the dispatch when one would not start, which admits them by priority", { timeout: 60_000 }, async () => {
+    expect(await enqueueTogether("some", [0, 60_000, 30_000])).toEqual(["pending", "executing", "executing"]);
+  });
+});
+
 describe("a run's idempotency key", () => {
   it("is read from its item after a reset: the dispatch stamps it, and a failed run frees it", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;

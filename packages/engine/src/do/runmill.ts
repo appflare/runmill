@@ -35,6 +35,7 @@ import {
   LANE_CHECK_ROWS,
   LANE_CHECK_STEP_MS,
   laneExecuting,
+  laneKey,
   laneOf,
   waitingWake,
   type Lane,
@@ -8180,7 +8181,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
       const runIds: RunId[] = [];
-      const started: Array<{ runId: RunId; lease?: number }> = [];
+      const started: Array<{ runId: RunId; lease?: number; score: number }> = [];
       const spawned: Array<{
         parentRunId: RunId;
         runId: RunId;
@@ -8188,18 +8189,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         createdAt: number;
         waited?: boolean;
       }> = [];
+      // A lone item is started as it is stored when nothing else is due (see
+      // `#startsAtOnce`). Several are when the dispatch would start every
+      // one of them (`#allStartAtOnce`); otherwise they are stored waiting
+      // and admitted together, so the lanes and the rate budget share them
+      // out as admission always has. An item bound for R2 awaits, which lets
+      // other events in between the check and the admissions, so a call
+      // with one checks nothing ahead.
+      const now = this.#now();
+      const together =
+        args.items.length > 1 &&
+        !args.items.some((item) => this.#needsSpill(item.payload)) &&
+        this.#allStartAtOnce(
+          args.items.map((item) => ({ lane: item.concurrencyKey, score: now + (item.delay ?? 0) - (item.priority ?? 0) })),
+          now,
+          args.chain
+        );
+      const admitNow =
+        args.items.length === 1 ? { chain: args.chain } : together ? { chain: args.chain, checked: true } : undefined;
       for (const item of args.items) {
         // Awaiting between admissions lets other events interleave, so only an
         // item that has to reach R2 takes the asynchronous path.
         const admit = this.#needsSpill(item.payload)
           ? await this.#spillTriggerPayload(item)
           : item;
-        // A lone item is started as it is stored when nothing else is due
-        // (see `#startsAtOnce`). Several are stored waiting and admitted
-        // together, so the lanes and the rate budget share them out as
-        // admission always has.
-        const admitted = this.#admit(admit, args.items.length === 1 ? { chain: args.chain } : undefined);
-        if (admitted.lease !== undefined) started.push(admitted);
+        const admitted = this.#admit(admit, admitNow);
+        if (admitted.lease !== undefined) {
+          started.push({ ...admitted, score: now + (item.delay ?? 0) - (item.priority ?? 0) });
+        }
         runIds.push(admitted.runId);
         if (
           item.parentRunId !== undefined &&
@@ -8216,6 +8233,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
       }
       this.#notifyParents(spawned);
+      // Started in admission order, as the dispatch would have: by score,
+      // then by arrival.
+      started.sort((a, b) => a.score - b.score);
       for (const { runId, lease } of started) this.#startAdmitted(runId, lease!, args.chain);
       await this.#dispatch(args.chain);
       return { runIds };
@@ -8335,7 +8355,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchId?: BatchId;
       batchSettle?: boolean;
       scheduleTick?: ScheduleTick;
-    }, admitNow?: { chain?: number }): { runId: RunId; deduplicated: boolean; lease?: number } {
+    }, admitNow?: { chain?: number; checked?: boolean }): { runId: RunId; deduplicated: boolean; lease?: number } {
       validateRunLabels(item.tags, item.concurrencyKey);
       const now = this.#now();
       // A derived run this shard admitted before is the run a repeat of the
@@ -8353,7 +8373,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // An item the dispatch that follows would start at once is stored
       // executing, under the lease that dispatch would have given it; see
       // `#startsAtOnce` for when that holds. The caller starts its run.
-      const direct = admitNow !== undefined && this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain);
+      const direct =
+        admitNow !== undefined &&
+        (admitNow.checked === true || this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain));
       const rate = direct ? this.#rateLimit() : undefined;
       let lease: number | undefined;
       // The deduplication key and the queue item are one transaction. The key is
@@ -8454,15 +8476,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the item: a run on a quiet queue is written once, already executing.
      */
     #startsAtOnce(lane: Lane, score: number, now: number, chain: number | undefined): boolean {
+      return this.#allStartAtOnce([{ lane, score }], now, chain);
+    }
+
+    /**
+     * `#startsAtOnce` for every item of one call at once: whether the
+     * dispatch that follows would start them all. It would when each is due,
+     * each lane has room for all of its new items, and the rate window has a
+     * token for each, since admission then takes every due item there is
+     * and the order it visits them in changes nothing it takes. When any
+     * one would wait, they all wait and the dispatch admits them as it
+     * always did.
+     */
+    #allStartAtOnce(items: ReadonlyArray<{ lane: Lane; score: number }>, now: number, chain: number | undefined): boolean {
       if ((chain ?? 0) >= DISPATCH_CHAIN_MAX) return false;
-      if (score > now) return false;
+      if (items.some((item) => item.score > now)) return false;
       if (this.#paused()) return false;
       if (this.#pendingVersionCheckDue(now)) return false;
       if (this.#laneCheckDue()) return false;
       if (anyDue(this.#sql, now)) return false;
-      if (laneExecuting(this.#sql, lane, this.#queueShape()) >= this.#concurrency()) return false;
+      const wanted = new Map<string, { lane: Lane; n: number }>();
+      for (const { lane } of items) {
+        const key = laneKey(lane);
+        const at = wanted.get(key) ?? { lane, n: 0 };
+        at.n++;
+        wanted.set(key, at);
+      }
+      const limit = this.#concurrency();
+      for (const { lane, n } of wanted.values()) {
+        if (laneExecuting(this.#sql, lane, this.#queueShape()) + n > limit) return false;
+      }
       const rate = this.#rateLimit();
-      return rate === undefined || this.#rateWindow(now, rate.per).length < rate.max;
+      return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
     }
 
     /**
