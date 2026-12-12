@@ -365,6 +365,28 @@ describe("a run's idempotency key", () => {
     }
   });
 
+  it("refuses a key past the cap a lean item holds, and binds nothing of that call", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("keycap");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const runId = newRunId();
+    const item = (key: string) => ({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), runId, idempotencyKey: key, delay: 60_000 });
+    await q().enqueue(item("k0"));
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
+    );
+    if (!lean) return;
+    for (let i = 1; i < 16; i++) expect(await q().enqueue(item(`k${i}`))).toEqual({ runId, deduplicated: false });
+    await expect(q().enqueue(item("k16"))).rejects.toThrow(/at most 16 idempotency keys/);
+    // The refused key names no run: a call with it alone makes a new one.
+    const fresh16 = await q().enqueue({ ...item("k16"), runId: undefined });
+    expect(fresh16.runId).not.toBe(runId);
+    expect(fresh16.deduplicated).toBe(false);
+    // The keys held still name the run.
+    expect(await q().enqueue({ ...item("k15"), runId: undefined })).toEqual({ runId, deduplicated: true });
+  });
+
   it("is not stamped on the run once the shard no longer holds it for the run, as when it was read by run id", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;
     const e = fresh("gone");

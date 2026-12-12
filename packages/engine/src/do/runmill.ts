@@ -1658,6 +1658,8 @@ const WRITES_RUN = /^(?!\s*SELECT\b)[\s\S]*\brun\b/i;
  * a readable engine is back.
  */
 const FORMAT_RETRY_MS = 60_000;
+/** The most idempotency keys a lean queue item holds (see `#addItemKeys`). */
+const ITEM_KEYS_MAX = 16;
 /**
  * How many times the platform retries an alarm handler that throws before it
  * gives up on the alarm (see `#armAfterLastRetry`).
@@ -8736,6 +8738,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Add to a lean item the keys an enqueue just bound to its run that it
      * does not hold yet. A write only when there is one: a retried enqueue
      * with the keys it was admitted under changes nothing.
+     *
+     * The list is one column, so it is capped at `ITEM_KEYS_MAX`: only the
+     * raw queue API sends a run id whose item is already here with another
+     * key, and an item holding hundreds would be kilobytes rewritten on each
+     * new one. A call past the cap throws inside the admission's transaction,
+     * so none of its keys is bound.
      */
     #addItemKeys(runId: RunId, keys: readonly string[]): void {
       const row = this.#loadItem(runId);
@@ -8743,6 +8751,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const held = itemKeys(row.idemKey);
       const added = keys.filter((k) => !held.includes(k));
       if (added.length === 0) return;
+      if (held.length + added.length > ITEM_KEYS_MAX) {
+        throw new EngineError(
+          `a queued run holds at most ${ITEM_KEYS_MAX} idempotency keys; ${runId} already holds ${held.length}`
+        );
+      }
       this.#sql.exec(`UPDATE queue_item SET idem_key = ? WHERE run_id = ?`, itemKeysText([...held, ...added]), runId);
     }
 
