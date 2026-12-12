@@ -146,8 +146,13 @@ const holdsState = (name: string) =>
       state.storage.sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
         .toArray().length > 0 &&
-      // The object's record: `object` since format 32, `do_role` before.
-      state.storage.sql.exec(`SELECT 1 FROM _rm_meta WHERE key IN ('object', 'do_role')`).toArray().length > 0
+      // The object's record: on a lean object, the `object` column of its
+      // format row; on a full one (and for engines before format 32), the
+      // `do_role` row.
+      state.storage.sql
+        .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_role')`)
+        .toArray()
+        .some((r) => r.key === "do_role" || (r.object !== undefined && r.object !== null))
   );
 
 describe("destroyEnvironment", () => {
@@ -155,6 +160,11 @@ describe("destroyEnvironment", () => {
     const envName = freshEnv();
     const seeded = await seed(envName);
     const { vars } = seeded;
+    // The schedule directories hold state now, so their wipe below is seen.
+    const owners = [scheduleOwnerDOName(envName, "owner-1"), scheduleOwnerDOName(envName, "owner-2")];
+    const shards = Array.from({ length: SCHEDULE_DIR_SHARDS }, (_, i) => scheduleShardDOName(envName, i));
+    for (const name of owners) expect(await holdsState(name)).toBe(true);
+    expect((await Promise.all(shards.map(holdsState))).some(Boolean)).toBe(true);
 
     const final = await awaitEnvironmentDestroy(envName, {
       confirm: envName,
@@ -192,11 +202,7 @@ describe("destroyEnvironment", () => {
     expect((await schedules.list({ env: vars })).schedules).toEqual([]);
     expect((await schedules.list({ externalId: "owner-1", env: vars })).schedules).toEqual([]);
     expect((await schedules.list({ externalId: "owner-2", env: vars })).schedules).toEqual([]);
-    for (const name of [
-      scheduleOwnerDOName(envName, "owner-1"),
-      scheduleOwnerDOName(envName, "owner-2"),
-      ...Array.from({ length: SCHEDULE_DIR_SHARDS }, (_, i) => scheduleShardDOName(envName, i)),
-    ]) {
+    for (const name of [...owners, ...shards]) {
       expect(await holdsState(name)).toBe(false);
     }
 
