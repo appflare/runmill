@@ -301,3 +301,42 @@ describe("a lean index or tag object's retention walk", () => {
     });
   }
 });
+
+describe("the queue's alarm", () => {
+  it("is kept when it is already set sooner, and a pass that finds it gone sets it again", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("alarm");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const alarm = () => runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm());
+    // A delayed run arms the alarm for its due time.
+    const later = await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 60_000 });
+    const armed = await alarm();
+    expect(armed).not.toBeNull();
+    // A second, due later still, leaves it where it is.
+    await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 120_000 });
+    expect(await alarm()).toBe(armed);
+    // Lost while the instance stays up, it is set again by the next pass.
+    await runInDurableObject(raw(ns, name), async (_i, state) => state.storage.deleteAlarm());
+    await reset(raw(ns, name));
+    await waitFor(() => q().stats(), () => true);
+    await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 90_000 });
+    const again = await alarm();
+    expect(again).not.toBeNull();
+    expect(again!).toBeLessThanOrEqual(armed! + 1_000);
+    expect(later.deduplicated).toBe(false);
+  });
+
+  it("set by the pass its own firing runs is set again for what comes next", { timeout: 60_000 }, async () => {
+    const ns = env.RUNMILL;
+    const e = fresh("refire");
+    const name = touchQueue(queueDOName(e, "simple"), ns);
+    const q = () => stubIn<QueueStub>(ns, name);
+    const soon = await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), delay: 300 });
+    const later = await q().enqueue({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 2 }), delay: 1_500 });
+    await settled(ns, e, soon.runId);
+    // The firing for the first item kept nothing set; its pass armed the next.
+    expect(await runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm())).not.toBeNull();
+    expect(superjson.parse((await settled(ns, e, later.runId)).output!)).toBe(4);
+  });
+});

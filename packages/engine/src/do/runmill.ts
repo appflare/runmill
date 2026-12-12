@@ -9960,12 +9960,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         laneCheck,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
-        await this.ctx.storage.setAlarm(
-          Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset)
-        );
+        await this.#armQueueAlarm(Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset));
       }
       this.#purgeExpiredKeys();
       this.#checkDepth(this.#sampleDepth());
+    }
+
+    /**
+     * Arm the queue's alarm for `at`, unless one is already set for then or
+     * sooner. A wake that comes early is a dispatch pass with nothing due
+     * yet: it reads what is due and arms again for the next thing, so the
+     * alarm a pass wants is always reached. A queue taking runs faster than
+     * its nearest check comes due keeps the alarm it has instead of moving
+     * it out on every dispatch, a row written each time. The alarm a firing
+     * runs for is no longer set while it runs, so its own pass arms anew.
+     */
+    async #armQueueAlarm(at: number): Promise<void> {
+      const pending = await this.ctx.storage.getAlarm();
+      if (pending !== null && pending <= at) return;
+      await this.ctx.storage.setAlarm(at);
     }
 
     /**
@@ -11570,7 +11583,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.ctx.storage.deleteAlarm();
         return;
       }
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, at));
+      const target = Math.max(Date.now() + 1, at);
+      // A tick commits and arms, then its wake arms again for the same time:
+      // an alarm already set for then is left as it is, not written again.
+      if ((await this.ctx.storage.getAlarm()) === target) return;
+      await this.ctx.storage.setAlarm(target);
     }
 
     /**
