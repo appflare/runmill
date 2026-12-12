@@ -134,6 +134,23 @@ export function laneCheckFaultEnvName(): string | undefined {
   return laneCheckFaultEnv;
 }
 
+const directStartOff = new Set<string>();
+
+/**
+ * Make one environment's queue shards store every enqueued item waiting and
+ * leave it to the dispatch that follows, as they did before a run could be
+ * started as it is stored. A test compares the two. Production never sets
+ * this.
+ */
+export function setDirectStartOff(env: string, off: boolean): void {
+  if (off) directStartOff.add(env);
+  else directStartOff.delete(env);
+}
+
+export function directStartIsOff(env: string): boolean {
+  return directStartOff.size > 0 && directStartOff.has(env);
+}
+
 const deadAlarms = new Map<string, number>();
 
 /**

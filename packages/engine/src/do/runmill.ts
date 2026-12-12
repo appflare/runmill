@@ -104,6 +104,7 @@ import {
   chaosWrap,
   coupledWriteInjector,
   deadAlarmAt,
+  directStartIsOff,
   formatRefusalEnv,
   laneCheckFaultEnvName,
   legacyLayoutFor,
@@ -8569,6 +8570,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #allStartAtOnce(items: ReadonlyArray<{ lane: Lane; score: number }>, now: number, chain: number | undefined): boolean {
       if ((chain ?? 0) >= DISPATCH_CHAIN_MAX) return false;
+      if (directStartIsOff(this.#who().env)) return false;
       if (items.some((item) => item.score > now)) return false;
       if (this.#paused()) return false;
       if (this.#pendingVersionCheckDue(now)) return false;
