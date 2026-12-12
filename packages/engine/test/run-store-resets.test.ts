@@ -217,6 +217,11 @@ describe("a reset at a run store write", () => {
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
     expect(done.interrupted).toBeUndefined();
     expect(cutPasses(await runStub(runId).getTrace())).toEqual([]);
+    // The settle records the pass it closes as the integer it is.
+    const end = await runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) =>
+      state.storage.sql.exec(`SELECT json_extract(pass_log, '$.end') AS n, typeof(json_extract(pass_log, '$.end')) AS t FROM run`).one()
+    );
+    expect(end).toEqual({ n: 1, t: "integer" });
   });
 
   it("after a step ended, keeps its result and its span, and never runs it again", async () => {

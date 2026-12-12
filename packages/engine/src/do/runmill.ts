@@ -5015,6 +5015,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         terminal && fields.duties !== undefined
           ? JSON.stringify({ p: [...fields.duties], a: 0 } satisfies DutyRecord)
           : null;
+      // The pass this settles, as the latest settled. Read with the row
+      // above and written in the same synchronous step, so nothing can have
+      // raised it in between.
+      let passLog: PassLog | undefined;
+      const log = before?.passLog;
+      if (log !== undefined && fields.closesPass !== undefined && (log.end ?? 0) < fields.closesPass) {
+        passLog = { ...log, end: fields.closesPass };
+      }
       let updatedAt = now;
       this.#tx(() => {
         const row = this.#sql.exec<{ updated_at: number }>(
@@ -5023,8 +5031,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
              finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
              attempt = COALESCE(?, attempt), duties = COALESCE(?, duties),
              info = CASE WHEN ? THEN json_set(COALESCE(info, '{}'), '$.token_reg', '1') ELSE info END,
-             pass_log = CASE WHEN ? IS NULL OR pass_log IS NULL THEN pass_log
-               ELSE json_set(pass_log, '$.end', max(COALESCE(json_extract(pass_log, '$.end'), 0), ?)) END
+             pass_log = COALESCE(?, pass_log)
            RETURNING updated_at`,
           fields.status,
           fields.output ?? null,
@@ -5036,8 +5043,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           attempt === undefined ? null : JSON.stringify(attempt),
           duties,
           fields.tokenWait === true && before?.info.token_reg === undefined ? 1 : 0,
-          fields.closesPass ?? null,
-          fields.closesPass ?? null
+          passLog === undefined ? null : JSON.stringify(passLog)
         ).toArray()[0];
         if (row) updatedAt = row.updated_at;
         if (terminal) {
