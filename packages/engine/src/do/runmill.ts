@@ -2719,13 +2719,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #idemPurgeFrom = 0;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
-    /**
-     * A new run's first pass waiting on its first index write, which a
-     * repeated start lets go of (see `start`): `release` lets the body run
-     * with the write still out, and `pass` ends when the pass does. Only the
-     * start that opened the pass sets it, and only until its body begins.
-     */
-    #firstPassWait?: { release: () => void; pass: Promise<void>; lease: number | undefined };
     /** Passes this instance is running or settling (see `#passHere`). */
     #passesHere = new Set<number>();
     /**
@@ -3575,29 +3568,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#chain = startOpts.chain ?? 0;
       const existing = this.#loadRun();
       if (existing) {
-        // Idempotent: the first start to land wins. A repeat that finds the
-        // first start's pass still waiting on its index write lets the body
-        // run now and waits for the pass, as it once ran the pass itself: an
-        // index object that is slow or hung does not hold a run back from a
-        // queue that sends its start again. A start whose row landed
+        // Idempotent: the first start to land wins. A start whose row landed
         // without a pass (a task this Worker does not serve, whose pass
         // opens once its app is found, and the object reset before that)
         // has nothing else that would run that pass, so a repeat runs it. A
         // pass already in flight turns this one away in `#replayPass`, so a
         // start that is merely slow is not run twice. A row stored with its
-        // first pass open (`#firstPass`) whose pass a reset cut off is the
-        // queue's to run again, as any pass cut off is: its lease watchdog
-        // sends this start, which serves nothing, and then a resume.
+        // first pass open, whose pass a reset cut off, has nothing running
+        // it either, so a repeat runs that too: a caller that retries a start
+        // its reset failed (`retryDOCall`) gets the run at once, as it did
+        // when the reset left no pass at all.
         let served = false;
-        const waiting = this.#firstPassWait;
-        if (waiting !== undefined) {
-          waiting.release();
-          await waiting.pass;
-          served = waiting.lease === startOpts.lease;
-        } else if (
+        if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
-          existing.pass === undefined
+          (existing.pass === undefined || this.#passAbandoned(existing))
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
         }
@@ -3645,11 +3630,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // that write has nothing of its own to record (see `#indexWrite`).
       const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, now).name };
       // A run whose task this Worker serves opens its first pass in the
-      // write that stores it (see `#firstPass`). One that is born canceled
+      // write that stores it (see `#passOpening`). One that is born canceled
       // runs nothing, and one whose task lives elsewhere opens its pass
       // where that is found out, so both store the row alone.
       const task = canceled ? undefined : registry[startOpts.taskId];
-      const first = task === undefined ? undefined : this.#firstPass(now, startOpts.lease);
+      const version =
+        task === undefined ? undefined : workerCodeVersion(testEnvOverride(startOpts.env) ?? this.env, opts.versionBinding);
+      const first = task === undefined ? undefined : this.#passOpening(undefined, 0, startOpts.lease, { version }, now);
       this.#sql.exec(
         `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at,
            updated_at, tags, dequeued_at, info, duties, prune_at, index_state,
@@ -3673,30 +3660,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
       if (first !== undefined) {
         // The pass is this call's from the write on: a repeat of this start,
-        // a resume or a read meanwhile finds it in flight, as they would
-        // once its body runs. Its index write goes first, as before, unless
-        // a repeated start lets the body go ahead of it (see above).
+        // a resume or a read meanwhile finds it in flight. Its first index
+        // write goes out alongside the body rather than ahead of it, so an
+        // index object that is slow holds nothing back. The index keeps
+        // writes in order whichever lands first: every later write is
+        // stamped later (`updated_at` only rises), a live status never
+        // replaces a finished one, and a move to a newer bucket is cleaned up
+        // behind (see `#indexWrite`).
         this.#spanLog().beginPass(1);
-        let release!: () => void;
-        const released = new Promise<void>((r) => (release = r));
-        let indexed: Promise<boolean> | undefined;
-        const pass = this.#holdLocalPass((signal) =>
+        const indexed = this.#indexWrite();
+        await this.#holdLocalPass((signal) =>
           this.#localPassRun(this.#loadRun()!, task!, signal, startOpts.lease, {
-            opened: { pass: 1, attempt: 1, initialMetadata: {} },
-            version: first.version,
-            before: async () => {
-              indexed = this.#indexWrite();
-              await Promise.race([indexed, released]);
-              this.#firstPassWait = undefined;
-            },
+            opened: { pass: first.pass, attempt: first.attempt, initialMetadata: {} },
+            version,
           })
         );
-        this.#firstPassWait = { release, pass, lease: startOpts.lease };
-        try {
-          await pass;
-        } finally {
-          if (this.#firstPassWait?.pass === pass) this.#firstPassWait = undefined;
-        }
         await indexed;
         return this.#startReply(true, startOpts.lease);
       }
@@ -3850,6 +3828,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#raisePassLease(args.lease);
         return true;
       }
+      // A pass that opened for this dispatch and was then abandoned (a reset
+      // cut it off) landed, but nothing runs it: answered as not landed, the
+      // queue resumes the run now rather than a lease later.
+      if (this.#passAbandoned(run)) return false;
       return run.dispatchLease !== undefined && run.dispatchLease >= args.lease;
     }
 
@@ -5385,9 +5367,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * status. If the time bucket changed, delete the prior row so each run has
      * one global index row.
      *
-     * Two of these can be out at once: a repeated start lets a new run's
-     * first pass go ahead of its first write, and the pass settles the run
-     * while that write is still out (see `start`). The
+     * Two of these can be out at once: a new run's first pass runs alongside
+     * its first write, and can settle the run while that write is still out
+     * (see `start`). The
      * index object orders writes within one bucket, but it cannot see across
      * buckets, so a slow write into an older bucket can land after a newer one
      * moved the row on and deleted the old one. The run is the only party that
@@ -6157,45 +6139,82 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The columns that open a new run's first pass, written by the insert
-     * that stores the run: what `#openPass` writes for pass 1, in the order
-     * `start` lists them (`pass`, `pass_lease`, `dispatch_lease`,
-     * `started_at`, `attempt`, `version`, `pass_log`), and the code version
-     * the pass runs. A new run has nothing for `#openPass` to read first: no
-     * earlier pass, attempt, version or metadata.
+     * What opening a pass writes, for the run as it stands (`current`), or
+     * for a new run (undefined), whose insert opens its first pass: the
+     * pass and attempt numbers, and the columns in the order `#openPass` and
+     * `start` list them (`pass`, `pass_lease`, `dispatch_lease`,
+     * `started_at`, `attempt`, `version`, `pass_log`). A null keeps what the
+     * row holds. One computation for both, so they cannot drift apart.
      *
-     * Storing the run and opening its pass were two writes, with the index
+     * Storing a new run and opening its pass were two writes, with the index
      * write between them. A reset there left a row with no pass, which a
-     * repeat of the start then ran. Now it leaves pass 1 open, never settled,
-     * as a reset inside the pass's body always has: the queue's lease
-     * watchdog dispatches the run again, and the pass that opens then finds
-     * pass 1 cut off and runs the body from its first step.
+     * repeat of the start then ran. Now it leaves pass 1 open and never
+     * settled, as a reset inside the pass's body always has, and that is
+     * recovered as quickly: the queue's check of the dispatch is told the
+     * pass is abandoned and resumes the run, and a repeat of the start runs
+     * it (see `#passAbandoned`).
      */
-    #firstPass(now: number, lease: number | undefined): { columns: SqlStorageValue[]; version: CodeVersion | undefined } {
-      const env = testEnvOverride(this.#who().env) ?? this.env;
-      const version = workerCodeVersion(env, opts.versionBinding);
-      const versionRow: VersionRow = {
-        pass: 1,
-        version: version?.id ?? null,
-        tag: version?.tag ?? null,
-        source: version?.source ?? null,
-        app: version?.app ?? null,
-        at: now,
-      };
-      const attempt: AttemptRow = { attempt: 1, started_at: now };
-      const passLog: PassLog = { pass: 1, at: now };
+    #passOpening(
+      current: RunRow | undefined,
+      runAttempts: number,
+      lease: number | undefined,
+      code: { version: CodeVersion | undefined } | undefined,
+      now: number
+    ): { pass: number; attempt: number; columns: SqlStorageValue[] } {
+      const pass = (current?.pass ?? 0) + 1;
+      // The attempt spans every pass it takes, so a run that parks and wakes
+      // stays inside the record opened here until the body settles or retries.
+      // A new one sends the one before it to `run_attempt`.
+      const attempt = runAttempts + 1;
+      let attemptRow = current?.attempt;
+      if (attemptRow === undefined || attemptRow.attempt !== attempt) {
+        if (attemptRow !== undefined) keepAttempt(this.#sql, this.#tableAccess(), attemptRow);
+        attemptRow = { attempt, started_at: now };
+      }
+      // A pass run here knows its code now; an app's says so in its first frame.
+      const version = code === undefined ? undefined : this.#versionChange(current, pass, code.version, now);
+      // The pass before this one either settled, which raised `end` to it, or
+      // was cut off: its object was reset while it ran, and what it was doing
+      // went with the instance. It is written down here, where it is found,
+      // so a reset costs nothing until then and a pass after a clean one pays
+      // nothing at all.
+      const log = current?.passLog;
+      const found = current === undefined ? undefined : this.#cutOff(current, now);
+      const kept = found === undefined || log === undefined ? log : this.#withCut(log, found);
+      const passLog: PassLog = { pass, at: now, end: log?.end, cut: kept?.cut, trimmed: kept?.trimmed };
       return {
+        pass,
+        attempt,
         columns: [
-          1,
-          `1:${lease ?? ""}`,
-          lease ?? null,
+          pass,
+          `${pass}:${lease ?? ""}`,
+          (current === undefined ? lease : this.#raisedDispatch(current, lease)) ?? null,
           now,
-          JSON.stringify(attempt),
-          JSON.stringify(versionRow),
+          JSON.stringify(attemptRow),
+          version === undefined ? null : JSON.stringify(version),
           JSON.stringify(passLog),
         ],
-        version,
       };
+    }
+
+    /**
+     * Whether the run's latest pass is abandoned: a pass of a task this
+     * Worker serves, opened and never settled, that this instance is not
+     * running. A local pass runs only in the instance that opened it, so
+     * only a reset (or a body that threw past its settle) leaves one, and
+     * nothing will finish it: whoever asks for the run next has to run it
+     * again. An app's pass runs elsewhere and is never abandoned here.
+     */
+    #passAbandoned(run: RunRow): boolean {
+      const log = run.passLog;
+      return (
+        log !== undefined &&
+        (log.end ?? 0) < log.pass &&
+        !this.#localPass &&
+        !this.#passesHere.has(log.pass) &&
+        !isTerminalStatus(run.status) &&
+        registry[run.taskId] !== undefined
+      );
     }
 
     /**
@@ -6216,12 +6235,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       lease: number | undefined,
       /**
        * A pass already open: a new run's first, which `start` opened with
-       * the row (see `#firstPass`), and what to do before its body runs.
+       * the row (see `#passOpening`).
        */
       first?: {
         opened: { pass: number; attempt: number; initialMetadata: Record<string, string> };
         version: CodeVersion | undefined;
-        before: () => Promise<unknown>;
       }
     ): Promise<boolean> {
       const who = this.#who();
@@ -6240,13 +6258,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.#passHere(pass, async () => {
         let outcome: ReplayOutcome;
         try {
-          if (first !== undefined) {
-            await first.before();
-            // A cancel that landed meanwhile ended the run before its body
-            // ran, as it did when the pass opened after this write.
-            const now = this.#loadRun();
-            if (now === undefined || isTerminalStatus(now.status)) return false;
-          }
           outcome = await this.#executePass(run, task, signal, who, env, version, pass, attempt, initialMetadata, spans);
         } finally {
           // A step this pass left running is not running any more.
@@ -6325,43 +6336,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       lease: number | undefined,
       code?: { version: CodeVersion | undefined }
     ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
-      const now = this.#now();
       // Read again: the caller's copy can be older than an await.
       const current = this.#loadRun() ?? run;
-      const pass = (current.pass ?? 0) + 1;
-      // The attempt spans every pass it takes, so a run that parks and wakes
-      // stays inside the record opened here until the body settles or retries.
-      // A new one sends the one before it to `run_attempt`.
-      const attempt = run.runAttempts + 1;
-      let attemptRow = current.attempt;
-      if (attemptRow === undefined || attemptRow.attempt !== attempt) {
-        if (attemptRow !== undefined) keepAttempt(this.#sql, this.#tableAccess(), attemptRow);
-        attemptRow = { attempt, started_at: now };
-      }
-      // A pass run here knows its code now; an app's says so in its first frame.
-      const version = code === undefined ? undefined : this.#versionChange(current, pass, code.version, now);
-      // The pass before this one either settled, which raised `end` to it, or
-      // was cut off: its object was reset while it ran, and what it was doing
-      // went with the instance. It is written down here, where it is found,
-      // so a reset costs nothing until then and a pass after a clean one pays
-      // nothing at all.
-      const log = current.passLog;
-      const found = this.#cutOff(current, now);
-      const kept = found === undefined || log === undefined ? log : this.#withCut(log, found);
-      const passLog: PassLog = { pass, at: now, end: log?.end, cut: kept?.cut, trimmed: kept?.trimmed };
+      const { pass, attempt, columns } = this.#passOpening(current, run.runAttempts, lease, code, this.#now());
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, and the
       // pass log.
       this.#sql.exec(
         `UPDATE run SET pass = ?, pass_lease = ?, dispatch_lease = COALESCE(?, dispatch_lease),
            started_at = COALESCE(started_at, ?), attempt = ?, version = COALESCE(?, version), pass_log = ?`,
-        pass,
-        `${pass}:${lease ?? ""}`,
-        this.#raisedDispatch(current, lease) ?? null,
-        now,
-        JSON.stringify(attemptRow),
-        version === undefined ? null : JSON.stringify(version),
-        JSON.stringify(passLog)
+        ...columns
       );
       this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
@@ -6459,12 +6443,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Undefined when nothing changes.
      */
     #versionChange(
-      run: RunRow,
+      run: RunRow | undefined,
       pass: number,
       version: CodeVersion | undefined,
       now: number
     ): VersionRow | undefined {
-      const last = run.version;
+      const last = run?.version;
       if (last !== undefined) {
         // A hello repeated for the same pass, or one from a pass already
         // replaced, says nothing about the code the run runs now.
@@ -10882,9 +10866,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Shared by the index and tag roles, which store the same row shape.
      *
-     * A run's writes can arrive out of order: `start` awaits its first write
-     * while a repeated start or a rescue resume runs the pass and settles the
-     * run, and a retried `running` write can then land after `completed`. So
+     * A run's writes can arrive out of order: a new run's first pass runs
+     * alongside its first write and can settle the run before that write
+     * lands, and a retried `running` write can land after `completed`. So
      * a write older than the stored row is dropped, and so is a live status
      * over a finished one, which no run ever goes back from. Returns whether
      * the write was kept.

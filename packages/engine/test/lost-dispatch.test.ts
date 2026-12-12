@@ -502,6 +502,80 @@ describe("a start whose run row landed without its first pass", () => {
   });
 });
 
+describe("a new run's first pass, opened by the write that stores the run", () => {
+  /**
+   * A run whose task this Worker serves is stored with its first pass open,
+   * and its first index write goes out alongside the body. Each case here was
+   * recovered at the lost-dispatch check, or at once, while storing and
+   * opening were two writes; none may now wait for the lease watchdog.
+   */
+  const reset = (runId: RunId, reason: string) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort(reason);
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+  const holds = () => counters["hold-slot.runs"] ?? 0;
+
+  it("does not wait for a first index write that is slow", { timeout: 60_000 }, async () => {
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["upsertIndexRun"], modes: ["delay"], delayMs: 20_000, maxFaults: 1 });
+    const startedAt = Date.now();
+    const { runId } = await queue("solo").enqueue({ env: testEnv, queue: "solo", taskId: "simple", payload: payload({ n: 21 }) });
+    const snapshot = await waitFor(() => runStub(runId).getState(), (s) => s.status === "completed", LEASE_MS);
+    expect(snapshot.output).toBe(superjson.stringify(42));
+    const elapsed = Date.now() - startedAt;
+    console.log(`[first pass] slow index write: completed in ${elapsed}ms`);
+    expect(elapsed).toBeLessThan(LEASE_MS / 2);
+  });
+
+  for (const [what, reason, within] of [
+    // The queue's call fails for good, so its check of the dispatch is what
+    // finds the pass abandoned and resumes the run.
+    ["a reset the queue does not retry is rescued by its check of the dispatch", "deploy", LEASE_MS / 2],
+    // The queue's `retryDOCall` sends the start again, which runs the pass:
+    // sooner than the check could have.
+    ["a reset the queue retries is run by the repeated start", "Durable Object reset: first pass", RESCUE_MS],
+  ] as const) {
+    it(what, { timeout: 60_000 }, async () => {
+      const before = holds();
+      const startedAt = Date.now();
+      const { runId } = await queue("solo").enqueue({ env: testEnv, queue: "solo", taskId: "hold-slot", payload: payload({}) });
+      await waitFor(async () => holds(), (n) => n > before, 5_000);
+      await reset(runId, reason);
+      await waitFor(async () => holds(), (n) => n > before + 1, LEASE_MS);
+      const elapsed = Date.now() - startedAt;
+      console.log(`[first pass] ${what}: body again ${elapsed}ms after the trigger`);
+      expect(elapsed).toBeLessThan(within);
+      slotHold.release!();
+      const snapshot = await waitFor(() => runStub(runId).getState(), (s) => s.status === "completed", 10_000);
+      expect(snapshot.output).toBe(superjson.stringify("released"));
+      expect(snapshot.interrupted?.map((p) => p.pass)).toEqual([1]);
+    });
+  }
+
+  it("runs a first pass a reset cut off on a repeat of the start", { timeout: 30_000 }, async () => {
+    const runId = newRunId();
+    const args = { env: testEnv, runId, taskId: "hold-slot", payload: payload({}) };
+    const before = holds();
+    const first = runStub(runId).start(args).catch(() => undefined);
+    await waitFor(async () => holds(), (n) => n > before, 5_000);
+    await reset(runId, "deploy");
+    await first;
+    const again = runStub(runId).start(args);
+    await waitFor(async () => holds(), (n) => n > before + 1, 5_000);
+    slotHold.release!();
+    await again;
+    const snapshot = await runStub(runId).getState();
+    expect(snapshot.status).toBe("completed");
+    expect(snapshot.interrupted?.map((p) => p.pass)).toEqual([1]);
+    // A repeat once that pass settled is the idempotent start it always was.
+    await runStub(runId).start(args);
+    expect(holds()).toBe(before + 2);
+  });
+});
+
 describe("a dispatch to a run that has settled, whose reply was lost", () => {
   /**
    * An item can name a run that has settled (see `settled-run-items.test.ts`),

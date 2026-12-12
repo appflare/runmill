@@ -150,33 +150,25 @@ describe("a reset at a run store write", () => {
     expect(done.interrupted?.map((p) => [p.pass, p.attempt])).toEqual([[1, 1]]);
   });
 
-  it("while a start's index write is out, after the row was stored with its first pass open, runs the body once", async () => {
+  it("after the row was stored with its first pass open, runs that pass on a repeat of the start", async () => {
     // A new run is stored with its first pass open, in one write, and its
-    // index write goes out before the body runs. Hold that index write and
-    // reset the object there.
+    // first index write goes out alongside the body. A reset before the body
+    // writes anything leaves that pass abandoned. The start again, which is
+    // what a caller retrying the start its reset failed sends, runs it: no
+    // resume is needed, and the lease watchdog is not waited for.
     const runId: RunId = `run_store-reset-${uniq}`;
     const key = `${testEnv}:${runId}`;
-    setChaosInjector(testEnv, {
-      seed: 1,
-      rate: 1,
-      modes: ["delay"],
-      delayMs: 5_000,
-      methods: ["upsertIndexRun"],
-      maxFaults: 1,
-    });
+    let reached!: () => void;
+    const there = new Promise<void>((r) => (reached = r));
+    resetHold.holds.set(key, { at: "pass open", reached });
     const start = () =>
       runStub(runId).start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) });
     void start().catch(() => {});
-    const held = await until(() => runStub(runId).getState(), (s) => s.status === "running", "the run was never stored");
+    await there;
+    const held = await runStub(runId).getState();
     expect(held.attempts?.map((a) => [a.attempt, a.endedAt])).toEqual([[1, undefined]]);
-    expect(resetHold.bodies.get(`${key}:one`)).toBeUndefined();
-    setChaosInjector(testEnv, undefined);
     await reset(runDOName(testEnv, runId));
-    // What the queue's lease watchdog sends: the start again, which finds the
-    // pass stored and serves nothing, then a resume, which runs the body.
-    expect((await settled(start)).status).toBe("running");
-    expect(resetHold.bodies.get(`${key}:one`)).toBeUndefined();
-    await settled(() => runStub(runId).resume());
+    await settled(start);
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
     expect(superjson.parse(done.output!)).toBe(3);
     expect(resetHold.bodies.get(`${key}:one`)).toBe(1);
