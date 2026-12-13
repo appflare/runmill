@@ -1,11 +1,11 @@
 /**
- * Reads on the shared objects stay bounded as their tables grow (storage v26).
+ * Reads on the shared objects stay bounded as their tables grow.
  *
  * Each test fills a table with thousands of rows directly, then counts the
  * SQLite rows one operation reads by wrapping the object's `sql.exec` and
  * summing each cursor's `rowsRead`. The bounds are tens of rows; a statement
  * that scanned the table again would read thousands and fail. Larger tables
- * and the before/after numbers live in `bench/` (not part of this suite).
+ * live in `bench/` (not part of this suite).
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";

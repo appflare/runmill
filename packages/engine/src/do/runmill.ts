@@ -961,8 +961,8 @@ interface RunRow {
  * The run row's record of its passes. Written only by statements a pass makes
  * anyway: its opening sets `pass` and `at`, its settle raises `end`. A pass
  * that opens and finds the one before it neither settled nor still running
- * adds that one to `cut`. Absent on a run no pass opened since format 32,
- * which therefore has no pass it could call cut off.
+ * adds that one to `cut`. Absent on a run no pass has opened, which
+ * therefore has no pass it could call cut off.
  */
 interface PassLog {
   /** The latest pass opened, and when. */
