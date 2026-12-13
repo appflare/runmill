@@ -24,7 +24,7 @@
  * everything parked would pass the first two and be useless: a legitimately
  * parked long wait must be left alone until its time.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -175,6 +175,43 @@ describe("parked queue items", () => {
     expect(superjson.parse(done.output!)).toBe("recovered");
     // The step ran a second time rather than the run restarting from scratch.
     expect((counters["retry-probe.attempts"] ?? 0) - before).toBe(2);
+  });
+
+  it("re-kicks a run whose latest pass was abandoned with one pass, not two", async () => {
+    // The re-kick sends `start` and then `resume`. A start that finds the
+    // run's latest pass abandoned runs a pass itself, and a resume straight
+    // after it would run a second, skipping whatever the first parked on.
+    const q = queue("solo");
+    const { runId } = await q.enqueue("many-passes");
+    await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
+    const passOf = () =>
+      runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
+        Number(state.storage.sql.exec(`SELECT pass FROM run`).toArray()[0]!.pass)
+      );
+    const parkedAt = await passOf();
+
+    await strand(runId, 61_000);
+    // The wake that was due opened a pass and its object reset under it.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET pass = pass + 1, pass_log = json_set(pass_log, '$.pass', pass + 1)`);
+    });
+    // The reset itself, in a call of its own so the write above is kept.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort("reset under the wake's pass");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    await q.advanceClock(61_000 + PARKED_GRACE_MS + 1_000);
+
+    // One pass for the abandoned one, which parks on the next sleep.
+    await waitFor(passOf, (p) => p >= parkedAt + 2);
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await passOf()).toBe(parkedAt + 2);
+    expect((await runStub(runId).getState()).status).toBe("waiting");
   });
 
   it("leaves a legitimately parked wait alone until its time", async () => {

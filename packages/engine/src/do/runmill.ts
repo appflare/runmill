@@ -10662,7 +10662,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: chain + 1 });
           if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply, chain);
-          await this.#finishSettled(runId, await stub.resume({ lease, chain: chain + 1 }), chain);
+          // A start that ran a pass for this lease (it found the run's latest
+          // pass abandoned) has done what the resume would do, and a second
+          // pass straight after it would skip whatever backoff the first one
+          // parked on.
+          if (reply?.dispatchServed !== true) {
+            await this.#finishSettled(runId, await stub.resume({ lease, chain: chain + 1 }), chain);
+          }
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
