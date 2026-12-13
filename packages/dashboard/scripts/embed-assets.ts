@@ -36,7 +36,9 @@ function* walk(dir: string): Generator<string> {
 
 const entries: string[] = [];
 let total = 0;
-for (const file of walk(DIST)) {
+// Sorted, so the generated file does not depend on the order the directory
+// lists its files in.
+for (const file of [...walk(DIST)].sort()) {
   const key = relative(DIST, file).replaceAll("\\", "/");
   if (key.endsWith(".map")) continue; // sourcemaps stay out of the worker bundle
   const ext = key.split(".").pop() ?? "";
