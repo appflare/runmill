@@ -1154,6 +1154,14 @@ A sharded queue is one row whose counts are summed over its shards.
 | `rateLimit` | object? | `{ max, per }` with `per` in milliseconds, when configured |
 | `shards` | number | Durable Objects the queue spreads across, `1` by default |
 
+A shard's counts are exact while they are below 1,000. Past that a shard
+counts again at most once per millisecond per item it last counted, so a
+figure can be as many milliseconds old as it is large: up to 10 seconds at
+10,000. `lanes` is counted up to 1,000 per shard, and a lane that holds only
+parked runs is found among the shard's first 1,000 parked runs, so past either
+it is a floor. Polling this endpoint therefore costs reads that do not grow
+with the backlog.
+
 ## POST /api/queues/:name/pause
 
 Stops admissions on the queue and returns its fresh stats. Triggers still

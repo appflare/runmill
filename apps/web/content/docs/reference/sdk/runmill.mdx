@@ -1144,7 +1144,7 @@ reports zero depth.
 | `pending` | `number` | Items admitted to the queue but not started, including delayed ones. |
 | `executing` | `number` | Runs holding a concurrency slot. |
 | `parked` | `number` | Runs waiting on a sleep, waitpoint, retry delay, or child runs. |
-| `lanes` | `number` | Distinct lanes holding items. Runs without a key form one lane. |
+| `lanes` | `number` | Distinct lanes holding items. Runs without a key form one lane. Counted up to 1,000 per shard; see [`GET /api/queues`](/docs/reference/http-api#get-apiqueues) for when it is a floor. |
 | `paused` | `boolean` | Whether the queue is admitting work. |
 | `concurrency` | `number` | Configured concurrency limit, or `100` by default. |
 | `rateLimit` | `{ max: number; per: number } \| undefined` | Configured rate limit, with `per` in milliseconds. |

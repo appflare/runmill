@@ -478,6 +478,97 @@ export function countWaiting(sql: SqlStorage): number {
   return Number(row.n);
 }
 
+/** Executing items, counted through `queue_item_lease`: a row each. */
+export function countExecuting(sql: SqlStorage): number {
+  return Number(
+    sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES}`).toArray()[0]!.n
+  );
+}
+
+/** Parked items, counted through `queue_item_park`: a row each. */
+export function countParked(sql: SqlStorage): number {
+  return Number(
+    sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_park WHERE state = 'parked'`).toArray()[0]!.n
+  );
+}
+
+/**
+ * Waiting items due at `now`: the keyed ones through `queue_item_due` and
+ * the default lane's through its part of `queue_item_lane`, a row each.
+ */
+export function countDue(sql: SqlStorage, now: number): number {
+  const [index, waiting] = DUE_ITEMS;
+  const [lane, pending] = PENDING_ITEMS;
+  const row = sql
+    .exec(
+      `SELECT (SELECT COUNT(*) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?1)
+            + (SELECT COUNT(*) FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score <= ?1) AS n`,
+      now
+    )
+    .toArray()[0]!;
+  return Number(row.n);
+}
+
+/**
+ * How far `countLanes` counts, and how many parked items it reads for the
+ * lanes only parked runs hold. Past either the figure is a floor.
+ */
+export const LANES_COUNTED = 1_000;
+
+/**
+ * Distinct lanes holding items, the default lane one of them, counted as far
+ * as `LANES_COUNTED`. The keys of waiting and executing items are walked
+ * from one key to the next through `queue_item_lane` and
+ * `queue_item_executing`, a seek per lane rather than a row per item; the
+ * default lane is a seek on each of its indexes. A lane whose items are all
+ * parked is in no index by its key, so the first `LANES_COUNTED` parked
+ * items are read for theirs. So a count reads at most a few rows per lane up
+ * to the ceiling and `LANES_COUNTED` parked items, whatever the backlog; a
+ * shard with more lanes reads as `LANES_COUNTED`, and one with more parked
+ * items may leave out a lane only its later parked items hold.
+ */
+export function countLanes(sql: SqlStorage): number {
+  const cap = LANES_COUNTED;
+  const walk = (index: string, where: string) =>
+    sql
+      .exec(
+        `WITH RECURSIVE walk(k, i) AS (
+           SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${index}
+                    WHERE ${where} AND concurrency_key IS NOT NULL ORDER BY concurrency_key LIMIT 1), 1
+           UNION ALL
+           SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${index}
+                    WHERE ${where} AND concurrency_key > walk.k ORDER BY concurrency_key LIMIT 1), i + 1
+             FROM walk WHERE walk.k IS NOT NULL AND i < ?
+         )
+         SELECT k FROM walk WHERE k IS NOT NULL`,
+        cap
+      )
+      .toArray()
+      .map((r) => String(r.k));
+  const keys = new Set<string>([...walk(PENDING_ITEMS[0], PENDING_ITEMS[1]), ...walk(EXECUTING_ITEMS[0], EXECUTING_ITEMS[1])]);
+  const [lane, pending] = PENDING_ITEMS;
+  const unkeyed =
+    Number(
+      sql
+        .exec(
+          `SELECT EXISTS (SELECT 1 FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE})
+               OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES} AND (concurrency_key IS NULL) = 1) AS d`
+        )
+        .toArray()[0]!.d
+    ) === 1;
+  let lanes = keys.size + (unkeyed ? 1 : 0);
+  if (lanes >= cap) return cap;
+  let parkedDefault = false;
+  for (const r of sql
+    .exec(`SELECT concurrency_key AS k FROM queue_item INDEXED BY queue_item_park WHERE state = 'parked' LIMIT ?`, cap)
+    .toArray()) {
+    if (r.k === null) parkedDefault = true;
+    else keys.add(String(r.k));
+  }
+  lanes = keys.size + (unkeyed || parkedDefault ? 1 : 0);
+  return Math.min(lanes, cap);
+}
+
 /** One lane's record as `queue_lane` holds it. */
 export interface LaneRecord {
   executing: number;

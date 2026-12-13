@@ -30,6 +30,10 @@ import {
   anyDue,
   checkLaneRange,
   countDefaultExecuting,
+  countDue,
+  countExecuting,
+  countLanes,
+  countParked,
   countWaiting,
   LANE_CHECK_MS,
   LANE_CHECK_MS_PER_ROW,
@@ -702,6 +706,13 @@ export interface QueueStats {
   lanes: number;
   /** A paused queue accepts enqueues but admits nothing. */
   paused: boolean;
+}
+
+/** A queue shard's last count of something, and when it was taken. See `#paced`. */
+interface PacedCount {
+  /** Real time of the count, or undefined before the first. */
+  at?: number;
+  n: number;
 }
 
 /** One depth reading from a single queue shard's ring buffer. */
@@ -2687,12 +2698,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #depthSample?: QueueDepthSample;
     #depthStored?: QueueDepthSample;
-    /** Real time and result of this shard's last depth count. See `QUEUE_DEPTH_EXACT_BELOW`. */
-    #depthCountedAt?: number;
-    #depthCountedPending = 0;
-    /** The same for the executing count, paced on its own. */
-    #depthExecutingAt?: number;
-    #depthCountedExecuting = 0;
+    /**
+     * Real time and result of this shard's last count of its waiting,
+     * executing, parked and due items, each paced on its own size (see
+     * `QUEUE_DEPTH_EXACT_BELOW` and `#paced`). The depth sample and `stats`
+     * share them.
+     */
+    #counted = {
+      pending: { n: 0 } as PacedCount,
+      executing: { n: 0 } as PacedCount,
+      parked: { n: 0 } as PacedCount,
+      due: { n: 0 } as PacedCount,
+    };
     /**
      * Dispatches whose run could not be read, by run and lease, with when to
      * ask again; see `#sweepLostDispatch`. In memory: an evicted instance
@@ -9609,30 +9626,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         };
       }
       this.#assertRole("queue", "stats");
-      // Each state is named in the statement rather than bound, so the count
-      // goes through that state's index on either shape (a partial index is
-      // only used for a predicate that names its state).
-      const count = (state: "pending" | "executing" | "parked") =>
-        Number(
-          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = '${state}'`).toArray()[0]!.n
-        );
-      const duePending = Number(
-        this.#sql
-          .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'pending' AND score <= ?`, this.#now())
-          .toArray()[0]!.n
-      );
-      // A NULL concurrency key groups as one value, so the default lane counts once.
-      const lanes = Number(
-        this.#sql
-          .exec(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT concurrency_key FROM queue_item)`)
-          .toArray()[0]!.n
-      );
+      // A dashboard polls this on every shard, so no figure reads the
+      // backlog on every call. The four counts are paced as the depth
+      // sample's are, and share its last results: exact below
+      // `QUEUE_DEPTH_EXACT_BELOW`, and past it at most as many milliseconds
+      // old as the figure is large. `lanes` is counted a seek per lane, up
+      // to `LANES_COUNTED` (see `countLanes`).
+      const now = this.#now();
       return {
-        pending: count("pending"),
-        executing: count("executing"),
-        parked: count("parked"),
-        duePending,
-        lanes,
+        pending: this.#paced(this.#counted.pending, () => countWaiting(this.#sql)),
+        executing: this.#paced(this.#counted.executing, () => countExecuting(this.#sql)),
+        parked: this.#paced(this.#counted.parked, () => countParked(this.#sql)),
+        duePending: this.#paced(this.#counted.due, () => countDue(this.#sql, now)),
+        lanes: countLanes(this.#sql),
         paused: this.#paused(),
       };
     }
@@ -10790,31 +10796,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // the full limit, so a shard with many keys can hold many times the
       // limit executing, and counting it on every dispatch cost such a shard
       // a row per executing item on every enqueue.
-      const real = Date.now();
       const sameBucket = last !== undefined && last.at === at;
-      const paced = (countedAt: number | undefined, counted: number) =>
-        sameBucket &&
-        countedAt !== undefined &&
-        counted >= QUEUE_DEPTH_EXACT_BELOW &&
-        real - countedAt < counted;
-      const pendingPaced = paced(this.#depthCountedAt, this.#depthCountedPending);
-      const pending = pendingPaced ? this.#depthCountedPending : countWaiting(this.#sql);
-      if (!pendingPaced) {
-        this.#depthCountedAt = real;
-        this.#depthCountedPending = pending;
-      }
-      const executingPaced = paced(this.#depthExecutingAt, this.#depthCountedExecuting);
-      const executing = executingPaced
-        ? this.#depthCountedExecuting
-        : Number(
-            this.#sql
-              .exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES}`)
-              .toArray()[0]!.n
-          );
-      if (!executingPaced) {
-        this.#depthExecutingAt = real;
-        this.#depthCountedExecuting = executing;
-      }
+      const pending = this.#paced(this.#counted.pending, () => countWaiting(this.#sql), !sameBucket);
+      const executing = this.#paced(this.#counted.executing, () => countExecuting(this.#sql), !sameBucket);
       if (!sameBucket) {
         // The bucket before closes with its peak, then this one opens. A new
         // instance may find this bucket's row already written, by the
@@ -10850,6 +10834,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#storeDepth(peak);
       }
       return pending;
+    }
+
+    /**
+     * A count paced on its own size (see `QUEUE_DEPTH_EXACT_BELOW`): `count`
+     * again when the last result was below `QUEUE_DEPTH_EXACT_BELOW`, when
+     * `fresh`, or once a millisecond of real time per item last counted has
+     * passed; the last result otherwise. So a figure past the threshold is
+     * at most as many milliseconds old as it is large.
+     */
+    #paced(held: PacedCount, count: () => number, fresh = false): number {
+      const real = Date.now();
+      if (!fresh && held.at !== undefined && held.n >= QUEUE_DEPTH_EXACT_BELOW && real - held.at < held.n) {
+        return held.n;
+      }
+      held.n = count();
+      held.at = real;
+      return held.n;
     }
 
     /** The stored row of the bucket at `at`, if one is: one row read. */
