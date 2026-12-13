@@ -1390,7 +1390,7 @@ interface RunnerGoneStubApi {
 
 interface IndexStubApi {
   upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-  deleteIndexRun(runId: RunId, createdAt?: number): Promise<void>;
+  deleteIndexRun(runId: RunId, createdAt: number): Promise<void>;
 }
 
 interface TokenStubApi {
@@ -1426,7 +1426,7 @@ interface TokenDirectoryStubApi {
 
 interface TagStubApi {
   upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-  deleteTagRun(runId: RunId, createdAt?: number): Promise<void>;
+  deleteTagRun(runId: RunId, createdAt: number): Promise<void>;
 }
 
 interface AlertStubApi {
@@ -11015,18 +11015,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Delete a run's row. `createdAt` is the run's, which finds a lean row by
-     * its key; without it (a caller on older code) a lean object looks
-     * through its rows for the id.
+     * its key. A lean object refuses a call without it rather than look
+     * through every row for the id; a caller on older code retries until it
+     * is replaced.
      */
-    async deleteIndexRun(runId: RunId, createdAt?: number): Promise<void> {
+    async deleteIndexRun(runId: RunId, createdAt: number): Promise<void> {
       // A shard that never stored a row has none to delete, and stays empty.
       if (!this.#hasStorage()) return;
       this.#deleteRow(runId, createdAt);
     }
 
     /** Delete one index or tag row, by its key where the layout has one. */
-    #deleteRow(runId: RunId, createdAt: number | undefined): void {
-      if (createdAt !== undefined && this.#object!.layout === "lean") {
+    #deleteRow(runId: RunId, createdAt: number): void {
+      if (this.#object!.layout === "lean") {
+        if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) {
+          throw new EngineError(
+            `deleting index row ${runId} needs the run's creation time, which keys a row here; without it the delete would read every row`
+          );
+        }
         this.#sql.exec(`DELETE FROM index_run WHERE created_at = ? AND run_id = ?`, createdAt, runId);
       } else {
         this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
@@ -16726,7 +16732,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Remove a deleted run from stored tag results and live views. `createdAt`
      * as `deleteIndexRun` takes it.
      */
-    async deleteTagRun(runId: RunId, createdAt?: number): Promise<void> {
+    async deleteTagRun(runId: RunId, createdAt: number): Promise<void> {
       // A tag no run ever carried holds nothing to remove, and is not created
       // by being asked to.
       if (!this.#hasStorage()) return;

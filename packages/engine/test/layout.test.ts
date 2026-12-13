@@ -469,12 +469,12 @@ describe("a new object of each role", () => {
         limit: 10,
       })
     ).toEqual([]);
-    await stubOf<{ deleteIndexRun(id: RunId): Promise<void> }>(index).deleteIndexRun("run_x" as RunId);
+    await stubOf<{ deleteIndexRun(id: RunId, createdAt: number): Promise<void> }>(index).deleteIndexRun("run_x" as RunId, 1);
     const tag = tagDOName(e, "red");
     expect(await stubOf<{ tagQuery(a: unknown): Promise<IndexRow[]> }>(tag).tagQuery({ env: e, key: "red" })).toEqual(
       []
     );
-    await stubOf<{ deleteTagRun(id: RunId): Promise<void> }>(tag).deleteTagRun("run_x" as RunId);
+    await stubOf<{ deleteTagRun(id: RunId, createdAt: number): Promise<void> }>(tag).deleteTagRun("run_x" as RunId, 1);
     const queue = queueDOName(e, "idle");
     const stats = await stubOf<{ stats(): Promise<QueueStats>; resumeQueue(): Promise<QueueStats> }>(queue).stats();
     expect(stats.pending).toBe(0);

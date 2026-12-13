@@ -266,6 +266,27 @@ describe("index and tag objects", () => {
     expect((await reads(stub)).read).toBeLessThanOrEqual(10);
   });
 
+  it("a lean object refuses to delete a row without the run's creation time, rather than read every row", async () => {
+    for (const role of ["index", "tag"] as const) {
+      const envName = `bounds-delete-${role}-${++seq}`;
+      const key = role === "index" ? "1:0" : "t";
+      const stub = stubOf(env.RUNMILL, role === "index" ? indexDOName(envName, 1, 0) : tagDOName(envName, key));
+      const r = row("completed");
+      if (role === "index") await stub.upsertIndexRun({ env: envName, key, row: r });
+      else await stub.upsertTagRun({ env: envName, key, row: r });
+      const lean = (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
+      const del = (createdAt?: number) =>
+        role === "index" ? stub.deleteIndexRun(r.runId, createdAt) : stub.deleteTagRun(r.runId, createdAt);
+      const held = () => count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id = ?`, r.runId);
+      if (lean) {
+        await expect(del()).rejects.toThrow(/creation time/);
+        expect(await held()).toBe(1);
+      }
+      await del(r.createdAt);
+      expect(await held()).toBe(0);
+    }
+  });
+
   it("a page of a shard walk or a listing deep inside a shard reads what it returns, in creation order", async () => {
     // 5,000 rows, created a millisecond apart, whose run ids sort the other
     // way round: a walk that followed run ids would page out of order.
