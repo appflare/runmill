@@ -259,14 +259,19 @@ the hub reports a kicked schedule that had really lost its alarm. The
 schedule works out from its own state which ticks it did not fire on time:
 `missedTicks` counts all of them, including the one the kick fires late,
 `lastMissedAt` is the latest, and `overdueMs` is how late the first one was.
-A schedule that was alive, and only failed to renew, is renewed and not
-reported. A paused or deleted schedule the hub still held is dropped. A
-schedule the hub cannot reach, or that does not answer within 15 seconds, is
-asked again on the next sweep, and is reported on what the hub knows only if
-that sweep cannot reach it either and nothing came from the schedule in
-between: 15 minutes after the hub first found it, and from then on at most
-once per sweep. An answer that comes after the hub stopped waiting counts as
-the schedule calling.
+If the kick's answer is lost, the schedule keeps those ticks and hands them to
+the next sweep's kick, 15 minutes later, which reports them. A schedule that
+was alive, and only failed to renew, is renewed and not reported. A paused or
+deleted schedule the hub still held is dropped.
+
+A schedule the hub cannot reach, or that does not answer within 15 seconds, is
+not reported at once. It is asked again on the next sweep, and reported on what
+the hub knows (one missed tick) only if that sweep cannot reach it either and
+nothing came from the schedule in between: 15 minutes after the hub first
+found it, and from then on at most once per sweep. An answer that arrives after
+the hub stopped waiting is usually still recorded. It can be lost if the hub
+object restarts first, so a schedule that is alive but slow to answer two
+sweeps in a row can still be reported once.
 
 ## Delivery, testing, and the activity log
 

@@ -424,6 +424,161 @@ describe("the lease each schedule holds on the hub", () => {
     expect(missed()).toEqual([]);
   }, 90_000);
 
+  /** The hub hears from the schedule: a renewal, as the schedule would send it. */
+  const renew = async (untilMs: number, versionBump = 0) => {
+    const row = await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) =>
+      state.storage.sql.exec(`SELECT key, task_id, next_tick, version FROM schedule_registry`).one()
+    );
+    await hubStub().registerSchedule({
+      env: testEnv,
+      key: String(row.key),
+      taskId: String(row.task_id),
+      nextTick: Number(row.next_tick),
+      until: untilMs,
+      version: Number(row.version ?? 0) + versionBump,
+    });
+  };
+  /** A schedule whose alarm was lost two hours ago: a kick fires its latest tick and finds the rest late. */
+  const deadSchedule = async (id: string) => {
+    const created = await create(id, parseDuration("1m"));
+    const s = scheduleStub(`tick-log::${id}`);
+    expect(await s.dropAlarm()).toBe(true);
+    await s.advanceClock(parseDuration("2h"));
+    await lapse();
+    /** Every tick the kick found late, once it has run. */
+    const lateTicks = async () => {
+      const st = await until(() => s.scheduleState(), (v) => v.lastTick !== undefined, "the kick");
+      return (st.lastTick! - created.nextTick!) / parseDuration("1m") + 1;
+    };
+    return { lateTicks };
+  };
+  const resetHub = () =>
+    runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort("reset");
+      } catch {
+        // abort() throws once it has scheduled the reset.
+      }
+    }).catch(() => {});
+
+  it.each([
+    { how: "the call fails after it ran", modes: ["after"] as const, delayMs: undefined, reset: false },
+    { how: "the answer comes after the timeout, to a hub reset in between", modes: ["delay-after"] as const, delayMs: 18_000, reset: true },
+  ])("a dead schedule whose first kick's answer is lost ($how) is reported on the next kick with every tick it missed", async ({ modes, delayMs, reset }) => {
+    useNs = env.RUNMILL_ALERT;
+    const { lateTicks } = await deadSchedule("lost-answer");
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: [...modes], delayMs, maxFaults: 1 });
+    await hubStub().advanceClock(parseDuration("1m"));
+    const ticks = await lateTicks();
+    expect(ticks).toBeGreaterThan(100);
+    if (reset) {
+      await resetHub();
+      // Past the moment the answer would have come.
+      await new Promise((r) => setTimeout(r, 5_000));
+    }
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+    // The next kick is answered, and hands back what the lost answer carried.
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    await until(async () => missed().length, (n) => n > 0, "the report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+    expect(missed()[0]).toMatchObject({ scheduleId: "tick-log::lost-answer", missedTicks: ticks });
+  }, 90_000);
+
+  it("late ticks a kick's answer carried are not reported again by a later kick, however much later", async () => {
+    useNs = env.RUNMILL_ALERT;
+    const { lateTicks } = await deadSchedule("answered");
+    await hubStub().advanceClock(parseDuration("1m"));
+    const ticks = await lateTicks();
+    await until(async () => missed().length, (n) => n > 0, "the report");
+    expect(missed()).toHaveLength(1);
+    expect(missed()[0]!.missedTicks).toBe(ticks);
+    // The schedule holds them for its next hub kick, three days on, which
+    // hands them back and drops them.
+    const owed = () =>
+      runInDurableObject(scheduleStub("tick-log::answered") as unknown as DurableObjectStub, async (_i, state) =>
+        state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'hub_owed'`).toArray().length
+      );
+    expect(await owed()).toBe(1);
+    await hubStub().advanceClock(parseDuration("3d"));
+    await until(owed, (n) => n === 0, "the next kick");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+  }, 60_000);
+
+  it("a late answer that finds ticks late is reported when it comes", async () => {
+    useNs = env.RUNMILL_ALERT;
+    const { lateTicks } = await deadSchedule("late-and-late");
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay-after"], delayMs: 18_000, maxFaults: 1 });
+    await hubStub().advanceClock(parseDuration("1m"));
+    const ticks = await lateTicks();
+    await until(heard, (at) => at > 0, "the late answer");
+    await until(async () => missed().length, (n) => n > 0, "the report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+    expect(missed()[0]!.missedTicks).toBe(ticks);
+  }, 60_000);
+
+  it("a schedule the hub reported itself is not reported again when that kick's late answer comes", async () => {
+    useNs = env.RUNMILL_ALERT;
+    await deadSchedule("one-incident");
+    // The first kick never reaches it; the second revives it and answers late.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["timeout"], delayMs: 10, maxFaults: 1 });
+    await hubStub().advanceClock(parseDuration("1m"));
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay-after"], delayMs: 18_000, maxFaults: 1 });
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    expect(missed()).toHaveLength(1);
+    await until(heard, (at) => at > 0, "the late answer");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+  }, 60_000);
+
+  it("a late answer does not cut short the lease of a newer registration", async () => {
+    await create("newer", parseDuration("1h"));
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 18_000, maxFaults: 1 });
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    // A change registers the schedule again, with a lease ten hours out,
+    // while the kick's answer is still on its way.
+    const until10h = (await hubNow()) + parseDuration("10h");
+    await renew(until10h, 1);
+    await new Promise((r) => setTimeout(r, 6_000));
+    expect(chaosFaults(testEnv)).toHaveLength(1);
+    expect((await registry())[0]!.dueAt).toBe(until10h + parseDuration("15m"));
+  }, 60_000);
+
+  it("a renewal between two unanswered kicks clears the first", async () => {
+    useNs = env.RUNMILL_ALERT;
+    await create("renewed-between", parseDuration("1h"));
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["timeout"], delayMs: 10, maxFaults: 2 });
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    await renew((await hubNow()) + parseDuration("1h"));
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    expect(chaosFaults(testEnv)).toHaveLength(2);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+  }, 60_000);
+
+  it("a renewal that lands while the second kick is out clears the first", async () => {
+    useNs = env.RUNMILL_ALERT;
+    await create("renewed-during", parseDuration("1h"));
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["timeout"], delayMs: 2_000, maxFaults: 2 });
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    await lapse();
+    const sweeping = hubStub().advanceClock(parseDuration("1m"));
+    await until(async () => chaosFaults(testEnv).length, (n) => n === 2, "the second kick");
+    await renew((await hubNow()) + parseDuration("1h"));
+    await sweeping;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+  }, 60_000);
+
   it.each([
     { what: "an interval", spec: { everyMs: parseDuration("1m") } },
     { what: "a cron", spec: { cron: "* * * * *", timezone: "America/New_York" } },
