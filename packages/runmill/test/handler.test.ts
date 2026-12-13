@@ -230,8 +230,17 @@ describe("HTTP handler", () => {
     expect(below.runs.map((r) => r.runId)).toEqual(
       all.filter((r) => r.createdAt < all[1]!.createdAt).map((r) => r.runId)
     );
-    for (const bad of [`${all[1]!.createdAt}:`, `${all[1]!.createdAt}:nope`, "-5", "1.5"]) {
-      expect((await api(`/api/runs?since=1h&after=${encodeURIComponent(bad)}`)).status, bad).toBe(400);
+    for (const bad of [
+      `${all[1]!.createdAt}:`,
+      `${all[1]!.createdAt}:nope`,
+      `${all[1]!.createdAt}:${all[1]!.runId}:`,
+      `${all[1]!.createdAt}:${all[1]!.runId}:${all[1]!.createdAt}`,
+      "-5",
+      "1.5",
+    ]) {
+      const res = await api(`/api/runs?since=1h&after=${encodeURIComponent(bad)}`);
+      expect(res.status, bad).toBe(400);
+      expect(((await res.json()) as { error: string }).error, bad).toContain("list again without after");
     }
   });
 
