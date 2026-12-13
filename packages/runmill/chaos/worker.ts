@@ -78,6 +78,23 @@ export const cxLaneNoop = task({
   run: async (payload: { tag: string }) => ({ tag: payload.tag }),
 });
 
+/**
+ * Holds its lane's slot for a few hundred milliseconds of real time, as a
+ * run doing work does, so a burst of them fills its lanes with work due
+ * behind them.
+ */
+export const cxLaneHold = task({
+  id: "cx-lane-hold",
+  queue: cxLanes,
+  run: async (payload: { tag: string; ms: number }) => {
+    await new Promise((r) => setTimeout(r, payload.ms));
+    return { tag: payload.tag };
+  },
+});
+
+/** Every queue the campaign uses, so its checks know each one's limit and shards. */
+export const CX_QUEUES = [cxMain, cxWork, cxPaused, cxSpread, cxLanes];
+
 /** A step, a timed wait and a step on the keyed queue: a run that gives its lane's slot back and takes it again. */
 export const cxLaneSteps = task({
   id: "cx-lane-steps",
@@ -324,6 +341,7 @@ export const Runmill = createRunmill({
     cxSteps,
     cxLaneNoop,
     cxLaneSteps,
+    cxLaneHold,
     cxGate,
     cxTimed,
     cxFail,

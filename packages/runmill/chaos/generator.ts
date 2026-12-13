@@ -46,6 +46,7 @@ import {
   cxPausedNoop,
   cxSpreadNoop,
   cxLaneNoop,
+  cxLaneHold,
   cxLaneSteps,
   cxSteps,
   cxTimed,
@@ -55,6 +56,8 @@ import {
 
 export interface WorkloadOptions {
   seed: number;
+  /** Called after each action, with chaos still armed: the mid-flight checks. */
+  afterAction?: (step: number, action: string) => Promise<void>;
   /** Actions to draw. Defaults to 40. */
   steps?: number;
   /** Upper bound on batch and bulk sizes. Tens, not thousands. */
@@ -289,36 +292,49 @@ const ACTIONS: Action[] = [
     },
   },
   {
-    // Runs on a handful of keyed lanes and the default lane beside them, two
-    // slots a lane: lanes fill, runs wait in them, and some park and take
-    // their slot back. Some are delayed, so they wait in the line before
-    // they can be admitted.
+    // A burst on two keyed lanes and the default lane, two slots a lane:
+    // mostly runs that hold their slot a few hundred milliseconds, so each
+    // lane fills and runs wait due behind it, under the faults. Some park
+    // and take their slot back, some finish at once, and some are delayed,
+    // so they wait in the line before they can be admitted.
     name: "trigger-keyed",
     weight: 8,
     async go(ctx) {
-      const tag = label(ctx, "k");
-      const key = pick(ctx.rand, ["lane-a", "lane-b", "lane-c", "lane-d", undefined] as const);
-      const steps = ctx.rand() < 0.3;
-      const delayMs = ctx.rand() < 0.3 ? between(ctx.rand, 200, 3_000) : undefined;
-      const task = steps ? cxLaneSteps : cxLaneNoop;
-      const run = await attempt(ctx, `trigger ${task.id}`, () =>
-        ctx.engine.trigger(task, { tag }, {
+      const keys = ["lane-a", "lane-b", "lane-c", "lane-d"];
+      const first = pick(ctx.rand, keys);
+      const second = pick(ctx.rand, keys.filter((k) => k !== first));
+      const lanes = [first, second, undefined] as const;
+      const n = between(ctx.rand, 6, 12);
+      for (let i = 0; i < n; i++) {
+        const tag = label(ctx, "k");
+        const key = lanes[i % lanes.length];
+        const roll = ctx.rand();
+        const kind = roll < 0.6 ? "hold" : roll < 0.8 ? "steps" : "noop";
+        const task = kind === "hold" ? cxLaneHold : kind === "steps" ? cxLaneSteps : cxLaneNoop;
+        const delayMs = ctx.rand() < 0.15 ? between(ctx.rand, 200, 3_000) : undefined;
+        const ms = between(ctx.rand, 150, 500);
+        const opts = {
           tags: [tag],
           ...(key === undefined ? {} : { concurrencyKey: key }),
           ...(delayMs === undefined ? {} : { delay: delayMs }),
-        })
-      );
-      if (!run) return;
-      recordRun(ctx.model, {
-        runId: run.runId as RunId,
-        taskId: task.id,
-        queue: "cx-lanes",
-        tags: [tag],
-        ...(key === undefined ? {} : { concurrencyKey: key }),
-        ...(delayMs === undefined ? {} : { delayMs }),
-        canceled: false,
-      });
-      ctx.live.push(run.runId as RunId);
+        };
+        const run = await attempt(ctx, `trigger ${task.id}`, () =>
+          kind === "hold"
+            ? ctx.engine.trigger(cxLaneHold, { tag, ms }, opts)
+            : ctx.engine.trigger(kind === "steps" ? cxLaneSteps : cxLaneNoop, { tag }, opts)
+        );
+        if (!run) continue;
+        recordRun(ctx.model, {
+          runId: run.runId as RunId,
+          taskId: task.id,
+          queue: "cx-lanes",
+          tags: [tag],
+          ...(key === undefined ? {} : { concurrencyKey: key }),
+          ...(delayMs === undefined ? {} : { delayMs }),
+          canceled: false,
+        });
+        ctx.live.push(run.runId as RunId);
+      }
     },
   },
   {
@@ -948,6 +964,7 @@ export async function runWorkload(
     }
     model.actionTrace.push(chosen.name);
     await chosen.go(ctx);
+    await opts.afterAction?.(i, chosen.name);
   }
   // Anything the campaign said it would complete, it completes, so the only
   // runs left waiting at the end are the ones deliberately left open.
