@@ -16,6 +16,7 @@ import {
   bulkDirDOName,
   bulkDOName,
   chaosFaults,
+  chaosMethodCounts,
   isBulkId,
   newBulkId,
   newRunId,
@@ -355,6 +356,27 @@ describe("bulk selection actions", () => {
     expect(members[0]!.reason).toBe("already-terminal");
   });
 
+  it("makes a run for each action that replays the same run", { timeout: 45_000 }, async () => {
+    // The replay's run id is derived from the action as well as the run, so
+    // a second action replaying the same run is a second replay, not a
+    // repeat of the first.
+    const source = await start("simple", { n: 3 });
+    await settled(source);
+    const created: RunId[] = [];
+    for (let i = 0; i < 2; i++) {
+      const bulkId = await startBulk("replay", { runIds: [source] });
+      expect((await finished(bulkId)).done).toBe(1);
+      const { members } = await membersOf(bulkId);
+      created.push(members[0]!.createdRunId!);
+    }
+    expect(new Set(created).size).toBe(2);
+    for (const runId of created) {
+      const replayed = await settled(runId);
+      expect(replayed.status).toBe("completed");
+      expect(replayed.replayOf).toBe(source);
+    }
+  });
+
   it("plants a record on an unknown id without stalling the targets behind it", { timeout: 30_000 }, async () => {
     const missing = [newRunId(), newRunId()];
     const live = await parked("after-missing");
@@ -528,22 +550,23 @@ describe("bulk pacing and abort while acting", () => {
   it("stops issuing new operations when aborted mid-drain", { timeout: 60_000 }, async () => {
     const runIds: RunId[] = [];
     for (let i = 0; i < 8; i++) runIds.push(await parked(`mid-${i}`, ns()));
+    // Each cancel is held a second and a half on its way, so the abort
+    // lands while the first tick's two are out and before anything else is.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
     const bulkId = await startBulk("cancel", { runIds }, ns());
-    // Two targets per tick, so waiting for the first outcome puts the action
-    // squarely mid-drain with most of its targets still untouched.
     await waitFor(
-      () => recordOf(bulkId, ns()),
-      (r) => r !== undefined && r.done >= 1
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 2
     );
     await stub<BulkStub>(bulkDOName(testEnv, bulkId), ns()).abortBulk({ env: testEnv, bulkId });
 
     const record = await finished(bulkId, ns());
     expect(record.status).toBe("aborted");
-    // Every target is accounted for however the action ended.
+    // The two already out finish and keep their outcome; the other six are
+    // never called.
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(2);
+    expect([record.done, record.skipped, record.failed]).toEqual([2, 6, 0]);
     expect(record.done + record.skipped + record.failed).toBe(record.matched);
-    expect(record.done).toBeGreaterThanOrEqual(1);
-    expect(record.skipped).toBeGreaterThanOrEqual(1);
-    expect(record.failed).toBe(0);
 
     const { members } = await membersOf(bulkId, ns());
     const stopped = members.filter((m) => m.reason === "aborted");

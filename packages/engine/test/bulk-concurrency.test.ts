@@ -457,6 +457,35 @@ describe("bulk targets acted on at once", () => {
     expect((await driven(wide, bulkId)).done).toBe(24);
   });
 
+  it("leaves a member another write decided while its call was out, and counts nothing for it", { timeout: 90_000 }, async () => {
+    // While the first target's cancel is out, its member is decided by
+    // another write, which counts it. The cancel's outcome then finds the
+    // member no longer pending: it must not overwrite it, and must not be
+    // counted, or the counters would run ahead of the members.
+    const warn = vi.spyOn(console, "warn");
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(12));
+    await waitFor(
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 4
+    );
+    const object = wide.get(wide.idFromName(bulkDOName(testEnv, bulkId)));
+    await runInDurableObject(object, (_instance, state) => {
+      state.storage.sql.exec(
+        `UPDATE bulk_member SET state = 'skipped', outcome = 'skipped', reason = 'aborted' WHERE ordinal = 0`
+      );
+      state.storage.sql.exec(`UPDATE bulk_meta SET skipped = skipped + 1`);
+    });
+    const record = await driven(wide, bulkId);
+    expect([record.done, record.skipped, record.failed]).toEqual([11, 1, 0]);
+    const [first] = await membersOf(wide, bulkId);
+    expect(first).toMatchObject({ state: "skipped", reason: "aborted" });
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(12);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes("counter drift"))).toBe(false);
+    warn.mockRestore();
+  });
+
   it("keeps its counters equal to its members as outcomes arrive out of order", { timeout: 90_000 }, async () => {
     // Each call is either held a while and answered, or answered at once with
     // an error the engine does not retry, by the dice, so targets finish done
