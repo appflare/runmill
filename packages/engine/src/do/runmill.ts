@@ -3224,13 +3224,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * `transactionSync`, forgetting the lean table list when it rolls back:
-     * a lazy table created inside it is gone again.
+     * `transactionSync`, forgetting what this instance holds of what it rolls
+     * back: the lean table list (a lazy table created inside is gone again),
+     * the run record, and the spans the pass holds and has numbered (a span
+     * a write inside took into storage is held again).
      */
     #tx<T>(apply: () => T): T {
+      const restoreSpans = this.#spans?.hold();
       try {
         return this.ctx.storage.transactionSync(apply);
       } catch (err) {
+        restoreSpans?.();
         this.#tables = undefined;
         this.#runRecord = undefined;
         // A run object's first write may have been the one rolled back.

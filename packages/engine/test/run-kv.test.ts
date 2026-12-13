@@ -23,7 +23,7 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { MAX_ERROR_MESSAGE, MAX_ERROR_STACK } from "../src/serialize";
-import { MemoRows } from "../src/do/run-store";
+import { MemoRows, SpanLog } from "../src/do/run-store";
 import { setAlarmFault, setCoupledWriteInjector } from "../src/test-hooks";
 import { editRun, readRun } from "./fixtures/run-record";
 
@@ -158,6 +158,42 @@ describe("a status write that fails between its two stores", () => {
 
     expect(await stub().cancel()).toMatchObject({ canceled: true });
     expect(await stored()).toEqual({ status: "canceled", kept: 0 });
+  });
+});
+
+describe("a transaction that rolls back", () => {
+  it("leaves the spans a pass holds, and their numbers, as they were before it", async () => {
+    await runInDurableObject(raw(env.RUNMILL, `kv-spans-${++seq}`), async (_i, state) => {
+      const log = new SpanLog(
+        state.storage.sql,
+        new MemoRows(state.storage.kv),
+        { has: () => false, need: () => {} },
+        100,
+        () => {},
+        () => false
+      );
+      const ctx = { log, pass: 1, attempt: 1, now: () => 5, closeOnPut: true };
+      log.beginPass(1);
+      // A pass's spans are numbered from pass * 2^24 (see `PASS_SPANS`).
+      const first = 2 ** 24 + 1;
+      const open = (key: string) =>
+        log.event(ctx, { key, kind: "step", name: key, execution: 1, startedAt: 1, status: "running" });
+      open("a#0");
+      const restore = log.hold();
+      // Inside: a step's end takes its span to storage, and another opens.
+      log.onPut(
+        { key: "a#0", id: "a", kind: "step", seq: 0, status: "completed", attempts: 1, result: "1", createdAt: 1 },
+        ctx,
+        undefined
+      );
+      open("b#0");
+      expect([...log.live.values()].map((s) => [s.key, s.seq])).toEqual([["b#0", first + 1]]);
+      restore();
+      expect([...log.live.values()].map((s) => [s.key, s.seq])).toEqual([["a#0", first]]);
+      // The number the rolled-back span took is free again.
+      open("c#0");
+      expect([...log.live.values()].find((s) => s.key === "c#0")?.seq).toBe(first + 1);
+    });
   });
 });
 
