@@ -38,7 +38,7 @@ async function listUntil(
 }
 
 describe("runs API and tags", () => {
-  it("pages a tag listing to its end strictly, across stamps that about 15 runs share", async () => {
+  it("pages a tag listing to its end strictly, across listing times that about 15 runs share", async () => {
     const tag = `ties-${crypto.randomUUID().slice(0, 8)}`;
     const stub = env.RUNMILL.get(env.RUNMILL.idFromName(tagDOName(envName, tag))) as unknown as {
       upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
@@ -55,8 +55,9 @@ describe("runs API and tags", () => {
             taskId: i % 2 === 0 ? "even" : "odd",
             status: statuses[i % 3]!,
             queue: "q",
-            createdAt: base,
-            updatedAt: base + stamp * 1_000,
+            createdAt: base + stamp * 1_000 - 5_000,
+            listedAt: base + stamp * 1_000,
+            updatedAt: base + 30_000 - stamp * 1_000,
             tags: [tag],
           },
         });

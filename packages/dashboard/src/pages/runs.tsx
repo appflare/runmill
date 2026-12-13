@@ -178,7 +178,7 @@ interface FilterPlan {
  * mapping is spelled out rather than spread: `task` becomes `taskId`, `ckey`
  * becomes `concurrencyKey`, `schedule` becomes `scheduleKey`, `batch` becomes
  * `batchKey`, `root` becomes `rootOnly`, `version` becomes `codeVersion`,
- * `drifted` keeps its name, and the created window becomes a
+ * `drifted` keeps its name, and the listed window becomes a
  * `since` timestamp plus, when the window has a closed end, an `until`. An
  * open end is left off, so the action sweeps up to a little past now, which is
  * where a run on a virtual clock ahead of ours writes its index row.
@@ -401,7 +401,7 @@ export function RunsPage() {
   // reaches the request and the panel explains the rest.
   const serverBatch = isBatchId(filters.batch.trim()) ? filters.batch.trim() : undefined;
 
-  // The created window: a relative range or an absolute pair. Its `since` and
+  // The listed window: a relative range or an absolute pair. Its `since` and
   // `until` are stable strings, so they can key the poll below.
   const created = resolveCreated(filters.range, filters.from, filters.to);
 
@@ -537,7 +537,7 @@ export function RunsPage() {
   const loadOlder = () => runsState.load("older", PAGE_SIZE);
 
   // Whether "Clear filters" has anything to clear: any non-default control,
-  // including a narrowed created window.
+  // including a narrowed listed window.
   const filtersActive =
     filters.status.length > 0 ||
     filters.task !== ANY ||
@@ -594,9 +594,9 @@ export function RunsPage() {
           // and the list jumped back to the newest runs.
           <span
             className="text-xs text-muted-foreground"
-            title="More runs changed since the last poll than one poll reads, so the list restarted from the newest runs. Scroll down to read the older ones again."
+            title="More runs entered the list since the last poll than one poll reads, so the list restarted from the newest runs. Scroll down to read the older ones again."
           >
-            {runsState.data.dropped} older rows let go: too many changes to keep the place
+            {runsState.data.dropped} older rows let go: too many new runs to keep the place
           </span>
         )}
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -896,7 +896,7 @@ export function RunsPage() {
             description={
               readTo === undefined
                 ? "Reading older runs…"
-                : `Nothing matched in the runs updated since ${formatAbsoluteTime(readTo)}. Older runs in the window are not read yet.`
+                : `Nothing matched in the runs listed since ${formatAbsoluteTime(readTo)}. Older runs in the window are not read yet.`
             }
             action={
               <Button
@@ -918,8 +918,8 @@ export function RunsPage() {
               (fetched?.length ?? 0) > 0
                 ? "The filters applied on this page matched none of the runs in the window."
                 : created.absolute
-                  ? "No runs in the selected window."
-                  : `No runs in the last ${created.label}.`
+                  ? "No runs listed in the selected window."
+                  : `No runs listed in the last ${created.label}.`
             }
             action={
               filtersActive ? (
@@ -1105,7 +1105,7 @@ export function RunsPage() {
                       {shows("created") && (
                         <td
                           className="py-1.5 pr-4 text-xs text-muted-foreground"
-                          title={formatAbsoluteTime(run.createdAt)}
+                          title={`Created ${formatAbsoluteTime(run.createdAt)}; listed ${formatAbsoluteTime(run.listedAt)}, which orders the list`}
                         >
                           {formatRelativeTime(run.createdAt)}
                         </td>
@@ -1732,7 +1732,7 @@ function describeFilter(filter: BulkFilter): string[] {
   if (filter.scheduleKey !== undefined) parts.push(`schedule is ${filter.scheduleKey}`);
   if (filter.batchKey !== undefined) parts.push(`batch is ${filter.batchKey}`);
   if (filter.since !== undefined) {
-    parts.push(`last changed since ${formatAbsoluteTime(filter.since)}`);
+    parts.push(`listed since ${formatAbsoluteTime(filter.since)}`);
   }
   if (filter.until !== undefined) {
     parts.push(`and before ${formatAbsoluteTime(filter.until)}`);

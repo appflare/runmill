@@ -114,7 +114,7 @@ trace?.spans.filter((span) => span.kind === "step");
 runs.list(listOpts?: ClientRunsListOptions): Promise<{ runs: IndexRow[]; next?: string }>
 ```
 
-Returns one page of `IndexRow` objects ordered by newest activity, and `next`,
+Returns one page of `IndexRow` objects, newest listed first (`listedAt`), and `next`,
 to pass back as `after` for the rest, as `GET /api/runs` does (see
 [Paging](/docs/reference/http-api#paging-and-what-one-request-costs)).
 
@@ -128,7 +128,7 @@ do {
 ```
 
 Each row contains
-`runId`, `taskId`, `status`, `queue?`, `errorName?`, `createdAt`, `updatedAt`,
+`runId`, `taskId`, `status`, `queue?`, `errorName?`, `createdAt`, `listedAt`, `updatedAt`,
 `batchKey?` for a run a batch trigger started, `drifted?` for a run that
 recorded replay drift, `codeVersion?`, the code version id of its latest
 pass, and `codeTag?`, that version's tag when the deploy set one.
@@ -139,8 +139,8 @@ pass, and `codeTag?`, that version's tag when the deploy set one.
 | --- | --- | --- | --- |
 | `task` | `string` | none | Filter by task id. |
 | `status` | `RunStatus` | none | Filter by status. |
-| `since` | `string \| Date` | server default `"24h"` | Window over last activity, e.g. `"7d"`, or an absolute start as a `Date` or a datetime string. Ignored for tag queries. |
-| `until` | `string \| Date` | server default, an hour past now | Where the window ends: a duration back from now, or an absolute end. Ignored for tag queries. |
+| `since` | `string \| Date` | server default `"24h"` | Window over listing time (`listedAt`), e.g. `"7d"`, or an absolute start as a `Date` or a datetime string. Ignored for tag queries. |
+| `until` | `string \| Date` | server default, an hour past now | Where the window of listing times ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List one tag's runs. |
 | `batch` | `BatchId` | none | List the runs one batch trigger started. A malformed id throws with status `400`. |
 | `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
@@ -649,7 +649,8 @@ class TagSubscription {
 
 Connects to `<baseUrl>/api/tags/<tag>/stream`. The initial `snapshot` contains
 the tag's runs. Later events update one run or remove a run deleted by
-retention. Rows remain sorted by `updatedAt` descending.
+retention. Rows remain sorted by `listedAt` descending, so a run that changes
+keeps its place.
 
 ### TagSubscriptionState
 

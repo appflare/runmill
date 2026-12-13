@@ -183,6 +183,8 @@ export interface IndexRow {
   queue?: string;
   errorName?: string;
   createdAt: number;
+  /** When the run first entered the listing; the order of a listing. */
+  listedAt: number;
   updatedAt: number;
   startedAt?: number;
   finishedAt?: number;

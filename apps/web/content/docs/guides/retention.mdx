@@ -40,32 +40,41 @@ When the alarm fires, the run:
 
 The main index and tag indexes also remove expired terminal rows when they
 receive writes. This catches stale rows left behind when a run could not
-remove its own index entries. Active runs do not expire from the indexes. The
-cleanup reads at most 200 rows per write, and while it finds fewer than that it
-waits a minute before looking again, so a write costs the same however many
-rows the index holds. An expired row can therefore outlive its retention by
-about a minute, or by longer if the index object receives no writes, and a
-large backlog of expired rows, such as one left by a shortened retention
-period, is cleared up to 200 rows per write.
+remove its own index entries. Active runs do not expire from the indexes, and
+a finished row's retention counts from when the run finished, not from when it
+was created. The cleanup reads at most 200 rows per write, so a write costs the
+same however many rows the index holds, and a large backlog of expired rows,
+such as one left by a shortened retention period, is cleared up to 200 rows per
+write.
 
 How it finds them depends on when the index object was created. One created
 before storage format 32 deletes up to 200 expired rows per write, oldest
 first within each status (not across completed, failed, and canceled rows
-together). One created at format 32 or later keeps no index of finished rows,
-which saves a row written each time a run finishes. It walks its rows in the
-order they were last updated, from where the last write stopped, once for
-completed and canceled rows and once for failed rows, deleting the expired
-rows of the walk's kind and passing the rest. The 200 rows a write reads then
-include the active rows it passes, and each walk gets at least half of them
-while it has rows left to read, so one walk's backlog does not hold up the
-other. A walk with rows left to read records where it stopped, a row written
-by each such walk on each cleanup while the backlog lasts (a walk that reaches
-its end past fewer than 100 active rows records nothing), so it goes on
-from there even if the index object restarts between writes: an expired row
-with `n` rows ahead of it in its walk is deleted within `n / 100 + 1`
-cleanups, rounded up. An active row is read once by each walk while the object
-stays running; after a restart a walk can read again the rows it passed since
-it last recorded its place, fewer than 200.
+together), and while it finds fewer than that it waits a minute before looking
+again: an expired row outlives its retention by about a minute, or by longer
+if the index object receives no writes.
+
+One created at format 32 or later keeps no index of finished rows, which saves
+a row written each time a run finishes. It walks its rows in the order the
+runs were listed (`listedAt`), up to the runs listed one retention period ago
+(the shorter of the two; no run listed after that can have expired, since a
+run finishes after it is listed), deleting the
+expired rows and passing the rest. A walk that leaves rows to read goes on at
+the next write, from where the last one stopped, and records its place if it
+passed rows a restart would read again. A walk that reaches its end starts a
+new lap from the oldest row, after a wait of 1/24 of the shorter retention
+period (14 hours with the defaults), because a lap reads again every row it
+passed. A lap that recorded its place along the way records, at its end,
+when the next lap may start, so the wait holds after the index object
+restarts. A lap that recorded nothing (one cleanup, or every row it read
+deleted) records no wait either, and after a restart its next write reads up
+to one batch again. With at most `L` rows listed before the walk's end, an
+expired row is deleted within `2 × (⌊L / 200⌋ + 1)` cleanups after it
+expires, besides the wait between laps: the rest of the lap under way, and the
+next lap up to it. Each cleanup needs a write to the index object. A run that
+was listed long ago and finished recently is not deleted early, since its
+retention counts from its finish, and is not passed over for good, since every
+lap reads it.
 
 ## After deletion
 

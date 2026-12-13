@@ -9,7 +9,9 @@
  * row on screen below it.
  *
  * The listing here is a stand-in for `GET /api/runs` that counts the index
- * buckets each request reads, which is what the real one pays for.
+ * buckets each request reads, which is what the real one pays for. Like the
+ * real one it lists runs newest listed first, and a run that changes keeps
+ * its place.
  */
 import { describe, expect, it } from "vitest";
 import type { RunStatus } from "@runmill/engine";
@@ -18,7 +20,7 @@ import { loadTail, refreshWindow, type RunsWindow, type WindowRow } from "../../
 interface Row extends WindowRow {
   taskId: string;
   status: RunStatus;
-  createdAt: number;
+  updatedAt: number;
 }
 
 const BUCKET_MS = 600_000;
@@ -36,17 +38,24 @@ class Listing {
     for (let i = 0; i < count; i++) this.add(`run_${String(i).padStart(5, "0")}`, i * MINUTE, "completed");
   }
 
+  /** A new run, listed at `at`. */
   add(runId: string, at: number, status: RunStatus): void {
-    this.rows = this.rows.filter((r) => r.runId !== runId);
     this.rows.push({
       runId,
       taskId: "t",
       status,
-      createdAt: at,
+      listedAt: at,
       updatedAt: at,
       ...(status === "completed" ? { finishedAt: at } : {}),
     });
-    this.rows.sort((a, b) => b.updatedAt - a.updatedAt || (a.runId < b.runId ? 1 : -1));
+    this.rows.sort((a, b) => b.listedAt - a.listedAt || (a.runId < b.runId ? 1 : -1));
+  }
+
+  /** A run's status changes at `at`: its row stays where it was listed. */
+  change(runId: string, at: number, status: RunStatus): void {
+    // A new object: the window holds the rows it read, as a browser holds a copy.
+    const i = this.rows.findIndex((r) => r.runId === runId);
+    this.rows[i] = { ...this.rows[i]!, status, updatedAt: at, ...(status === "completed" ? { finishedAt: at } : {}) };
   }
 
   fetchPage = async ({ after, limit }: { after?: string; limit: number }) => {
@@ -58,17 +67,17 @@ class Listing {
       const atMs = Number(at);
       from =
         runId === undefined
-          ? listed.findIndex((r) => r.updatedAt < atMs)
-          : listed.findIndex((r) => r.updatedAt < atMs || (r.updatedAt === atMs && r.runId < runId));
+          ? listed.findIndex((r) => r.listedAt < atMs)
+          : listed.findIndex((r) => r.listedAt < atMs || (r.listedAt === atMs && r.runId < runId));
       if (from < 0) from = listed.length;
     }
     const runs = listed.slice(from, from + limit);
     // Every bucket from the first row read through the last.
-    const seen = new Set(runs.map((r) => Math.floor(r.updatedAt / BUCKET_MS)));
+    const seen = new Set(runs.map((r) => Math.floor(r.listedAt / BUCKET_MS)));
     this.buckets += Math.max(1, seen.size);
     const last = runs[runs.length - 1];
     const more = from + limit < listed.length;
-    return { runs, next: more && last !== undefined ? `${last.updatedAt}:${last.runId}` : undefined };
+    return { runs, next: more && last !== undefined ? `${last.listedAt}:${last.runId}` : undefined };
   };
 
   fetchRun = async (runId: string) => {
@@ -115,7 +124,7 @@ describe("the runs list's poll", () => {
     expect(more.buckets).toBe(30);
   });
 
-  it("shows new runs and moves a changed run up, once", async () => {
+  it("shows new runs above the loaded rows, and a changed run where it was, once", async () => {
     const listing = new Listing(3_000);
     const start = 3_000 * MINUTE;
     listing.add("run_live", start, "running");
@@ -123,11 +132,11 @@ describe("the runs list's poll", () => {
     expect(win.runs[0]!.runId).toBe("run_live");
 
     listing.add("run_new", start + 2 * MINUTE, "running");
-    listing.add("run_live", start + 3 * MINUTE, "completed");
+    listing.change("run_live", start + 3 * MINUTE, "completed");
     win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, ["run_live"], 100);
     expect(win.runs.slice(0, 2).map((r) => [r.runId, r.status])).toEqual([
-      ["run_live", "completed"],
       ["run_new", "running"],
+      ["run_live", "completed"],
     ]);
     expect(win.runs.filter((r) => r.runId === "run_live")).toHaveLength(1);
     // The window keeps the size it was read to: the oldest row went, and the
@@ -144,7 +153,7 @@ describe("the runs list's poll", () => {
     expect(win.runs).toHaveLength(300);
     const loaded = win.runs.map((r) => r.runId);
 
-    // 250 runs change between two polls, none of them loaded.
+    // 250 runs are listed between two polls.
     for (let i = 0; i < 250; i++) listing.add(`run_burst${String(i).padStart(3, "0")}`, 4_000 * MINUTE + i, "running");
     const poll = await listing.cost(() => refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100));
     win = poll.value;
@@ -184,7 +193,7 @@ describe("the runs list's poll", () => {
 
     // 300 waiting runs finish and leave the filter, and 150 new ones arrive:
     // more than the first page, and the read past it reaches the end.
-    for (let i = 0; i < 300; i++) listing.add(`run_wait${String(i).padStart(3, "0")}`, 600 * MINUTE + i, "completed");
+    for (let i = 0; i < 300; i++) listing.change(`run_wait${String(i).padStart(3, "0")}`, 600 * MINUTE + i, "completed");
     for (let i = 0; i < 150; i++) listing.add(`run_new${String(i).padStart(3, "0")}`, 700 * MINUTE + i, "waiting");
     win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100);
     expect(win.runs.map((r) => r.runId)).toEqual(
@@ -205,9 +214,12 @@ describe("the runs list's poll", () => {
     const deep = onScreen[5]!;
 
     // It finishes, and so leaves a listing of waiting runs: no read returns it.
-    listing.add(deep, 4_000 * MINUTE, "completed");
+    const place = win.runs.findIndex((r) => r.runId === deep);
+    listing.change(deep, 4_000 * MINUTE, "completed");
     const after = await refreshWindow(win, listing.fetchPage, listing.fetchRun, onScreen, 100);
     expect(after.runs.find((r) => r.runId === deep)?.status).toBe("completed");
+    // It keeps its place: the list is in the order runs were listed.
+    expect(after.runs.findIndex((r) => r.runId === deep)).toBe(place);
     // The unfinished rows on screen were read by themselves, and no others.
     expect(listing.runReads).toEqual(onScreen);
   });

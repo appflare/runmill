@@ -143,6 +143,7 @@ describe("retention", () => {
       taskId: "simple",
       status: "completed",
       createdAt: Date.now() - 600_000,
+      listedAt: Date.now() - 600_000,
       updatedAt: Date.now() - 600_000, // far past the 300ms completed TTL
     };
     await tagStub(envName, tag).upsertTagRun({ env: envName, key: tag, row: stale });
@@ -151,6 +152,7 @@ describe("retention", () => {
       taskId: "simple",
       status: "running", // non-terminal rows never age out
       createdAt: Date.now() - 600_000,
+      listedAt: Date.now() - 600_000,
       updatedAt: Date.now() - 600_000,
     };
     await tagStub(envName, tag).upsertTagRun({ env: envName, key: tag, row: fresh });

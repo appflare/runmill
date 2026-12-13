@@ -117,6 +117,10 @@ describe("a run stored before format 32", () => {
         return row;
       });
       expect(Number(rowBefore.pass)).toBe(3);
+      // No engine before 32 stored when a run was listed, so the rung brings
+      // back the rest of the index state: the run lists by its `createdAt`,
+      // the time rung 32 gives its index row too.
+      delete (rowBefore.index_state as { listedAt?: number }).listedAt;
       await runInDurableObject(stub() as unknown as DurableObjectStub, async (_i, state) => {
         try {
           state.abort("reset to replay the upgrade");

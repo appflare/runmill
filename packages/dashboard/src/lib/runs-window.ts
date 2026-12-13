@@ -1,28 +1,31 @@
 /**
  * The runs list's loaded window, and what keeping it live costs.
  *
- * A listing is sorted by `updatedAt`, newest first, and a run's index row
- * moves to the newest bucket whenever the run changes. So the rows that
- * changed since the last look are at the top of the listing, and a row below
- * them that has not moved has not changed. The window is therefore read once,
- * a page at a time from where it stopped (`loadTail`), and kept live by
- * reading the first page again (`refreshWindow`), not the whole loaded range:
- * a window scrolled 2,000 rows deep costs a poll what a first page costs.
+ * A listing is sorted by `listedAt`, newest first: when each run first
+ * entered the listing, which is fixed, so a run that changes changes in
+ * place, and a run new to the listing is newer than every row in it, a
+ * delayed run that only now started included. So the rows a
+ * poll has not seen are new runs, at the top of the listing. The window is
+ * therefore read once, a page at a time from where it stopped (`loadTail`),
+ * and kept live by reading the first page again (`refreshWindow`), not the
+ * whole loaded range: a window scrolled 2,000 rows deep costs a poll what a
+ * first page costs.
  *
- * A burst of more changes than a first page holds pushes changed rows below
- * the first page, above the rows the window held: the first page then does
- * not reach the window's newest row, and the rows between were never read.
- * The poll reads on from the first page, a few pages at most, until it
- * reaches them; past that it drops the older rows and the tail resumes from
- * where it stopped, so scrolling reads the gap.
+ * A burst of more new runs than a first page holds pushes rows below the
+ * first page, above the rows the window held: the first page then does not
+ * reach the window's newest row, and the rows between were never read. The
+ * poll reads on from the first page, a few pages at most, until it reaches
+ * them; past that it drops the older rows and the tail resumes from where it
+ * stopped, so scrolling reads the gap.
  *
- * What a poll cannot see is a loaded row below what it read whose run left
- * the listing: a run that changed out of a filter (a `running` filter, and
- * the run finished) is in no read at all, so nothing says its loaded copy is
- * stale. So a row on screen below what the poll read that is not finished is
- * read by itself (`FetchRun`) and updated where it stands; a finished run
- * does not change. A row off screen is corrected when it scrolls into view,
- * and until then it is counted as loaded.
+ * What a poll does not read is a loaded row below the first page, and those
+ * rows change too. So a row on screen below what the poll read that is not
+ * finished is read by itself (`FetchRun`) and updated where it stands; a
+ * finished run does not change. A row off screen is corrected when it scrolls
+ * into view, and until then it is counted as loaded. A run below the first
+ * page that changed into a filter (a `failed` filter, and the run failed) is
+ * in no read and in no loaded row: it shows when the list is read again from
+ * its start, or when scrolling reaches it.
  *
  * These are plain functions over a `FetchPage` so they can be tested without
  * a browser; `useRunsWindow` drives them.
@@ -33,7 +36,8 @@
  */
 export interface WindowRow {
   runId: string;
-  updatedAt: number;
+  /** When the run first entered the listing, which orders it (`IndexRow.listedAt`). */
+  listedAt: number;
   finishedAt?: number;
 }
 
@@ -86,19 +90,19 @@ function readDownTo(page: { next?: string }): { lo: number; loInclusive: boolean
 }
 
 const covers = (c: Covered, row: WindowRow) =>
-  row.updatedAt <= c.hi && (row.updatedAt > c.lo || (c.loInclusive && row.updatedAt === c.lo));
+  row.listedAt <= c.hi && (row.listedAt > c.lo || (c.loInclusive && row.listedAt === c.lo));
 
 /**
  * Put a fresh read of part of the listing in place of what the window held
  * there. A loaded row the read covered and did not return has left the
- * listing (moved up, or out of the filters), and goes; a row it returned
+ * listing (out of the filters, or gone), and goes; a row it returned
  * replaces the loaded copy wherever that was.
  */
 export function mergeRead<R extends WindowRow>(rows: R[], read: R[], covered: Covered): R[] {
   const fresh = new Set(read.map((r) => r.runId));
   const kept = rows.filter((r) => !fresh.has(r.runId) && !covers(covered, r));
   // Stable: rows sharing a time keep the read's order, then the window's.
-  return [...read, ...kept].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...read, ...kept].sort((a, b) => b.listedAt - a.listedAt);
 }
 
 /** A window of at most `size` rows: past it, the oldest go and the tail resumes after the last kept. */
@@ -106,7 +110,7 @@ function bounded<R extends WindowRow>(win: RunsWindow<R>): RunsWindow<R> {
   if (win.runs.length <= win.size) return win;
   const runs = win.runs.slice(0, win.size);
   const last = runs[runs.length - 1]!;
-  return { runs, next: `${last.updatedAt}:${last.runId}`, tail: "full", size: win.size };
+  return { runs, next: `${last.listedAt}:${last.runId}`, tail: "full", size: win.size };
 }
 
 /**
@@ -134,9 +138,9 @@ const GAP_READS = 2;
  * `onScreen` below it that is not finished by itself. Older loaded rows are
  * left as they are.
  *
- * When the first page does not reach the window's newest row, more rows
- * changed than it holds, and they sit between it and the rows the window
- * held. Up to `GAP_READS` pages of three first pages each are read on from
+ * When the first page does not reach the window's newest row, more runs
+ * were listed than it holds, and they sit between it and the rows the
+ * window held. Up to `GAP_READS` pages of three first pages each are read on from
  * it to reach them. Still short, the window keeps only what this poll read,
  * and its tail resumes after that.
  */
@@ -154,12 +158,12 @@ export async function refreshWindow<R extends WindowRow>(
   let limit = firstLimit;
   let covered: Covered = { hi: Number.POSITIVE_INFINITY, ...readDownTo(page) };
   const newest = win.runs[0];
-  // Every row at or after the window's newest that has not moved is in the
-  // window; a read that stops above it may have missed rows that moved.
+  // Runs listed after the window's newest row are new to it; a read that
+  // stops above that row may have missed some of them.
   const reached = () =>
     newest === undefined ||
-    covered.lo < newest.updatedAt ||
-    (covered.lo === newest.updatedAt && covered.loInclusive);
+    covered.lo < newest.listedAt ||
+    (covered.lo === newest.listedAt && covered.loInclusive);
   for (let gapReads = 0; !reached() && page.next !== undefined && gapReads < GAP_READS; gapReads++) {
     limit = firstLimit * 3;
     page = await fetchPage({ after: page.next, limit });

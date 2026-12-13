@@ -415,8 +415,19 @@ export const LEAN_TABLES = {
 
   // Index shards and tag objects.
   index_run: {
+    // Keyed by when the run was first listed (`listed_at`, see the run's
+    // `index_state`), then run id: a listing reads newest listed first, and
+    // so does the metrics sample and the retention walk (see
+    // `#pruneByWalk`), all straight off the primary key. A run's row is
+    // written where it was first put and only its other columns change, so
+    // a write costs the row and nothing else. A run id alone does not give
+    // that order: the id of a child run is a hash (see `deriveChildRunId`).
+    // A run's listing time never changes, and every write carries it, so
+    // the run finds its row by the pair. The ladder's `index_run_updated`
+    // and `index_run_expiry` are not here: each cost a row on every write,
+    // or on every finish.
     table: `CREATE TABLE IF NOT EXISTS index_run (
-      run_id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
       task_id TEXT NOT NULL,
       status TEXT NOT NULL,
       queue TEXT,
@@ -433,16 +444,14 @@ export const LEAN_TABLES = {
       batch_key TEXT,
       drifted INTEGER,
       code_version TEXT,
-      code_tag TEXT
+      code_tag TEXT,
+      listed_at INTEGER NOT NULL,
+      PRIMARY KEY (listed_at, run_id)
     ) WITHOUT ROWID`,
     indexes: [
-      // Listings, the metrics sample, and the retention cleanup's walk (see
-      // `#pruneByWalk`), in `updated_at` order. The ladder's
-      // `index_run_expiry` is not here: it cost a row each time a run
-      // finished, and the walk reads each row about once instead.
-      `CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)`,
-      // The runs of one schedule; only rows a schedule started.
-      `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
+      // The runs of one schedule, newest listed first; only rows a schedule
+      // started. Written once, with the row: neither column ever changes.
+      `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, listed_at, run_id)
          WHERE schedule_key IS NOT NULL`,
     ],
   },

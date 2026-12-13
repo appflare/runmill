@@ -291,6 +291,7 @@ import {
   shardOf,
   type IndexConfig,
   type IndexRow,
+  type IndexScanCursor,
 } from "../read/index-plane";
 import type { PreflightGroup } from "../read/preflight";
 // Type only, so the metrics plane can own its merged shape without this module
@@ -1059,8 +1060,8 @@ interface BulkMetaRow {
   resolveBucket?: number;
   /** Shard inside that bucket. */
   resolveShard?: number;
-  /** Last run id read from the current target, or unset to start it. */
-  resolveCursor?: RunId;
+  /** Last row read from the current target, or unset to start it. */
+  resolveCursor?: IndexScanCursor;
   /** True once a human asked the action to stop. */
   aborting: boolean;
   createdAt: number;
@@ -1395,7 +1396,7 @@ interface RunnerGoneStubApi {
 
 interface IndexStubApi {
   upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-  deleteIndexRun(runId: RunId): Promise<void>;
+  deleteIndexRun(runId: RunId, listedAt: number): Promise<void>;
 }
 
 interface TokenStubApi {
@@ -1431,7 +1432,7 @@ interface TokenDirectoryStubApi {
 
 interface TagStubApi {
   upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-  deleteTagRun(runId: RunId): Promise<void>;
+  deleteTagRun(runId: RunId, listedAt: number): Promise<void>;
 }
 
 interface AlertStubApi {
@@ -1518,7 +1519,7 @@ interface IndexScanStubApi {
     batchKey?: BatchId;
     drifted?: boolean;
     codeVersion?: string;
-    after?: RunId;
+    after?: IndexScanCursor;
     limit: number;
   }): Promise<IndexRow[]>;
 }
@@ -1875,7 +1876,7 @@ interface DestroyMetaRow {
   lastBucket: number;
   cursorBucket: number;
   cursorShard: number;
-  cursorRun?: RunId;
+  cursorRun?: IndexScanCursor;
   matched: number;
   runs: number;
   queues: number;
@@ -1984,26 +1985,45 @@ const READ_ROW_PRUNE_BATCH = 200;
 /** Real time between two retention cleanups of one index or tag object. */
 const READ_ROW_PRUNE_INTERVAL_MS = 60_000;
 
-/** The retention classes of index rows: finished well, and failed. */
-type PruneClass = "done" | "failed";
-const PRUNE_CLASSES: ReadonlyArray<[PruneClass, readonly RunStatus[]]> = [
-  ["done", ["completed", "canceled"]],
-  ["failed", ["failed"]],
-];
-const pruneClassOf = (status: RunStatus): PruneClass | undefined =>
-  status === "failed" ? "failed" : status === "completed" || status === "canceled" ? "done" : undefined;
-/** A point in `(updated_at, run_id)` order. */
+/**
+ * A lean index or tag object's retention walk starts a new lap over its old
+ * rows at most once per this share of the shorter retention period (and no
+ * sooner than the cleanup interval, or that period if shorter). A lap reads
+ * again every row it kept last time, so laps are spaced out: the walk is a
+ * backstop, since a run deletes its own rows when it expires.
+ */
+const PRUNE_LAPS_PER_RETENTION = 24;
+/** A point in `(listed_at, run_id)` order: a lean index row's primary key. */
 type PrunePoint = [number, string];
-const pointBefore = (a: PrunePoint, b: PrunePoint) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+/** Where every lap starts: before any row. */
+const LAP_START: PrunePoint = [Number.MIN_SAFE_INTEGER, ""];
+const samePoint = (a: PrunePoint, b: PrunePoint) => a[0] === b[0] && a[1] === b[1];
 /**
  * A retention walk's place: where it has got (`at`), the place stored in
- * `_rm_meta` (`saved`), and how many rows it kept between the two.
+ * `_rm_meta` (`saved`), how many rows it kept between the two, and, after a
+ * lap, the real time before which the next does not start (`lapAt`, 0 when
+ * none is set).
  */
 interface PruneCursor {
   at: PrunePoint;
   saved: PrunePoint;
   kept: number;
+  lapAt: number;
 }
+/**
+ * A shard walk's place (see `indexScan`) as its row stores it: the last row
+ * read, as JSON `[listedAt, runId]`.
+ */
+function scanCursorText(cursor: IndexScanCursor | undefined): string | null {
+  return cursor === undefined ? null : JSON.stringify([cursor.listedAt, cursor.runId]);
+}
+
+function scanCursorOf(raw: unknown): IndexScanCursor | undefined {
+  if (typeof raw !== "string") return undefined;
+  const [listedAt, runId] = JSON.parse(raw) as [number, RunId];
+  return { listedAt, runId };
+}
+
 /**
  * Expired idempotency records one queue shard deletes per cleanup, and the
  * real time between cleanups that find fewer than that. A cleanup that fills
@@ -2408,8 +2428,8 @@ const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
  *
  * Every one of them is idempotent, which is what lets the list be retried:
  *
- *   `index` upserts by run id (`ON CONFLICT(run_id) DO UPDATE`) and deletes the
- *      previous bucket's row by run id;
+ *   `index` upserts the run's one row (`ON CONFLICT ... DO UPDATE`), keeping
+ *      the newer of two writes;
  *   `finish` deletes the queue item and the dedup key by run id, so a repeat
  *      finds nothing and deletes nothing;
  *   `notify` goes to `completeWaitpoint`, which reports false for a token that
@@ -2717,11 +2737,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     readonly #restarted = new Set<RunId>();
     /**
-     * How far a lean index or tag object's retention walk has got, per
-     * retention class, as `(updated_at, run_id)`; read from `_rm_meta` once
-     * per wake. See `#pruneByWalk`.
+     * How far a lean index or tag object's retention walk has got, as
+     * `(created_at, run_id)`; read from `_rm_meta` once per wake. See
+     * `#pruneByWalk`.
      */
-    #pruneFrom: Partial<Record<PruneClass, PruneCursor>> = {};
+    #pruneFrom: PruneCursor | undefined;
     #idemPurgeAfter = 0;
     /**
      * Expiry the current run of full purge batches has reached, so the next
@@ -3638,9 +3658,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // committed with the row that makes it terminal, exactly as `#update`
       // commits one with a status flip.
       //
-      // The row names the index bucket its first index write goes to, so
-      // that write has nothing of its own to record (see `#indexWrite`).
-      const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, now).name };
+      // The run is listed from this write on, under this time: its first
+      // index write follows, and every index write and delete after it,
+      // across resets and retries, carries the same time and goes to the
+      // same index object, both recorded here (see `#indexWrite`).
+      const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, now).name, listedAt: now };
       // A run whose task this Worker serves opens its first pass in the
       // write that stores it (see `#passOpening`). One that is born canceled
       // runs nothing, and one whose task lives elsewhere opens its pass
@@ -3676,9 +3698,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // write goes out alongside the body rather than ahead of it, so an
         // index object that is slow holds nothing back. The index keeps
         // writes in order whichever lands first: every later write is
-        // stamped later (`updated_at` only rises), a live status never
-        // replaces a finished one, and a move to a newer bucket is cleaned up
-        // behind (see `#indexWrite`).
+        // stamped later (`updated_at` only rises), and a live status never
+        // replaces a finished one (see `#indexWrite`).
         this.#spanLog().beginPass(1);
         const indexed = this.#indexWrite();
         await this.#holdLocalPass((signal) =>
@@ -4911,8 +4932,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #parkPendingVersion(run: RunRow): Promise<void> {
       // A run parking again after a wake that found nothing changed keeps its
-      // index row: the status is the same, and moving `updated_at` would only
-      // carry the row to a newer bucket.
+      // index row: the status is the same, and writing it again would only
+      // cost a row.
       if (run.status !== "pending-version") {
         if (this.#meta("pv_since") === undefined) this.#setMeta("pv_since", String(this.#now()));
         this.#update({ status: "pending-version" });
@@ -5375,29 +5396,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Write the run status to the current environment, time bucket, and shard.
-     * Await and retry the write so a Durable Object reset cannot lose a final
-     * status. If the time bucket changed, delete the prior row so each run has
-     * one global index row.
-     *
-     * Two of these can be out at once: a new run's first pass runs alongside
-     * its first write, and can settle the run while that write is still out
-     * (see `start`). The
-     * index object orders writes within one bucket, but it cannot see across
-     * buckets, so a slow write into an older bucket can land after a newer one
-     * moved the row on and deleted the old one. The run is the only party that
-     * knows which bucket is current, so it records the target before sending
-     * (`index_state.at`, with every bucket it leaves on `index_state.old`) and
-     * checks again once the write returns. A write to the current bucket that
-     * lands with buckets left behind records so (`index_state.landed`) and
-     * removes their rows; a write whose
-     * bucket is no longer current removes the row it put there, but only once
-     * a write to the current bucket has landed, because until then that row
-     * may be the only one the run has. Only a landed write deletes, so a
-     * failed write, which can fail while another to the same bucket is still
-     * out, never removes anything. Recording first also covers a write that
-     * landed while its caller saw a failure, which would otherwise leave a row
-     * no one knows about.
+     * Write the run status to its index row. Await and retry the write so a
+     * Durable Object reset cannot lose a final status. The row lives in one
+     * index object for the run's whole life, the one `index_state.at` names,
+     * keyed by `index_state.listedAt`, so every write replaces the row the
+     * last one left: both are recorded by the start that stores the run, the
+     * write before its first index write, and the bucket is that of
+     * `listedAt`. A retried or repeated write, or one after a reset, carries
+     * the same key and lands on the same row. A run deleted while its write was
+     * out (`#indexGone`) removes the row that write put there, which no one
+     * else knows about.
      *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
@@ -5414,12 +5422,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // objects keep a row only against a write stamped at or after it, so a
       // write stamped earlier (a clock that stepped back) would be dropped
       // there, the duty would count it as landed, and a finished run would
-      // list as live for good, because live rows never expire. The bucket
-      // follows from the same stamp, so a row still sits in the bucket of its
-      // own `updatedAt`, which the listing relies on (see `queryRuns`).
+      // list as live for good, because live rows never expire.
       const updatedAt = run.updatedAt;
       const env = this.#who().env;
-      const { name, bucket, shard } = this.#indexTarget(run.id, updatedAt);
+      const { name, listedAt } = this.#indexPlace(run);
+      // The object's key, `<bucket>:<shard>`, ends its name.
+      const key = name.split(":").slice(-2).join(":");
       const latestVersion = this.#versionAt(Number.MAX_SAFE_INTEGER);
       const row: IndexRow = {
         runId: run.id,
@@ -5428,6 +5436,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         queue: this.#baseQueue(),
         errorName: run.error?.name,
         createdAt: run.createdAt,
+        listedAt,
         updatedAt,
         // Carried on the row so the metrics plane can take per-task durations
         // without opening one run object per row.
@@ -5452,59 +5461,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         codeVersion: latestVersion?.id,
         codeTag: latestVersion?.tag,
       };
-      const state = run.indexState;
-      if (state.at !== name) {
-        const old = [...(state.old ?? []), ...(state.at === undefined ? [] : [state.at])];
-        this.#setIndexState({ ...state, at: name, old: old.filter((n) => n !== name) });
-      }
       let landed = true;
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
-          return stub.upsertIndexRun({ env, key: `${bucket}:${shard}`, row });
+          return stub.upsertIndexRun({ env, key, row });
         });
       } catch (err) {
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
       }
-      // The run may have moved on while the write was out. A run that was
-      // deleted meanwhile has no current bucket at all.
-      const gone = this.#indexGone();
-      const latest = gone ? undefined : this.#loadRun()?.indexState;
-      const current = latest?.at;
-      try {
-        if (latest !== undefined && current === name) {
-          const left = latest.old ?? [];
-          if (landed && left.length > 0) {
-            // This is the current row, so every bucket the run left can go,
-            // and a write returning to one of them later removes its own row.
-            // That write learns so from `landed`, which goes down before any
-            // row is deleted: a write that lands in an old bucket after its
-            // delete must still find it. A run that never left a bucket has
-            // no such write out, so it never records one.
-            if (latest.landed !== name) this.#setIndexState({ ...latest, landed: name });
-            for (const old of left) {
-              await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
-            }
-            this.#indexOldDrop(left);
-          }
-        } else if (current === undefined || latest?.landed === current) {
-          // A newer write landed in a newer bucket (or the run is gone), so
-          // the row this one put here is abandoned. Whatever it carried is
-          // older than that write's.
-          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
-          if (!gone) this.#indexOldDrop([name]);
+      if (this.#indexGone()) {
+        // Deleted while the write was out: the row it put there is no one's.
+        try {
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
+        } catch (err) {
+          console.error(`[runmill] index cleanup for ${run.id} failed`, err);
+          landed = false;
         }
-        // Otherwise no write to the current bucket has landed yet, and it may
-        // never: this row can be the only one the run has, so it stays on the
-        // list of buckets left behind, and the first current write to land
-        // clears it.
-      } catch (err) {
-        // A bucket left on the list is retried by the next write, and the
-        // terminal duty retries a false.
-        console.error(`[runmill] index cleanup for ${run.id} failed`, err);
-        landed = false;
       }
       // Write the same status row to one object per tag. A run's tags do not
       // change, so every pass updates the same objects, and the tag object
@@ -5519,7 +5494,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
           if (this.#indexGone()) {
             await retryDOCall(() =>
-              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id)
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
             );
           }
         } catch (err) {
@@ -5530,27 +5505,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return landed;
     }
 
-    /** The index object a row stamped `updatedAt` belongs in. */
-    #indexTarget(runId: RunId, updatedAt: number): { name: string; bucket: number; shard: number } {
+    /** The index object the row of a run listed at `listedAt` is written to. */
+    #indexTarget(runId: RunId, listedAt: number): { name: string; bucket: number; shard: number } {
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
       const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
-      const bucket = Math.floor(updatedAt / bucketMs);
+      const bucket = Math.floor(listedAt / bucketMs);
       const shard = shardOf(runId, shards);
       return { name: indexDOName(this.#who().env, bucket, shard), bucket, shard };
     }
 
-    #setIndexState(state: IndexState): void {
-      const next: IndexState = { at: state.at };
-      if (state.old && state.old.length > 0) next.old = [...new Set(state.old)];
-      if (state.landed !== undefined) next.landed = state.landed;
-      this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify(next));
-    }
-
-    /** Forget buckets whose rows are deleted, as the run's storage now stands. */
-    #indexOldDrop(names: string[]): void {
-      const state = this.#loadRun()?.indexState;
-      if (!state?.old?.some((n) => names.includes(n))) return;
-      this.#setIndexState({ ...state, old: state.old.filter((n) => !names.includes(n)) });
+    /**
+     * Where the run's index row is, and the time that keys it there, as its
+     * start recorded them. A run row without them, which only rung 32 of the
+     * ladder leaves, lists under its creation time.
+     */
+    #indexPlace(run: RunRow): { name: string; listedAt: number } {
+      const listedAt = run.indexState.listedAt ?? run.createdAt;
+      return { name: run.indexState.at ?? this.#indexTarget(run.id, listedAt).name, listedAt };
     }
 
     /**
@@ -5912,19 +5883,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
         }
         // Delete index rows first because `deleteAll` removes the run identity.
-        // That is the current bucket and any older one not yet cleared.
-        const { at: prev, old = [] } = this.#loadRun()?.indexState ?? run.indexState;
-        for (const at of [...(prev === undefined ? [] : [prev]), ...old]) {
-          try {
-            await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id));
-          } catch (err) {
-            console.error(`[runmill] index cleanup for ${run.id} failed`, err);
-          }
+        const { name, listedAt } = this.#indexPlace(run);
+        try {
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
+        } catch (err) {
+          console.error(`[runmill] index cleanup for ${run.id} failed`, err);
         }
         for (const tag of run.tags) {
           try {
             await retryDOCall(() =>
-              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id)
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
             );
           } catch (err) {
             console.error(`[runmill] tag cleanup "${tag}" for ${run.id} failed`, err);
@@ -10917,13 +10885,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the write was kept.
      */
     #writeIndexRow(r: IndexRow): boolean {
+      // A lean row is keyed by when the run was first listed, which every
+      // write carries and which never changes (see `index_run` in `layout.ts`).
+      // A run's schedule never changes either, and is not written again: an
+      // update that names a column of `index_run_schedule` rewrites the
+      // row's entry there, a second row for every write of a scheduled run.
+      const key = this.#object!.layout === "lean" ? "listed_at, run_id" : "run_id";
       const cursor = this.#sql.exec(
         `INSERT INTO index_run
-           (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
-            parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version,
-            code_tag)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(run_id) DO UPDATE SET
+           (run_id, task_id, status, queue, error_name, created_at, listed_at, updated_at, started_at,
+            finished_at, parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted,
+            code_version, code_tag)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(${key}) DO UPDATE SET
            status = excluded.status,
            queue = excluded.queue,
            error_name = excluded.error_name,
@@ -10932,7 +10906,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            finished_at = excluded.finished_at,
            parent_run_id = excluded.parent_run_id,
            concurrency_key = excluded.concurrency_key,
-           schedule_key = excluded.schedule_key,
            tags = excluded.tags,
            attempts = excluded.attempts,
            batch_key = excluded.batch_key,
@@ -10948,6 +10921,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.queue ?? null,
         r.errorName ?? null,
         r.createdAt,
+        r.listedAt,
         r.updatedAt,
         r.startedAt ?? null,
         r.finishedAt ?? null,
@@ -10962,52 +10936,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.codeTag ?? null
       );
       cursor.toArray();
-      const kept = cursor.rowsWritten > 0;
-      if (kept && this.#object!.layout === "lean") this.#pruneRewind(r);
-      return kept;
+      return cursor.rowsWritten > 0;
     }
 
     /**
-     * A finished row written at or behind where its class's retention walk
-     * has got (a write that landed late, or a finish in the same millisecond
-     * as the live row the walk passed) puts the walk back to it, so the row is
-     * still read once it expires; behind the stored place, the stored place
-     * goes back too. Rare: a write normally lands well ahead of the walk,
-     * which stays a whole retention period behind the clock.
+     * The walk's place, from `_rm_meta` once per wake: JSON `[listedAt,
+     * runId]`, and at the end of a lap `[listedAt, runId, lapAt]`.
      */
-    #pruneRewind(r: IndexRow): void {
-      const cls = pruneClassOf(r.status);
-      if (cls === undefined) return;
-      const cursor = this.#pruneCursor(cls);
-      const row: PrunePoint = [r.updatedAt, r.runId];
-      if (pointBefore(cursor.at, row)) return;
-      const back: PrunePoint = [r.updatedAt, ""];
-      // Compared with where the walk goes back to, not with the row: a stored
-      // place inside the row's millisecond is ahead of `back`, and a second
-      // late row of that millisecond, before the stored place, would find the
-      // walk already back here and store nothing. A stored place at or
-      // behind `back` needs no write.
-      if (!pointBefore(back, cursor.saved)) {
-        cursor.at = back;
-        return;
+    #pruneCursor(): PruneCursor {
+      if (this.#pruneFrom === undefined) {
+        const raw = this.#meta("prune_from");
+        const stored = raw === undefined ? undefined : (JSON.parse(raw) as [number, string, number?]);
+        const saved: PrunePoint = stored === undefined ? LAP_START : [stored[0], stored[1]];
+        this.#pruneFrom = { at: saved, saved, kept: 0, lapAt: stored?.[2] ?? 0 };
       }
-      this.#savePruneCursor(cls, { at: back, saved: back, kept: 0 });
+      return this.#pruneFrom;
     }
 
-    #pruneCursor(cls: PruneClass): PruneCursor {
-      let cursor = this.#pruneFrom[cls];
-      if (cursor === undefined) {
-        const raw = this.#meta(`prune_from_${cls}`);
-        const saved = raw === undefined ? ([0, ""] as PrunePoint) : (JSON.parse(raw) as PrunePoint);
-        cursor = { at: saved, saved, kept: 0 };
-        this.#pruneFrom[cls] = cursor;
-      }
-      return cursor;
-    }
-
-    #savePruneCursor(cls: PruneClass, cursor: PruneCursor): void {
-      this.#setMeta(`prune_from_${cls}`, JSON.stringify(cursor.at));
-      this.#pruneFrom[cls] = { at: cursor.at, saved: cursor.at, kept: 0 };
+    #savePruneCursor(at: PrunePoint, lapAt = 0): void {
+      this.#setMeta("prune_from", JSON.stringify(lapAt > 0 ? [...at, lapAt] : at));
+      this.#pruneFrom = { at, saved: at, kept: 0, lapAt };
     }
 
     /** Read one stored index or tag row back into its wire shape. */
@@ -11020,6 +10968,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         queue: r.queue === null ? undefined : String(r.queue),
         errorName: r.error_name === null ? undefined : String(r.error_name),
         createdAt: Number(r.created_at),
+        listedAt: Number(r.listed_at),
         updatedAt: Number(r.updated_at),
         // Null for a live run, and for any row an engine before v10 wrote.
         startedAt: r.started_at === null || r.started_at === undefined ? undefined : Number(r.started_at),
@@ -11047,10 +10996,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       };
     }
 
-    async deleteIndexRun(runId: RunId): Promise<void> {
+    /**
+     * Delete a run's row. `listedAt` is the run's, which finds a lean row by
+     * its key. A lean object refuses a call without it rather than look
+     * through every row for the id.
+     */
+    async deleteIndexRun(runId: RunId, listedAt: number): Promise<void> {
       // A shard that never stored a row has none to delete, and stays empty.
       if (!this.#hasStorage()) return;
-      this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+      this.#deleteRow(runId, listedAt);
+    }
+
+    /** Delete one index or tag row, by its key where the layout has one. */
+    #deleteRow(runId: RunId, listedAt: number): void {
+      if (this.#object!.layout === "lean") {
+        if (typeof listedAt !== "number" || !Number.isFinite(listedAt)) {
+          throw new EngineError(
+            `deleting index row ${runId} needs the run's listing time, which keys a row here; without it the delete would read every row`
+          );
+        }
+        this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, listedAt, runId);
+      } else {
+        this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+      }
     }
 
     /**
@@ -11102,7 +11070,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * through `index_run_expiry`, at most `READ_ROW_PRUNE_BATCH` of them, and
      * at most once per interval unless the last batch came back full. An
      * expired row is gone within an interval of the next write after it
-     * expires, or after as many writes as it takes to drain a backlog.
+     * expires, or after as many writes as it takes to drain a backlog. That
+     * is a full object's cleanup; a lean one walks instead (`#pruneByWalk`).
      */
     #pruneReadRows(): void {
       const now = Date.now();
@@ -11142,88 +11111,84 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * The retention cleanup of a lean index or tag object, which has no index
-     * of finished rows. Each retention class walks the rows in `updated_at`
-     * order (`index_run_updated`, by run id within a stamp) up to its cutoff,
-     * deleting the finished rows of its class and passing the rest.
+     * of finished rows. It walks the rows in primary key order, by listing
+     * and then run id, deleting each finished row whose retention has run out
+     * since it finished (its last write, `updated_at`) and passing the rest.
+     * No run finishes before it was listed, so the walk goes no further than
+     * rows listed before the later of the two cutoffs (`end`): none after it
+     * can have expired. A pass reads at most `READ_ROW_PRUNE_BATCH` rows.
      *
-     * A row behind the walk needs no second read while the instance lives: a
-     * live row it passed is at the front once it is next written (its stamp
-     * is the time of that write), a finished row it passed is the other
-     * class's, and a finished row that lands behind it puts it back
-     * (`#pruneRewind`).
+     * A row the walk passed, or one written behind it, may expire later, so
+     * once a lap reaches `end` the next one starts again from the front. A
+     * lap reads again every row it kept, so the next lap waits for a share of
+     * the shorter retention period (`PRUNE_LAPS_PER_RETENTION`); while a lap
+     * is under way, every write runs a pass.
      *
-     * A pass reads at most `READ_ROW_PRUNE_BATCH` rows, and each class still
-     * walking gets an equal share of them, so one class's backlog never stops
-     * the other: a share a class leaves unread, because it reached its
-     * cutoff, goes to the classes that still have rows to read.
+     * The place is stored in `_rm_meta` at the end of a pass that leaves rows
+     * still to read, if the walk kept a row since it was last stored (rows it
+     * deleted need no second read), and at the end of a lap, as the front,
+     * if it was stored anywhere else. So no pass is undone by a reset, and a
+     * shard whose rows all expire in their turn stores nothing. The front
+     * stored at a lap's end carries when the next lap may start, so a wake
+     * after a reset waits it out too, at no row of its own; a lap that never
+     * stored a place (one pass, or nothing kept) stores no wait either, and a
+     * wake after a reset reads that one pass again.
      *
-     * The place is stored in `_rm_meta` at the end of a pass that leaves the
-     * class with rows still to read, if it passed a row since it was last
-     * stored (a pass that only deleted rows has nothing to read again), and
-     * once the walk has kept a batch of rows since it was last stored. So a
-     * class that is not caught up moves its stored place on by at least its
-     * share of a batch on every pass, however often the instance is reset,
-     * and a shard whose rows all expire in their turn stores nothing.
-     *
-     * The bound, for any pattern of resets: a row of a class expired behind
-     * `k` rows its walk must pass or delete first is gone after at most
-     * `ceil(k / (READ_ROW_PRUNE_BATCH / 2)) + 1` passes. A pass runs on a
-     * write when the last one filled its batch, or an interval after it.
+     * The bound, for any pattern of resets: with at most `L` rows listed
+     * before `end`, a row is gone within `2 * (floor(L / READ_ROW_PRUNE_BATCH)
+     * + 1)` passes after it expires: the rest of the lap under way, and the
+     * next lap up to it. A pass runs on a write, at once while a lap is under
+     * way, and once the wait after a lap is over.
      */
     #pruneByWalk(now: number): void {
-      let left = READ_ROW_PRUNE_BATCH;
-      const cutoff: Record<PruneClass, number> = {
-        done: now - retention.completedMs,
-        failed: now - retention.failedMs,
-      };
-      const open = new Map(PRUNE_CLASSES);
-      while (left > 0 && open.size > 0) {
-        const share = Math.max(1, Math.floor(left / open.size));
-        for (const [cls, statuses] of [...open]) {
-          const take = Math.min(share, left);
-          if (take === 0) break;
-          const cursor = this.#pruneCursor(cls);
-          const [at, id] = cursor.at;
-          // The row value seeks the index straight to the place, however many
-          // rows share its stamp (entries are `(updated_at, run_id)`).
-          const rows = this.#sql
-            .exec(
-              `SELECT run_id, status, updated_at FROM index_run INDEXED BY index_run_updated
-                 WHERE (updated_at, run_id) > (?, ?) AND updated_at < ?
-                 ORDER BY updated_at, run_id LIMIT ?`,
-              at,
-              id,
-              cutoff[cls],
-              take
-            )
-            .toArray();
-          for (const row of rows) {
-            if (statuses.includes(row.status as RunStatus)) {
-              this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, row.run_id);
-            } else {
-              cursor.kept++;
-            }
-          }
-          left -= rows.length;
-          const last = rows[rows.length - 1];
-          if (last !== undefined) cursor.at = [Number(last.updated_at), String(last.run_id)];
-          // Short of what it was given: it has reached its cutoff.
-          if (rows.length < take) open.delete(cls);
+      const doneBefore = now - retention.completedMs;
+      const failedBefore = now - retention.failedMs;
+      const end = Math.max(doneBefore, failedBefore);
+      const cursor = this.#pruneCursor();
+      if (now < cursor.lapAt) {
+        this.#pruneAfter = cursor.lapAt;
+        return;
+      }
+      const [at, id] = cursor.at;
+      const rows = this.#sql
+        .exec(
+          `SELECT listed_at, run_id, status, updated_at FROM index_run
+             WHERE (listed_at, run_id) > (?, ?) AND listed_at < ?
+             ORDER BY listed_at, run_id LIMIT ?`,
+          at,
+          id,
+          end,
+          READ_ROW_PRUNE_BATCH
+        )
+        .toArray();
+      for (const row of rows) {
+        const status = row.status as RunStatus;
+        const before = status === "failed" ? failedBefore : status === "completed" || status === "canceled" ? doneBefore : undefined;
+        if (before !== undefined && Number(row.updated_at) < before) {
+          this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, row.listed_at, row.run_id);
+        } else {
+          cursor.kept++;
         }
       }
-      for (const [cls] of PRUNE_CLASSES) {
-        const cursor = this.#pruneCursor(cls);
-        // Rows passed since the place was stored would be read again after a
-        // reset; a class with rows still to read stores it, so the next pass
-        // starts past them whatever happens to the instance.
-        const behind = open.has(cls) && cursor.kept > 0;
-        if (behind || cursor.kept >= READ_ROW_PRUNE_BATCH) this.#savePruneCursor(cls, cursor);
+      const last = rows[rows.length - 1];
+      if (last !== undefined) cursor.at = [Number(last.listed_at), String(last.run_id)];
+      if (rows.length === READ_ROW_PRUNE_BATCH) {
+        // More to read: the next write goes on from here, and so does a new
+        // instance if the walk kept rows a reset would read again.
+        if (cursor.kept > 0) this.#savePruneCursor(cursor.at);
+        this.#pruneAfter = 0;
+        return;
       }
-      // A class still walking may have more expired rows, so the next write goes again.
-      this.#pruneAfter =
-        open.size > 0
-          ? 0
-          : now + Math.min(READ_ROW_PRUNE_INTERVAL_MS, retention.completedMs, retention.failedMs);
+      // The lap is over. The next starts at the front, after a reset too, and
+      // not before the wait between laps.
+      const shorter = Math.min(retention.completedMs, retention.failedMs);
+      const lapAt = now + Math.max(Math.min(READ_ROW_PRUNE_INTERVAL_MS, shorter), shorter / PRUNE_LAPS_PER_RETENTION);
+      if (samePoint(cursor.saved, LAP_START)) {
+        this.#pruneFrom = { at: LAP_START, saved: LAP_START, kept: 0, lapAt };
+      } else {
+        this.#savePruneCursor(LAP_START, lapAt);
+      }
+      this.#pruneAfter = lapAt;
     }
 
     async indexQuery(args: {
@@ -11240,7 +11205,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       drifted?: boolean;
       codeVersion?: string;
       /**
-       * Only rows below this point: stamped before `at`, or at `at` with a run
+       * Only rows below this point: listed before `at`, or at `at` with a run
        * id below `runId` ("" takes none at `at`). A listing's next page.
        */
       before?: { at: number; runId: string };
@@ -11254,8 +11219,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexQuery");
-      const where: string[] = [`updated_at >= ?`, `updated_at <= ?`];
-      const params: (string | number)[] = [args.since, args.until];
+      // Below a row, the window ends at that row's time (see `#newestRows`).
+      const until = args.before === undefined ? args.until : Math.min(args.until, args.before.at);
+      const where: string[] = [`listed_at >= ?`, `listed_at <= ?`];
+      const params: (string | number)[] = [args.since, until];
       if (args.status) {
         where.push(`status = ?`);
         params.push(args.status);
@@ -11269,15 +11236,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The newest `limit` index rows matching `where`, newest first, and rows
-     * that share a stamp by run id, highest first, so a page boundary inside
-     * one millisecond is a position the next page resumes from (`before`).
-     *
-     * The time index orders by stamp alone, and asking SQLite for the run id
-     * as well puts every row through a sorter, which reads each one twice.
-     * Instead the newest rows come off the index as they are, and only when
-     * the limit cut through a stamp are that stamp's rows read again, all of
-     * them, so the cut falls by run id: a few rows more, not twice as many.
+     * The newest listed `limit` index rows matching `where`, newest first,
+     * and rows listed in the same millisecond by run id, highest first, so a
+     * page boundary inside one millisecond is a position the next page
+     * resumes from (`before`). That is the order of the lean primary key and
+     * of a full object's `index_run_listed`, read backwards, so the rows
+     * come off it as they are, and a page reads the rows it returns and the
+     * ones its filters pass over, never the whole window.
      */
     #newestRows(
       where: string[],
@@ -11288,43 +11253,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       where = [...where];
       params = [...params];
       if (before !== undefined) {
-        // The first term is the range the time index serves.
-        where.push(`updated_at <= ?`, `(updated_at < ? OR run_id < ?)`);
+        // Bounded by the row's time as a plain range too, so the read seeks
+        // to it rather than reading down from the end (see `indexScan`). A
+        // caller with a window of its own ends it there as well
+        // (`indexQuery`): of two upper bounds, the plan may seek by either.
+        where.push(`listed_at <= ?`, `(listed_at, run_id) < (?, ?)`);
         params.push(before.at, before.at, before.runId);
       }
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-      let rows = this.#sql
-        .exec(`SELECT * FROM index_run ${clause} ORDER BY updated_at DESC LIMIT ?`, ...params, limit)
+      return this.#sql
+        .exec(`SELECT * FROM index_run ${clause} ORDER BY listed_at DESC, run_id DESC LIMIT ?`, ...params, limit)
         .toArray()
         .map((raw) => this.#readIndexRow(raw));
-      const last = rows[rows.length - 1];
-      if (last !== undefined && rows.length === limit) {
-        const tied = this.#sql
-          .exec(
-            `SELECT * FROM index_run ${clause ? `${clause} AND` : "WHERE"} updated_at = ?`,
-            ...params,
-            last.updatedAt
-          )
-          .toArray()
-          .map((raw) => this.#readIndexRow(raw));
-        rows = rows.filter((r) => r.updatedAt !== last.updatedAt).concat(tied);
-      }
-      rows.sort((a, b) => b.updatedAt - a.updatedAt || (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0));
-      return rows.slice(0, limit);
     }
 
     /**
-     * One page of this shard's rows in run id order, for a caller that walks a
-     * shard to its end rather than taking the newest few.
+     * One page of this shard's rows in listing order, oldest first, for a
+     * caller that walks a shard to its end rather than taking the newest few.
      *
      * `indexQuery` answers a listing: newest first, capped, one call per shard.
-     * That shape cannot page, so a bulk action resolving a filter would either
-     * miss rows past the limit or hold every shard's rows in one reply. Run id
-     * order is not creation order (a child's id is derived from its parent and
-     * the call that started it, a hash, while a minted id is a UUIDv7), but it
-     * is a total order that never changes, so `after` is a stable cursor: the
-     * same page read twice returns the same rows, and a resolve resumed after a
-     * reset continues where it stopped.
+     * A bulk action resolving a filter, or a destroy, reads every row of a
+     * shard instead, a page at a time. A row never moves in this order (its
+     * listing time and id never change), so `after`, the last row of the
+     * previous page, is a stable cursor: the same page read twice returns the
+     * same rows, and a walk resumed after a reset continues where it stopped,
+     * whatever rows it deleted meanwhile.
      */
     async indexScan(args: {
       env: string;
@@ -11339,8 +11292,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchKey?: BatchId;
       drifted?: boolean;
       codeVersion?: string;
-      /** Exclusive lower bound on run id. Omit for the first page. */
-      after?: RunId;
+      /** Exclusive lower bound: the last row of the previous page. Omit for the first page. */
+      after?: IndexScanCursor;
       limit: number;
     }): Promise<IndexRow[]> {
       // A resolve walks buckets that may hold nothing at all, and one that
@@ -11349,11 +11302,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexScan");
-      // The unary `+` keeps SQLite off `index_run_updated` here. This walk
-      // pages in run id order, which the primary key serves directly; through
-      // the time index every page would read and sort the whole window.
-      const where: string[] = [`+updated_at >= ?`, `+updated_at <= ?`];
-      const params: (string | number)[] = [args.since, args.until];
+      // A page after a row starts the range at that row's time, not at the
+      // window's start: with a plain range and a row value both, SQLite
+      // seeks by the range and filters by the row value, so every page would
+      // read the shard again from the window's start.
+      const from = args.after === undefined ? args.since : Math.max(args.since, args.after.listedAt);
+      const where: string[] = [`listed_at >= ?`, `listed_at <= ?`];
+      const params: (string | number)[] = [from, args.until];
       if (args.status) {
         where.push(`status = ?`);
         params.push(args.status);
@@ -11364,14 +11319,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#rowFilters(args, where, params);
       if (args.after !== undefined) {
-        where.push(`run_id > ?`);
-        params.push(args.after);
+        where.push(`(listed_at, run_id) > (?, ?)`);
+        params.push(args.after.listedAt, args.after.runId);
       }
       params.push(args.limit);
       return this.#sql
         .exec(
           `SELECT * FROM index_run WHERE ${where.join(" AND ")}
-           ORDER BY run_id ASC LIMIT ?`,
+           ORDER BY listed_at ASC, run_id ASC LIMIT ?`,
           ...params
         )
         .toArray()
@@ -11404,7 +11359,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // through a temporary B-tree, and every row it puts there is read again
       // and billed as a read, so a grouped query costs two reads per row and
       // the two it took (series, then tasks) cost four. The range itself is
-      // one read per row through the `updated_at` index, and the groups are
+      // one read per row in listing order, and the groups are
       // few (series buckets × statuses × tasks), so counting them here costs
       // little.
       const width = Math.max(1, args.bucketMs);
@@ -11413,8 +11368,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const byTask = new Map<string, number>();
       for (const row of this.#sql
         .exec(
-          `SELECT updated_at, status, task_id FROM index_run
-           WHERE updated_at >= ? AND updated_at <= ?`,
+          `SELECT listed_at, status, task_id FROM index_run
+           WHERE listed_at >= ? AND listed_at <= ?`,
           args.since,
           args.until
         )
@@ -11435,17 +11390,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const tasks = [...byTask].map(([taskId, runs]) => ({ taskId, runs }));
 
-      // Newest finished rows first, so the sample is a recency slice when the
-      // shard holds more finished runs than the caps allow.
+      // Newest listed finished rows first, so the sample is a recency slice
+      // when the shard holds more finished runs than the caps allow.
       const samples: Array<{ taskId: string; at: number; durationMs: number }> = [];
       const perTask = new Map<string, number>();
       let capped = false;
       for (const raw of this.#sql
         .exec(
-          `SELECT task_id, updated_at, started_at, finished_at FROM index_run
-           WHERE updated_at >= ? AND updated_at <= ?
+          `SELECT task_id, listed_at, started_at, finished_at FROM index_run
+           WHERE listed_at >= ? AND listed_at <= ?
              AND started_at IS NOT NULL AND finished_at IS NOT NULL
-           ORDER BY updated_at DESC LIMIT ?`,
+           ORDER BY listed_at DESC, run_id DESC LIMIT ?`,
           args.since,
           args.until,
           // One extra row tells the caller a cap was reached.
@@ -11468,7 +11423,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // backwards. Drop it rather than let it drag a percentile negative.
         if (durationMs < 0) continue;
         perTask.set(taskId, taken + 1);
-        samples.push({ taskId, at: Number(r.updated_at), durationMs });
+        samples.push({ taskId, at: Number(r.listed_at), durationMs });
       }
       return { buckets, tasks, samples, capped };
     }
@@ -16190,10 +16145,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Scan the next slice of index objects into the member snapshot.
      *
      * The walk goes oldest bucket to newest, shard by shard inside each bucket,
-     * and run id order inside each shard. Buckets give the members a roughly
-     * chronological order; run id order inside a shard is not creation order,
-     * because a derived child's id is a hash, but it never changes, which is
-     * what gives the walk a cursor that survives a reset. Like a run listing
+     * and in listing order, `(listed_at, run_id)`, inside each shard
+     * (`indexScan`). A row's place in that order never changes, which is what
+     * gives the walk a cursor that survives a reset: the last row read. Like a run listing
      * (`queryRunsPage`), it takes an arbitrary time range by reading a bounded
      * number of targets per step, here per tick, as many ticks as the range
      * needs.
@@ -16251,7 +16205,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (rows.length === BULK_SCAN_PAGE) {
           // A full page means the shard may hold more, so the next slice
           // resumes on the same target from the last id read.
-          cursor = rows[rows.length - 1]!.runId;
+          const last = rows[rows.length - 1]!;
+          cursor = { listedAt: last.listedAt, runId: last.runId };
         } else {
           cursor = undefined;
           shard += 1;
@@ -16265,7 +16220,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         `UPDATE bulk_meta SET resolve_bucket = ?, resolve_shard = ?, resolve_cursor = ?, updated_at = ?`,
         bucket,
         shard,
-        cursor ?? null,
+        scanCursorText(cursor),
         now
       );
       if (bucket > lastBucket) {
@@ -16626,7 +16581,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         resolveUntil: raw.resolve_until === null ? undefined : Number(raw.resolve_until),
         resolveBucket: raw.resolve_bucket === null ? undefined : Number(raw.resolve_bucket),
         resolveShard: raw.resolve_shard === null ? undefined : Number(raw.resolve_shard),
-        resolveCursor: nullableText(raw.resolve_cursor) as RunId | undefined,
+        resolveCursor: scanCursorOf(raw.resolve_cursor),
         aborting: !!raw.aborting,
         createdAt: Number(raw.created_at),
         updatedAt: Number(raw.updated_at),
@@ -16814,16 +16769,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (kept) this.#broadcast({ type: "run", run: args.row });
     }
 
-    /** Remove a deleted run from stored tag results and live views. */
-    async deleteTagRun(runId: RunId): Promise<void> {
+    /**
+     * Remove a deleted run from stored tag results and live views. `listedAt`
+     * as `deleteIndexRun` takes it.
+     */
+    async deleteTagRun(runId: RunId, listedAt: number): Promise<void> {
       // A tag no run ever carried holds nothing to remove, and is not created
       // by being asked to.
       if (!this.#hasStorage()) return;
-      this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+      this.#deleteRow(runId, listedAt);
       this.#broadcast({ type: "remove", runId });
     }
 
-    /** List this tag's runs, newest activity first. */
+    /** List this tag's runs, newest listed first. */
     async tagQuery(args: {
       env: string;
       key: string;
@@ -17126,11 +17084,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Read run ids from index bucket-shard targets and destroy the runs they
      * name, resuming exactly where the last tick stopped.
      *
-     * The cursor is a bucket, a shard, and the last run id read, which is what
-     * lets a reset land mid-bucket without re-reading the bucket from the top.
-     * Paging by run id rather than re-querying the same window is also what
-     * makes the walk independent of its own deletions: a page does not shift
-     * under it when the rows it just read disappear.
+     * The cursor is a bucket, a shard, and the last row read, as
+     * `(listed_at, run_id)`, which is what lets a reset land mid-bucket
+     * without re-reading the bucket from the top. Paging after that row
+     * rather than re-querying the same window is also what makes the walk
+     * independent of its own deletions: a page does not shift under it when
+     * the rows it just read disappear.
      */
     async #destroyRunsSlice(budget: DestroyBudget): Promise<boolean> {
       const meta = this.#destroyRow()!;
@@ -17159,7 +17118,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const wave = rows.slice(at, at + Math.min(DESTROY_FANOUT, budget.calls));
           budget.calls -= wave.length;
           consumed += wave.length;
-          cursor = wave[wave.length - 1]!.runId;
+          const last = wave[wave.length - 1]!;
+          cursor = { listedAt: last.listedAt, runId: last.runId };
           const results = await Promise.all(
             wave.map((row) =>
               retryDOCall(() =>
@@ -17203,7 +17163,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         `UPDATE destroy_meta SET cursor_bucket = ?, cursor_shard = ?, cursor_run = ? WHERE id = 1`,
         bucket,
         shard,
-        cursor ?? null
+        scanCursorText(cursor)
       );
       if (bucket > meta.lastBucket) {
         // The next phase to use the cursor is the index wipe, which starts at
@@ -17556,7 +17516,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         lastBucket: Number(raw.last_bucket),
         cursorBucket: Number(raw.cursor_bucket),
         cursorShard: Number(raw.cursor_shard),
-        cursorRun: nullableText(raw.cursor_run) as RunId | undefined,
+        cursorRun: scanCursorOf(raw.cursor_run),
         matched: Number(raw.matched),
         runs: Number(raw.runs),
         queues: Number(raw.queues),

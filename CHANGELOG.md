@@ -18,6 +18,30 @@ dashboard would notice. Internal fixes that change no answer are left out.
   as `after` to read on; no `next` means the end. `limit` is a whole number
   from 1 to 1,000. The external client's `runs.list` and `GET /api/runs`
   (`after=`, answering `next`) page the same way.
+- **Runs list newest listed first, not newest updated.** Each index row
+  carries `listedAt`, the time its run first entered the listing, fixed from
+  then on: within milliseconds of `createdAt` for a run that starts at once,
+  and when it starts for one that was delayed or waited in a backlogged or
+  paused queue. `runs.list`, the external client, `GET /api/runs`,
+  `runmill runs list`, tag listings and the tag stream, `batches.get` members
+  and the dashboard's runs list order by it, newest first. A run keeps its
+  place as it changes, so paging reads each run once, and a run listed while
+  you page arrives at the top, never behind a page already read. The index no
+  longer keeps a row per run ordered by its last change, which cost two rows
+  written per run and one more per status change. `since` and `until` (and a
+  bulk filter's `since`/`until`, `resolvedSince`/`resolvedUntil`, and an
+  environment destroy's `since`) bound `listedAt`, not when a run last
+  changed: a run listed before the window that finished inside it is no
+  longer listed, swept or destroyed. The cursor is `{ listedAt, runId? }`
+  (`RunsCursor`, was `{ updatedAt, runId? }`), and over HTTP
+  `<listedAt>:<runId>` or `<listedAt>`; `GET /api/runs` answers any other
+  form with a `400` that says to list again without `after`. `metrics.runs`
+  counts each run in the bucket it was listed in, under its status now, and
+  its duration samples are the newest listed finished runs, so a run longer
+  than the range is not in them; the dashboard's metrics labels say so.
+  `runmill runs list` prints `listed` and `created` columns where it printed
+  `updated`. `deleteIndexRun` and `deleteTagRun` take the run's `listedAt`,
+  which a lean object requires.
 - **Dynamic schedules are keyed by `id`.** `schedules.create`, `get`,
   `delete` and the new calls take `{ id }`; `externalId` is now an optional
   owner label that many schedules may share. A call that passes only

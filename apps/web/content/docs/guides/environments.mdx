@@ -122,7 +122,7 @@ place. Starting another destroy picks up from what is left.
 ### The since window
 
 `since` sets how far back the run index is walked. It defaults to `"90d"`.
-Runs whose last status change falls outside the window are not found; neither
+Runs listed before the window are not found; neither
 are the token directories of runs that retention already removed. Both age out
 on their own retention periods.
 

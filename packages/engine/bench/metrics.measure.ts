@@ -18,8 +18,8 @@ import {
 import { fmt, instrument, ns, seed, stub, take } from "./lib";
 import { env } from "cloudflare:test";
 
-const INSERT = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at, attempts)
-  VALUES (?, ?, ?, 'noop', ?, ?, ?, ?, 1)`;
+const INSERT = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, started_at, finished_at, attempts)
+  VALUES (?1, ?2, ?3, 'noop', ?4, ?4, ?5, ?6, ?7, 1)`;
 
 const metricsSizes = (): number[] =>
   String((env as unknown as { METRICS_SIZES: string }).METRICS_SIZES)
@@ -55,7 +55,7 @@ describe("metrics.runs over 24 hours", () => {
             key: `${bucket}:${shard}`,
             row: {
               runId: newRunId(), taskId: "t0", status: "completed", queue: "noop",
-              createdAt: from, updatedAt: from, startedAt: from, finishedAt: from, attempts: 1,
+              createdAt: from, listedAt: from, updatedAt: from, startedAt: from, finishedAt: from, attempts: 1,
             },
           });
           await seed(name, INSERT, count, (i) => {
