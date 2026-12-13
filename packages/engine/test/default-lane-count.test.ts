@@ -6,7 +6,7 @@
  * recount and put right, so the lane is held to its limit by what storage
  * holds.
  */
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { queueDOName, type QueueStats, type RunId } from "../src/index";
@@ -36,13 +36,15 @@ async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 30
   }
 }
 
-async function shard(queue: string, concurrency: number) {
+async function shard(queue: string, concurrency: number, recount = true) {
   const e = `dl${prefix}${++uniq}`;
   const name = queueDOName(e, queue);
   const q = ns().get(ns().idFromName(name)) as unknown as QueueStub;
   await q.configureQueue({ env: e, queue, config: { concurrency } });
-  setDefaultLaneRecount(e, true);
-  onTestFinished(() => setDefaultLaneRecount(e, false));
+  if (recount) {
+    setDefaultLaneRecount(e, true);
+    onTestFinished(() => setDefaultLaneRecount(e, false));
+  }
   return { e, q, name };
 }
 
@@ -189,5 +191,47 @@ describe("the default lane's executing count", () => {
       (s) => s.pending + s.executing + s.parked === 0
     );
     expect(drifts(errors)).toEqual([]);
+  });
+
+  it("wakes its shard to recount when the lane reads full with work due and nothing else is coming", { timeout: 60_000 }, async () => {
+    const errors = vi.spyOn(console, "error");
+    // No recount at every ask here: the recount comes on its own pace.
+    const { e, q, name } = await shard("dl-wake", 1, false);
+    const stub = ns().get(ns().idFromName(name));
+    // A run holding the one slot, leased far ahead so its lease sets no
+    // wake of its own, and counted by the instance on the first ask.
+    await runInDurableObject(stub, async (_i, state) => {
+      const now = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, dispatch_ack, leased_at, seq)
+           VALUES ('run_planted', 'meter-busy', 'null', ?, 'executing', 1, ?, 1, ?, 1)`,
+        now,
+        now,
+        now + 86_400_000
+      );
+    });
+    const before = Date.now();
+    const { runId } = await q.enqueue({ env: e, queue: "dl-wake", taskId: "meter-busy", payload: superjson.stringify(null) });
+    // The slot is freed behind the instance's back: its count of one is now
+    // too high, and nothing else on the shard will wake it.
+    const alarm = await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(`DELETE FROM queue_item WHERE run_id = 'run_planted'`);
+      return state.storage.getAlarm();
+    });
+    expect(await items(name)).toEqual({ pending: 1 });
+    expect(alarm).not.toBeNull();
+    expect(alarm!).toBeLessThanOrEqual(before + 11_000);
+    // Its wake recounts, finds the lane empty, and starts the run. The
+    // recount of a lane read full comes after a second.
+    await new Promise((r) => setTimeout(r, 1_100));
+    await runDurableObjectAlarm(stub);
+    // Started by that pass, not by the slower recount 10 s on.
+    expect(Date.now() - before).toBeLessThan(9_000);
+    expect(await items(name)).not.toEqual({ pending: 1 });
+    await waitFor(
+      () => runInDurableObject(stub, async (_i, s) => s.storage.sql.exec(`SELECT 1 FROM queue_item WHERE run_id = ?`, runId).toArray().length),
+      (n) => n === 0
+    );
+    expect(drifts(errors).length).toBe(1);
   });
 });

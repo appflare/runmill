@@ -583,6 +583,27 @@ export const LANE_CHECK_ROWS = 1_000;
 export const LANE_CHECK_MS_PER_ROW = 1;
 export const LANE_CHECK_STEP_MS = 1_000;
 
+/**
+ * How long a shard keeps its count of the default lane's executing items
+ * before counting again from storage: `DEFAULT_RECOUNT_MS`, or
+ * `DEFAULT_RECOUNT_MS_PER_ITEM` for each item the count holds when that is
+ * longer, so the recount reads at most a row every 10 ms. When the lane
+ * reads full with work due, the count is checked sooner, after
+ * `DEFAULT_STUCK_RECOUNT_MS` or a millisecond an item, whichever is longer:
+ * a count too high is what would hold such a lane shut. See
+ * `#defaultLaneExecuting` in `runmill.ts`.
+ */
+export const DEFAULT_RECOUNT_MS = 10_000;
+export const DEFAULT_RECOUNT_MS_PER_ITEM = 10;
+export const DEFAULT_STUCK_RECOUNT_MS = 1_000;
+
+/** How long a count of the default lane of `n` items stands; see `DEFAULT_RECOUNT_MS`. */
+export function defaultRecountMs(n: number, full: boolean): number {
+  return full
+    ? Math.max(DEFAULT_STUCK_RECOUNT_MS, n)
+    : Math.max(DEFAULT_RECOUNT_MS, DEFAULT_RECOUNT_MS_PER_ITEM * n);
+}
+
 /** A lane the check found wrong, with what its record held and what it now holds. */
 export interface LaneFix {
   lane: Lane;

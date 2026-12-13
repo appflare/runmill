@@ -39,6 +39,7 @@ import {
   minLease,
   LANE_CHECK_MS,
   LANE_CHECK_MS_PER_ROW,
+  defaultRecountMs,
   LANE_CHECK_ROWS,
   LANE_CHECK_STEP_MS,
   laneExecuting,
@@ -2818,13 +2819,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the writes that move an item into or out of `executing`, every one of
      * them this instance's own and synchronous (see `#moving`). Storage
      * stays the truth: a new instance counts again, a rolled-back
-     * transaction forgets the count (see `#tx`), and every `LANE_CHECK_MS`
-     * the instance recounts and reports a count that drifted (see
-     * `#checkDefaultExecuting`).
+     * transaction or cleared storage forgets the count (see `#tx` and
+     * `#clearStorage`), and the instance recounts on a pace set by the
+     * count's size, sooner when the lane reads full, and reports a count
+     * that drifted (see `#defaultLaneExecuting`).
      */
     #defaultExecuting: number | undefined;
-    /** Real time this instance next recounts the default lane; see `#checkDefaultExecuting`. */
-    #defaultCheckAt = 0;
+    /** Real time this instance last counted the default lane from storage. */
+    #defaultCountedAt = 0;
+    /**
+     * Whether the last admission read the default lane full with a due item
+     * on it. A pass reads it right after its admission, so the wake it arms
+     * for the recount is for a lane its own admission found shut.
+     */
+    #defaultReadFull = false;
     /**
      * When this shard next tries to join the queue directory after a failed
      * attempt, on the queue's clock. Kept in memory: an evicted instance
@@ -9883,42 +9891,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The default lane's executing items, counted from storage on this
-     * instance's first ask, and checked against storage when a recount is
-     * due (see `#checkDefaultExecuting`).
+     * The default lane's executing items, up to `limit`: counted from
+     * storage on this instance's first ask, and from then on the count
+     * `#moving` keeps, counted again once it has stood for
+     * `defaultRecountMs`. That is longer the more items it holds, so a
+     * recount reads at most a row every 10 ms, and much shorter when the
+     * lane reads full, the one case a count too high does harm: it holds
+     * the lane shut with work waiting. The count is meant never to drift, so
+     * one that did is a bug in the engine, put right and raised as the lane
+     * check raises a record it corrects. Nothing is written: the count and
+     * the time it was taken are this instance's alone.
      */
-    #defaultLaneExecuting(): number {
-      if (this.#defaultExecuting === undefined) {
+    #defaultLaneExecuting(limit: number): number {
+      const now = Date.now();
+      const held = this.#defaultExecuting;
+      if (held === undefined) {
         this.#defaultExecuting = countDefaultExecuting(this.#sql);
-        this.#defaultCheckAt = Date.now() + LANE_CHECK_MS;
-      } else this.#checkDefaultExecuting();
-      return this.#defaultExecuting;
+        this.#defaultCountedAt = now;
+      } else if (
+        now >= this.#defaultCountedAt + defaultRecountMs(held, held >= limit) ||
+        defaultLaneRecountOn(this.#who().env)
+      ) {
+        const counted = countDefaultExecuting(this.#sql);
+        this.#defaultExecuting = counted;
+        this.#defaultCountedAt = now;
+        if (counted !== held) {
+          this.#raiseLaneFault(
+            `the default lane's executing count disagreed with the queue and was corrected: ${held} -> ${counted}`
+          );
+        }
+      }
+      return Math.min(this.#defaultExecuting!, limit);
     }
 
-    /** A lane's executing items, up to `limit`: see `laneExecuting`. */
+    /** A lane's executing items, up to `limit`: see `laneExecuting` and `#defaultLaneExecuting`. */
     #laneExecuting(lane: Lane, limit: number): number {
-      return lane === undefined
-        ? Math.min(this.#defaultLaneExecuting(), limit)
-        : laneExecuting(this.#sql, lane, limit);
-    }
-
-    /**
-     * Recount the default lane's executing items from storage, at the first
-     * ask `LANE_CHECK_MS` after the last count, and put a count that
-     * disagrees right. The count is meant never to drift (see
-     * `#defaultExecuting`), so one that did is a bug in the engine, raised
-     * as the lane check raises a record it corrects. Nothing is written: the
-     * count and the time of the next recount are this instance's alone.
-     */
-    #checkDefaultExecuting(): void {
-      if (this.#defaultExecuting === undefined) return;
-      if (Date.now() < this.#defaultCheckAt && !defaultLaneRecountOn(this.#who().env)) return;
-      this.#defaultCheckAt = Date.now() + LANE_CHECK_MS;
-      const counted = countDefaultExecuting(this.#sql);
-      if (counted === this.#defaultExecuting) return;
-      const was = this.#defaultExecuting;
-      this.#defaultExecuting = counted;
-      this.#raiseLaneFault(`the default lane's executing count disagreed with the queue and was corrected: ${was} -> ${counted}`);
+      return lane === undefined ? this.#defaultLaneExecuting(limit) : laneExecuting(this.#sql, lane, limit);
     }
 
     /**
@@ -10005,7 +10013,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const budget = rate
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
-      return admitDue(this.#sql, now, { limit, budget, defaultExecuting: () => this.#defaultLaneExecuting() });
+      this.#defaultReadFull = false;
+      return admitDue(this.#sql, now, {
+        limit,
+        budget,
+        defaultExecuting: () => {
+          const running = this.#defaultLaneExecuting(limit);
+          this.#defaultReadFull = running >= limit;
+          return running;
+        },
+      });
     }
 
     /**
@@ -10311,6 +10328,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
       const admissible = paused ? [] : this.#admitDue(now);
+      // Taken before anything is awaited, so another pass's admission cannot
+      // stand in for this one's (see the recount's wake below).
+      const defaultFull = !paused && this.#defaultReadFull;
       // Admission writes nothing until an item is taken, so a pass too deep
       // to start the runs leaves them all waiting for the alarm.
       const due = deep ? [] : admissible;
@@ -10460,7 +10480,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // record from the others, and on a shard with nothing else going on it
       // would wait for unrelated traffic, so its next share is a wake as
       // well; so is the next recount of the default lane, the one count
-      // without a record (see `#checkDefaultExecuting`). A shard with no
+      // without a record, when this pass's admission read that lane full
+      // with an item due on it (see `#defaultLaneExecuting`). The recount is
+      // on its slower pace here, so a lane rightly full of long runs wakes
+      // its shard at most every 10 s, or 10 ms an item. A shard with no
       // keyed work runs no check (see `#laneCheckDue`), and waking it for
       // one would wake it for nothing, at once and for good. Both times are
       // real time, and this list is on the queue's clock.
@@ -10469,11 +10492,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         stuck && this.#laneCheckAt !== undefined && this.#laneCheckHolds()
           ? this.#laneCheckAt + this.#clockOffset
           : undefined;
-      // A recount already due was not asked for by this pass's admission,
-      // so the default lane is not what is stuck, and it is no wake.
       const defaultRecount =
-        stuck && this.#defaultExecuting !== undefined && this.#defaultCheckAt > Date.now()
-          ? this.#defaultCheckAt + this.#clockOffset
+        stuck && defaultFull && this.#defaultExecuting !== undefined
+          ? this.#defaultCountedAt + defaultRecountMs(this.#defaultExecuting, false) + this.#clockOffset
           : undefined;
       // Items a pass was too deep to start are due now: this pass's own, or
       // those of a deep pass that came and went while this one was out on a
