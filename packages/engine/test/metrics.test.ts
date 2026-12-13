@@ -75,7 +75,7 @@ async function seed(
   bucketMs = WIDE.bucketMs
 ): Promise<RunId> {
   const runId = row.runId ?? newRunId();
-  const bucket = Math.floor(row.updatedAt / bucketMs);
+  const bucket = Math.floor(row.createdAt / bucketMs);
   const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
   const target = stub<IndexStub>(indexDOName(testEnv, bucket, shard));
   await target.upsertIndexRun({
@@ -109,7 +109,7 @@ describe("percentile", () => {
 });
 
 describe("runs metrics", () => {
-  it("buckets status counts across the range", async () => {
+  it("buckets status counts across the range by when each run was created", async () => {
     const until = Date.now();
     const { bucketMs, since } = grid("6h", until);
     for (let i = 0; i < 3; i++) {
@@ -119,15 +119,17 @@ describe("runs metrics", () => {
       await seed({
         taskId: "b",
         status: "failed",
-        createdAt: since,
+        createdAt: since + 10 * bucketMs,
         updatedAt: since + 10 * bucketMs,
       });
     }
+    // Counted where it was created, with the status it has now, however
+    // much later it last changed.
     await seed({
       taskId: "b",
       status: "running",
-      createdAt: since,
-      updatedAt: since + 23 * bucketMs,
+      createdAt: since + 23 * bucketMs,
+      updatedAt: until + 5 * bucketMs,
     });
 
     const m = await queryRunsMetrics(env.RUNMILL, { env: testEnv, range: "6h", until }, WIDE);
@@ -182,7 +184,7 @@ describe("runs metrics", () => {
         {
           taskId: "spread",
           status: "completed",
-          createdAt: since,
+          createdAt: since + hour * DEFAULT_INDEX_BUCKET_MS,
           updatedAt: since + hour * DEFAULT_INDEX_BUCKET_MS,
         },
         DEFAULT_INDEX_BUCKET_MS
@@ -225,8 +227,8 @@ describe("runs metrics", () => {
       await seed({
         taskId: "pct",
         status: "completed",
-        createdAt: at - 50,
-        updatedAt: at,
+        createdAt: at,
+        updatedAt: at + 50,
         startedAt: at - d,
         finishedAt: at,
       });
@@ -322,7 +324,8 @@ describe("runs metrics", () => {
   it("ignores rows outside the window and rows from another environment", async () => {
     const until = Date.now();
     const { since, bucketMs } = grid("6h", until);
-    await seed({ taskId: "old", status: "completed", createdAt: 0, updatedAt: since - bucketMs });
+    // Created before the window, finished inside it.
+    await seed({ taskId: "old", status: "completed", createdAt: since - bucketMs, updatedAt: since + bucketMs });
     await seed({ taskId: "now", status: "completed", createdAt: since, updatedAt: since });
 
     const mine = await queryRunsMetrics(env.RUNMILL, { env: testEnv, range: "6h", until }, WIDE);

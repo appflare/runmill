@@ -521,7 +521,7 @@ describe("the v26 rung on a store that holds rows", () => {
       const after = [count("index_run"), count("idem"), count("queue_item")];
       const indexes = sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
-                 ('index_run_updated', 'index_run_expiry', 'index_run_schedule', 'idem_run', 'idem_expiry',
+                 ('index_run_updated', 'index_run_created', 'index_run_expiry', 'index_run_schedule', 'idem_run', 'idem_expiry',
                   'queue_item_lane', 'queue_item_resumable', 'queue_item_due') ORDER BY name`)
         .toArray()
         .map((r) => r.name);
@@ -535,9 +535,12 @@ describe("the v26 rung on a store that holds rows", () => {
         before,
         after,
         indexes,
-        listing: plan(`SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 9 ORDER BY updated_at DESC LIMIT 5`),
+        listing: plan(
+          `SELECT * FROM index_run WHERE created_at >= 1 AND created_at <= 9 ORDER BY created_at DESC, run_id DESC LIMIT 5`
+        ),
         scheduleListing: plan(
-          `SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 900 AND schedule_key = 't::s1' ORDER BY updated_at DESC LIMIT 5`
+          `SELECT * FROM index_run WHERE created_at >= 1 AND created_at <= 900 AND schedule_key = 't::s1'
+             ORDER BY created_at DESC, run_id DESC LIMIT 5`
         ),
         keyOfRun: plan(`SELECT key FROM idem WHERE run_id = 'run_q1'`),
         freeKey: plan(`DELETE FROM idem WHERE run_id = 'run_q1'`),
@@ -547,15 +550,18 @@ describe("the v26 rung on a store that holds rows", () => {
     expect(result.indexes).toEqual([
       "idem_expiry",
       "idem_run",
+      "index_run_created",
       "index_run_expiry",
       "index_run_schedule",
-      "index_run_updated",
       "queue_item_due",
       "queue_item_lane",
       "queue_item_resumable",
     ]);
-    // The statements that read whole tables before v26.
-    expect(result.listing).toContain("USING INDEX index_run_updated");
+    // The statements that read whole tables before v26, as they read from
+    // v32: the update-order index is gone for one in creation order (an
+    // object not named yet may become an index shard), and the schedule's
+    // follows.
+    expect(result.listing).toContain("USING INDEX index_run_created");
     expect(result.listing).not.toContain("TEMP B-TREE");
     expect(result.scheduleListing).toContain("USING INDEX index_run_schedule");
     expect(result.scheduleListing).not.toContain("TEMP B-TREE");

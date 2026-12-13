@@ -266,7 +266,7 @@ describe("index and tag objects", () => {
     expect((await reads(stub)).read).toBeLessThanOrEqual(10);
   });
 
-  it("a lean cleanup reads each old live row it passes once per class, not once per write", async () => {
+  it("a lean cleanup reads each old live row once a lap, a batch per write at most", async () => {
     // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
     const envName = `bounds-walk-${++seq}`;
     const tag = "walk";
@@ -277,41 +277,40 @@ describe("index and tag objects", () => {
       (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
     if (!lean) return;
     const old = Date.now() - 3_600_000;
-    // 2,000 runs that went quiet an hour ago, and 100 expired rows behind them.
+    // 2,000 runs created an hour ago and still live, and 100 expired rows
+    // created after them.
     const LIVE = 2_000;
     await fill(stub, INDEX_ROW, LIVE, (i) => [`run_live${i}`, "running", old, old, old, null]);
     await fill(stub, INDEX_ROW, 100, (i) => [`run_old${i}`, "completed", old + 1, old + 1, old + 1, old + 1]);
     await sleep(700);
     await watch(stub);
     // The walk's statement, as `watch` records it (its first 70 characters).
-    const WALK = "SELECT run_id, status, updated_at FROM index_run INDEXED BY";
+    const WALK = "SELECT created_at, run_id, status, updated_at FROM index_run";
+    const walkedBy = (by: Record<string, number>) =>
+      Object.entries(by)
+        .filter(([text]) => text.includes(WALK))
+        .reduce((sum, [, n]) => sum + n, 0);
     let walked = 0;
     let writes = 0;
     while ((await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_old%'`)) > 0 && writes < 40) {
       await upsert();
       writes++;
       const r = await reads(stub);
-      expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 30);
-      walked += Object.entries(r.by)
-        .filter(([text]) => text.includes(WALK))
-        .reduce((sum, [, n]) => sum + n, 0);
+      expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(200 + 30);
+      walked += walkedBy(r.by);
     }
     expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_old%'`)).toBe(0);
-    // Each class's walk reads every live row it passes once: the completed
-    // walk reaches the expired rows past every live one, and the failed walk
-    // takes its share of each pass alongside it.
-    expect(walked).toBeGreaterThan(LIVE);
-    expect(walked).toBeLessThanOrEqual(2 * (LIVE + 100) + 200);
-    // Later writes pick up where it stopped: the live rows are not read again.
+    // One lap: every live row once, then the expired ones behind them (and
+    // the rows these writes added, once they are old enough to be in range).
+    expect(walked).toBeGreaterThanOrEqual(LIVE + 100);
+    expect(walked).toBeLessThanOrEqual(LIVE + 100 + 200 + 40);
+    expect(writes).toBeLessThanOrEqual(Math.floor((LIVE + 100 + 40) / 200) + 1);
+    // A later lap reads them again, a batch per write.
     for (let i = 0; i < 3; i++) {
       await sleep(700);
       await upsert();
-      const r = await reads(stub);
-      const again = Object.entries(r.by)
-        .filter(([text]) => text.includes(WALK))
-        .reduce((sum, [, n]) => sum + n, 0);
-      // The failed walk passes the live rows once, a batch per write.
-      expect(again).toBeLessThanOrEqual(200);
+      // A batch, and the row past it that ends the range read.
+      expect(walkedBy((await reads(stub)).by)).toBeLessThanOrEqual(200 + 1);
     }
     expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_live%'`)).toBe(LIVE);
   });

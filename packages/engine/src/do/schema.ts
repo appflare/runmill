@@ -1142,7 +1142,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 32,
-    describe: "new objects are lean; a run's steps and bookkeeping move onto its rows",
+    describe: "new objects are lean; a run's steps and bookkeeping move onto its rows; runs list by creation",
     up: (sql) => {
       // Every object that climbs to this rung was built by the ladder and
       // keeps every table, and its name in the three `do_*` rows, where an
@@ -1170,6 +1170,26 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       // 2. The run's start facts and bookkeeping on its row. `pass_log` is
       //    new here and starts empty: a pass before it left no record of
       //    settling, so no earlier pass can be called cut off.
+      // 0. Index and tag objects list runs newest created first from this
+      //    format on, not newest updated (see `index_run` in `layout.ts`).
+      //    Their creation-order index replaces the update-order one, which
+      //    nothing reads any more and which cost a row on every write, and
+      //    the schedule index follows the new order. Each is built in one
+      //    pass over the rows, once. Only an object named as one of those
+      //    roles, or not named yet, holds or can come to hold rows there;
+      //    every other object keeps its empty table as the ladder left it.
+      //    `index_run_expiry` stays: the retention cleanup of a full object
+      //    reads it.
+      const role = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'do_role'`).toArray()[0]?.value;
+      if (role === undefined || role === "index" || role === "tag") {
+        sql.exec(`CREATE INDEX IF NOT EXISTS index_run_created ON index_run (created_at, run_id)`);
+        sql.exec(`DROP INDEX IF EXISTS index_run_updated`);
+        sql.exec(`DROP INDEX IF EXISTS index_run_schedule`);
+        sql.exec(
+          `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, created_at, run_id)
+             WHERE schedule_key IS NOT NULL`
+        );
+      }
       for (const column of [
         "info TEXT",
         "pass INTEGER",

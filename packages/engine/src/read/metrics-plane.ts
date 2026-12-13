@@ -55,7 +55,7 @@ export function metricsBucketMs(range: MetricsRange): number {
 export interface RunsSeriesPoint {
   /** Bucket start in epoch ms. The bucket covers `[at, at + bucketMs)`. */
   at: number;
-  /** Runs whose last status change landed in this bucket, by status. */
+  /** Runs created in this bucket, by their status now. */
   counts: Record<RunStatus, number>;
   /** Sum of `counts`. */
   total: number;
@@ -64,7 +64,7 @@ export interface RunsSeriesPoint {
 /** Duration percentiles and counts for one task over the whole range. */
 export interface TaskDurationStats {
   taskId: string;
-  /** Index rows for this task in the range, whatever their status. */
+  /** Runs of this task created in the range, whatever their status. */
   runs: number;
   /** Rows that carried both a start and a finish stamp and fed the percentiles. */
   sampled: number;
@@ -87,8 +87,8 @@ export interface RunsMetrics {
   /** Per-task counts and percentiles, busiest task first. */
   tasks: TaskDurationStats[];
   /**
-   * Newest rows per task that percentiles may use. A task with more finished
-   * runs than this in the window reports approximate percentiles.
+   * Newest created rows per task that percentiles may use. A task with more
+   * finished runs than this in the window reports approximate percentiles.
    */
   sampleCap: number;
   /**
@@ -142,8 +142,9 @@ export interface IndexMetricsSlice {
   /** Row counts per task id in range. */
   tasks: Array<{ taskId: string; runs: number }>;
   /**
-   * Newest execution durations in range, per task. `at` is the row's last
-   * activity, which lets the caller merge slices into one recency ordering.
+   * Execution durations of the newest created finished runs in range, per
+   * task. `at` is the run's creation time, which lets the caller merge
+   * slices into one recency ordering.
    */
   samples: Array<{ taskId: string; at: number; durationMs: number }>;
   /** True when a cap dropped duration samples this object could have sent. */

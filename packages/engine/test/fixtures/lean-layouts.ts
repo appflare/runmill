@@ -1,8 +1,8 @@
 /**
  * The lean layout of each format since lean objects exist, frozen: what a
  * lean object created at that format holds. Never edit the entry of a
- * released format. (Format 32 is not released yet; its queue entries were
- * reshaped in place before release, see `layout.ts`.) A format
+ * released format. (Format 32 is not released yet; its queue entries and its
+ * `index_run` were reshaped in place before release, see `layout.ts`.) A format
  * that changes the lean layout (a rung after 32 that touches a table) adds
  * its own entry, copied from `LEAN_TABLES` and `ROLE_TABLES` once the rung
  * is written; `layout.test.ts` requires an entry for the current format and
@@ -87,9 +87,8 @@ const V32_TABLES: Record<string, string[]> = {
     "CREATE TABLE IF NOT EXISTS queue_depth ( at INTEGER PRIMARY KEY, pending INTEGER NOT NULL, executing INTEGER NOT NULL )",
   ],
   index_run: [
-    "CREATE TABLE IF NOT EXISTS index_run ( run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, queue TEXT, error_name TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, parent_run_id TEXT, concurrency_key TEXT, schedule_key TEXT, tags TEXT, attempts INTEGER, batch_key TEXT, drifted INTEGER, code_version TEXT, code_tag TEXT ) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)",
-    "CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS index_run ( run_id TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL, queue TEXT, error_name TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER, parent_run_id TEXT, concurrency_key TEXT, schedule_key TEXT, tags TEXT, attempts INTEGER, batch_key TEXT, drifted INTEGER, code_version TEXT, code_tag TEXT, PRIMARY KEY (created_at, run_id) ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, created_at, run_id) WHERE schedule_key IS NOT NULL",
   ],
   queue_dir: [
     "CREATE TABLE IF NOT EXISTS queue_dir ( shard_key TEXT PRIMARY KEY, added_at INTEGER NOT NULL ) WITHOUT ROWID",

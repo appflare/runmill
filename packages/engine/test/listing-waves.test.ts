@@ -39,7 +39,7 @@ const BUCKET = DEFAULT_INDEX_BUCKET_MS;
 
 /**
  * Now, or a few minutes into the hour when the hour has only just begun. The
- * tests below seed 150 runs updated over the last 150 seconds and count on the
+ * tests below seed 150 runs created over the last 150 seconds and count on the
  * newest 100 sharing one hourly bucket, which is not so in the first minutes
  * of an hour.
  */
@@ -61,7 +61,7 @@ async function queryRunsAllAtOnce(ns: DurableObjectNamespace, query: RunsQuery):
     results.push(...(await readAll(ns, query, targets.slice(i, i + 64), limit)));
   }
   const merged = results.flat();
-  merged.sort((a, b) => b.updatedAt - a.updatedAt);
+  merged.sort((a, b) => b.createdAt - a.createdAt);
   const seen = new Set<string>();
   const out: IndexRow[] = [];
   for (const row of merged) {
@@ -119,11 +119,11 @@ function counted(): { ns: DurableObjectNamespace; calls: () => number } {
 const STATUSES = ["running", "waiting", "completed", "failed", "canceled"] as const;
 const TASKS = ["alpha", "beta", "gamma"];
 
-/** Write `rows` straight into the index objects their stamps name. */
+/** Write `rows` straight into the index objects their creation times name. */
 async function seed(envName: string, rows: IndexRow[]): Promise<void> {
   const byTarget = new Map<string, IndexRow[]>();
   for (const row of rows) {
-    const key = `${Math.floor(row.updatedAt / BUCKET)}:${shardOf(row.runId, SHARDS)}`;
+    const key = `${Math.floor(row.createdAt / BUCKET)}:${shardOf(row.runId, SHARDS)}`;
     byTarget.set(key, [...(byTarget.get(key) ?? []), row]);
   }
   await Promise.all(
@@ -133,7 +133,7 @@ async function seed(envName: string, rows: IndexRow[]): Promise<void> {
       // A write creates the object and its tables (a read of a bucket
       // nothing was written to does not), and the row goes straight out again.
       await (stub as any).upsertIndexRun({ env: envName, key, row: list[0] });
-      await (stub as any).deleteIndexRun(list[0]!.runId);
+      await (stub as any).deleteIndexRun(list[0]!.runId, list[0]!.createdAt);
       await runInDurableObject(stub, async (_i, state) => {
         state.storage.transactionSync(() => {
           for (const r of list) {
@@ -162,31 +162,25 @@ async function seed(envName: string, rows: IndexRow[]): Promise<void> {
 }
 
 /**
- * Random rows over `buckets` hours ending at `end`. Stamps come from a coarse
- * grid so many rows share one, and some runs keep a stale row in an older
- * bucket, the way a run whose old row is not yet deleted looks.
+ * Random rows over `buckets` hours ending at `end`. Creation times come from
+ * a coarse grid so many rows share one; each run was last updated some time
+ * after it was created.
  */
 function randomRows(rand: () => number, end: number, buckets: number, count: number): IndexRow[] {
   const rows: IndexRow[] = [];
   const start = end - buckets * BUCKET;
   const stamp = () => start + Math.floor(rand() * buckets * 40) * (BUCKET / 40);
   for (let i = 0; i < count; i++) {
-    const runId = newRunId();
-    const updatedAt = stamp();
-    const row = (at: number): IndexRow => ({
-      runId,
+    const createdAt = stamp();
+    rows.push({
+      runId: newRunId(),
       taskId: TASKS[Math.floor(rand() * TASKS.length)]!,
       status: STATUSES[Math.floor(rand() * STATUSES.length)]!,
       queue: "q",
-      createdAt: at - 1,
-      updatedAt: at,
+      createdAt,
+      updatedAt: createdAt + Math.floor(rand() * 3 * BUCKET),
       attempts: 1,
     });
-    rows.push(row(updatedAt));
-    if (rand() < 0.1) {
-      const older = updatedAt - (1 + Math.floor(rand() * 3)) * BUCKET;
-      if (older >= start) rows.push(row(older));
-    }
   }
   return rows;
 }
@@ -197,7 +191,7 @@ const BATCHES = ["batch_0", "batch_1", "batch_2"] as unknown as BatchId[];
 const VERSIONS = ["v1", "v2", "v3"];
 
 /**
- * Rows over `buckets` buckets ending at `end`, `perBucket` stamps a bucket
+ * Rows over `buckets` buckets ending at `end`, `perBucket` creation times a bucket
  * and about `perStamp` rows on each, one row per run, with every column a
  * listing filters on drawn at random.
  */
@@ -215,8 +209,8 @@ function filterRows(rand: () => number, end: number, buckets: number, perBucket:
           taskId: pick(TASKS),
           status: pick(STATUSES),
           queue: "q",
-          createdAt: at - 1,
-          updatedAt: at,
+          createdAt: at,
+          updatedAt: at + 1,
           attempts: 1,
           parentRunId: maybe(0.4, newRunId()),
           concurrencyKey: maybe(0.5, pick(LANES)),
@@ -239,7 +233,7 @@ function filterRows(rand: () => number, end: number, buckets: number, perBucket:
 function memoryIndex(rows: IndexRow[]): { ns: DurableObjectNamespace; calls: number } {
   const byName = new Map<string, IndexRow[]>();
   for (const row of rows) {
-    const name = indexDOName("mem", Math.floor(row.updatedAt / BUCKET), shardOf(row.runId, SHARDS));
+    const name = indexDOName("mem", Math.floor(row.createdAt / BUCKET), shardOf(row.runId, SHARDS));
     byName.set(name, [...(byName.get(name) ?? []), row]);
   }
   const mem = {
@@ -253,14 +247,14 @@ function memoryIndex(rows: IndexRow[]): { ns: DurableObjectNamespace; calls: num
             (byName.get(name) ?? [])
               .filter(
                 (r) =>
-                  r.updatedAt >= args.since &&
-                  r.updatedAt <= args.until &&
+                  r.createdAt >= args.since &&
+                  r.createdAt <= args.until &&
                   (args.taskId === undefined || r.taskId === args.taskId) &&
                   (args.before === undefined ||
-                    r.updatedAt < args.before.at ||
-                    (r.updatedAt === args.before.at && r.runId < args.before.runId))
+                    r.createdAt < args.before.at ||
+                    (r.createdAt === args.before.at && r.runId < args.before.runId))
               )
-              .sort((a, b) => b.updatedAt - a.updatedAt || (a.runId < b.runId ? 1 : -1))
+              .sort((a, b) => b.createdAt - a.createdAt || (a.runId < b.runId ? 1 : -1))
               .slice(0, args.limit),
         };
       },
@@ -269,7 +263,7 @@ function memoryIndex(rows: IndexRow[]): { ns: DurableObjectNamespace; calls: num
   return mem;
 }
 
-const ids = (rows: IndexRow[]) => rows.map((r) => `${r.runId}@${r.updatedAt}:${r.status}`);
+const ids = (rows: IndexRow[]) => rows.map((r) => `${r.runId}@${r.createdAt}:${r.status}`);
 
 describe("run listing in waves", () => {
   it("returns what the all-at-once listing returned, for random windows, filters and limits", async () => {
@@ -363,8 +357,8 @@ describe("run listing in waves", () => {
           // on the page.
           budgetStops++;
           expect(got.next.runId, label).toBeUndefined();
-          expect(got.next.updatedAt % BUCKET, label).toBe(0);
-          for (const r of got.runs) expect(r.updatedAt, label).toBeGreaterThanOrEqual(got.next.updatedAt);
+          expect(got.next.createdAt % BUCKET, label).toBe(0);
+          for (const r of got.runs) expect(r.createdAt, label).toBeGreaterThanOrEqual(got.next.createdAt);
         }
         paged.push(...got.runs);
         if (got.next === undefined) break;
@@ -383,47 +377,54 @@ describe("run listing in waves", () => {
     await seed(envName, filterRows(rand, end, 4, 4, 15));
     const query: RunsQuery = { env: envName, since: end - 4 * BUCKET, until: end };
     const all = await queryRunsAllAtOnce(env.RUNMILL, { ...query, limit: 100_000 });
-    // Resume after each tied row in turn, as `<updatedAt>:<runId>` named it.
+    // Resume after each tied row in turn, as `<createdAt>:<runId>` named it.
     for (const at of [0, 3, 14, 15, 16, 40]) {
       const row = all[at]!;
       const got = await queryRunsPage(env.RUNMILL, {
         ...query,
         limit: 10,
-        after: { updatedAt: row.updatedAt, runId: row.runId },
+        after: { createdAt: row.createdAt, runId: row.runId },
       });
       expect(ids(got.runs)).toEqual(ids(all.slice(at + 1, at + 11)));
     }
   });
 
-  it("pages with `after` past stale rows a moving run left behind, each run once", async () => {
-    // Some runs keep a stale row in an older bucket, the way a run whose old
-    // row is not yet deleted looks. That run is changing, so a later page can
-    // meet its stale row again; a caller keeps the first.
+  it("pages a listing whose runs change while it is paged to each run once, in the order it began in", async () => {
+    // Listed by update, a run that changed between two pages moved above the
+    // cursor and was skipped. Listed by creation, a run's place never moves:
+    // its row is written again where it was, with its new status.
     const envName = `waves-page-${crypto.randomUUID().slice(0, 8)}`;
     const rand = mulberry32(7);
     const end = (Math.floor(Date.now() / BUCKET) + 1) * BUCKET;
-    await seed(envName, randomRows(rand, end, 12, 600));
-    for (const [limit, status, maxQueryTargets] of [
-      [7, undefined, 800],
-      [50, undefined, SHARDS],
-      [13, "failed", 2 * SHARDS],
+    const rows = randomRows(rand, end, 12, 600);
+    await seed(envName, rows);
+    for (const [limit, maxQueryTargets] of [
+      [7, 800],
+      [50, SHARDS],
+      [13, 2 * SHARDS],
     ] as const) {
-      const query: RunsQuery = { env: envName, since: end - 12 * BUCKET, until: end, status };
+      const query: RunsQuery = { env: envName, since: end - 12 * BUCKET, until: end };
       const all = await queryRunsAllAtOnce(env.RUNMILL, { ...query, limit: 10_000 });
       const paged: IndexRow[] = [];
-      const seen = new Set<RunId>();
       let after: RunsCursor | undefined;
       for (let page = 0; page < 1_000; page++) {
         const got = await queryRunsPage(env.RUNMILL, { ...query, limit, after }, { maxQueryTargets });
-        for (const row of got.runs) {
-          if (seen.has(row.runId)) continue;
-          seen.add(row.runId);
-          paged.push(row);
-        }
+        paged.push(...got.runs);
         if (got.next === undefined) break;
         after = got.next;
+        // Between pages a few runs move on: each is written again, through
+        // the index object, with a later stamp and another status.
+        for (let k = 0; k < 3; k++) {
+          const row = rows[Math.floor(rand() * rows.length)]!;
+          row.updatedAt = end + page * 10 + k;
+          row.status = STATUSES[Math.floor(rand() * STATUSES.length)]!;
+          const bucket = Math.floor(row.createdAt / BUCKET);
+          const shard = shardOf(row.runId, SHARDS);
+          const stub = env.RUNMILL.get(env.RUNMILL.idFromName(indexDOName(envName, bucket, shard))) as any;
+          await stub.upsertIndexRun({ env: envName, key: `${bucket}:${shard}`, row });
+        }
       }
-      expect(ids(paged)).toEqual(ids(all));
+      expect(paged.map((r) => r.runId)).toEqual(all.map((r) => r.runId));
     }
   });
 
@@ -434,9 +435,9 @@ describe("run listing in waves", () => {
     const now = wellIntoTheHour();
     const rows: IndexRow[] = [];
     for (let i = 0; i < 150; i++) {
-      rows.push({ runId: newRunId(), taskId: "alpha", status: "completed", queue: "q", createdAt: now - 60_000, updatedAt: now - i * 1_000, attempts: 1 });
+      rows.push({ runId: newRunId(), taskId: "alpha", status: "completed", queue: "q", createdAt: now - i * 1_000, updatedAt: now, attempts: 1 });
     }
-    // The one run the sparse filter matches: parked 20 days ago.
+    // The one run the sparse filter matches: created 20 days ago, and parked.
     const parked: IndexRow = { runId: newRunId(), taskId: "approve", status: "waiting", queue: "q", createdAt: now - 20 * 86_400_000, updatedAt: now - 20 * 86_400_000, attempts: 1 };
     rows.push(parked);
     const mem = memoryIndex(rows);
@@ -493,11 +494,11 @@ describe("run listing in waves", () => {
   it("a first page of an unfiltered 7 day listing reads the newest buckets only once they fill it", async () => {
     const envName = `waves-7d-${crypto.randomUUID().slice(0, 8)}`;
     const now = wellIntoTheHour();
-    // A busy hour: 150 runs updated in the last few minutes, and a quiet week
+    // A busy hour: 150 runs created in the last few minutes, and a quiet week
     // behind them.
     const rows: IndexRow[] = [];
     for (let i = 0; i < 150; i++) {
-      rows.push({ runId: newRunId(), taskId: "alpha", status: "completed", queue: "q", createdAt: now - 60_000, updatedAt: now - i * 1_000, attempts: 1 });
+      rows.push({ runId: newRunId(), taskId: "alpha", status: "completed", queue: "q", createdAt: now - i * 1_000, updatedAt: now, attempts: 1 });
     }
     for (let d = 1; d <= 6; d++) {
       rows.push({ runId: newRunId(), taskId: "beta", status: "failed", queue: "q", createdAt: now - d * 86_400_000, updatedAt: now - d * 86_400_000, attempts: 1 });
@@ -508,7 +509,7 @@ describe("run listing in waves", () => {
     const got = await queryRuns(after.ns, query);
     // The all-at-once listing's answer, worked out rather than read: reading
     // 680 fresh objects runs the local runtime out of SQLite memory.
-    const want = [...rows].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100);
+    const want = [...rows].sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
     expect(ids(got)).toEqual(ids(want));
     // It read one object per bucket per shard: 170 hourly buckets on 4 shards.
     const before = indexTargets(query.since, query.until, SHARDS, BUCKET, 5_000).length;

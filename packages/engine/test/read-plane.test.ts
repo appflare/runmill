@@ -50,19 +50,6 @@ interface RunStub {
   resume(): Promise<unknown>;
 }
 
-/**
- * Poll until the park of a run that has just parked has landed in `bucket`:
- * the status is written before the park's index write is sent, so a fault
- * set up after the status alone could catch that write.
- */
-async function parkedIn(bucket: string, runId: RunId): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (!(await rowsIn(bucket, runId)).includes("waiting")) {
-    if (Date.now() > deadline) throw new Error(`the park never landed in ${bucket}`);
-    await new Promise((r) => setTimeout(r, 5));
-  }
-}
-
 /** Poll a run until its status is `status`. */
 async function statusOf(run: RunStub, status: string): Promise<void> {
   const deadline = Date.now() + 5_000;
@@ -172,7 +159,7 @@ describe("sharded read plane", () => {
     expect(other).toHaveLength(0);
   });
 
-  it("a run that crosses a time bucket keeps exactly one index row", async () => {
+  it("a run that crosses a time bucket keeps its one row in the bucket it was created in", async () => {
     const q = stub<QueueStub>(queueDOName(testEnv, "gate"));
     const { runId } = await q.enqueue({
       env: testEnv,
@@ -182,10 +169,11 @@ describe("sharded read plane", () => {
     });
 
     // Parked in the current bucket first.
-    await pollQuery(
-      { env: testEnv, ...window(), status: "waiting" },
-      (rows) => rows.some((r) => r.runId === runId)
-    );
+    const [parked] = (
+      await pollQuery({ env: testEnv, ...window(), status: "waiting" }, (rows) => rows.some((r) => r.runId === runId))
+    ).filter((r) => r.runId === runId);
+    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
+    const created = Math.floor(parked!.createdAt / DEFAULT_INDEX_BUCKET_MS);
 
     // Jump the run's virtual clock two buckets ahead, then finish it there.
     const run = stub<RunStub>(runDOName(testEnv, runId));
@@ -197,12 +185,16 @@ describe("sharded read plane", () => {
       { env: testEnv, ...win },
       (r) => r.some((x) => x.runId === runId && x.status === "completed")
     );
-    // Only the new bucket retains the run row. The old bucket row is deleted.
     expect(rows.filter((r) => r.runId === runId)).toHaveLength(1);
-
-    // The old bucket no longer returns the run after the move completes.
-    const oldWindow = { since: Date.now() - parseDuration("1h"), until: Date.now() + parseDuration("10m") };
-    await pollQuery({ env: testEnv, ...oldWindow }, (r) => !r.some((x) => x.runId === runId));
+    // The finish replaced the row where the run was created, and wrote
+    // nothing in the bucket of its own time.
+    expect(await rowsIn(indexDOName(testEnv, created, shard), runId)).toEqual(["completed"]);
+    expect(await rowsIn(indexDOName(testEnv, created + 2, shard), runId)).toEqual([]);
+    // A window that ends before the finish still lists it, finished: it is
+    // ordered and found by when it was created.
+    const early = { since: Date.now() - parseDuration("1h"), until: Date.now() + parseDuration("10m") };
+    const listed = (await queryRuns(env.RUNMILL, { env: testEnv, ...early })).filter((r) => r.runId === runId);
+    expect(listed.map((r) => r.status)).toEqual(["completed"]);
   });
 });
 
@@ -284,14 +276,13 @@ describe("index and tag rows under out-of-order writes", () => {
   }
 });
 
-describe("index rows across a bucket move under a slow write", () => {
+describe("index rows across a bucket boundary under a slow write", () => {
   // A new run's first index write goes out alongside its body. If that write
-  // is slow, the run can park, and when the clock has crossed a bucket by
-  // the time it settles, the settle writes into a newer bucket. The slow
-  // `running` write then lands in the older bucket after the run moved on.
-  // The index object orders writes inside one bucket; it cannot see across
-  // buckets, so the run has to clean up behind it.
-  it("leaves one finished row in the newer bucket and nothing in the older one", async () => {
+  // is slow, the run can park, and the clock can cross a bucket by the time
+  // it settles. Every write of a run goes to the bucket it was created in,
+  // so the slow `running` write and the settle meet in one object, which
+  // keeps the newer.
+  it("leaves one finished row, in the bucket the run was created in", async () => {
     const runId = newRunId();
     const tag = `xb-${testEnv}`;
     const token = `xb-${testEnv}`;
@@ -316,176 +307,107 @@ describe("index rows across a bucket move under a slow write", () => {
     await statusOf(run, "completed");
     await first;
 
-    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
-    const rowsIn = (name: string) =>
-      runInDurableObject(
-        stub<DurableObjectStub>(name),
-        async (_i, state) => {
-          try {
-            return state.storage.sql
-              .exec(`SELECT status FROM index_run WHERE run_id = ?`, runId)
-              .toArray()
-              .map((r) => String(r.status));
-          } catch {
-            return []; // An object that never took a row has no table.
-          }
-        }
-      );
     const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
     const listed = (await queryRuns(env.RUNMILL, { env: testEnv, ...win })).filter((r) => r.runId === runId);
     expect(listed.map((r) => r.status)).toEqual(["completed"]);
-    const finishedBucket = indexDOName(testEnv, Math.floor(listed[0]!.updatedAt / DEFAULT_INDEX_BUCKET_MS), shard);
-    expect(finishedBucket).not.toBe(slowBucket);
-    expect(await rowsIn(finishedBucket)).toEqual(["completed"]);
-    // Whatever the slow write put in the older bucket is gone.
-    expect(await rowsIn(slowBucket)).toEqual([]);
+    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
+    const created = Math.floor(listed[0]!.createdAt / DEFAULT_INDEX_BUCKET_MS);
+    expect(slowBucket).toBe(indexDOName(testEnv, created, shard));
+    expect(await rowsIn(slowBucket, runId)).toEqual(["completed"]);
+    expect(await rowsIn(indexDOName(testEnv, created + 2, shard), runId)).toEqual([]);
     // The tag object orders its own writes, so the late `running` row never
     // replaces the finished one there.
-    const tagged = await runInDurableObject(stub<DurableObjectStub>(tagDOName(testEnv, tag)), async (_i, state) =>
-      state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
-    );
-    expect(tagged.map((r) => String(r.status))).toEqual(["completed"]);
+    expect(await rowsIn(tagDOName(testEnv, tag), runId)).toEqual(["completed"]);
   });
 });
 
 describe("index rows the run must not lose or leave behind", () => {
-  it("a failed write into a newer bucket leaves the older row standing for a slow write that returns after it", async () => {
-    // Two writes overlap across a bucket boundary: the start's first write is
-    // slow, and a pass two buckets later parks the run again, where every
-    // write fails. When the slow write returns, the run must still have a row.
+  it("a write that fails after the clock crossed a bucket, and a reset of the run, leave no live row behind", async () => {
+    // Before, the write after the crossing went to a newer bucket and the
+    // older one kept the live row until a later write landed there and
+    // cleared it. Now the failed write and the one after it go where the
+    // first did.
     const runId = newRunId();
+    const token = `orphan-${testEnv}`;
     const run = stub<RunStub>(runDOName(testEnv, runId));
-    setChaosInjector(testEnv, {
-      seed: 1,
-      rate: 1,
-      methods: ["upsertIndexRun"],
-      modes: ["delay"],
-      delayMs: 2_500,
-      maxFaults: 1,
-    });
-    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `lost-${testEnv}` }) };
-    const first = run.start(startArgs);
-    const slowBucket = (await faults(1))[0]!.target;
-    await parkedIn(slowBucket, runId);
+    await run.start({ env: testEnv, runId, taskId: "gate", payload: payload({ token }) });
+    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
+    const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
+    const [parked] = (
+      await pollQuery({ env: testEnv, ...win }, (rows) => rows.some((r) => r.runId === runId && r.status === "waiting"))
+    ).filter((r) => r.runId === runId);
+    const home = indexDOName(testEnv, Math.floor(parked!.createdAt / DEFAULT_INDEX_BUCKET_MS), shard);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
-    // From here every index write fails, retries included: the pass's write
-    // into the newer bucket.
+    // Every index write fails, retries included, while a pass parks the run
+    // again; then the run object is reset.
     setChaosInjector(testEnv, { seed: 2, rate: 1, methods: ["upsertIndexRun"], modes: ["before"] });
     await run.resume();
-    expect((await run.getState()).status).toBe("waiting");
-    const failed = chaosFaults(testEnv);
-    expect(failed.length).toBeGreaterThan(0);
-    expect(failed.every((f) => f.target !== slowBucket)).toBe(true);
+    expect(chaosFaults(testEnv).every((f) => f.target === home)).toBe(true);
     setChaosInjector(testEnv, undefined);
-    await first;
+    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
+      try {
+        state.abort("reset");
+      } catch {
+        // abort() throws once it has scheduled the reset.
+      }
+    }).catch(() => {});
 
-    // The parked run is still listed, from the older bucket, until its next
-    // write moves it on.
-    expect(await rowsIn(slowBucket, runId)).toHaveLength(1);
-    const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
-    expect((await queryRuns(env.RUNMILL, { env: testEnv, ...win })).map((r) => r.runId)).toContain(runId);
-
-    // That next write lands in the newer bucket and clears the older one.
-    await run.completeWaitpoint(`lost-${testEnv}`, payload({ done: true }));
+    await stub<RunStub>(runDOName(testEnv, runId)).completeWaitpoint(token, payload({ done: true }));
     const done = await pollQuery({ env: testEnv, ...win }, (rows) =>
       rows.some((r) => r.runId === runId && r.status === "completed")
     );
     expect(done.filter((r) => r.runId === runId)).toHaveLength(1);
-    expect(await rowsIn(slowBucket, runId)).toEqual([]);
+    expect(await rowsIn(home, runId)).toEqual(["completed"]);
+    for (const b of [1, 2]) {
+      const later = indexDOName(testEnv, Math.floor(parked!.createdAt / DEFAULT_INDEX_BUCKET_MS) + b, shard);
+      expect(await rowsIn(later, runId)).toEqual([]);
+    }
   });
 
-  it("a failed move into a newer bucket does not undo a finished write to the same bucket still out", async () => {
-    // The start's first write is slow, and the pass parks meanwhile. Two
-    // buckets later a pass parks again and its write moves the row to the
-    // newer bucket; that write hangs and fails. While it is out, a cancel
-    // sends the terminal write to the same bucket, which lands after the
-    // failure. The finished row must be the one listed.
+  it("a run an older engine indexed by its last update moves its row to its creation bucket once", async () => {
+    // An engine before format 32 kept a run's row in the bucket of its last
+    // update, and recorded that bucket on the run. The run's next write goes
+    // to the bucket it was created in and removes the row it left behind.
     const runId = newRunId();
+    const token = `legacy-${testEnv}`;
     const run = stub<RunStub>(runDOName(testEnv, runId));
-    setChaosInjector(testEnv, {
-      seed: 1,
-      rate: 1,
-      methods: ["upsertIndexRun"],
-      modes: ["delay"],
-      delayMs: 300,
-      maxFaults: 1,
-    });
-    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `undo-${testEnv}` }) };
-    const first = run.start(startArgs);
-    await parkedIn((await faults(1))[0]!.target, runId);
-    await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
-    // The pass's `waiting` write into the newer bucket hangs and fails.
-    setChaosInjector(testEnv, {
-      seed: 2,
-      rate: 1,
-      methods: ["upsertIndexRun"],
-      modes: ["timeout"],
-      delayMs: 800,
-      maxFaults: 1,
-    });
-    const second = run.resume().catch(() => undefined);
-    const newBucket = (await faults(1))[0]!.target;
-    // The cancel's write to that bucket is out when the failure returns.
-    setChaosInjector(testEnv, {
-      seed: 3,
-      rate: 1,
-      methods: ["upsertIndexRun"],
-      modes: ["delay"],
-      delayMs: 1_500,
-      maxFaults: 1,
-    });
-    const canceled = run.cancel();
-    expect((await faults(1))[0]!.target).toBe(newBucket);
-    await Promise.all([first, second, canceled]);
-    setChaosInjector(testEnv, undefined);
-    expect((await run.getState()).status).toBe("canceled");
-
+    await run.start({ env: testEnv, runId, taskId: "gate", payload: payload({ token }) });
+    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
     const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
-    const listed = (await queryRuns(env.RUNMILL, { env: testEnv, ...win })).filter((r) => r.runId === runId);
-    expect(listed.map((r) => r.status)).toEqual(["canceled"]);
-    expect(await rowsIn(newBucket, runId)).toEqual(["canceled"]);
-  });
+    const [parked] = (
+      await pollQuery({ env: testEnv, ...win }, (rows) => rows.some((r) => r.runId === runId && r.status === "waiting"))
+    ).filter((r) => r.runId === runId);
+    const createdBucket = Math.floor(parked!.createdAt / DEFAULT_INDEX_BUCKET_MS);
+    const home = indexDOName(testEnv, createdBucket, shard);
+    const legacy = indexDOName(testEnv, createdBucket + 1, shard);
+    // As the older engine left it: the row in the later bucket only, and
+    // that bucket on the run.
+    type IndexStub = {
+      upsertIndexRun(a: { env: string; key: string; row: IndexRow }): Promise<void>;
+      deleteIndexRun(runId: RunId, createdAt?: number): Promise<void>;
+    };
+    await stub<IndexStub>(legacy).upsertIndexRun({ env: testEnv, key: `${createdBucket + 1}:${shard}`, row: parked! });
+    await stub<IndexStub>(home).deleteIndexRun(runId, parked!.createdAt);
+    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: legacy }));
+    });
+    // A new instance reads the run from storage, as after an upgrade.
+    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
+      try {
+        state.abort("reset");
+      } catch {
+        // abort() throws once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    expect(await rowsIn(legacy, runId)).toEqual(["waiting"]);
+    expect(await rowsIn(home, runId)).toEqual([]);
 
-  it("an older write returning while the newer one is still out keeps its row until the newer one lands", async () => {
-    // The start's first write is slow and the run parks meanwhile; a pass two
-    // buckets later parks it again, and that write is slower still. When the
-    // older write returns, the newer one has not landed, so the older
-    // bucket's row is the only one the run has and has to stay; once the
-    // newer one lands it goes.
-    const runId = newRunId();
-    const run = stub<RunStub>(runDOName(testEnv, runId));
-    setChaosInjector(testEnv, {
-      seed: 1,
-      rate: 1,
-      methods: ["upsertIndexRun"],
-      modes: ["delay"],
-      delayMs: 1_000,
-      maxFaults: 1,
-    });
-    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `older-${testEnv}` }) };
-    const first = run.start(startArgs);
-    const oldBucket = (await faults(1))[0]!.target;
-    await parkedIn(oldBucket, runId);
-    await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
-    setChaosInjector(testEnv, {
-      seed: 2,
-      rate: 1,
-      methods: ["upsertIndexRun"],
-      modes: ["delay"],
-      delayMs: 2_500,
-      maxFaults: 1,
-    });
-    const second = run.resume();
-    const newBucket = (await faults(1))[0]!.target;
-    expect(newBucket).not.toBe(oldBucket);
-    // The older write has returned and the newer one is still out.
-    await first;
-    expect(await rowsIn(oldBucket, runId)).toHaveLength(1);
-    expect(await rowsIn(newBucket, runId)).toEqual([]);
-    await second;
-    setChaosInjector(testEnv, undefined);
-    expect(await rowsIn(newBucket, runId)).toEqual(["waiting"]);
-    expect(await rowsIn(oldBucket, runId)).toEqual([]);
+    await stub<RunStub>(runDOName(testEnv, runId)).completeWaitpoint(token, payload({ done: true }));
+    await statusOf(stub<RunStub>(runDOName(testEnv, runId)), "completed");
+    const deadline = Date.now() + 10_000;
+    while ((await rowsIn(legacy, runId)).length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    expect(await rowsIn(home, runId)).toEqual(["completed"]);
+    expect(await rowsIn(legacy, runId)).toEqual([]);
   });
 
   it("a clock that steps back does not leave a finished run listed as live", async () => {
