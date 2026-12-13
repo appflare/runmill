@@ -22,6 +22,12 @@
  * "table": the run record is `run`, a step is `memo`, and a run object's
  * `_rm_meta` keys are `_rm_meta` with their key.
  *
+ * The asynchronous `ctx.storage.put` and `delete`, which only the alarm's
+ * refusal counters use (`runmill:` keys), are counted the same way, a row
+ * per key: a `put` as measured for the synchronous one (assumed to bill
+ * alike), and a `delete` as one row whether or not the key was there, which
+ * nobody has measured either.
+ *
  * Attribution:
  * - the object: its id, resolved to the engine's role and key from a run
  *   object's run record, or from `_rm_meta` on any other;
@@ -485,6 +491,7 @@ function instrument(ctx: DurableObjectState): void {
     },
   });
   instrumentKv(ctx, obj, context);
+  instrumentAsyncKv(ctx, obj, context);
   for (const op of ["setAlarm", "deleteAlarm", "deleteAll"] as const) {
     const fn = (storage[op] as (...a: unknown[]) => Promise<unknown>).bind(storage);
     Object.defineProperty(storage, op, {
@@ -512,6 +519,46 @@ function instrument(ctx: DurableObjectState): void {
           sql: op,
           dropped,
         });
+        return fn(...args);
+      },
+    });
+  }
+}
+
+/**
+ * Count the asynchronous `put` and `delete` (see the header): a row per key.
+ * Reads are not counted, as no billed scenario makes one on a path it counts.
+ */
+function instrumentAsyncKv(ctx: DurableObjectState, obj: string, context: () => EntryContext | undefined): void {
+  const storage = ctx.storage as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  for (const op of ["put", "delete"] as const) {
+    const fn = storage[op]!.bind(storage);
+    Object.defineProperty(storage, op, {
+      configurable: true,
+      value: (...args: unknown[]) => {
+        if (!meter.paused) {
+          const keys =
+            typeof args[0] === "string"
+              ? [args[0]]
+              : Array.isArray(args[0])
+                ? (args[0] as string[])
+                : Object.keys(args[0] as Record<string, unknown>);
+          const ec = context();
+          for (const key of keys) {
+            meter.record({
+              obj,
+              entry: ec?.obj === obj ? ec.entry : "(outside)",
+              entryId: ec?.obj === obj ? ec.entryId : 0,
+              label: ec?.obj === obj ? ec.label : undefined,
+              mark: ec?.obj === obj ? ec.mark : undefined,
+              schema: false,
+              kind: op,
+              table: "(kv)",
+              sql: `async ${op} ${key}`,
+              kv: { written: 1, read: 0 },
+            });
+          }
+        }
         return fn(...args);
       },
     });
