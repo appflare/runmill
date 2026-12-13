@@ -16313,7 +16313,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Derived rather than minted, so acting on this target again after a
       // reset cut off its outcome names the replay it already made instead of
       // making a second one (see `deriveBulkReplayRunId`). The shard follows
-      // from the id, so the repeat reaches the shard holding the first item.
+      // from the id, so the repeat reaches the shard holding the first item,
+      // provided the task's queue and shard count did not change in between;
+      // and it finds the replay only while the replay run or its item is
+      // still there, not once retention has pruned it.
       const replayRunId = await deriveBulkReplayRunId(this.#who().key, runId);
       const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, shardsOf(queue)));
       const enqueued = await retryDOCall(() => {

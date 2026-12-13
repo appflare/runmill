@@ -217,6 +217,17 @@ export async function deriveTriggeredRunId(
  * actions replaying the same run derive different ids and make two runs,
  * which is what two actions ask for.
  *
+ * The protection is the queue item and the run object, and it lasts as long
+ * as one of them does. Once retention has pruned the replay run and its item
+ * is gone, a repeat finds nothing under the id and starts it again. A repeat
+ * follows the reset that caused it by a tick, or by the backoff of a callee
+ * in trouble (minutes), so this needs a retention shorter than that. It also
+ * assumes the task's queue and its shard count are the same on both
+ * attempts, since the shard is computed from them: a change in between sends
+ * the repeat to a shard that holds no item for the id, which admits it as a
+ * second item for the same run. Neither is guarded by a row of its own, which
+ * would cost a write per replay to cover a reset inside a tick.
+ *
  * The prefix differs from the other derivations', so no other call derives
  * the same id. The suffix is shaped as theirs are, and gives up the same
  * creation-time ordering, which nothing reads (see `deriveChildRunId`).

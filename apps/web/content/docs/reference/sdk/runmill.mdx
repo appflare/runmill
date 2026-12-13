@@ -1645,6 +1645,13 @@ Replays every target: each one starts a new run of the same task with the same
 payload and tags, recording the source in `RunSnapshot.replayOf`. The created
 run id is recorded on the member, so `bulk.get` links source to replay.
 
+The replay's run id is derived from the action and the run it replays, so an
+action that acts on a target again, after its object restarted between the
+enqueue and recording the outcome, finds the replay it made rather than making
+a second. That holds while the replay run or its queue item still exists, and
+as long as the task's queue and its shard count are unchanged in between. Two
+actions replaying the same run make two runs.
+
 ```ts
 // A filter: unbounded, and gated on confirmation.
 const { bulkId } = await bulk.replay(
