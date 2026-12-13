@@ -6,6 +6,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
+import { meter } from "./meter";
 import {
   type RunId,
   DEFAULT_INDEX_BUCKET_MS,
@@ -423,6 +424,40 @@ describe("queue depth samples", () => {
     const rows = await stored();
     expect(rows.find((r) => r.at === held.at)).toMatchObject({ pending: 100 });
     expect(rows.at(-1)).toMatchObject({ pending: 100 });
+  });
+
+  it("a new instance does not write a bucket's row again when it holds the same", { timeout: 60_000 }, async () => {
+    // A quiet shard's object is evicted between most runs. Each new
+    // instance's first dispatch reads the bucket's row and writes only what
+    // its reading adds to it.
+    const ns = env.RUNMILL_METER;
+    const name = queueDOName(testEnv, "evictq");
+    const id = ns.idFromName(name);
+    const q = () => ns.get(id) as unknown as QueueStub;
+    const from = meter.events.length;
+    for (let i = 0; i < 4; i++) {
+      await q().enqueue({ env: testEnv, queue: "evictq", taskId: "meter-busy", payload: payload(null) });
+      for (const deadline = Date.now() + 10_000; ; ) {
+        const st = await q().stats();
+        if (st.pending + st.executing + st.parked === 0) break;
+        if (Date.now() > deadline) throw new Error("the run did not finish");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      await runInDurableObject(ns.get(id), async (_i, state) => {
+        try {
+          state.abort("evicted between runs");
+        } catch {
+          // abort() throws once it has scheduled the reset.
+        }
+      }).catch(() => {});
+    }
+    const writes = meter.events
+      .slice(from)
+      .filter((ev) => ev.obj === id.toString() && /INSERT INTO queue_depth/.test(ev.sql) && (ev.cursor?.rowsWritten ?? 0) > 0);
+    // A row per bucket the four runs fell in, each written once: one bucket,
+    // or two when a minute turned while they ran.
+    const buckets = new Set(writes.map((ev) => String(ev.bindings?.[0])));
+    expect(writes.length, writes.map((ev) => JSON.stringify(ev.bindings)).join(" ")).toBe(buckets.size);
   });
 
   it("stores a bucket's peak once the shard empties", async () => {

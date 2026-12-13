@@ -10775,11 +10775,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * adds the peak in memory to what it reads. So the stored peak is exact
      * unless the instance is lost inside the bucket, and even then holds at
      * least half of the peak it saw: a burst that rises from nothing costs
-     * about two rows per doubling of its height in all.
+     * about a row per doubling of its height in all. A new instance reads
+     * the bucket's row before it writes (one row read), and writes only
+     * what a reading would add to it.
      */
     #sampleDepth(): number {
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
-      const last = this.#depthSample;
+      let last = this.#depthSample;
       // The two counts read every waiting and executing item, through their
       // indexes rather than the whole table. On a deep queue both are paced
       // (see `QUEUE_DEPTH_EXACT_BELOW`) and the last readings stand in
@@ -10814,17 +10816,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#depthCountedExecuting = executing;
       }
       if (!sameBucket) {
-        // The bucket before closes with its peak, then this one opens.
+        // The bucket before closes with its peak, then this one opens. A new
+        // instance may find this bucket's row already written, by the
+        // instance before it: that row is what the bucket holds, and this
+        // reading is weighed against it as any later reading in the bucket
+        // is, rather than written over it. A quiet shard's object is evicted
+        // between most runs, and writing the row blind cost it a row a run.
         if (last !== undefined) this.#storeDepth(last);
-        this.#depthSample = { at, pending, executing };
-        this.#storeDepth(this.#depthSample);
-        this.#trimDepth();
-        return pending;
+        const found = last === undefined ? this.#storedDepth(at) : undefined;
+        if (found === undefined) {
+          this.#depthSample = { at, pending, executing };
+          this.#storeDepth(this.#depthSample);
+          this.#trimDepth();
+          return pending;
+        }
+        this.#depthStored = found;
+        last = found;
       }
       const peak = {
         at,
-        pending: Math.max(pending, last.pending),
-        executing: Math.max(executing, last.executing),
+        pending: Math.max(pending, last!.pending),
+        executing: Math.max(executing, last!.executing),
       };
       this.#depthSample = peak;
       const stored = this.#depthStored;
@@ -10838,6 +10850,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#storeDepth(peak);
       }
       return pending;
+    }
+
+    /** The stored row of the bucket at `at`, if one is: one row read. */
+    #storedDepth(at: number): QueueDepthSample | undefined {
+      const row = this.#sql.exec(`SELECT pending, executing FROM queue_depth WHERE at = ?`, at).toArray()[0];
+      return row === undefined ? undefined : { at, pending: Number(row.pending), executing: Number(row.executing) };
     }
 
     /**
