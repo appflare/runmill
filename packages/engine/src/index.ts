@@ -376,7 +376,6 @@ export {
   ENGINE_FORMAT_VERSION,
   RUN_FORMAT,
   ensureFormat,
-  refuseNewerFormat,
   type FormatMeta,
   type Migration,
 } from "./storage/format";

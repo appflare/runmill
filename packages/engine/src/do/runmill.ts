@@ -5768,9 +5768,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Re-drive a settled run's duty list whenever the run is touched, so a
      * dropped alarm is not the end of it. `advanceClock` deletes pending alarms
-     * outright, and the same trick retention already relies on (contacting an
-     * older terminal run starts its retention period) gives the duties another
-     * chance from any read or wake.
+     * outright, and a read or wake gives the duties another chance.
      */
     async #reDriveDuties(): Promise<void> {
       // The common case is a terminal run with nothing outstanding, which costs
@@ -6058,12 +6056,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run) return false;
       if (isTerminalStatus(run.status)) {
         // Re-drive whatever this run still owes, in case a reset interrupted
-        // the terminal sequence. This used to re-issue `queue.finish` alone;
-        // the duty list generalizes it to every hop the terminal path makes,
-        // and a run that settled before the list existed is seeded with the
-        // finish and the retention arm that this branch used to do by hand.
+        // the terminal sequence.
         if (await this.#driveDuties("redrive")) return false;
-        // Contacting older terminal runs also starts their retention period.
+        // Nothing owed: re-arm retention, in case its alarm was dropped.
         await this.#armPruneAlarm();
         return false;
       }
@@ -9131,7 +9126,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const tracked = item !== undefined;
       const superseded =
         lease !== undefined &&
-        pendingVersion !== true &&
+        !pendingVersion &&
         item?.dispatchLease !== undefined &&
         item.dispatchLease > lease;
       if (superseded) {
@@ -9140,12 +9135,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             `lease ${item!.dispatchLease}; ignoring it`
         );
       } else if (item !== undefined && item.state !== "pending") {
-        this.#park(runId, resumeAt, pendingVersion === true, pass);
+        this.#park(runId, resumeAt, pendingVersion, pass);
       }
       await this.#dispatch(chain);
       // A `pending-version` release that found the item in line is confirmed
       // as well: the line dispatches the run, which is all the mark is for.
-      return { tracked, pendingVersion: tracked && pendingVersion === true };
+      return { tracked, pendingVersion: tracked && pendingVersion };
     }
 
     /**
@@ -9943,7 +9938,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql
           .exec(
             `SELECT 1 FROM queue_item WHERE run_id = ? AND state = 'executing' AND dispatch_ack = 0
-               AND COALESCE(dispatch_lease, leased_at) = ?`,
+               AND dispatch_lease = ?`,
             runId,
             lease
           )
@@ -10000,7 +9995,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // A range on the lease time rather than `leased_at + interval`, so
           // `queue_item_unacked` seeks to the overdue items instead of
           // reading every unacknowledged one.
-          `SELECT run_id, COALESCE(dispatch_lease, leased_at) AS lease FROM queue_item
+          `SELECT run_id, dispatch_lease AS lease FROM queue_item
              WHERE state = 'executing' AND dispatch_ack = 0
                AND leased_at IS NOT NULL AND leased_at <= ?
              ORDER BY leased_at ASC LIMIT ?`,
@@ -11505,10 +11500,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           : this.#nextTick(spec, now);
       await this.#commitSchedule(
         () => {
-          if (spec.id !== undefined) {
-            spec.version = this.#nextScheduleVersion(now);
-            this.#oweDirectoryState(spec, prev);
-          }
+          if (spec.id !== undefined) this.#oweDirectoryState(spec, prev, now);
           this.#setMeta("schedule_spec", JSON.stringify(spec));
           this.#setTicks({ next: next ?? null });
           this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
@@ -11676,8 +11668,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       };
       const next = spec.active ? this.#nextTick(spec, now) : undefined;
       await this.#commitSchedule(() => {
-        spec.version = this.#nextScheduleVersion(now);
-        this.#oweDirectoryState(spec, prev);
+        this.#oweDirectoryState(spec, prev, now);
         this.#setMeta("schedule_spec", JSON.stringify(spec));
         this.#setTicks({ next: next ?? null });
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
@@ -12074,13 +12065,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Owe the directories this schedule's current state: its row on its shard
-     * and on its owner, and a removal from the owner it had before, when that
-     * changed. Only ever called inside the transaction that stores `spec`.
+     * Give `spec` its next version and owe the directories its state: its row
+     * on its shard and on its owner, and a removal from the owner it had
+     * before, when that changed. Only ever called inside the transaction that
+     * stores `spec`.
      */
-    #oweDirectoryState(spec: ScheduleSpec, prev: ScheduleSpec | undefined): void {
+    #oweDirectoryState(spec: ScheduleSpec, prev: ScheduleSpec | undefined, now: number): void {
       const owed = this.#loadDirOwed() ?? { ops: {}, a: 0 };
-      const v = spec.version!;
+      const v = this.#nextScheduleVersion(now);
+      spec.version = v;
       owed.ops.shard = { op: "put", v };
       if (spec.externalId !== undefined) owed.ops[`owner:${spec.externalId}`] = { op: "put", v };
       const before = prev?.externalId;
@@ -12184,8 +12177,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // discharges an older debt too.
       const spec = this.#loadScheduleSpec();
       // A put outlives its schedule only if the delete forgot to replace it,
-      // which it does not; nothing to send either way.
-      if (spec?.id === undefined) return;
+      // which it does not; nothing to send either way. A dynamic schedule
+      // stores its id, its two times and its version together.
+      if (
+        spec?.id === undefined ||
+        spec.createdAt === undefined ||
+        spec.updatedAt === undefined ||
+        spec.version === undefined
+      ) {
+        return;
+      }
       if (owner !== undefined && owner !== spec.externalId) return;
       const entry: ScheduleDirEntry = {
         taskId: spec.taskId,
@@ -12196,10 +12197,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         everyMs: spec.everyMs,
         timezone: spec.timezone,
         anchor: spec.anchor,
-        // A dynamic schedule stores these with its id.
-        createdAt: spec.createdAt!,
-        updatedAt: spec.updatedAt!,
-        version: spec.version!,
+        createdAt: spec.createdAt,
+        updatedAt: spec.updatedAt,
+        version: spec.version,
       };
       const key = owner ?? String(shardIndexFor(`${spec.taskId}::${spec.id}`, SCHEDULE_DIR_SHARDS));
       const name =
@@ -15050,8 +15050,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #settleBatchIfDone(chain = 0): Promise<void> {
       // Counters are never load-bearing for correctness. `settled` is checked
       // against the members themselves before it is compared to the total, so a
-      // bump lost to a storage fault older than the transaction in
-      // `#recordBatchOutcome` cannot hold a finished batch open.
+      // bump that never landed cannot hold a finished batch open.
       this.#repairBatchCounters();
       const meta = this.#batchRow();
       if (meta === undefined || !meta.sealed || meta.total === undefined) return;
@@ -15465,8 +15464,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         notified: !!raw.notified,
         notifyAttempts: Number(raw.notify_attempts),
         cancelSweeps: Number(raw.cancel_sweeps),
-        reconcileAttempts: Number(raw.reconcile_attempts ?? 0),
-        reconcileCursor: Number(raw.reconcile_cursor ?? 0),
+        reconcileAttempts: Number(raw.reconcile_attempts),
+        reconcileCursor: Number(raw.reconcile_cursor),
         createdAt: Number(raw.created_at),
         updatedAt: Number(raw.updated_at),
         settledAt: raw.settled_at === null ? undefined : Number(raw.settled_at),
@@ -16091,8 +16090,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #settleBulkIfDone(): Promise<void> {
       // Counters are never load-bearing for correctness. Before an action is
       // finalized its meta row is checked against the members themselves, so a
-      // bump lost to a storage fault older than the transaction below cannot
-      // finish an action with totals that do not add up.
+      // bump that never landed cannot finish an action with totals that do not
+      // add up.
       this.#repairBulkCounters();
       const meta = this.#bulkRow();
       if (meta === undefined) return;
@@ -16244,8 +16243,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Recount an action from its members and repair the meta row when the two
      * disagree. The members are the record of what happened; the counters are a
-     * cache of them, and a cache that a storage fault could desynchronize
-     * before the coupled writes above became transactions.
+     * cache of them.
      *
      * A member's `state` is its outcome, so the whole recount is one
      * `GROUP BY state` covered by `bulk_member_state`, plus the row count for

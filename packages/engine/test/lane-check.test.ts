@@ -70,8 +70,8 @@ function rng(seed: number): () => number {
   };
 }
 
-const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at)
-  VALUES (?, 't', 'null', ?, ?, ?, 0, ?, ?, 1, 0)`;
+const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at, seq)
+  VALUES (?, 't', 'null', ?, ?, ?, 0, ?, ?, 1, 0, 0)`;
 
 /**
  * Fill a fresh object's queue with `keys` lanes of random depth, through the
