@@ -1664,7 +1664,9 @@ bulk.cancel(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResul
 
 Cancels every target. A run that had already reached a terminal state is skipped
 with the reason `already-terminal`, which is not a failure: the run is stopped,
-which is what was asked. A run id with no object behind it is skipped as
+which is what was asked. A run this action canceled itself, on a call whose
+answer was lost and which it therefore sent again, is `done`: the run records
+which action canceled it. A run id with no object behind it is skipped as
 `run-not-found`, and a run that is still queued and has never been dispatched
 looks the same, because `runs.cancel` reaches those by sweeping every queue
 shard and that costs too much to repeat per target. Every run a filter resolves

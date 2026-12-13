@@ -11,16 +11,18 @@
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   bulkDirDOName,
   bulkDOName,
+  chaosFaults,
   isBulkId,
   newBulkId,
   newRunId,
   parseDOName,
   queueDOName,
   runDOName,
+  setChaosInjector,
   type BulkDirectoryRow,
   type BulkFilter,
   type BulkId,
@@ -81,6 +83,7 @@ let testEnv = "";
 beforeEach(() => {
   testEnv = `blk${++uniq}`;
 });
+afterEach(() => setChaosInjector(testEnv, undefined));
 
 const stub = <T>(name: string, ns: DurableObjectNamespace = env.RUNMILL) =>
   ns.get(ns.idFromName(name)) as unknown as T;
@@ -321,6 +324,35 @@ describe("bulk selection actions", () => {
     const { members } = await membersOf(bulkId);
     expect(members).toHaveLength(1);
     expect((await snapshotOf(runId)).status).toBe("canceled");
+  });
+
+  it("counts a cancel it repeated because the first reply was lost as done", { timeout: 30_000 }, async () => {
+    // Each run's first cancel stops the run and then loses its reply, so the
+    // retry finds the run already canceled. The run says this action is
+    // what canceled it, so the target is done, not skipped as terminal.
+    const runIds = [await parked("lost-0"), await parked("lost-1"), await parked("lost-2")];
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      modes: ["after-retry"],
+      roles: ["run"],
+      methods: ["cancel"],
+      maxFaults: 3,
+    });
+    const bulkId = await startBulk("cancel", { runIds });
+    const record = await finished(bulkId);
+    expect(chaosFaults(testEnv)).toHaveLength(3);
+    expect([record.done, record.skipped, record.failed]).toEqual([3, 0, 0]);
+    for (const runId of runIds) expect((await snapshotOf(runId)).status).toBe("canceled");
+  });
+
+  it("skips a run someone else canceled first as already terminal", { timeout: 30_000 }, async () => {
+    const runId = await parked("theirs");
+    await stub<RunStub>(runDOName(testEnv, runId)).cancel();
+    const record = await finished(await startBulk("cancel", { runIds: [runId] }));
+    expect([record.done, record.skipped]).toEqual([0, 1]);
+    const { members } = await membersOf(record.bulkId);
+    expect(members[0]!.reason).toBe("already-terminal");
   });
 
   it("plants a record on an unknown id without stalling the targets behind it", { timeout: 30_000 }, async () => {

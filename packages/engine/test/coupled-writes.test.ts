@@ -11,12 +11,14 @@
  * and park its parent forever, because a batch waiting on children arms no
  * alarm and nothing else ever revisits it.
  *
- * Three layers are covered here. Each coupled pair now runs inside
- * `transactionSync`, so a throw rolls both statements back and leaves the work
- * retryable. Transient SQLite memory pressure is classified as retryable, so
- * `retryDOCall` absorbs it rather than turning it into an outcome. And the
- * counters are recounted from the members before anything is finalized, so
- * they can never be the only copy of what happened.
+ * Three layers are covered here. A batch's coupled pairs, and a bulk
+ * action's abort sweep, run inside `transactionSync`, so a throw rolls both
+ * statements back and leaves the work retryable. A bulk member's outcome is a
+ * single write, and the action's counters are a cache of its members: moved
+ * once a tick and recounted before anything is finalized, so they are never
+ * the only copy of what happened. And transient SQLite memory pressure is
+ * classified as retryable, so `retryDOCall` absorbs it rather than turning it
+ * into an outcome.
  *
  * The injector fires between the two halves of each pair. It can throw, which
  * is the transient fault, or it can drop the dependent write, which the
@@ -256,6 +258,9 @@ describe("bulk coupled writes", () => {
     expect(record.skipped).toBe(counts.skipped);
     expect(record.failed).toBe(counts.failed);
     expect(record.failed).toBe(0);
+    // The member acted on twice is done, not skipped as already terminal:
+    // the run names this action as the canceler it heard from first.
+    expect(record.done).toBe(3);
     for (const member of page.members) expect(member.error).toBeUndefined();
     // Every run was reached, the one acted on twice included.
     for (const runId of runIds) expect((await snapshotOf(runId)).status).toBe("canceled");

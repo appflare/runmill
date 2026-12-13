@@ -674,6 +674,12 @@ export interface RunCancelResult {
   taskId?: string;
   /** Status the run held when the call arrived, when the object held one. */
   status?: RunStatus;
+  /**
+   * The `by` of the cancel that stopped the run or planted the record, when
+   * that cancel named one. A caller that names itself tells its own cancel,
+   * repeated because the first reply was lost, from someone else's.
+   */
+  by?: string;
 }
 
 /** Task, payload, and routing needed to start the same work again. */
@@ -891,6 +897,8 @@ function canonicalJson(value: unknown): string {
 interface CancelRecord {
   format: number;
   pruneAt: number;
+  /** Who planted it, when the cancel named itself; the run takes it as `canceledBy`. */
+  by?: string;
 }
 
 /** What a run object's `run` key holds: its run, or a cancel that came first. */
@@ -955,6 +963,12 @@ interface RunRow {
   indexState: IndexState;
   /** The run's passes: which settled and which were cut off (see `#openPass`). */
   passLog?: PassLog;
+  /**
+   * The `by` the cancel that ended this run named, if it named one. It rides
+   * on the run record the cancel writes anyway, so telling a repeated cancel
+   * from someone else's costs no row of its own.
+   */
+  canceledBy?: string;
   /**
    * The waits on a directory token this run parked on whose token object may
    * hold a row for them, as memo key to token id: what a status write looks
@@ -1520,7 +1534,7 @@ interface BatchStubApi {
 
 /** A run object seen from a batch object, which cancels members through it. */
 interface RunCancelStubApi {
-  cancel(): Promise<RunCancelResult>;
+  cancel(args?: { by?: string }): Promise<RunCancelResult>;
   getState(): Promise<RunSnapshot>;
 }
 
@@ -3774,6 +3788,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         info,
         duties: canceled ? { p: [...DUTIES_CANCELED], a: 0 } : undefined,
         pruneAt: cancelRecord?.pruneAt,
+        canceledBy: cancelRecord?.by,
         indexState,
         ...first?.fields,
       });
@@ -3834,31 +3849,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * has to reimplement cancel-before-start or decide for itself what a
      * missing object means.
      */
-    async cancel(): Promise<RunCancelResult> {
+    async cancel(args?: { by?: string }): Promise<RunCancelResult> {
       this.#ensure();
       if (this.#named()) this.#assertRole("run", "cancel");
+      const by = args?.by;
       const run = this.#loadRun();
       if (!run) {
-        if (this.#cancelRecord() !== undefined) {
+        const held = this.#cancelRecord();
+        if (held !== undefined) {
           // The record is already there, so this call changed nothing. The
           // cancel still stands: whoever planted it gets the credit.
-          return { canceled: false, pending: true };
+          return { canceled: false, pending: true, by: held.by };
         }
         // Only a run is ever canceled, so the record is kept as a run
         // object's `run` key, which the first start then replaces with the
         // run (see `CancelRecord`).
         if (!this.#hasStorage()) this.#create("run");
-        await this.#keepCancelRecord();
-        return { canceled: true, pending: true };
+        await this.#keepCancelRecord(by);
+        return { canceled: true, pending: true, by };
       }
       if (isTerminalStatus(run.status)) {
-        return { canceled: false, pending: false, taskId: run.taskId, status: run.status };
+        return { canceled: false, pending: false, taskId: run.taskId, status: run.status, by: run.canceledBy };
       }
       this.#update({
         status: "canceled",
         error: CANCEL_ERROR,
         duties: DUTIES_CANCELED,
         closeAttempt: { error: CANCEL_ERROR },
+        canceledBy: by,
       });
       // A pass in flight learns of the cancel through its signal. For an app
       // pass that is the request closing, which is how the app sees it too.
@@ -3872,7 +3890,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // queue release, the parent notify, and retention, as it always did.
       await this.#deleteAlarm();
       await this.#driveDuties("wait");
-      return { canceled: true, pending: false, taskId: run.taskId, status: "canceled" };
+      return { canceled: true, pending: false, taskId: run.taskId, status: "canceled", by };
     }
 
     /**
@@ -5350,6 +5368,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       tokenWait?: { key: string; tokenId: string };
       /** The pass whose settle this is, raised into the pass log's `end`. */
       closesPass?: number;
+      /** The `by` of the cancel this write records, kept as `canceledBy`. */
+      canceledBy?: string;
     }): void {
       // A terminal status is final, so this write refuses to leave one. Every
       // caller already checks, but every one of those checks is separated from
@@ -5418,6 +5438,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             duties: duties ?? before.duties,
             passLog: passLog ?? before.passLog,
             regs,
+            canceledBy: fields.canceledBy ?? before.canceledBy,
           });
         }
         // The record is in key-value storage and the rows below in SQL: one
@@ -5861,9 +5882,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * of the same id finds the record already there, returns early, and
      * never reaches this.
      */
-    async #keepCancelRecord(): Promise<void> {
+    async #keepCancelRecord(by?: string): Promise<void> {
       const at = Date.now() + cancelRecordTtlMs;
-      this.#putCancelRecord({ pruneAt: at });
+      this.#putCancelRecord(by === undefined ? { pruneAt: at } : { pruneAt: at, by });
       await this.#armAlarmAt(at);
     }
 
@@ -16260,7 +16281,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         //
         // Dropping the read also halves the calls a cancel target costs, which
         // is why a cancel action no longer drains slower than a replay one.
-        const result = await retryDOCall(() => runStub().cancel());
+        // The cancel names this action, so a repeat of it, after a reset cut
+        // off the outcome of the first, is told from a cancel by someone else.
+        const bulkId = this.#who().key;
+        const result = await retryDOCall(() => runStub().cancel({ by: bulkId }));
         if (result.pending) {
           // No object held this run, so the record is what was planted. The
           // target is done: the cancel is committed and the dispatch cannot
@@ -16269,7 +16293,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // The run object marks itself terminal before it answers, so a run
         // that settled on its own reports that it was not canceled.
-        return result.canceled
+        // A run this action canceled already, on a call whose reply was
+        // lost, reports the action as its canceler: the target is done.
+        return result.canceled || (result.status === "canceled" && result.by === bulkId)
           ? { outcome: "done", taskId: result.taskId }
           : { outcome: "skipped", reason: "already-terminal", taskId: result.taskId };
       }
