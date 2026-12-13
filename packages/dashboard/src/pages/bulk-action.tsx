@@ -348,6 +348,27 @@ export function BulkActionPage() {
                 }
               />
 
+              {record.retrying !== undefined && record.status === "acting" && (
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 border border-border px-3 py-2 text-[11px]">
+                  <span className="text-muted-foreground">Waiting on</span>
+                  <RunId
+                    id={record.retrying.runId}
+                    to={`/runs/${encodeURIComponent(record.retrying.runId)}`}
+                    className="text-[11px]"
+                  />
+                  <span
+                    className="text-muted-foreground"
+                    title={formatAbsoluteTime(record.retrying.since)}
+                  >
+                    failing since {formatRelativeTime(record.retrying.since)}:
+                  </span>
+                  <span className="font-mono text-status-error">{record.retrying.error.message}</span>
+                  <span className="basis-full text-muted-foreground">
+                    The action retries on its own, a second to a minute apart, and records the target failed once it has been failing for four minutes.
+                  </span>
+                </div>
+              )}
+
               <dl className="grid grid-cols-2 gap-x-8 gap-y-1.5 text-[11px] sm:grid-cols-4">
                 <div>
                   <dt className="text-muted-foreground">Kind</dt>

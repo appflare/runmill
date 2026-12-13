@@ -437,6 +437,15 @@ export interface BulkRecord {
   createdAt: number;
   updatedAt: number;
   finishedAt?: number;
+  /** The target the action is waiting on while its call fails transiently. */
+  retrying?: BulkRetrying;
+}
+
+/** The target a bulk action is waiting on, since when, and its last error. */
+export interface BulkRetrying {
+  runId: RunId;
+  since: number;
+  error: { name: string; message: string };
 }
 
 /** One target and what the action did to it. */

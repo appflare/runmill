@@ -49,6 +49,7 @@ export type {
   BulkMemberState,
   BulkOutcome,
   BulkRecord,
+  BulkRetrying,
   BulkSkipReason,
   BulkSource,
   BulkStartResult,

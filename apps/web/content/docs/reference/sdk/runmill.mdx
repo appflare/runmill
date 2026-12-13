@@ -1764,6 +1764,12 @@ interface BulkRecord {
   updatedAt: number;
   /** First time the action reached `completed` or `aborted`. */
   finishedAt?: number;
+  /**
+   * The target the action is waiting on while its call keeps failing with a
+   * transient error: since when, and the last error. Absent when nothing is
+   * blocking it.
+   */
+  retrying?: { runId: RunId; since: number; error: { name: string; message: string } };
 }
 ```
 

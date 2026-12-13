@@ -1812,6 +1812,7 @@ Response `200`:
 | `resolvedSince` | number? | Inclusive `listedAt` lower bound the action actually swept. Absent for a selection |
 | `resolvedUntil` | number? | Inclusive `listedAt` upper bound the action actually swept. Absent for a selection |
 | `finishedAt` | number? | Epoch ms the action first reached `completed` or `aborted` |
+| `retrying` | object? | `{ runId, since, error }`: the target the action is waiting on because its call keeps failing with a transient error, since when (epoch ms) and the last `{ name, message }`. The action is backing off, not stuck, and records the target `failed` once it has been failing for four minutes. Absent when nothing is blocking it |
 
 Each `members` entry:
 
