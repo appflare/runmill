@@ -47,6 +47,10 @@ describes what this release does rather than what it changes.
   when the shard empties, and once more when the next minute opens with the
   minute's closing peak; so a busy shard writes a few rows a minute for it,
   shared by every run in the minute.
+- A queue's `concurrency` must be a whole number of at least 1 wherever it
+  reaches the engine: `createRunmill`, an app's manifest (`registerApp`
+  refuses the whole manifest) and a queue shard's own configuration all
+  refuse any other value with an `EngineError`.
 - **Running the engine locally needs `ctx.storage.kv`**, the synchronous
   key-value storage of SQLite-backed Durable Objects. Cloudflare has it
   everywhere; `wrangler dev` and `@cloudflare/vitest-pool-workers` have it
