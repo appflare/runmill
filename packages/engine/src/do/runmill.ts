@@ -3145,25 +3145,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #storedFormat(): number | undefined {
       if (!this.#probed) {
-        this.#probed = true;
-        this.#probedFormat = undefined;
-        this.#heldRun = undefined;
+        let format: number | undefined;
+        let heldRun: RunKeyValue | undefined;
         const meta = this.#sql
           .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
           .toArray().length;
         if (meta > 0) {
           const v = metaGet(this.#sql, "format_version");
-          this.#probedFormat = v === undefined ? undefined : Number(v);
+          format = v === undefined ? undefined : Number(v);
         } else {
           const held = this.#kv.get<RunKeyValue>(RUN_KEY);
           if (held !== undefined) {
+            // Refused on every call, not only the first: the probe is kept
+            // only once it has read a format it can answer with.
             if (typeof held.format !== "number") {
               throw new EngineError(`this run object's "${RUN_KEY}" key carries no numeric format`);
             }
-            this.#heldRun = held;
-            this.#probedFormat = held.format;
+            heldRun = held;
+            format = held.format;
           }
         }
+        this.#probed = true;
+        this.#probedFormat = format;
+        this.#heldRun = heldRun;
       }
       return this.#probedFormat;
     }

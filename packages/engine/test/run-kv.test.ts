@@ -209,7 +209,7 @@ describe("a run object's format", () => {
     }));
 
   /** Change the object's `run` key, then drop the instance so the next call opens it again. */
-  async function setFormat(name: string, format: number): Promise<void> {
+  async function setFormat(name: string, format: unknown): Promise<void> {
     await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
       const held = state.storage.kv.get<Record<string, unknown>>("run")!;
       state.storage.kv.put("run", { ...held, format });
@@ -315,6 +315,28 @@ describe("a run object's format", () => {
     // Put back, the run carries on.
     await setFormat(parked, ENGINE_FORMAT_VERSION);
     expect((await settled(() => parkedStub().getState())).value?.status).toBe("waiting");
+  });
+
+  it("refuses a format that is not a number on every call, not only the first", async () => {
+    const envName = `kv-fmt-nan-${++seq}`;
+    const runId = `run_kvfmtnan${seq}` as RunId;
+    const name = runDOName(envName, runId);
+    const stub = () => raw(env.RUNMILL, name) as unknown as RunStub;
+    expect(
+      (await stub().start({ env: envName, runId, taskId: "approval", payload: superjson.stringify(null) })).status
+    ).toBe("waiting");
+    await setFormat(name, String(ENGINE_FORMAT_VERSION + 1));
+    const before = await contents(name);
+    const refused = "carries no numeric format";
+    // The same instance answers each of these in turn.
+    expect((await settled(() => stub().getState())).error).toContain(refused);
+    expect((await settled(() => stub().getState())).error).toContain(refused);
+    expect((await settled(() => stub().cancel())).error).toContain(refused);
+    expect((await settled(() => stub().start({ env: envName, runId, taskId: "simple", payload: "null" }))).error).toContain(
+      refused
+    );
+    expect((await settled(() => stub().destroy())).error).toContain(refused);
+    expect(await contents(name)).toEqual(before);
   });
 });
 
