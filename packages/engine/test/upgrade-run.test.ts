@@ -22,6 +22,7 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
+import { readRun, readSteps } from "./fixtures/run-record";
 import { rebuildAtFormat } from "./legacy-run";
 
 interface RunStub {
@@ -37,17 +38,21 @@ const HOUR = parseDuration("1h");
 let seq = 0;
 
 /**
- * A run row's moved columns, JSON parsed and with null members dropped: the
- * rung builds its JSON in SQL, which spells an absent member as null.
+ * What rung 32 moved onto the run's record, with null and absent members
+ * dropped: the rung builds its JSON in SQL, which spells an absent member as
+ * null.
  */
-function movedColumns(row: Record<string, SqlStorageValue>): Record<string, unknown> {
+function movedFields(state: DurableObjectState): Record<string, unknown> {
   const strip = (v: unknown): unknown =>
     v !== null && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null).map(([k, x]) => [k, strip(x)]))
+      ? Object.fromEntries(Object.entries(v).filter(([, x]) => x !== null && x !== undefined).map(([k, x]) => [k, strip(x)]))
       : v;
-  return Object.fromEntries(
-    Object.entries(row).map(([k, v]) => [k, typeof v === "string" && v.startsWith("{") ? strip(JSON.parse(v)) : v])
-  );
+  const r = readRun(state)!;
+  const { info, pass, passLease, dispatchLease, attempt, version, duties, pruneAt, indexState, updatedAt } = r;
+  return strip({ info, pass, passLease, dispatchLease, attempt, version, duties, pruneAt, indexState, updatedAt }) as Record<
+    string,
+    unknown
+  >;
 }
 
 /** Retry a call that may land on an instance a reset just dropped. */
@@ -107,11 +112,9 @@ describe("a run stored before format 32", () => {
 
       // Back to the way an engine at `format` left it, then a fresh instance,
       // so the next call migrates the way a deploy would.
-      const moved = `SELECT info, pass, pass_lease, dispatch_lease, attempt, version, duties, prune_at,
-                            index_state, updated_at FROM run`;
       const rowBefore = await runInDurableObject(stub() as unknown as DurableObjectStub, async (_i, state) => {
-        const row = movedColumns(state.storage.sql.exec(moved).one());
-        rebuildAtFormat(state.storage.sql, format);
+        const row = movedFields(state);
+        rebuildAtFormat(state, format);
         const at = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value;
         expect(at).toBe(String(format));
         return row;
@@ -130,13 +133,17 @@ describe("a run stored before format 32", () => {
       expect(await stub().logs()).toEqual(logsBefore);
       // The spans an engine before 32 kept in `run_span` read as they did on the memo rows.
       expect(await stub().getTrace()).toEqual(traceBefore);
-      // The rung moved the run's bookkeeping back onto its row, as it was.
+      // The rung moved the run's bookkeeping back onto its row, as it was,
+      // and the engine moved the row and its steps into key-value storage.
       await runInDurableObject(stub() as unknown as DurableObjectStub, async (_i, state) => {
         const sql = state.storage.sql;
         expect(sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value).toBe(
           String(ENGINE_FORMAT_VERSION)
         );
-        expect(movedColumns(sql.exec(moved).one())).toEqual(rowBefore);
+        expect(movedFields(state)).toEqual(rowBefore);
+        expect(sql.exec(`SELECT COUNT(*) AS n FROM run`).one().n).toBe(0);
+        expect(sql.exec(`SELECT COUNT(*) AS n FROM memo`).one().n).toBe(0);
+        expect(readSteps(state).map((m) => m.kind).sort()).toEqual(["sleep", "step", "step", "token"]);
         const left = sql
           .exec(`SELECT key FROM _rm_meta WHERE key IN ('pass_count', 'pass_lease', 'dispatch_lease', 'index_stamp', 'index_at')`)
           .toArray();
@@ -165,13 +172,14 @@ describe("a token wait stored before format 32", () => {
     const stub = () => ns.get(ns.idFromName(name)) as unknown as RunStub;
     const object = () => stub() as unknown as DurableObjectStub;
     const memoOf = () =>
-      runInDurableObject(object(), async (_i, state) =>
-        state.storage.sql.exec(`SELECT key, took, token_reg FROM memo WHERE kind = 'token'`).one()
-      );
+      runInDurableObject(object(), async (_i, state) => {
+        const { key, took, tokenReg } = readSteps(state).find((m) => m.kind === "token")!;
+        return { key, took, tokenReg };
+      });
     /** Rebuild at format 31, check what it kept where, and reset so the next call climbs the ladder. */
     const downAndUp = async (expectMeta: string) => {
       await runInDurableObject(object(), async (_i, state) => {
-        rebuildAtFormat(state.storage.sql, 31);
+        rebuildAtFormat(state, 31);
         const keys = state.storage.sql
           .exec(`SELECT key FROM _rm_meta WHERE key LIKE 'token%'`)
           .toArray()
@@ -191,7 +199,7 @@ describe("a token wait stored before format 32", () => {
     const parked = await stub().start({ env: envName, runId, taskId: "approval", payload: superjson.stringify(null) });
     expect(parked.status).toBe("waiting");
     const wait = await memoOf();
-    expect(wait.token_reg).toBe(1);
+    expect(wait.tokenReg).toBe(true);
     await downAndUp("token_reg:");
     const upgraded = await settled(() => stub().getState());
     expect(upgraded.status).toBe("waiting");
@@ -206,8 +214,8 @@ describe("a token wait stored before format 32", () => {
     const done = await until(() => stub().getState(), (s) => s.status === "completed", "the run never finished");
     expect(superjson.parse(done.output!)).toBe("approved by upgrade");
     const taken = await memoOf();
-    expect(taken.token_reg).toBeNull();
-    expect(taken.took).not.toBeNull();
+    expect(taken.tokenReg).toBeUndefined();
+    expect(taken.took).toBeDefined();
 
     // The delivery it took is still answered as taken after another upgrade.
     await downAndUp("token_took:");

@@ -37,6 +37,7 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { counters, slotHold } from "./fixtures/worker";
+import { deleteSteps, editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -478,13 +479,12 @@ describe("a start whose run row landed without its first pass", () => {
     // Put the object back where the reset left it: the row, and nothing a
     // pass wrote.
     await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
-      const sql = state.storage.sql;
-      // Everything the first pass's opening wrote is on the run row.
-      sql.exec(`DELETE FROM memo`);
-      sql.exec(
-        `UPDATE run SET status = 'running', started_at = NULL, pass = NULL, pass_lease = NULL,
-           dispatch_lease = NULL, attempt = NULL, version = NULL`
-      );
+      // Everything the first pass's opening wrote is on the run record.
+      deleteSteps(state);
+      editRun(state, (run) => {
+        run.status = "running";
+        for (const field of ["startedAt", "pass", "passLease", "dispatchLease", "attempt", "version"]) delete run[field];
+      });
     });
     // And the reset itself: the instance that ran the pass is gone.
     await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
@@ -594,19 +594,20 @@ describe("an abandoned pass, rescued only while that is safe", () => {
   const holds = () => counters["hold-slot.runs"] ?? 0;
   const passOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
-      Number(state.storage.sql.exec(`SELECT pass FROM run`).toArray()[0]!.pass)
+      Number(readRun(state)!.pass)
     );
   /** Leave the run's latest pass open and unsettled, as a reset inside it does, under `lease`. */
   const abandonNextPass = (runId: RunId, lease: number, session?: string) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
       const sql = state.storage.sql;
-      sql.exec(
-        `UPDATE run SET pass = pass + 1, pass_log = json_set(pass_log, '$.pass', pass + 1), dispatch_lease = ?`,
-        lease
-      );
+      editRun(state, (run) => {
+        run.pass += 1;
+        run.passLog = { ...run.passLog, pass: run.pass };
+        run.dispatchLease = lease;
+      });
       if (session !== undefined) {
         // An app's pass, by its own record: a session for the pass.
-        const pass = Number(sql.exec(`SELECT pass FROM run`).toArray()[0]!.pass);
+        const pass = Number(readRun(state)!.pass);
         sql.exec(`CREATE TABLE IF NOT EXISTS run_session (
           pass INTEGER PRIMARY KEY, attempt INTEGER NOT NULL, ticket TEXT NOT NULL, app TEXT NOT NULL,
           app_url TEXT NOT NULL, deployment_id TEXT, region TEXT, state TEXT NOT NULL,

@@ -502,7 +502,7 @@ describe("upgrading a run stored at v22", () => {
     // `rebuildAtFormat`). Then drop the instance, so the next call migrates
     // the way a fresh deploy would.
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
-      rebuildAtFormat(state.storage.sql, 22);
+      rebuildAtFormat(state, 22);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
       try {

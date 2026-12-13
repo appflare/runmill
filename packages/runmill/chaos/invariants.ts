@@ -969,10 +969,9 @@ async function alertDutyState(
   ) as unknown as DurableObjectStub;
   try {
     return await runInDurableObject(stub, async (_instance, state) => {
-      // The duty list is a column of the run's row (see the engine's `run-store.ts`).
-      const raw = state.storage.sql.exec(`SELECT duties FROM run`).toArray()[0]?.duties;
-      const record =
-        raw === undefined || raw === null ? undefined : (JSON.parse(String(raw)) as { p: string[]; a: number });
+      // The duty list is a field of the run record, in the run object's
+      // key-value storage (see the engine's `run-store.ts`).
+      const record = state.storage.kv.get<{ duties?: { p: string[]; a: number } }>("run")?.duties;
       const owed = record?.p.includes("alert") ?? false;
       const alarmAt = await state.storage.getAlarm();
       const retryAt =

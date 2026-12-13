@@ -804,6 +804,12 @@ export const registry: TaskRegistry = {
     run: async (payload: { blob: string }) => payload.blob.length,
   },
 
+  /** Return the payload's blob: an output as large as the payload. */
+  "echo-blob": {
+    id: "echo-blob",
+    run: async (payload: { blob: string }) => payload.blob,
+  },
+
   /** Return a value of the requested size. */
   "big-output": {
     id: "big-output",

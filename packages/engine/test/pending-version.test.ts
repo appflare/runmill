@@ -37,6 +37,7 @@ import {
   type TaskContext,
 } from "../src/index";
 import { appControl, appRegistry, counters, registry } from "./fixtures/worker";
+import { readRun, readRunMeta } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -239,19 +240,14 @@ async function ladder(name = "solo", namespace = ns()) {
 /** A run object's alarm and one of its metadata keys. */
 async function runMeta(runId: RunId, key: string) {
   return runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => {
-    const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0];
-    return { value: row === undefined ? undefined : String(row.value), alarm: await state.storage.getAlarm() };
+    return { value: readRunMeta(state, key), alarm: await state.storage.getAlarm() };
   });
 }
 
 /** Whether a run object holds any state at all. */
 async function exists(runId: RunId): Promise<boolean> {
   return runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => {
-    const tables = state.storage.sql
-      .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'run'`)
-      .toArray();
-    if (tables.length === 0) return false;
-    return state.storage.sql.exec(`SELECT 1 FROM run`).toArray().length > 0;
+    return readRun(state) !== undefined;
   });
 }
 

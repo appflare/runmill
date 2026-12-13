@@ -103,11 +103,11 @@ export function formatRefusalEnv(): string | undefined {
 let runRowCheck = false;
 
 /**
- * Make every run object compare the run row it holds in memory with a fresh
- * read each time it uses it, and throw when they differ. The object reads the
- * row once and drops its copy on any write through its own SQL handle; a
- * write that goes around that handle (a raw statement, a new code path) would
- * leave the copy stale without a sign. The engine's test suite runs with this
+ * Make every run object compare the run record it holds in memory with a
+ * fresh read each time it uses it, and throw when they differ. The object
+ * reads the record once and keeps its copy in step with every write it makes
+ * through `#putRun`; a write that goes around it (a raw `kv.put`, a new code
+ * path) would leave the copy stale without a sign. The engine's test suite runs with this
  * on. Production never sets it, so the cost there is one boolean read.
  */
 export function setRunRowCheck(on: boolean): void {

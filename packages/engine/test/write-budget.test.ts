@@ -24,23 +24,25 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 26, or 27 when the run's dispatch opens a new queue depth bucket
+ * Measured 21, or 22 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 27;
+const WARM_BUDGET = 22;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 66, or 67 when the clock opens a second queue depth bucket while it runs.
+ * Measured 61, or 62 when the clock opens a second queue depth bucket while it runs.
  */
-const COLD_BUDGET = 67;
+const COLD_BUDGET = 62;
 
 /**
  * Rows the run object itself writes, schema and alarms included. Lower as
- * cuts land. A 5-step run: its schema and identity (5), the `memo` table its
- * first step creates (2), the start with its first pass open (1), one row per
- * step (5), the settle (1), the duty list's last write (1) and two alarms.
+ * cuts land. A 5-step run: its `_rm_meta` view, which is its format and
+ * identity (2), the start with its first pass open (1), one key per step
+ * (5), the settle (1), the duty list's last write (1) and two alarms. The
+ * record and steps are key-value entries, a row each, in no table of their
+ * own (see `run-store.ts`).
  */
-const RUN_OBJECT_BUDGET = { fiveSteps: 17, perStep: 1, trivial: 10 };
+const RUN_OBJECT_BUDGET = { fiveSteps: 12, perStep: 1, trivial: 7 };
 
 /**
  * Rows the run object writes for a run that parks once and resumes, schema and
@@ -48,7 +50,7 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 17, perStep: 1, trivial: 10 };
  * token object holds it on the wait's own memo row, so it costs no more than
  * a sleep.
  */
-const PARKED_RUN_BUDGET = { sleep: 19, token: 17 };
+const PARKED_RUN_BUDGET = { sleep: 14, token: 12 };
 
 /**
  * Memo rows a parent writes for each further child it awaits in turn: the
@@ -59,7 +61,10 @@ const PARKED_RUN_BUDGET = { sleep: 19, token: 17 };
  */
 const MEMO_ROWS_PER_SEQUENTIAL_CHILD = 4;
 
-/** Reads of the run row a wake may make: one per call into the object, and one after each write to it. */
+/**
+ * Reads of the run record a wake may make: one per call into the object, as
+ * the object keeps its copy in step with what it writes.
+ */
 const WAKE_RUN_ROW_READS = 12;
 
 /**
@@ -116,7 +121,8 @@ const PARK_RESUME_BUDGET: Record<string, number> = {
  * not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
-  run: 5,
+  // Its `_rm_meta` view: the schema entry and its definition.
+  run: 2,
   queue: 23,
   index: 7,
   queuedir: 5,
@@ -131,7 +137,7 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   schedshard: 9,
 };
 
-// The run row check (see `setup-checks.ts`) reads the row again on every use,
+// The run record check (see `setup-checks.ts`) reads the record again on every use,
 // and this file counts reads as a deployment makes them.
 beforeAll(() => setRunRowCheck(false));
 afterAll(() => setRunRowCheck(true));
@@ -184,7 +190,7 @@ describe("row-write budget", () => {
     const n = 200;
     const rows = await wakeOfSteps(n);
     const memoRead = total(rows, (r) => r.table === "memo").read;
-    const runSelects = rows.filter((r) => r.kind === "SELECT" && r.table === "run").length;
+    const runSelects = rows.filter((r) => (r.kind === "SELECT" || r.kind === "get") && r.table === "run").length;
     expect(memoRead, `a wake of ${n} steps read ${memoRead} memo rows`).toBeLessThanOrEqual(4 * (n + 1) + 10);
     expect(runSelects, `a wake read the run row ${runSelects} times`).toBeLessThanOrEqual(WAKE_RUN_ROW_READS);
   });

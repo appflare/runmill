@@ -248,8 +248,15 @@ import {
   keepVersion,
   parseJson,
   SpanLog,
-  SqliteMemoStore,
+  MemoRows,
+  RunMemoStore,
+  META_PREFIX,
+  RUN_KEY,
+  moveRunFromSql,
+  packRun,
+  unpackRun,
   versionRows,
+  type PackedRun,
   type AttemptRow,
   type IndexState,
   type PassSpans,
@@ -263,6 +270,7 @@ import {
   createLeanLayout,
   createLeanTable,
   createStoredObject,
+  keepsMetaInKv,
   presentTables,
   readStoredObject,
   writeStoredObject,
@@ -869,10 +877,61 @@ export interface ScheduleKick extends ScheduleState {
   late?: { ticks: number; first: number; last: number };
 }
 
+/** JSON with every object's keys sorted, to compare two records field by field. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_k, v: unknown) =>
+    v !== null && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : v
+  );
+}
+
+/** A deep copy of a run record that shares its two large strings, which cannot change. */
+function copyRun(run: RunRow): RunRow {
+  const { payload, output, ...rest } = run;
+  return { ...structuredClone(rest), payload, output };
+}
+
+/**
+ * A run as the SQL `run` row of an object the ladder built holds it, after
+ * rung 32 (see `#moveRunFromSql`).
+ */
+function runFromSqlRow(r: Record<string, unknown>): RunRow {
+  const num = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
+  return {
+    id: String(r.id) as RunId,
+    taskId: String(r.task_id),
+    status: r.status as RunStatus,
+    runFormat: Number(r.run_format),
+    payload: String(r.payload),
+    output: r.output === null ? undefined : String(r.output),
+    error: r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
+    runAttempts: Number(r.run_attempts),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+    dequeuedAt: num(r.dequeued_at),
+    startedAt: num(r.started_at),
+    finishedAt: num(r.finished_at),
+    tags: r.tags === null || r.tags === undefined ? [] : (JSON.parse(String(r.tags)) as string[]),
+    info: parseJson<RunInfo>(r.info) ?? {},
+    pass: num(r.pass),
+    passLease: r.pass_lease === null || r.pass_lease === undefined ? undefined : String(r.pass_lease),
+    dispatchLease: num(r.dispatch_lease),
+    attempt: parseJson<AttemptRow>(r.attempt),
+    version: parseJson<VersionRow>(r.version),
+    duties: parseJson<DutyRecord>(r.duties),
+    pruneAt: num(r.prune_at),
+    indexState: parseJson<IndexState>(r.index_state) ?? {},
+    passLog: parseJson<PassLog>(r.pass_log),
+  };
+}
+
 interface RunRow {
   id: RunId;
   taskId: string;
   status: RunStatus;
+  /** The run behaviour version it was stored with (`RUN_FORMAT`). */
+  runFormat: number;
   payload: string;
   output?: string;
   error?: SerializedError;
@@ -1635,9 +1694,6 @@ const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
 
-/** A statement that may write the run row: anything but a read that names `run`. See `#runRow`. */
-const WRITES_RUN = /^(?!\s*SELECT\b)[\s\S]*\brun\b/i;
-
 /**
  * How far out an alarm puts itself back when it cannot open its object's
  * storage: written by a newer engine (a rollback), or a migration rung that
@@ -1679,8 +1735,9 @@ function alarmGiveUpDelay(giveUps: number): number {
 const FORMAT_RETRY_MAX_MS = 900_000;
 /**
  * Where a refused alarm counts its refusals in a row: a key of the Durable
- * Object's key-value storage, which no engine version uses for anything
- * else. The SQL tables belong to whichever engine wrote the storage, and an
+ * Object's key-value storage that no engine version uses for anything else
+ * (a run object keeps its run in that storage too, under keys of its own:
+ * see `run-store.ts`). The SQL tables belong to whichever engine wrote the storage, and an
  * engine that cannot open them writes nothing there; an instance's memory
  * does not last from one refusal to the next once they are minutes apart.
  * `{ n, at }`: refusals so far and when the last was. Reserved: an engine
@@ -2801,28 +2858,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Live-tail sequence number, see `#broadcast`. */
     #eventSeq: number | undefined;
     /**
-     * The run row as last read, `null` when there is none, unset when it must
-     * be read again (see `#loadRun`). Any statement through `#sql` that
-     * writes and names the `run` table drops it, as do a rolled-back
-     * transaction and a wipe.
+     * The run record as last read or written, `null` when there is none,
+     * unset when it must be read again (see `#loadRun`). Only `#putRun`
+     * writes the record, and it sets this; a rolled-back transaction and a
+     * wipe drop it.
      */
-    #runRow: Record<string, unknown> | null | undefined;
+    #runRecord: RunRow | null | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env);
-      const sql = ctx.storage.sql;
-      this.#sql = new Proxy(sql, {
-        get: (target, prop) => {
-          if (prop === "exec") {
-            return (query: string, ...bindings: SqlStorageValue[]) => {
-              if (this.#runRow !== undefined && WRITES_RUN.test(query)) this.#runRow = undefined;
-              return target.exec(query, ...bindings);
-            };
-          }
-          const value = Reflect.get(target, prop, target) as unknown;
-          return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
-        },
-      });
+      this.#sql = ctx.storage.sql;
+    }
+
+    /**
+     * The object's synchronous key-value storage, where a run is kept (see
+     * `run-store.ts`). Cloudflare has it on every SQLite-backed object; a
+     * local runtime from before September 2025 does not, and would fail
+     * with a bare TypeError.
+     */
+    get #kv(): SyncKvStorage {
+      const kv = this.ctx.storage.kv as SyncKvStorage | undefined;
+      if (kv === undefined) {
+        throw new EngineError(
+          "this runtime has no ctx.storage.kv, the synchronous key-value storage of SQLite-backed Durable Objects. " +
+            "Update wrangler, or @cloudflare/vitest-pool-workers, to a release from September 2025 or later"
+        );
+      }
+      return kv;
     }
 
     // Shared methods
@@ -2992,7 +3054,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
           this.#object = this.#readObject();
           this.#stored = true;
-          this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
+          this.#moveRunFromSql(this.#object);
+          this.#clockOffset = Number(this.#metaRead("clock_offset") ?? 0);
         }
         this.#ready = true;
       }
@@ -3003,11 +3066,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The stored format version, read without creating anything: undefined
      * on an object that has no storage. (A `_rm_meta` with no version is
      * what an engine before format 32 left when its first ladder rolled
-     * back, which held nothing either.)
+     * back, which held nothing either.) A lean run object's `_rm_meta` is a
+     * view (see `layout.ts`).
      */
     #storedFormat(): string | undefined {
       const meta = this.#sql
-        .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
+        .exec(`SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = '_rm_meta'`)
         .toArray().length;
       return meta > 0 ? metaGet(this.#sql, "format_version") : undefined;
     }
@@ -3015,7 +3079,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** A `_rm_meta` value; undefined on an object without storage. */
     #meta(key: string): string | undefined {
       if (!this.#ready) this.#ensure();
-      return this.#stored ? metaGet(this.#sql, key) : undefined;
+      return this.#stored ? this.#metaRead(key) : undefined;
+    }
+
+    /**
+     * Where this object's `_rm_meta` keys are: in key-value storage on a lean
+     * run object, whose `_rm_meta` is a view (see `run-store.ts`), and in the
+     * table everywhere else.
+     */
+    #metaRead(key: string): string | undefined {
+      return keepsMetaInKv(this.#object) ? this.#kv.get<string>(META_PREFIX + key) : metaGet(this.#sql, key);
     }
 
     /** Write a `_rm_meta` value. Only an object with storage can. */
@@ -3024,7 +3097,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!this.#stored) {
         throw new EngineError(`engine object wrote "${key}" before its storage was created for a role`);
       }
-      metaSet(this.#sql, key, value);
+      if (keepsMetaInKv(this.#object)) this.#kv.put(META_PREFIX + key, value);
+      else metaSet(this.#sql, key, value);
+    }
+
+    /** Delete `_rm_meta` values, wherever this object keeps them (see `#metaRead`). */
+    #dropMeta(...keys: string[]): void {
+      if (!this.#ready) this.#ensure();
+      if (!this.#stored) return;
+      if (keepsMetaInKv(this.#object)) {
+        for (const key of keys) this.#kv.delete(META_PREFIX + key);
+        return;
+      }
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN (${keys.map(() => "?").join(", ")})`, ...keys);
     }
 
     /**
@@ -3043,9 +3128,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.#tables.has(table);
     }
 
-    /** The run's steps, through the store that creates `memo` on first write. */
-    #memo(spans?: PassSpans): SqliteMemoStore {
-      return new SqliteMemoStore(this.#sql, this.#tableAccess(), spans);
+    /** The run's steps (see `run-store.ts`). */
+    #memo(spans?: PassSpans): RunMemoStore {
+      return new RunMemoStore(this.#kv, this.#sql, this.#tableAccess(), spans);
     }
 
     /** `#has` and `#need`, for the storage helpers in `run-store.ts`. */
@@ -3081,7 +3166,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return this.ctx.storage.transactionSync(apply);
       } catch (err) {
         this.#tables = undefined;
-        this.#runRow = undefined;
+        this.#runRecord = undefined;
         throw err;
       }
     }
@@ -3639,27 +3724,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const version =
         task === undefined ? undefined : workerCodeVersion(testEnvOverride(startOpts.env) ?? this.env, opts.versionBinding);
       const first = task === undefined ? undefined : this.#passOpening(undefined, 0, startOpts.lease, { version }, now);
-      this.#sql.exec(
-        `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at,
-           updated_at, tags, dequeued_at, info, duties, prune_at, index_state,
-           pass, pass_lease, dispatch_lease, started_at, attempt, version, pass_log)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        startOpts.runId,
-        startOpts.taskId,
-        canceled ? "canceled" : "running",
-        startOpts.payload,
-        canceled ? JSON.stringify(CANCEL_ERROR) : null,
-        RUN_FORMAT,
+      this.#putRun({
+        id: startOpts.runId,
+        taskId: startOpts.taskId,
+        status: canceled ? "canceled" : "running",
+        runFormat: RUN_FORMAT,
+        payload: startOpts.payload,
+        error: canceled ? CANCEL_ERROR : undefined,
+        runAttempts: 0,
         createdAt,
-        now,
-        startOpts.tags && startOpts.tags.length ? JSON.stringify(startOpts.tags) : null,
-        dequeuedAt ?? null,
-        JSON.stringify(info),
-        canceled ? JSON.stringify({ p: [...DUTIES_CANCELED], a: 0 } satisfies DutyRecord) : null,
-        cancelPruneAt === undefined ? null : Number(cancelPruneAt),
-        JSON.stringify(indexState),
-        ...(first?.columns ?? [null, null, null, null, null, null, null])
-      );
+        updatedAt: now,
+        tags: startOpts.tags ?? [],
+        dequeuedAt,
+        info,
+        duties: canceled ? { p: [...DUTIES_CANCELED], a: 0 } : undefined,
+        pruneAt: cancelPruneAt === undefined ? undefined : Number(cancelPruneAt),
+        indexState,
+        ...first?.fields,
+      });
       if (first !== undefined) {
         // The pass is this call's from the write on: a repeat of this start,
         // a resume or a read meanwhile finds it in flight. Its first index
@@ -3854,7 +3936,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const run = this.#loadRun();
       if (!run) return;
       const raised = this.#raisedDispatch(run, lease);
-      if (raised !== undefined) this.#sql.exec(`UPDATE run SET dispatch_lease = ?`, raised);
+      if (raised !== undefined) this.#patchRun({ dispatchLease: raised });
     }
 
     /**
@@ -3889,7 +3971,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (held === undefined) return;
       const [at, current] = held.split(":");
       if (current && Number(current) >= lease) return;
-      this.#sql.exec(`UPDATE run SET pass_lease = ?`, `${at}:${lease}`);
+      this.#patchRun({ passLease: `${at}:${lease}` });
     }
 
     async completeWaitpoint(
@@ -3985,7 +4067,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * was. A second copy of a kept completion is answered true and changes
      * nothing, so the first result wins.
      */
-    #keepCompletion(store: SqliteMemoStore, tokenId: string, resultJson: string): boolean {
+    #keepCompletion(store: RunMemoStore, tokenId: string, resultJson: string): boolean {
       if (!isEngineWaitToken(tokenId)) return false;
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
@@ -4948,7 +5030,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (confirmed) {
         if (this.#meta("pv_unconfirmed") !== undefined) {
-          this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_unconfirmed'`);
+          this.#dropMeta("pv_unconfirmed");
         }
         this.#clearResumeRetry();
         return;
@@ -5021,7 +5103,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The item is back in line, so whatever the queue thought of the mark
       // no longer matters.
       if (this.#meta("pv_unconfirmed") !== undefined) {
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_unconfirmed'`);
+        this.#dropMeta("pv_unconfirmed");
       }
       // A queue that holds no item for the run cannot dispatch it, and an
       // untracked run needs no slot, so it runs here.
@@ -5036,7 +5118,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #leavePendingVersion(run: RunRow): Promise<void> {
       if (this.#meta("pv_since") !== undefined || this.#meta("pv_unconfirmed") !== undefined) {
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_since', 'pv_unconfirmed')`);
+        this.#dropMeta("pv_since", "pv_unconfirmed");
       }
       if (run.status !== "pending-version") return;
       this.#update({ status: "running" });
@@ -5072,52 +5154,58 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Reset the resume backoff once a wake gets an answer from the queue. */
     #clearResumeRetry(): void {
       if (this.#meta("resume_retry") === undefined) return;
-      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'resume_retry'`);
+      this.#dropMeta("resume_retry");
     }
 
     #loadRun(): RunRow | undefined {
-      if (!this.#has("run")) return undefined;
-      // Read once until something writes the row (see `#runRow`), and parsed
-      // afresh on every call, so no caller can change another's copy.
-      if (this.#runRow === undefined) {
-        this.#runRow = (this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray()[0] as Record<string, unknown>) ?? null;
+      if (!this.#ready) this.#ensure();
+      if (!this.#stored) return undefined;
+      // Read once until the object forgets it (see `#runRecord`), and copied
+      // on every call, so no caller can change another's copy.
+      if (this.#runRecord === undefined) {
+        this.#runRecord = this.#readRunRecord() ?? null;
       } else if (runRowCheckOn()) {
-        const fresh = (this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray()[0] as Record<string, unknown>) ?? null;
-        if (JSON.stringify(fresh) !== JSON.stringify(this.#runRow)) {
+        const fresh = this.#readRunRecord() ?? null;
+        if (canonicalJson(fresh) !== canonicalJson(this.#runRecord)) {
           throw new Error(
-            `run row cache is stale: something wrote the run table around the object's SQL handle\n` +
-              `cached ${JSON.stringify(this.#runRow)}\nstored ${JSON.stringify(fresh)}`
+            `run record cache is stale: something wrote the run record around \`#putRun\`\n` +
+              `cached ${JSON.stringify(this.#runRecord)}\nstored ${JSON.stringify(fresh)}`
           );
         }
       }
-      const r = this.#runRow;
-      if (r === null) return undefined;
-      const num = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
-      return {
-        id: String(r.id) as RunId,
-        taskId: String(r.task_id),
-        status: r.status as RunStatus,
-        payload: String(r.payload),
-        output: r.output === null ? undefined : String(r.output),
-        error: r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
-        runAttempts: Number(r.run_attempts),
-        createdAt: Number(r.created_at),
-        updatedAt: Number(r.updated_at),
-        dequeuedAt: num(r.dequeued_at),
-        startedAt: num(r.started_at),
-        finishedAt: num(r.finished_at),
-        tags: r.tags === null || r.tags === undefined ? [] : (JSON.parse(String(r.tags)) as string[]),
-        info: parseJson<RunInfo>(r.info) ?? {},
-        pass: num(r.pass),
-        passLease: r.pass_lease === null || r.pass_lease === undefined ? undefined : String(r.pass_lease),
-        dispatchLease: num(r.dispatch_lease),
-        attempt: parseJson<AttemptRow>(r.attempt),
-        version: parseJson<VersionRow>(r.version),
-        duties: parseJson<DutyRecord>(r.duties),
-        pruneAt: num(r.prune_at),
-        indexState: parseJson<IndexState>(r.index_state) ?? {},
-        passLog: parseJson<PassLog>(r.pass_log),
-      };
+      return this.#runRecord === null ? undefined : copyRun(this.#runRecord);
+    }
+
+    #readRunRecord(): RunRow | undefined {
+      const stored = this.#kv.get<PackedRun<RunRow>>(RUN_KEY);
+      return stored === undefined ? undefined : unpackRun(stored);
+    }
+
+    /**
+     * Write the run record whole: the one place it is written (see
+     * `run-store.ts`). Fields set to undefined are left out.
+     */
+    #putRun(run: RunRow): void {
+      this.#kv.put(RUN_KEY, packRun(run));
+      this.#runRecord = copyRun(run);
+    }
+
+    /** Change fields of the run record; a run with none stays so. */
+    #patchRun(fields: Partial<RunRow>): void {
+      const run = this.#loadRun();
+      if (run !== undefined) this.#putRun({ ...run, ...fields });
+    }
+
+    /**
+     * Move the run an object the ladder built holds in its SQL tables into
+     * key-value storage, the first time this engine opens it (see
+     * `moveRunFromSql`). Only an object that is or may become a run's can
+     * hold one: one named for another role is not looked at.
+     */
+    #moveRunFromSql(o: StoredObject): void {
+      if (o.layout !== "full" || (o.role !== undefined && o.role !== "run")) return;
+      if (this.#sql.exec(`SELECT 1 FROM run LIMIT 1`).toArray().length === 0) return;
+      this.#tx(() => moveRunFromSql(this.#sql, this.#kv, runFromSqlRow));
     }
 
     /**
@@ -5177,6 +5265,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #spanLog(): SpanLog {
       this.#spans ??= new SpanLog(
         this.#sql,
+        new MemoRows(this.#kv),
         this.#tableAccess(),
         spanCap,
         () => this.#setMeta("spans_truncated", "1"),
@@ -5260,10 +5349,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const terminal = isTerminalStatus(fields.status);
       const attempt =
         before && fields.closeAttempt ? this.#closedAttempt(before, fields.closeAttempt) : undefined;
-      const duties =
-        terminal && fields.duties !== undefined
-          ? JSON.stringify({ p: [...fields.duties], a: 0 } satisfies DutyRecord)
-          : null;
+      const duties: DutyRecord | undefined =
+        terminal && fields.duties !== undefined ? { p: [...fields.duties], a: 0 } : undefined;
       // The pass this settles, as the latest settled. Read with the row
       // above and written in the same synchronous step, so nothing can have
       // raised it in between.
@@ -5279,27 +5366,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (found !== undefined) passLog = this.#withCut(passLog ?? log!, found);
       let updatedAt = now;
       this.#tx(() => {
-        const row = this.#sql.exec<{ updated_at: number }>(
-          `UPDATE run SET status = ?, output = ?, error = ?,
-             run_attempts = COALESCE(?, run_attempts), updated_at = MAX(?, updated_at + 1),
-             finished_at = CASE WHEN ? THEN COALESCE(finished_at, ?) ELSE finished_at END,
-             attempt = COALESCE(?, attempt), duties = COALESCE(?, duties),
-             info = CASE WHEN ? THEN json_set(COALESCE(info, '{}'), '$.token_reg', '1') ELSE info END,
-             pass_log = COALESCE(?, pass_log)
-           RETURNING updated_at`,
-          fields.status,
-          fields.output ?? null,
-          fields.error ? JSON.stringify(fields.error) : null,
-          fields.runAttempts ?? null,
-          now,
-          terminal ? 1 : 0,
-          now,
-          attempt === undefined ? null : JSON.stringify(attempt),
-          duties,
-          fields.tokenWait === true && before?.info.token_reg === undefined ? 1 : 0,
-          passLog === undefined ? null : JSON.stringify(passLog)
-        ).toArray()[0];
-        if (row) updatedAt = row.updated_at;
+        if (before) {
+          updatedAt = Math.max(now, before.updatedAt + 1);
+          this.#putRun({
+            ...before,
+            status: fields.status,
+            output: fields.output,
+            error: fields.error,
+            runAttempts: fields.runAttempts ?? before.runAttempts,
+            updatedAt,
+            finishedAt: terminal ? (before.finishedAt ?? now) : before.finishedAt,
+            attempt: attempt ?? before.attempt,
+            duties: duties ?? before.duties,
+            info: fields.tokenWait === true ? { ...before.info, token_reg: "1" } : before.info,
+            passLog: passLog ?? before.passLog,
+          });
+        }
         if (terminal) {
           // A run stopped from outside may have an attempt open in the
           // history an engine before format 32 kept.
@@ -5533,7 +5615,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const next: IndexState = { at: state.at };
       if (state.old && state.old.length > 0) next.old = [...new Set(state.old)];
       if (state.landed !== undefined) next.landed = state.landed;
-      this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify(next));
+      this.#patchRun({ indexState: next });
     }
 
     /** Forget buckets whose rows are deleted, as the run's storage now stands. */
@@ -5678,11 +5760,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#wiping) return false;
       if (remaining.length === 0) {
         // One write: the list is empty, and retention has its time.
-        this.#sql.exec(
-          `UPDATE run SET duties = ?, prune_at = COALESCE(prune_at, ?)`,
-          JSON.stringify({ p: [], a: 0 } satisfies DutyRecord),
-          pruneAt
-        );
+        this.#patchRun({ duties: { p: [], a: 0 }, pruneAt: this.#loadRun()?.pruneAt ?? pruneAt });
         // Nothing is owed, so the retry armed above goes, if it is still the
         // alarm, and retention takes its place. Retention is armed whether or
         // not the retry was still there: a pass that outlasts its retry finds
@@ -5693,11 +5771,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return false;
       }
       const attempts = record.a + 1;
-      this.#sql.exec(
-        `UPDATE run SET duties = ?, prune_at = COALESCE(prune_at, ?)`,
-        JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord),
-        pruneAt
-      );
+      this.#patchRun({ duties: { p: remaining, a: attempts }, pruneAt: this.#loadRun()?.pruneAt ?? pruneAt });
       await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
       return true;
     }
@@ -5778,7 +5852,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let at = run.pruneAt;
       if (at === undefined) {
         at = Date.now() + this.#retentionMs(run.status as "completed" | "failed" | "canceled");
-        this.#sql.exec(`UPDATE run SET prune_at = ?`, at);
+        this.#patchRun({ pruneAt: at });
       }
       // Keeps an earlier alarm rather than only filling an empty one: a
       // terminal run with duties left arms a retry that is due long before
@@ -5940,7 +6014,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#spilled.clear();
       this.#spans?.reset();
       this.#eventSeq = undefined;
-      this.#runRow = undefined;
+      this.#runRecord = undefined;
     }
 
     /**
@@ -6143,11 +6217,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * What opening a pass writes, for the run as it stands (`current`), or
-     * for a new run (undefined), whose insert opens its first pass: the
-     * pass and attempt numbers, and the columns in the order `#openPass` and
-     * `start` list them (`pass`, `pass_lease`, `dispatch_lease`,
-     * `started_at`, `attempt`, `version`, `pass_log`). A null keeps what the
-     * row holds. One computation for both, so they cannot drift apart.
+     * for a new run (undefined), whose record opens its first pass: the pass
+     * and attempt numbers, and the fields of the record that change. One
+     * computation for both, so they cannot drift apart.
      *
      * Storing a new run and opening its pass were two writes, with the index
      * write between them. A reset there left a row with no pass, which a
@@ -6163,7 +6235,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       lease: number | undefined,
       code: { version: CodeVersion | undefined } | undefined,
       now: number
-    ): { pass: number; attempt: number; columns: SqlStorageValue[] } {
+    ): { pass: number; attempt: number; fields: Partial<RunRow> } {
       const pass = (current?.pass ?? 0) + 1;
       // The attempt spans every pass it takes, so a run that parks and wakes
       // stays inside the record opened here until the body settles or retries.
@@ -6188,15 +6260,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return {
         pass,
         attempt,
-        columns: [
+        fields: {
           pass,
-          `${pass}:${lease ?? ""}`,
-          (current === undefined ? lease : this.#raisedDispatch(current, lease)) ?? null,
-          now,
-          JSON.stringify(attemptRow),
-          version === undefined ? null : JSON.stringify(version),
-          JSON.stringify(passLog),
-        ],
+          passLease: `${pass}:${lease ?? ""}`,
+          dispatchLease: (current === undefined ? lease : this.#raisedDispatch(current, lease)) ?? current?.dispatchLease,
+          startedAt: current?.startedAt ?? now,
+          attempt: attemptRow,
+          version: version ?? current?.version,
+          passLog,
+        },
       };
     }
 
@@ -6356,15 +6428,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
       // Read again: the caller's copy can be older than an await.
       const current = this.#loadRun() ?? run;
-      const { pass, attempt, columns } = this.#passOpening(current, run.runAttempts, lease, code, this.#now());
+      const { pass, attempt, fields } = this.#passOpening(current, run.runAttempts, lease, code, this.#now());
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, and the
       // pass log.
-      this.#sql.exec(
-        `UPDATE run SET pass = ?, pass_lease = ?, dispatch_lease = COALESCE(?, dispatch_lease),
-           started_at = COALESCE(started_at, ?), attempt = ?, version = COALESCE(?, version), pass_log = ?`,
-        ...columns
-      );
+      this.#patchRun(fields);
       this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
       for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
@@ -6429,7 +6497,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run || run.passLog === undefined || isTerminalStatus(run.status)) return;
       const found = this.#cutOff(run, this.#now());
       if (found === undefined) return;
-      this.#sql.exec(`UPDATE run SET pass_log = ?`, JSON.stringify(this.#withCut(run.passLog, found)));
+      this.#patchRun({ passLog: this.#withCut(run.passLog, found) });
     }
 
     /**
@@ -6461,7 +6529,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const run = this.#loadRun();
       if (!run) return;
       const change = this.#versionChange(run, pass, version, this.#now());
-      if (change !== undefined) this.#sql.exec(`UPDATE run SET version = ?`, JSON.stringify(change));
+      if (change !== undefined) this.#patchRun({ version: change });
     }
 
     /**
@@ -7099,8 +7167,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // is stored before the token object can take one. A park writes it
         // with its status; a pass resident on the wait registers before it
         // writes any, and pays a row for it once.
-        if (this.#loadRun()?.info.token_reg === undefined) {
-          this.#sql.exec(`UPDATE run SET info = json_set(COALESCE(info, '{}'), '$.token_reg', '1')`);
+        const marked = this.#loadRun();
+        if (marked !== undefined && marked.info.token_reg === undefined) {
+          this.#patchRun({ info: { ...marked.info, token_reg: "1" } });
         }
         try {
           // The wait's memo key goes with the registration, so the token
@@ -7126,7 +7195,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             this.#memo().setRegistered(entry.key, true);
           }
           if (this.#meta("token_reg_streak") !== undefined) {
-            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_reg_streak'`);
+            this.#dropMeta("token_reg_streak");
           }
         } catch (err) {
           console.error(`[runmill] token registration "${tokenId}" failed`, err);
@@ -7575,7 +7644,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             frame.instance ?? null,
             pass
           );
-          this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'session_failures'`);
+          this.#dropMeta("session_failures");
           // The body runs in the app, so the code it runs is the app's
           // deployment, not this Worker. The first frame is where the app
           // says which one; a pass that never sends it never ran any code.

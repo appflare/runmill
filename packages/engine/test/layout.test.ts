@@ -49,7 +49,9 @@ import {
   ROLE_TABLES,
   createLeanLayout,
   createLeanTable,
+  createStoredObject,
   ifTable,
+  metaIsView,
   writeStoredObject,
   type LeanTable,
 } from "../src/do/layout";
@@ -57,6 +59,7 @@ import { LEAN_LANE_TRIGGERS } from "../src/do/lanes";
 import type { DORole } from "../src/do/naming";
 import { FROZEN_LEAN_LAYOUTS } from "./fixtures/lean-layouts";
 import { FROZEN_RUNS } from "./fixtures/frozen-runs";
+import { editStep, readSteps } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -168,19 +171,30 @@ const catalogueShape = () =>
  * without. A lean `_rm_meta` has an
  * `object` column, which its format row carries the object's identity in. A
  * full object keeps the ladder's shape, and the engine reads both.
+ *
+ * The ladder's `run` and `memo` tables are not in the catalogue: a run is
+ * kept in key-value storage, and on an object the ladder built those tables
+ * hold a run only until the engine moves it there (see `run-store.ts`).
  */
 const LEAN_ONLY = {
   columns: { queue_item: ["seq", "idem_key"], _rm_meta: ["object"] } as Record<string, string[]>,
   /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
   reshaped: ["queue_item", "idem", "index_run", "token_directory"],
+  /** The ladder's tables no lean object has. */
+  ladderOnly: ["memo", "run"],
 };
 
 describe("the lean layout's shapes", () => {
   it("are the ladder's: every table, column for column, with the same indexes and triggers", async () => {
     const [ladder, lean] = await Promise.all([ladderShape(), catalogueShape()]);
-    // No table of the ladder is missing from the catalogue, and the catalogue
-    // invents none.
-    expect(Object.keys(lean.tables).sort()).toEqual(Object.keys(ladder.tables).sort());
+    // No table of the ladder is missing from the catalogue but those it
+    // leaves out on purpose, and the catalogue invents none.
+    expect(Object.keys(lean.tables).sort()).toEqual(
+      Object.keys(ladder.tables)
+        .filter((t) => !LEAN_ONLY.ladderOnly.includes(t))
+        .sort()
+    );
+    expect(LEAN_ONLY.ladderOnly.every((t) => t in ladder.tables)).toBe(true);
     for (const [name, table] of Object.entries(lean.tables)) {
       // A primary key column is never null either way; WITHOUT ROWID just
       // says so in the pragma.
@@ -256,12 +270,13 @@ describe("the lean layout's shapes", () => {
 
 /** What each role's new object holds: named here, not derived from the catalogue. */
 const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?: string[]; lazy?: string[] }> = {
+  // A run object's `_rm_meta` is a view, made with its identity (see
+  // `createStoredObject`), and its run is in key-value storage.
   run: {
-    tables: ["_rm_meta", "run"],
+    tables: [],
     lazy: [
       "kept_completion",
       "logs",
-      "memo",
       "run_attempt",
       "run_child",
       "run_drift",
@@ -437,6 +452,13 @@ describe("a new object of each role", () => {
     for (const [role, name, create] of made) {
       await create();
       expect(await namesIn(name), role).toEqual(expectedNames(role));
+      // A run object's format row is a view, and its run is in key-value storage.
+      const kept = await runInDurableObject(raw(name), async (_i, state) => ({
+        view: metaIsView(state.storage.sql),
+        keys: [...state.storage.kv.list()].map(([k]) => k.split(":")[0]),
+      }));
+      expect(kept.view, role).toBe(role === "run");
+      expect(kept.keys.includes("run"), role).toBe(role === "run");
       const meta = await stored(name);
       expect(meta.format_version, role).toBe(String(ENGINE_FORMAT_VERSION));
       expect(JSON.parse(meta.object!), role).toMatchObject({ layout: "lean", role, env: e });
@@ -530,6 +552,13 @@ describe("a new object of each role", () => {
     await run.cancel();
     expect(await namesIn(runDOName(e, runId))).toEqual(expectedNames("run"));
     expect(JSON.parse((await stored(runDOName(e, runId))).object!)).toEqual({ layout: "lean", role: "run" });
+    // The cancel's mark (and when to clear it) are the run's `_rm_meta` keys,
+    // in key-value storage; there is no run yet.
+    const marked = await runInDurableObject(raw(runDOName(e, runId)), async (_i, state) =>
+      [...state.storage.kv.list()].map(([k]) => k)
+    );
+    expect(marked).toContain("meta:cancel_requested");
+    expect(marked.filter((k) => !k.startsWith("meta:"))).toEqual([]);
     const snap = await run.start({ env: e, runId, taskId: "simple", payload: superjson.stringify({ n: 1 }) });
     expect(snap.status).toBe("canceled");
     expect(JSON.parse((await stored(runDOName(e, runId))).object!)).toEqual({
@@ -568,8 +597,8 @@ describe("a lazy table", () => {
     await run.getTrace();
     expect(await namesIn(runDOName(e, runId))).toEqual(expectedNames("run"));
 
-    // A run that runs a step, logs and sets metadata creates those three
-    // tables, and reads them back.
+    // A run that runs a step, logs and sets metadata creates the log and
+    // metadata tables, and reads them back; its step is in key-value storage.
     const loud = "run_lazy2" as RunId;
     const observant = stubOf<RunStub>(runDOName(e, loud));
     const done = await observant.start({ env: e, runId: loud, taskId: "observant", payload: superjson.stringify(null) });
@@ -577,7 +606,7 @@ describe("a lazy table", () => {
     expect((await observant.logs()).length).toBe(2);
     expect(Object.keys((await observant.getState()).metadata ?? {}).sort()).toEqual(["events", "progress"]);
     const tables = (await namesIn(runDOName(e, loud))).tables;
-    expect(tables).toEqual([...expectedNames("run").tables, "logs", "memo", "run_metadata"].sort());
+    expect(tables).toEqual([...expectedNames("run").tables, "logs", "run_metadata"].sort());
   });
 
   it("keeps a token's early completion without creating a table", async () => {
@@ -600,46 +629,96 @@ describe("a lazy table", () => {
 });
 
 describe("an engine before format 32", () => {
-  it("refuses a lean object and leaves it as it was", async () => {
-    const e = leanEnv("old");
-    const name = queueDOName(e, "q");
-    await stubOf<{ configureQueue(a: unknown): Promise<void> }>(name).configureQueue({ env: e, queue: "q", config: {} });
-    const { before, after, error } = await runInDurableObject(raw(name), async (_i, state) => {
-      const sql = state.storage.sql;
-      const snapshot = () => ({
-        schema: sql.exec(`SELECT name, sql FROM sqlite_master ORDER BY name`).toArray(),
-        meta: sql.exec(`SELECT key, value FROM _rm_meta ORDER BY key`).toArray(),
-      });
-      const before = snapshot();
-      let error: unknown;
-      try {
-        // What the last engine before lean objects runs on every wake.
-        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS.slice(0, LEAN_FORMAT - 1), LEAN_FORMAT - 1);
-      } catch (err) {
-        error = err;
-      }
-      return { before, after: snapshot(), error };
+  /**
+   * What an engine at `format` runs on every wake before anything else
+   * (`#ensure` in both the published format 25 and the last engine before
+   * lean objects, at format 31): `CREATE TABLE IF NOT EXISTS _rm_meta`, a read
+   * of the format row, and a refusal when it is newer. The rows its
+   * statements write are counted.
+   */
+  function oldEngineWakes(sql: SqlStorage, format: number): { error: unknown; written: number } {
+    const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
+    const counted = new Proxy(sql, {
+      get(target, prop) {
+        if (prop === "exec") {
+          return (query: string, ...bindings: SqlStorageValue[]) => {
+            const cursor = target.exec(query, ...bindings);
+            cursors.push(cursor);
+            return cursor;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
     });
-    expect(error).toBeInstanceOf(EngineFormatError);
-    expect(String((error as Error).message)).toContain(`storage format is v${ENGINE_FORMAT_VERSION}`);
-    expect(after).toEqual(before);
+    let error: unknown;
+    try {
+      ensureFormat(bootstrapMeta(counted), counted, DO_MIGRATIONS.slice(0, format), format);
+    } catch (err) {
+      error = err;
+    }
+    return { error, written: cursors.reduce((n, c) => n + c.rowsWritten, 0) };
+  }
+
+  it("refuses a lean object and leaves it as it was, a run object's key-value storage included", async () => {
+    const e = leanEnv("old");
+    const queue = queueDOName(e, "q");
+    await stubOf<{ configureQueue(a: unknown): Promise<void> }>(queue).configureQueue({ env: e, queue: "q", config: {} });
+    // A run parked on a token: its record and steps are in key-value storage,
+    // and its `_rm_meta` is a view.
+    const runId = "run_old1" as RunId;
+    const run = runDOName(e, runId);
+    const parked = await stubOf<{ start(a: unknown): Promise<RunSnapshot> }>(run).start({
+      env: e,
+      runId,
+      taskId: "approval",
+      payload: superjson.stringify(null),
+    });
+    expect(parked.status).toBe("waiting");
+    for (const [name, role] of [
+      [queue, "queue"],
+      [run, "run"],
+    ] as const) {
+      for (const format of [25, LEAN_FORMAT - 1]) {
+        const seen = await runInDurableObject(raw(name), async (_i, state) => {
+          const sql = state.storage.sql;
+          const snapshot = () => ({
+            schema: sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY name`).toArray(),
+            meta: sql.exec(`SELECT key, value FROM _rm_meta ORDER BY key`).toArray(),
+            kv: [...state.storage.kv.list()],
+          });
+          const before = snapshot();
+          const { error, written } = oldEngineWakes(sql, format);
+          return { before, after: snapshot(), error, written };
+        });
+        const what = `${role} at format ${format}`;
+        expect(seen.error, what).toBeInstanceOf(EngineFormatError);
+        expect(String((seen.error as Error).message), what).toContain(`storage format is v${ENGINE_FORMAT_VERSION}`);
+        expect(seen.written, what).toBe(0);
+        expect(seen.after, what).toEqual(seen.before);
+        expect(seen.before.kv.length > 0, what).toBe(role === "run");
+      }
+    }
   });
 
   /**
    * An engine before format 32 refuses an object in its format check, which
    * every entry point runs first, with two reads ahead of it: whether
-   * `_rm_meta` exists (an index or tag read, which answers empty without it),
-   * and, to list a schedule directory, the `do_role` row (an empty page
-   * without it). A lean object has `_rm_meta`, and a lean directory has its
+   * `_rm_meta` exists as a table (an index, tag, queue or queue directory
+   * read, which answers empty without it), and, to list a schedule
+   * directory, the `do_role` row (an empty page without it). A lean object
+   * of those roles has the `_rm_meta` table, and a lean directory has its
    * `do_role` row, so that engine reaches its check and refuses rather than
-   * answering as if nothing were there.
+   * answering as if nothing were there. A run object's `_rm_meta` is a view,
+   * which the first read does not find; no run method of those engines
+   * makes it (checked in the engines at formats 25 and 31).
    */
   it("finds what it reads ahead of its format check on every lean object, and refuses", async () => {
     for (const role of Object.keys(EXPECTED) as DORole[]) {
       const seen = await runInDurableObject(scratch(), async (_i, state) => {
         const sql = state.storage.sql;
         createLeanLayout(sql, role);
-        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, String(ENGINE_FORMAT_VERSION));
+        createStoredObject(sql, ENGINE_FORMAT_VERSION, { layout: "lean", role });
         // What the engine writes at creation besides the tables (`#create`).
         if (role === "schedowner" || role === "schedshard") {
           sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('do_role', ?)`, role);
@@ -656,7 +735,7 @@ describe("an engine before format 32", () => {
         return { hasMeta, doRole, refused };
       });
       expect(seen, role).toEqual({
-        hasMeta: true,
+        hasMeta: role !== "run",
         doRole: role === "schedowner" || role === "schedshard" ? role : undefined,
         refused: true,
       });
@@ -781,6 +860,7 @@ describe("objects written at format 25", () => {
     // Each old object is at the current format, and keeps its name in the
     // three rows an older engine reads; it has no `object` row, which is what
     // makes it full.
+    const ladderTables = Object.keys((await ladderShape()).tables).sort();
     for (const [name, role, key] of [
       [queueDOName(e, queue), "queue", queue],
       [runDOName(e, fresh), "run", fresh],
@@ -794,7 +874,7 @@ describe("objects written at format 25", () => {
       // named it, as it did before format 32.
       expect([meta.do_env, meta.do_role, meta.do_key], name).toEqual([e, role, key]);
       // Nothing was rebuilt: the old object still holds every table.
-      expect((await namesIn(name)).tables.length, name).toBe(Object.keys(LEAN_TABLES).length);
+      expect((await namesIn(name)).tables, name).toEqual(ladderTables);
     }
   });
 });
@@ -814,15 +894,23 @@ describe("a lean layout frozen at an earlier format", () => {
       for (const role of Object.keys(frozen.roles) as DORole[]) {
         const { eager, lazy } = frozen.roles[role]!;
         for (const present of lazySubsets(lazy)) {
-          const tables = ["_rm_meta", ...eager, ...present];
+          const view = frozen.metaView?.roles.includes(role) ?? false;
+          const tables = [...(view ? [] : ["_rm_meta"]), ...eager, ...present];
           const old = await runInDurableObject(scratch(), async (_i, state) => {
             const sql = state.storage.sql;
             const statements = tables.map((t) => frozen.tables[t]!);
             for (const s of statements) sql.exec(s[0]!);
             for (const s of statements) for (const rest of s.slice(1)) sql.exec(rest);
-            sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, version);
+            if (view) sql.exec(frozenMetaView(frozen, version, { layout: "lean", role }));
+            else sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, version);
             writeStoredObject(sql, { layout: "lean", role, env: "frozen", key: "k" });
             ensureFormat(formatMeta(sql), sql, DO_MIGRATIONS);
+            // The format row moved on, a view's included, and still names the object.
+            expect(metaIsView(sql), role).toBe(view);
+            expect(sql.exec(`SELECT * FROM _rm_meta WHERE key = 'format_version'`).one(), role).toMatchObject({
+              value: String(ENGINE_FORMAT_VERSION),
+              object: JSON.stringify({ layout: "lean", role, env: "frozen", key: "k" }),
+            });
             return shapeOf(sql);
           });
           const now = await runInDurableObject(scratch(), async (_i, state) => {
@@ -860,10 +948,11 @@ describe("a lean layout frozen at an earlier format", () => {
         const format = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value;
         return { logs, format };
       });
+    // A run object, whose format row is a view the rung's format write replaces.
     const lean = (withLogs: boolean) => (sql: SqlStorage) => {
       createLeanLayout(sql, "run");
       if (withLogs) createLeanTable(sql, "logs");
-      sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, String(ENGINE_FORMAT_VERSION));
+      createStoredObject(sql, ENGINE_FORMAT_VERSION, { layout: "lean", role: "run" });
     };
     const withoutLogs = await columnsAfter(lean(false));
     expect(withoutLogs).toEqual({ logs: undefined, format: String(next) });
@@ -906,11 +995,13 @@ describe("a run object frozen with its rows at an earlier format", () => {
         const name = `frozen-run-${version}-${layout}-${++seq}`;
         await runInDurableObject(raw(name), async (_i, state) => {
           const sql = state.storage.sql;
+          const leanLayout = FROZEN_LEAN_LAYOUTS[Number(version)]!;
+          const view = layout === "lean" && (leanLayout.metaView?.roles.includes("run") ?? false);
           if (layout === "lean") {
             // The tables the rows are in, as a lean object of that format
             // made them; a lazy table it never wrote to is absent.
-            const tables = frozen === undefined ? [] : ["_rm_meta", ...Object.keys(frozen.rows).filter((t) => t !== "_rm_meta")];
-            const statements = tables.map((t) => FROZEN_LEAN_LAYOUTS[Number(version)]!.tables[t]!);
+            const tables = [...(view ? [] : ["_rm_meta"]), ...Object.keys(frozen.rows).filter((t) => t !== "_rm_meta")];
+            const statements = tables.map((t) => leanLayout.tables[t]!);
             for (const st of statements) for (const each of st) sql.exec(each);
           } else {
             // The ladder's object at that format, named by its three rows.
@@ -921,6 +1012,13 @@ describe("a run object frozen with its rows at an earlier format", () => {
           }
           for (const [table, rows] of Object.entries(frozen.rows)) {
             for (const row of rows) {
+              if (view && table === "_rm_meta") {
+                // The format row is the view; every other key is in key-value storage.
+                if (row.key === "format_version") {
+                  sql.exec(frozenMetaView(leanLayout, String(row.value), { layout: "lean", role: "run" }));
+                } else state.storage.kv.put(`meta:${String(row.key)}`, row.value);
+                continue;
+              }
               const cols = Object.keys(row);
               sql.exec(
                 `INSERT OR REPLACE INTO "${table}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
@@ -928,6 +1026,7 @@ describe("a run object frozen with its rows at an earlier format", () => {
               );
             }
           }
+          for (const [key, value] of Object.entries(frozen.kv ?? {})) state.storage.kv.put(key, fromFrozenKv(value));
           // Named on the format row the frozen rows hold.
           if (layout === "lean") writeStoredObject(sql, { layout: "lean", role: "run", env: frozen.env, key: frozen.runId });
         });
@@ -976,6 +1075,28 @@ describe("a run object frozen with its rows at an earlier format", () => {
   }
 });
 
+/** A frozen layout's `_rm_meta` view, for an object at `format`. */
+function frozenMetaView(
+  frozen: { metaView?: { statement: string } },
+  format: string,
+  object: { layout: "lean"; role: DORole }
+): string {
+  const literal = (t: string) => `'${t.replace(/'/g, "''")}'`;
+  return frozen
+    .metaView!.statement.replace("{format}", literal(format))
+    .replace("{object}", literal(JSON.stringify(object)));
+}
+
+/** A frozen key-value entry as stored: `{ $utf8 }` is that text's bytes. */
+function fromFrozenKv(value: unknown): unknown {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const entries = Object.entries(value);
+    if (entries.length === 1 && entries[0]![0] === "$utf8") return new TextEncoder().encode(String(entries[0]![1]));
+    return Object.fromEntries(entries.map(([k, v]) => [k, fromFrozenKv(v)]));
+  }
+  return Array.isArray(value) ? value.map(fromFrozenKv) : value;
+}
+
 /**
  * The lazy tables a lean object may hold: none, all, each alone, and all
  * but each. A rung guarded by one lazy table that touches another fails on
@@ -1017,7 +1138,13 @@ describe("an order that came from rowid", () => {
     // position (`seq` -1). Passes can create several in one millisecond;
     // make every one of them tie on time, as they then do.
     await runInDurableObject(raw(runDOName(e, runId)), async (_i, state) => {
-      state.storage.sql.exec(`UPDATE memo SET created_at = 1000 WHERE seq < 0`);
+      for (const step of readSteps(state)) {
+        if (step.seq < 0) {
+          editStep(state, step.key, (m) => {
+            m.createdAt = 1000;
+          });
+        }
+      }
     });
     const waits = (await run.getState()).steps.filter((s) => s.kind === "token" && s.tokenId?.startsWith("$child:"));
     const outputs = waits.map((s) => (superjson.parse(s.result!) as { output: number }).output);

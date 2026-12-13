@@ -16,17 +16,18 @@ import type { DORole } from "../../src/do/naming";
 export interface FrozenLeanLayout {
   tables: Record<string, string[]>;
   roles: Partial<Record<DORole, { eager: string[]; lazy: string[] }>>;
+  /**
+   * Roles whose `_rm_meta` is a view whose one row is the format row, and
+   * the statement that creates it, with `{format}` and `{object}` standing
+   * for the format and the object's identity JSON as SQL text literals.
+   * Such an object has no `_rm_meta` table.
+   */
+  metaView?: { roles: DORole[]; statement: string };
 }
 
 const V32_TABLES: Record<string, string[]> = {
   _rm_meta: [
     "CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, object TEXT) WITHOUT ROWID",
-  ],
-  run: [
-    "CREATE TABLE IF NOT EXISTS run ( id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, output TEXT, error TEXT, run_attempts INTEGER NOT NULL DEFAULT 0, run_format INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tags TEXT, dequeued_at INTEGER, started_at INTEGER, finished_at INTEGER, info TEXT, pass INTEGER, pass_lease TEXT, dispatch_lease INTEGER, attempt TEXT, version TEXT, duties TEXT, prune_at INTEGER, index_state TEXT, pass_log TEXT ) WITHOUT ROWID",
-  ],
-  memo: [
-    "CREATE TABLE IF NOT EXISTS memo ( key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, seq INTEGER NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL, result TEXT, error TEXT, resume_at INTEGER, token_id TEXT, aborted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, body_attempt INTEGER, span TEXT, took TEXT, token_reg INTEGER ) WITHOUT ROWID",
   ],
   run_attempt: [
     "CREATE TABLE IF NOT EXISTS run_attempt ( attempt INTEGER PRIMARY KEY, started_at INTEGER NOT NULL, ended_at INTEGER, error TEXT )",
@@ -166,7 +167,7 @@ const V32_TABLES: Record<string, string[]> = {
 };
 
 const V32_ROLES: FrozenLeanLayout["roles"] = {
-  run: { eager: ["run"], lazy: ["memo","run_attempt","run_span","run_version","logs","run_metadata","stream_chunk","run_child","run_session","run_drift","kept_completion"] },
+  run: { eager: [], lazy: ["run_attempt","run_span","run_version","logs","run_metadata","stream_chunk","run_child","run_session","run_drift","kept_completion"] },
   queue: { eager: ["queue_lane","queue_item","queue_depth"], lazy: ["idem"] },
   index: { eager: ["index_run"], lazy: [] },
   tag: { eager: ["index_run"], lazy: [] },
@@ -187,5 +188,12 @@ const V32_ROLES: FrozenLeanLayout["roles"] = {
 };
 
 export const FROZEN_LEAN_LAYOUTS: Record<number, FrozenLeanLayout> = {
-  32: { tables: V32_TABLES, roles: V32_ROLES },
+  32: {
+    tables: V32_TABLES,
+    roles: V32_ROLES,
+    metaView: {
+      roles: ["run"],
+      statement: "CREATE VIEW _rm_meta (key, value, object) AS SELECT 'format_version', {format}, {object}",
+    },
+  },
 };

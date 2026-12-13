@@ -1,5 +1,7 @@
 /**
  * Put a run object back the way an engine at an earlier format left it.
+ * Format 32 keeps the run's record and steps in key-value storage; they go
+ * back to the SQL `run` and `memo` tables first.
  *
  * The object is rebuilt through the real rungs to `format`, and what the run
  * stores now is written back in that format's shape: rows of tables and
@@ -10,6 +12,7 @@
  * it holds for whatever rungs come after.
  */
 import { bootstrapMeta, DO_MIGRATIONS, ensureFormat } from "../src/index";
+import { takeRunAsSqlRows } from "./fixtures/run-record";
 
 type Row = Record<string, SqlStorageValue>;
 
@@ -28,14 +31,21 @@ const RUN_INFO_KEYS = [
   "batch_settle",
 ];
 
-export function rebuildAtFormat(sql: SqlStorage, format: number): void {
+export function rebuildAtFormat(state: DurableObjectState, format: number): void {
   if (format >= 32) throw new Error("rebuildAtFormat is for formats before 32");
+  const sql = state.storage.sql;
   const names = (type: string) =>
     sql
       .exec(`SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%'`, type)
       .toArray()
       .map((r) => String(r.name));
   const kept = new Map(names("table").map((t) => [t, sql.exec(`SELECT * FROM "${t}"`).toArray() as Row[]]));
+  // Format 32 keeps the run itself in key-value storage.
+  const moved = takeRunAsSqlRows(state);
+  kept.set("run", [...(kept.get("run") ?? []), ...moved.run]);
+  kept.set("memo", [...(kept.get("memo") ?? []), ...moved.memo]);
+  kept.set("_rm_meta", [...(kept.get("_rm_meta") ?? []), ...moved.meta]);
+  for (const view of names("view")) sql.exec(`DROP VIEW "${view}"`);
   for (const [table, rows] of legacyRows(kept)) kept.set(table, [...(kept.get(table) ?? []), ...rows]);
   for (const trigger of names("trigger")) sql.exec(`DROP TRIGGER "${trigger}"`);
   for (const table of names("table")) sql.exec(`DROP TABLE "${table}"`);

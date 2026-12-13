@@ -26,6 +26,7 @@ import {
   type RunTrace,
 } from "../src/index";
 import { appControl, appCounters, appHold, appRegistry, counters } from "./fixtures/worker";
+import { editRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -258,7 +259,10 @@ describe("a pass that runs in an app", () => {
     // the settle written, so the pass log has not recorded it as settled.
     const object = stub<DurableObjectStub>(runDOName(testEnv, runId));
     await runInDurableObject(object, async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET status = 'running', pass_log = json_remove(pass_log, '$.end')`);
+      editRun(state, (run) => {
+        run.status = "running";
+        delete run.passLog.end;
+      });
     });
     await runInDurableObject(object, async (_i, state) => {
       try {

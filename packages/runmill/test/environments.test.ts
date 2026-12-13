@@ -7,6 +7,7 @@ import type { RunId } from "@runmill/engine";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  runDOName,
   scheduleDOName,
   scheduleOwnerDOName,
   scheduleShardDOName,
@@ -143,16 +144,18 @@ const holdsState = (name: string) =>
   runInDurableObject(
     env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as DurableObjectStub,
     async (_i, state) =>
-      state.storage.sql
-        .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
+      // A run object keeps its run in key-value storage.
+      [...state.storage.kv.list({ limit: 1 })].length > 0 ||
+      (state.storage.sql
+        .exec(`SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = '_rm_meta'`)
         .toArray().length > 0 &&
-      // The object's record: on a lean object, the `object` column of its
-      // format row; on a full one (and for engines before format 32), the
-      // `do_role` row.
-      state.storage.sql
-        .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_role')`)
-        .toArray()
-        .some((r) => r.key === "do_role" || (r.object !== undefined && r.object !== null))
+        // The object's record: on a lean object, the `object` column of its
+        // format row (a view's one row, on a run object); on a full one (and
+        // for engines before format 32), the `do_role` row.
+        state.storage.sql
+          .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_role')`)
+          .toArray()
+          .some((r) => r.key === "do_role" || (r.object !== undefined && r.object !== null)))
   );
 
 describe("destroyEnvironment", () => {
@@ -165,6 +168,9 @@ describe("destroyEnvironment", () => {
     const shards = Array.from({ length: SCHEDULE_DIR_SHARDS }, (_, i) => scheduleShardDOName(envName, i));
     for (const name of owners) expect(await holdsState(name)).toBe(true);
     expect((await Promise.all(shards.map(holdsState))).some(Boolean)).toBe(true);
+    // Run objects: their run in key-value storage, their format in SQL.
+    const runObjects = [seeded.completedRunId, seeded.parkedRunId].map((id) => runDOName(envName, id as RunId));
+    for (const name of runObjects) expect(await holdsState(name)).toBe(true);
 
     const final = await awaitEnvironmentDestroy(envName, {
       confirm: envName,
@@ -202,7 +208,7 @@ describe("destroyEnvironment", () => {
     expect((await schedules.list({ env: vars })).schedules).toEqual([]);
     expect((await schedules.list({ externalId: "owner-1", env: vars })).schedules).toEqual([]);
     expect((await schedules.list({ externalId: "owner-2", env: vars })).schedules).toEqual([]);
-    for (const name of [...owners, ...shards]) {
+    for (const name of [...owners, ...shards, ...runObjects]) {
       expect(await holdsState(name)).toBe(false);
     }
 
