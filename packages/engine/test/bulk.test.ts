@@ -356,6 +356,25 @@ describe("bulk selection actions", () => {
     expect(members[0]!.reason).toBe("already-terminal");
   });
 
+  it("keeps who planted a cancel on the record, and on the run born canceled from it", { timeout: 30_000 }, async () => {
+    // A cancel before the run exists plants a record naming its sender. A
+    // second cancel finds the record and answers with the first sender; the
+    // run the first dispatch makes is born canceled and keeps the name, so a
+    // bulk action's repeat after that still knows the cancel was its own.
+    type CancelStub = { cancel(args?: { by?: string }): Promise<Record<string, unknown>> };
+    const runId = newRunId();
+    const run = () => stub<CancelStub>(runDOName(testEnv, runId));
+    expect(await run().cancel({ by: "bulk_a" })).toMatchObject({ canceled: true, pending: true, by: "bulk_a" });
+    expect(await run().cancel({ by: "bulk_b" })).toMatchObject({ canceled: false, pending: true, by: "bulk_a" });
+    const queue = stub<{
+      enqueue(item: { env: string; queue: string; taskId: string; payload: string; runId: RunId }): Promise<{ runId: RunId }>;
+    }>(queueDOName(testEnv, "simple"));
+    await queue.enqueue({ env: testEnv, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 1 }), runId });
+    await settled(runId);
+    expect((await snapshotOf(runId)).status).toBe("canceled");
+    expect(await run().cancel({ by: "bulk_b" })).toMatchObject({ canceled: false, status: "canceled", by: "bulk_a" });
+  });
+
   it("makes a run for each action that replays the same run", { timeout: 45_000 }, async () => {
     // The replay's run id is derived from the action as well as the run, so
     // a second action replaying the same run is a second replay, not a

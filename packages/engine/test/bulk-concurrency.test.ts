@@ -27,6 +27,7 @@ import {
   queueDOName,
   runDOName,
   setChaosInjector,
+  setCoupledWriteInjector,
   type BulkId,
   type BulkKind,
   type BulkMemberPage,
@@ -60,7 +61,10 @@ let testEnv = "";
 beforeEach(() => {
   testEnv = `bkc${Date.now() % 1_000_000}x${++uniq}`;
 });
-afterEach(() => setChaosInjector(testEnv, undefined));
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
+  setCoupledWriteInjector(undefined);
+});
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const stub = <T>(ns: DurableObjectNamespace, name: string) => ns.get(ns.idFromName(name)) as unknown as T;
@@ -568,6 +572,26 @@ describe("bulk targets acted on at once", () => {
     expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(12);
     expect(warn.mock.calls.some((c) => String(c[0]).includes("counter drift"))).toBe(false);
     warn.mockRestore();
+  });
+
+  it("recounts before it completes, on an instance that had counted already", { timeout: 90_000 }, async () => {
+    // Two ticks of twelve on one instance. The first settle recounts; the
+    // last outcome of the second tick is written and its count dropped. Only
+    // the recount the action makes before it completes can put that right.
+    const wide = env.RUNMILL_BULK_WIDE;
+    let dropped = 0;
+    setCoupledWriteInjector(({ env: e, site, ordinal }) => {
+      if (e === testEnv && site === "bulk-outcome" && ordinal === 23 && dropped === 0) {
+        dropped++;
+        return "skip";
+      }
+      return undefined;
+    });
+    const bulkId = await startBulk(wide, "cancel", unstarted(24));
+    const record = await driven(wide, bulkId);
+    expect(dropped).toBe(1);
+    expect(record.status).toBe("completed");
+    expect(record.done).toBe(24);
   });
 
   it("keeps its counters equal to its members as outcomes arrive out of order", { timeout: 90_000 }, async () => {
