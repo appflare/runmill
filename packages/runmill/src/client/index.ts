@@ -189,8 +189,7 @@ export interface ClientRunsPage {
    * Pass it as `after` for the rest. Set on a full page, and on a short or
    * empty one when the request spent its read budget before reaching the
    * start of the window. Absent at the end. Runs are listed newest created
-   * first and keep their place as they change, so each shows up once. A
-   * cursor from a release before this one is refused (status `400`).
+   * first and keep their place as they change, so each shows up once.
    */
   next?: string;
 }

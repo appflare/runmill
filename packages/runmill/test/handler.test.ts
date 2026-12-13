@@ -215,7 +215,7 @@ describe("HTTP handler", () => {
       next?: string;
     };
     expect(first.runs.map((r) => r.runId)).toEqual(all.slice(0, 2).map((r) => r.runId));
-    expect(first.next).toBe(`${first.runs[1]!.createdAt}:${first.runs[1]!.runId}:`);
+    expect(first.next).toBe(`${first.runs[1]!.createdAt}:${first.runs[1]!.runId}`);
     const second = (await (
       await api(`/api/runs?ckey=${key}&since=1h&status=completed&limit=2&after=${first.next}`)
     ).json()) as { runs: IndexRow[]; next?: string };
@@ -230,21 +230,9 @@ describe("HTTP handler", () => {
     expect(below.runs.map((r) => r.runId)).toEqual(
       all.filter((r) => r.createdAt < all[1]!.createdAt).map((r) => r.runId)
     );
-    for (const bad of [`${all[1]!.createdAt}:`, `${all[1]!.createdAt}:nope:`, `${all[1]!.createdAt}:${all[1]!.runId}:x`, "-5", "1.5"]) {
+    for (const bad of [`${all[1]!.createdAt}:`, `${all[1]!.createdAt}:nope`, "-5", "1.5"]) {
       expect((await api(`/api/runs?since=1h&after=${encodeURIComponent(bad)}`)).status, bad).toBe(400);
     }
-    // A row cursor of an older release named an update time: refused, and
-    // the answer says to list again.
-    const stale = await api(`/api/runs?since=1h&after=${encodeURIComponent(`${all[1]!.updatedAt}:${all[1]!.runId}`)}`);
-    expect(stale.status).toBe(400);
-    expect(((await stale.json()) as { error: string }).error).toContain("older release");
-    // A row cursor that names the bucket holding its row pages as one that
-    // leaves it to the row's creation time when that is the same bucket.
-    const bucketAt = Math.floor(all[1]!.createdAt / 3_600_000) * 3_600_000;
-    const named = (await (
-      await api(`/api/runs?ckey=${key}&since=1h&status=completed&after=${all[1]!.createdAt}:${all[1]!.runId}:${bucketAt}`)
-    ).json()) as { runs: IndexRow[] };
-    expect(named.runs.map((r) => r.runId)).toEqual([all[2]!.runId]);
   });
 
 

@@ -100,20 +100,9 @@ export interface VersionRow {
   at: number;
 }
 
-/**
- * Where the run's index row lives, kept only as far as it is needed: `at` is
- * the bucket the last write went to, `old` the buckets it left whose row may
- * still be there, and `landed` the bucket whose write landed, recorded only
- * while there are old buckets to clean (see `#indexWrite`).
- */
-/**
- * Where a run's index row is. `at` is the index object that holds it, for
- * good; `old` lists objects an engine before format 32 moved the row away
- * from whose rows are not deleted yet (see `#indexWrite`).
- */
+/** Where a run's index row is: `at` names the index object that holds it, for good (see `#indexWrite`). */
 export interface IndexState {
   at?: string;
-  old?: string[];
 }
 
 export function attemptRecord(r: AttemptRow): RunAttemptRecord {

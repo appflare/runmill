@@ -44,8 +44,7 @@ import { batches, bulk, queues, runs, schedules, waitpoints, type DynamicSchedul
 /**
  * Every run the index lists in the last day, read page by page: one listing
  * returns at most 1,000 rows and reads at most the read budget of index
- * objects. A run keeps its row's place, so each comes back once, but for a
- * run an older engine's move left two rows for, which the next write clears.
+ * objects. A run keeps its row's place, so each comes back once.
  */
 async function listAllRuns(env: unknown): Promise<IndexRow[]> {
   const rows: IndexRow[] = [];

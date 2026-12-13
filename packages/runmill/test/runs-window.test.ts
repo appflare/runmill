@@ -24,9 +24,6 @@ interface Row extends WindowRow {
 }
 
 const BUCKET_MS = 600_000;
-
-/** Where a row lists: its creation time, or the start of the later bucket an older engine left it in. */
-const listedAt = (r: Row) => r.bucketAt ?? r.createdAt;
 const MINUTE = 60_000;
 
 class Listing {
@@ -41,14 +38,9 @@ class Listing {
     for (let i = 0; i < count; i++) this.add(`run_${String(i).padStart(5, "0")}`, i * MINUTE, "completed");
   }
 
-  /**
-   * A new run, created at `at`. With `bucketAt`, a row an engine before
-   * format 32 left in a later bucket: it lists at that bucket's start, after
-   * the rows created there.
-   */
-  add(runId: string, at: number, status: RunStatus, bucketAt?: number): void {
+  /** A new run, created at `at`. */
+  add(runId: string, at: number, status: RunStatus): void {
     this.rows.push({
-      ...(bucketAt === undefined ? {} : { bucketAt }),
       runId,
       taskId: "t",
       status,
@@ -56,7 +48,7 @@ class Listing {
       updatedAt: at,
       ...(status === "completed" ? { finishedAt: at } : {}),
     });
-    this.rows.sort((a, b) => listedAt(b) - listedAt(a) || b.createdAt - a.createdAt || (a.runId < b.runId ? 1 : -1));
+    this.rows.sort((a, b) => b.createdAt - a.createdAt || (a.runId < b.runId ? 1 : -1));
   }
 
   /** A run's status changes at `at`: its row stays where it was created. */
@@ -71,29 +63,21 @@ class Listing {
     const listed = this.status === undefined ? this.rows : this.rows.filter((r) => r.status === this.status);
     let from = 0;
     if (after !== undefined) {
-      const [at, runId, bucketAt] = after.split(":");
+      const [at, runId] = after.split(":");
       const atMs = Number(at);
-      const key = bucketAt ? Number(bucketAt) : atMs;
       from =
         runId === undefined
-          ? listed.findIndex((r) => listedAt(r) < atMs)
-          : listed.findIndex(
-              (r) =>
-                listedAt(r) < key ||
-                (listedAt(r) === key && (r.createdAt < atMs || (r.createdAt === atMs && r.runId < runId)))
-            );
+          ? listed.findIndex((r) => r.createdAt < atMs)
+          : listed.findIndex((r) => r.createdAt < atMs || (r.createdAt === atMs && r.runId < runId));
       if (from < 0) from = listed.length;
     }
     const runs = listed.slice(from, from + limit);
     // Every bucket from the first row read through the last.
-    const seen = new Set(runs.map((r) => Math.floor(listedAt(r) / BUCKET_MS)));
+    const seen = new Set(runs.map((r) => Math.floor(r.createdAt / BUCKET_MS)));
     this.buckets += Math.max(1, seen.size);
     const last = runs[runs.length - 1];
     const more = from + limit < listed.length;
-    return {
-      runs,
-      next: more && last !== undefined ? `${last.createdAt}:${last.runId}:${last.bucketAt ?? ""}` : undefined,
-    };
+    return { runs, next: more && last !== undefined ? `${last.createdAt}:${last.runId}` : undefined };
   };
 
   fetchRun = async (runId: string) => {
@@ -218,27 +202,6 @@ describe("the runs list's poll", () => {
     // Nothing is left to read, so the footer offers no more.
     expect(win.tail).toBe("end");
     expect(win.next).toBeUndefined();
-  });
-
-  it("keeps every run once, in listing order, past rows an older engine left in later buckets", async () => {
-    // Every fifth run was created long before the bucket that holds its row.
-    const listing = new Listing(0);
-    for (let i = 0; i < 1_000; i++) {
-      const at = i * MINUTE;
-      if (i % 5 === 0 && i >= 200) listing.add(`run_old${String(i).padStart(4, "0")}`, at - 150 * MINUTE, "completed", Math.floor(at / BUCKET_MS) * BUCKET_MS);
-      else listing.add(`run_${String(i).padStart(4, "0")}`, at, "completed");
-    }
-    // Read down the list while new runs arrive between reads, so each poll
-    // lets the oldest loaded rows go and the tail resumes after the last kept.
-    let win = await loadTail(undefined, listing.fetchPage, 100);
-    for (let k = 0; win.tail === "full"; k++) {
-      expect(k).toBeLessThan(100);
-      listing.add(`run_new${String(k).padStart(3, "0")}`, 2_000 * MINUTE + k, "completed");
-      listing.add(`run_new${String(k).padStart(3, "0")}b`, 2_000 * MINUTE + k, "completed");
-      win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100);
-      win = await loadTail(win, listing.fetchPage, 37);
-    }
-    expect(win.runs.map((r) => r.runId)).toEqual(listing.rows.map((r) => r.runId));
   });
 
   it("updates an unfinished run on screen below the first page that left the filter", async () => {

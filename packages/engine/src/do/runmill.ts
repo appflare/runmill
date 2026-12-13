@@ -2006,18 +2006,14 @@ interface PruneCursor {
 }
 /**
  * A shard walk's place (see `indexScan`) as its row stores it: the last row
- * read, as JSON `[createdAt, runId]`. A walk an engine before format 32
- * stored held a bare run id, a place in an order shards no longer page in,
- * so it reads as no place: the walk reads that shard again from its start,
- * which is safe, as a bulk action adds a run once and a destroy of a run
- * already destroyed does nothing.
+ * read, as JSON `[createdAt, runId]`.
  */
 function scanCursorText(cursor: IndexScanCursor | undefined): string | null {
   return cursor === undefined ? null : JSON.stringify([cursor.createdAt, cursor.runId]);
 }
 
 function scanCursorOf(raw: unknown): IndexScanCursor | undefined {
-  if (typeof raw !== "string" || !raw.startsWith("[")) return undefined;
+  if (typeof raw !== "string") return undefined;
   const [createdAt, runId] = JSON.parse(raw) as [number, RunId];
   return { createdAt, runId };
 }
@@ -2427,8 +2423,7 @@ const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
  * Every one of them is idempotent, which is what lets the list be retried:
  *
  *   `index` upserts the run's one row (`ON CONFLICT ... DO UPDATE`), keeping
- *      the newer of two writes, and deletes any row an older engine's move
- *      left behind;
+ *      the newer of two writes;
  *   `finish` deletes the queue item and the dedup key by run id, so a repeat
  *      finds nothing and deletes nothing;
  *   `notify` goes to `completeWaitpoint`, which reports false for a token that
@@ -5393,17 +5388,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Durable Object reset cannot lose a final status. The row lives in one
      * index object for the run's whole life, the one `index_state.at` names,
      * so every write replaces the row the last one left: the bucket the run
-     * was created in, recorded at start. A run an engine before format 32
-     * indexed recorded the bucket of its last update instead, and keeps
-     * writing there; a listing finds the row in that bucket (see
-     * `queryRunsPage`).
-     *
-     * That older engine moved a run's row on every update, and a move whose
-     * old rows were not deleted yet left them on `index_state.old`. They are
-     * deleted once a write to the current bucket has landed, never before,
-     * since until then one of them may be the only row the run has. A run
-     * deleted while its write was out (`#indexGone`) removes the row that
-     * write put there, which no one else knows about.
+     * was created in, recorded at start. A run deleted while its write was
+     * out (`#indexGone`) removes the row that write put there, which no one
+     * else knows about.
      *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
@@ -5473,27 +5460,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
       }
-      const gone = this.#indexGone();
-      try {
-        if (gone) {
-          // Deleted while the write was out: the row it put there is no one's.
+      if (this.#indexGone()) {
+        // Deleted while the write was out: the row it put there is no one's.
+        try {
           await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
-        } else {
-          const left = this.#loadRun()?.indexState.old ?? [];
-          if (landed && left.length > 0) {
-            // The current row has landed, so the rows an older engine's move
-            // left behind can go.
-            for (const old of left) {
-              await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
-            }
-            this.#indexOldDrop(left);
-          }
+        } catch (err) {
+          console.error(`[runmill] index cleanup for ${run.id} failed`, err);
+          landed = false;
         }
-      } catch (err) {
-        // A bucket left on the list is retried by the next write, and the
-        // terminal duty retries a false.
-        console.error(`[runmill] index cleanup for ${run.id} failed`, err);
-        landed = false;
       }
       // Write the same status row to one object per tag. A run's tags do not
       // change, so every pass updates the same objects, and the tag object
@@ -5529,16 +5503,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #setIndexState(state: IndexState): void {
-      const next: IndexState = { at: state.at };
-      if (state.old && state.old.length > 0) next.old = [...new Set(state.old)];
-      this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify(next));
-    }
-
-    /** Forget buckets whose rows are deleted, as the run's storage now stands. */
-    #indexOldDrop(names: string[]): void {
-      const state = this.#loadRun()?.indexState;
-      if (!state?.old?.some((n) => names.includes(n))) return;
-      this.#setIndexState({ ...state, old: state.old.filter((n) => !names.includes(n)) });
+      this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: state.at } satisfies IndexState));
     }
 
     /**
@@ -5900,9 +5865,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
         }
         // Delete index rows first because `deleteAll` removes the run identity.
-        // That is the current bucket and any older one not yet cleared.
-        const { at: prev, old = [] } = this.#loadRun()?.indexState ?? run.indexState;
-        for (const at of [...(prev === undefined ? [] : [prev]), ...old]) {
+        const { at } = this.#loadRun()?.indexState ?? run.indexState;
+        if (at !== undefined) {
           try {
             await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
           } catch (err) {
@@ -11017,8 +10981,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Delete a run's row. `createdAt` is the run's, which finds a lean row by
      * its key. A lean object refuses a call without it rather than look
-     * through every row for the id; a caller on older code retries until it
-     * is replaced.
+     * through every row for the id.
      */
     async deleteIndexRun(runId: RunId, createdAt: number): Promise<void> {
       // A shard that never stored a row has none to delete, and stays empty.
