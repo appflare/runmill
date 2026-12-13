@@ -42,7 +42,7 @@ export interface RunsListOptions {
   task?: string;
   status?: RunStatus;
   /**
-   * How far back to list, by when runs were created: a duration window
+   * How far back to list, by when runs were listed (`listedAt`): a duration window
    * ending now (`"24h"`), or an absolute start as a `Date` or datetime
    * string. Defaults to `"24h"` and does not apply to tag queries. Any
    * window is accepted, up to 366 days back from its end; one call reads at
@@ -50,7 +50,7 @@ export interface RunsListOptions {
    */
   since?: SinceInput;
   /**
-   * Where the window of creation times ends: a duration back from now, or
+   * Where the window of listing times ends: a duration back from now, or
    * an absolute end as a `Date` or datetime string. Defaults to an hour past
    * now so runs on a virtual clock still list. Does not apply to tag
    * queries.
@@ -97,9 +97,10 @@ export interface RunsListOptions {
   limit?: number;
   /**
    * Where the previous page ended: pass its `next` to read the rows after
-   * it. A cursor `{ createdAt, runId }` naming a row also works. A run keeps
+   * it. A cursor `{ listedAt, runId }` naming a row also works. A run keeps
    * its place as it changes, so paging neither skips a run nor shows one
-   * twice.
+   * twice, and a run listed after the first page comes first in a new
+   * listing, never behind a page already read.
    */
   after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */
@@ -200,7 +201,7 @@ export function scheduleFilterKey(opts: {
 
 export const runs = {
   /**
-   * One page of runs, newest created first, with `next` to pass as `after`
+   * One page of runs, newest listed first (see `IndexRow.listedAt`), with `next` to pass as `after`
    * for the rest. `next` is set when the page is full, or when the request
    * spent its read budget (`index.maxQueryTargets`) before reaching the start
    * of the window, in which case the page can be short, even empty, and the
@@ -220,7 +221,7 @@ export const runs = {
     if (opts.tag !== undefined) {
       const tag = opts.tag;
       try {
-        // One tag object holds the whole listing, so rows created in the same
+        // One tag object holds the whole listing, so rows listed in the same
         // millisecond are ordered by run id alone.
         const rows = await retryDOCall(() => {
           const stub = ns.get(ns.idFromName(tagDOName(envName, tag))) as unknown as TagQueryStub;
@@ -236,7 +237,7 @@ export const runs = {
             drifted: opts.drifted,
             codeVersion: opts.codeVersion,
             // A cursor without a run id takes nothing at its time.
-            before: after === undefined ? undefined : { at: after.createdAt, runId: after.runId ?? "" },
+            before: after === undefined ? undefined : { at: after.listedAt, runId: after.runId ?? "" },
             limit,
           });
         });
@@ -246,12 +247,12 @@ export const runs = {
             ? rows
             : rows.filter(
                 (r) =>
-                  r.createdAt < after.createdAt ||
-                  (r.createdAt === after.createdAt && after.runId !== undefined && r.runId < after.runId)
+                  r.listedAt < after.listedAt ||
+                  (r.listedAt === after.listedAt && after.runId !== undefined && r.runId < after.runId)
               );
         const last = page[page.length - 1];
         return page.length >= limit && last !== undefined
-          ? { runs: page, next: { createdAt: last.createdAt, runId: last.runId } }
+          ? { runs: page, next: { listedAt: last.listedAt, runId: last.runId } }
           : { runs: page };
       } catch (err) {
         // An unused tag has no Durable Object state and represents an empty list.

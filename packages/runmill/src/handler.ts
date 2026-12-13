@@ -603,10 +603,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // `limit` is 100 by default and at most 1,000. Any window is accepted;
     // one request reads at most the read budget of index objects. `next` is
     // the cursor to pass back as `after` for the rows after this page: the
-    // last row's `<createdAt>:<runId>` on a full page, or `<createdAt>`
+    // last row's `<listedAt>:<runId>` on a full page, or `<listedAt>`
     // alone, a bucket boundary, on a page the budget cut short. Runs are
-    // listed newest created first, and `since`/`until` bound creation times.
-    // A cursor in any other form is refused.
+    // listed newest listed first (`IndexRow.listedAt`, when each first
+    // entered the listing), and `since`/`until` bound that time. A cursor in
+    // any other form is refused.
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -642,7 +643,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         );
       }
       const afterParam = url.searchParams.get("after");
-      let after: { createdAt: number; runId?: RunId } | undefined;
+      let after: { listedAt: number; runId?: RunId } | undefined;
       if (afterParam !== null) {
         const m = /^(\d+)(?::(.*))?$/.exec(afterParam);
         if (m === null || (m[2] !== undefined && !isRunId(m[2]))) {
@@ -650,12 +651,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             {
               error:
                 `malformed cursor "${afterParam}": pass a page's next as it came, ` +
-                `<createdAt>:<runId> or <createdAt>, or list again without after`,
+                `<listedAt>:<runId> or <listedAt>, or list again without after`,
             },
             400
           );
         }
-        after = { createdAt: Number(m[1]) };
+        after = { listedAt: Number(m[1]) };
         if (m[2] !== undefined) after.runId = m[2] as RunId;
       }
       // `schedule` is a schedule's key; `scheduleTask` with `scheduleId`
@@ -695,7 +696,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json(
         next === undefined
           ? { runs: page.runs }
-          : { runs: page.runs, next: next.runId === undefined ? `${next.createdAt}` : `${next.createdAt}:${next.runId}` }
+          : { runs: page.runs, next: next.runId === undefined ? `${next.listedAt}` : `${next.listedAt}:${next.runId}` }
       );
     }
 

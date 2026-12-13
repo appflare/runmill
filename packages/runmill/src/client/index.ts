@@ -158,9 +158,9 @@ export interface ClientQueue {
 export interface ClientRunsListOptions {
   task?: string;
   status?: RunStatus;
-  /** Runs created in a duration window ending now (`"24h"`), or since an absolute start. */
+  /** Runs listed (`listedAt`) in a duration window ending now (`"24h"`), or since an absolute start. */
   since?: string | Date;
-  /** Where the window of creation times ends: a duration back from now, or an absolute end. */
+  /** Where the window of listing times ends: a duration back from now, or an absolute end. */
   until?: string | Date;
   tag?: string;
   /** Runs started by one batch trigger. Sent as `batch=`. */
@@ -188,8 +188,9 @@ export interface ClientRunsPage {
   /**
    * Pass it as `after` for the rest. Set on a full page, and on a short or
    * empty one when the request spent its read budget before reaching the
-   * start of the window. Absent at the end. Runs are listed newest created
-   * first and keep their place as they change, so each shows up once.
+   * start of the window. Absent at the end. Runs are listed newest listed
+   * first (`listedAt`) and keep their place as they change, so each shows up
+   * once.
    */
   next?: string;
 }

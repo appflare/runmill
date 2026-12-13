@@ -215,7 +215,7 @@ describe("HTTP handler", () => {
       next?: string;
     };
     expect(first.runs.map((r) => r.runId)).toEqual(all.slice(0, 2).map((r) => r.runId));
-    expect(first.next).toBe(`${first.runs[1]!.createdAt}:${first.runs[1]!.runId}`);
+    expect(first.next).toBe(`${first.runs[1]!.listedAt}:${first.runs[1]!.runId}`);
     const second = (await (
       await api(`/api/runs?ckey=${key}&since=1h&status=completed&limit=2&after=${first.next}`)
     ).json()) as { runs: IndexRow[]; next?: string };
@@ -225,16 +225,16 @@ describe("HTTP handler", () => {
     // A cursor that is a time alone, the kind a page the read budget cut
     // short hands back, resumes below that time.
     const below = (await (
-      await api(`/api/runs?ckey=${key}&since=1h&status=completed&after=${all[1]!.createdAt}`)
+      await api(`/api/runs?ckey=${key}&since=1h&status=completed&after=${all[1]!.listedAt}`)
     ).json()) as { runs: IndexRow[]; next?: string };
     expect(below.runs.map((r) => r.runId)).toEqual(
-      all.filter((r) => r.createdAt < all[1]!.createdAt).map((r) => r.runId)
+      all.filter((r) => r.listedAt < all[1]!.listedAt).map((r) => r.runId)
     );
     for (const bad of [
-      `${all[1]!.createdAt}:`,
-      `${all[1]!.createdAt}:nope`,
-      `${all[1]!.createdAt}:${all[1]!.runId}:`,
-      `${all[1]!.createdAt}:${all[1]!.runId}:${all[1]!.createdAt}`,
+      `${all[1]!.listedAt}:`,
+      `${all[1]!.listedAt}:nope`,
+      `${all[1]!.listedAt}:${all[1]!.runId}:`,
+      `${all[1]!.listedAt}:${all[1]!.runId}:${all[1]!.listedAt}`,
       "-5",
       "1.5",
     ]) {

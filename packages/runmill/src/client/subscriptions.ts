@@ -300,8 +300,8 @@ export class TagSubscription extends Subscription<TagSubscriptionState> {
       const row = event.run as IndexRow;
       const rest = this.state.runs.filter((r) => r.runId !== row.runId);
       rest.push(row);
-      // Newest created first, as the tag's listing and snapshot are.
-      rest.sort((a, b) => b.createdAt - a.createdAt || (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0));
+      // Newest listed first, as the tag's listing and snapshot are.
+      rest.sort((a, b) => b.listedAt - a.listedAt || (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0));
       this.emit({ ...this.state, runs: rest });
       return;
     }
