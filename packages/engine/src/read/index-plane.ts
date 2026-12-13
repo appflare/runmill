@@ -228,9 +228,10 @@ export interface RunsQuery {
  * With `runId`, the position is that row, and the rows after it in that
  * order follow; `bucketAt` names the bucket that holds it when that is not
  * the bucket of `createdAt`, as on the row itself. Without `runId`, the
- * position is a bucket boundary, `createdAt`: every bucket that starts at or
- * after it has been read, and the rows of the buckets before it follow. A
- * page that spent its read budget before it filled stops at one.
+ * position is a time, `createdAt`: the rows created before it, in the buckets
+ * that start before it, follow. A page that spent its read budget before it
+ * filled stops at a bucket boundary, after which that is every row of the
+ * older buckets.
  */
 export interface RunsCursor {
   createdAt: number;
