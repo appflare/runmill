@@ -1,6 +1,6 @@
 /**
  * A run in key-value storage (see `src/do/run-store.ts`): its record, its
- * steps and its `_rm_meta` keys. These tests hold what key-value storage must
+ * steps and its meta keys. These tests hold what key-value storage must
  * not give up: writes to both stores in one transaction commit together or
  * not at all, a run object's format is on its `run` key whatever it holds
  * (see `RUN_KEY`), the values the engine allows still fit, and deleting a
@@ -24,6 +24,7 @@ import {
 } from "../src/index";
 import { MAX_ERROR_MESSAGE, MAX_ERROR_STACK } from "../src/serialize";
 import { MemoRows } from "../src/do/run-store";
+import { setAlarmFault } from "../src/test-hooks";
 import { editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
@@ -37,6 +38,11 @@ interface RunStub {
   start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
   getState(): Promise<RunSnapshot>;
   cancel(): Promise<{ canceled: boolean; pending: boolean }>;
+  completeWaitpoint(
+    tokenId: string,
+    resultJson: string,
+    opts?: { delivery?: string }
+  ): Promise<boolean | string>;
   destroy(): Promise<{ destroyed: boolean }>;
   recordChildren(args: {
     env: string;
@@ -376,6 +382,88 @@ describe("a record too large to store at its settle", () => {
     expect(() => assertCallerKey("k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1))).toThrow(EngineError);
     expect((await queue.enqueue({ ...item, idempotencyKey: "k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH) })).runId).toBeTruthy();
   });
+});
+
+describe("a completion and a status write", () => {
+  // Both run on a run object whatever it holds, and a run can hold
+  // thousands of steps: neither may read them all. Counted here by the
+  // key-value calls the object makes while each runs, on a run of 1 step
+  // and one of 1,000, both parked on a token.
+  interface Counts {
+    lists: number;
+    gets: number;
+  }
+  /** Count the key-value reads the object makes while `act` runs. */
+  async function counted(name: string, act: (instance: RunStub) => Promise<unknown>): Promise<Counts> {
+    return runInDurableObject(raw(env.RUNMILL, name), async (instance, state) => {
+      const proto = Object.getPrototypeOf(state.storage.kv) as SyncKvStorage;
+      const { get, list } = proto;
+      const counts: Counts = { lists: 0, gets: 0 };
+      proto.get = function (this: SyncKvStorage, ...args: Parameters<SyncKvStorage["get"]>) {
+        counts.gets++;
+        return get.apply(this, args);
+      } as SyncKvStorage["get"];
+      proto.list = function (this: SyncKvStorage, ...args: Parameters<SyncKvStorage["list"]>) {
+        counts.lists++;
+        return list.apply(this, args);
+      } as SyncKvStorage["list"];
+      try {
+        await act(instance as unknown as RunStub);
+      } finally {
+        proto.get = get;
+        proto.list = list;
+      }
+      return counts;
+    });
+  }
+
+  async function parked(steps: number): Promise<{ name: string; token: string; envName: string }> {
+    const envName = `kv-cost-${++seq}`;
+    const runId = `run_kvcost${seq}` as RunId;
+    const name = runDOName(envName, runId);
+    const token = `tok-cost-${seq}`;
+    const stub = raw(env.RUNMILL, name) as unknown as RunStub;
+    const snap = await stub.start({
+      env: envName,
+      runId,
+      taskId: "steps-then-gate",
+      payload: superjson.stringify({ n: steps, token }),
+    });
+    expect(snap.status).toBe("waiting");
+    expect(snap.steps).toHaveLength(steps + 1);
+    return { name, token, envName };
+  }
+
+  it("read the same few keys on a run of 1,000 steps as on a run of 1, and list none of them", async () => {
+    const cost = async (steps: number) => {
+      const complete = await parked(steps);
+      // The alarm a completion with a delivery arms is held off, so what is
+      // counted is the completion, not the pass it owes.
+      setAlarmFault(complete.envName);
+      const completion = await counted(complete.name, (run) =>
+        run.completeWaitpoint(complete.token, superjson.stringify({ note: "n" }), { delivery: "d1" })
+      );
+      const answered = await counted(complete.name, (run) =>
+        run.completeWaitpoint(complete.token, superjson.stringify({ note: "n" }), { delivery: "d1" })
+      );
+      setAlarmFault(undefined);
+      // A cancel's status write; its duties then go on from the alarm.
+      const cancel = await parked(steps);
+      setAlarmFault(cancel.envName);
+      const status = await counted(cancel.name, (run) => run.cancel());
+      setAlarmFault(undefined);
+      return { completion, answered, status };
+    };
+    const small = await cost(1);
+    const large = await cost(1_000);
+    // A list reads every step, so none is allowed but one: the cancel's
+    // `cancel-batches` duty, run once per run, which looks among the waits
+    // for open batches to unwind.
+    expect(large.completion.lists).toBe(0);
+    expect(large.answered.lists).toBe(0);
+    expect(large.status.lists).toBe(1);
+    expect(large).toEqual(small);
+  }, 120_000);
 });
 
 describe("a runtime without key-value storage", () => {

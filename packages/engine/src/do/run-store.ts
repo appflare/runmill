@@ -5,6 +5,7 @@ import type { RunId } from "../id";
 import type { RunAttemptRecord, SpanRow } from "./trace";
 import { EngineError } from "../errors";
 import { MAX_INLINE_BYTES } from "../storage/spill";
+import { hashStepId } from "../hash";
 
 /**
  * A run object's own storage: its record and its steps in the object's
@@ -115,7 +116,7 @@ export function unpackRun<T extends RunText>(stored: PackedRun<T>): T {
  * batch tokens, and engine-generated ids stay inside the run that created
  * them: their completion comes from another engine object rather than from a
  * person, so listing them would only add rows nobody can act on. A wait on
- * such a token is one its token object may take a row for (`token_reg`).
+ * such a token is one its token object may take a row for (`tokenReg`).
  */
 export function isDirectoryToken(tokenId: string): boolean {
   return (
@@ -146,11 +147,8 @@ export const RUN_INFO_KEYS = [
   "batch_settle",
 ] as const;
 export type RunInfoKey = (typeof RUN_INFO_KEYS)[number];
-/**
- * The run row's `info`: its start facts, and `token_reg`, set once the run
- * parks on a token (an object that may hold a row for one of its waits).
- */
-export type RunInfo = Partial<Record<RunInfoKey | "token_reg", string>>;
+/** The run row's `info`: its start facts. */
+export type RunInfo = Partial<Record<RunInfoKey, string>>;
 
 /** The run row's `attempt`: the current body attempt, as a `run_attempt` row. */
 export interface AttemptRow {
@@ -820,10 +818,24 @@ export class RunMemoStore implements MemoStore {
   /**
    * The run's waits on token `tokenId`, in call order (as `all` orders
    * them), with the delivery each took.
+   *
+   * Read by their keys, not by a scan, so a completion costs the same
+   * however many steps the run has. The executor keys the n-th wait on a
+   * token `<hash of "$token:" + id>#n` (see `forToken` and the pre-created
+   * child and batch waits), and writes each before the next can be made, so
+   * the waits on one token are the keys from `#0` up to the first missing
+   * one. A wait on a token the run made itself is keyed by its token id.
    */
   waitsOn(tokenId: string): Array<{ key: string; status: MemoEntry["status"]; took?: string }> {
     const waits: Array<[string, StoredMemo]> = [];
-    for (const [key, m] of this.#rows.list()) if (m.kind === "token" && m.tokenId === tokenId) waits.push([key, m]);
+    const keep = (key: string): StoredMemo | undefined => {
+      const m = this.#rows.get(key);
+      if (m !== undefined && m.kind === "token" && m.tokenId === tokenId) waits.push([key, m]);
+      return m;
+    };
+    if (/^[0-9a-f]{8}#\d+$/.test(tokenId)) keep(tokenId);
+    const base = hashStepId(`$token:${tokenId}`);
+    for (let n = 0; keep(`${base}#${n}`) !== undefined; n++);
     return inCallOrder(waits).map(([key, m]) => ({
       key,
       status: m.status,
@@ -836,11 +848,19 @@ export class RunMemoStore implements MemoStore {
     return this.#rows.get(key)?.tokenId;
   }
 
-  /** Token waits whose token object holds a row for them. */
-  registered(): Array<{ key: string; tokenId: string }> {
-    const out: Array<{ key: string; tokenId: string }> = [];
-    for (const [key, m] of this.#rows.list()) if (m.tokenReg === true) out.push({ key, tokenId: String(m.tokenId) });
-    return out;
+  /** The entry under `key`, read alone. */
+  entry(key: string): MemoEntry | undefined {
+    const m = this.#rows.get(key);
+    return m === undefined ? undefined : toEntry(key, m);
+  }
+
+  /**
+   * The status of the wait under `key`, and whether its token object holds a
+   * row for it (see `setRegistered`); undefined when there is none.
+   */
+  wait(key: string): { status: MemoEntry["status"]; registered: boolean } | undefined {
+    const m = this.#rows.get(key);
+    return m === undefined ? undefined : { status: m.status, registered: m.tokenReg === true };
   }
 
   /**
@@ -899,7 +919,7 @@ export class RunMemoStore implements MemoStore {
     // object may hold a row for (`tokenReg`), before the registration that
     // makes one: the park that registers it then has nothing more to write,
     // and a registration that landed but whose reply was lost is undone like
-    // any other once the wait ends (`#releaseEndedTokenWaits`). A wait the
+    // any other once the wait ends (`#endedTokenWaits`). A wait the
     // put completes was completed by its token, which keeps no row for it.
     const next: StoredMemo =
       row !== undefined

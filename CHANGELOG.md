@@ -139,7 +139,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
   holding the format, so it costs a row and its expiry alarm. A run object
   that holds anything has the `run` key, and an engine refuses one whose
   format it does not know without writing. A 5-step run writes 10 rows to its
-  run object, and 19 in all warm.
+  run object, and 19 in all warm. Completing a waitpoint and a run's status write
+  read the waits they need by their keys, so they cost the same on a run of
+  1,000 steps as on a run of one.
 - The retention cleanup of an index shard or tag object created at format 32
   walks its rows in update order from where it last stopped, deleting expired
   completed and canceled rows on one walk and expired failed rows on another,

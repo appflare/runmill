@@ -398,6 +398,15 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /** Run `n` steps, then wait on the token `token`. */
+  "steps-then-gate": {
+    id: "steps-then-gate",
+    run: async (payload: { n: number; token: string }, { step, wait }: TaskContext) => {
+      for (let i = 0; i < payload.n; i++) await step.do(`s${i}`, async () => i);
+      return wait.forToken<{ note: string }>({ id: payload.token });
+    },
+  },
+
   /** Wait on the same token id twice and return both results, in order. */
   "gate-twice": {
     id: "gate-twice",

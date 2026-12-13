@@ -951,6 +951,14 @@ interface RunRow {
   indexState: IndexState;
   /** The run's passes: which settled and which were cut off (see `#openPass`). */
   passLog?: PassLog;
+  /**
+   * The waits on a directory token this run parked on whose token object may
+   * hold a row for them, as memo key to token id: what a status write looks
+   * at to undo the rows of waits that ended (see `#endedTokenWaits`). Added
+   * by the write that parks on one, and pruned by the status write that sees
+   * one end, so it holds the waits open now, not every wait the run made.
+   */
+  regs?: Record<string, string>;
 }
 
 /**
@@ -4133,7 +4141,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!isEngineWaitToken(tokenId)) return false;
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
-      if (store.all().some((e) => e.kind === "token" && e.tokenId === tokenId)) return false;
+      if (store.waitsOn(tokenId).length > 0) return false;
       if (this.#keptCompletion(tokenId) !== undefined) return true;
       this.#need("kept_completion");
       const kept = Number(
@@ -5384,11 +5392,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       /** The body attempt this ends, with the error that ended it. */
       closeAttempt?: AttemptClose;
       /**
-       * The run parks on a token, whose object may take a row for it: marks
-       * the run as one whose status writes look for registrations to undo
-       * (see `#releaseEndedTokenWaits`).
+       * The wait on a directory token the run parks on, whose object may take
+       * a row for it: kept on the record (`regs`) for the status writes that
+       * look for registrations to undo (see `#endedTokenWaits`).
        */
-      tokenWait?: boolean;
+      tokenWait?: { key: string; tokenId: string };
       /** The pass whose settle this is, raised into the pass log's `end`. */
       closesPass?: number;
     }): void {
@@ -5433,6 +5441,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const found = terminal && before ? this.#cutOff(before, now) : undefined;
       if (found !== undefined) passLog = this.#withCut(passLog ?? log!, found);
+      // The token waits this write sees ended leave the record with it, and
+      // their rows on the token objects are undone once it is committed.
+      let regs = before?.regs;
+      if (fields.tokenWait !== undefined) regs = { ...regs, [fields.tokenWait.key]: fields.tokenWait.tokenId };
+      const ended = regs === undefined ? [] : this.#endedTokenWaits(regs, terminal);
+      if (ended.length > 0) {
+        regs = { ...regs };
+        for (const { key } of ended) delete regs[key];
+      }
+      if (regs !== undefined && Object.keys(regs).length === 0) regs = undefined;
       let updatedAt = now;
       this.#tx(() => {
         if (before) {
@@ -5447,8 +5465,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             finishedAt: terminal ? (before.finishedAt ?? now) : before.finishedAt,
             attempt: attempt ?? before.attempt,
             duties: duties ?? before.duties,
-            info: fields.tokenWait === true ? { ...before.info, token_reg: "1" } : before.info,
             passLog: passLog ?? before.passLog,
+            regs,
           });
         }
         if (terminal) {
@@ -5466,7 +5484,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (this.#has("kept_completion")) this.#sql.exec(`DELETE FROM kept_completion`);
         }
       });
-      this.#releaseEndedTokenWaits();
+      this.#releaseTokenWaits(ended);
       this.#broadcast({
         type: "status",
         status: fields.status,
@@ -5477,35 +5495,55 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Undo the waiter rows this run left on token objects for waits that
-     * ended without the token: timed out, or still open when the run
-     * settled or was canceled. A row a completion would find is otherwise
-     * only removed by that completion, so a token whose waits keep timing out
-     * collects one row per run for good, and every completion pays an offer
-     * to each of them.
+     * The waits in `regs` that ended without their token: timed out, or still
+     * open when the run settles or is canceled (`settling`). A row a
+     * completion would find is otherwise only removed by that completion, so
+     * a token whose waits keep timing out collects one row per run for good,
+     * and every completion pays an offer to each of them. A wait the token
+     * completed ended too, and its token object removed its own row.
      *
-     * Best effort and never awaited: a row left behind costs the token one
-     * offer, which this run answers by saying it is not waiting. Runs on
-     * every status write, which is where a pass ends and where a cancel
-     * lands. Only a run marked as one that parked on a token (`token_reg` in
-     * its `info`, set before any registration) reads its memo rows for the
-     * ones marked registered; any other reads nothing more.
+     * Read on every status write, which is where a pass ends and where a
+     * cancel lands: one read per wait in `regs`, which holds the waits on a
+     * directory token the run parked on and that are open, so the cost does
+     * not grow with the run's steps.
      */
-    #releaseEndedTokenWaits(): void {
-      if (this.#loadRun()?.info.token_reg === undefined) return;
+    #endedTokenWaits(
+      regs: Record<string, string>,
+      settling: boolean
+    ): Array<{ key: string; tokenId: string; registered: boolean; open: boolean }> {
       const store = this.#memo();
-      const rows = store.registered();
-      if (rows.length === 0) return;
+      const ended: Array<{ key: string; tokenId: string; registered: boolean; open: boolean }> = [];
+      for (const [key, tokenId] of Object.entries(regs)) {
+        const wait = store.wait(key);
+        if (wait?.status === "pending" && !settling) continue;
+        // A wait its token completed has no row to undo: the token object
+        // removed its own.
+        ended.push({
+          key,
+          tokenId,
+          registered: wait?.registered === true,
+          open: wait !== undefined && wait.status !== "completed",
+        });
+      }
+      return ended;
+    }
+
+    /**
+     * Undo the waiter rows this run left on token objects for waits that
+     * ended (see `#endedTokenWaits`), once the status write that saw them
+     * end is committed. Best effort and never awaited: a row left behind
+     * costs the token one offer, which this run answers by saying it is not
+     * waiting.
+     */
+    #releaseTokenWaits(ended: Array<{ key: string; tokenId: string; registered: boolean; open: boolean }>): void {
+      if (ended.length === 0) return;
+      const store = this.#memo();
       const run = this.#loadRun();
-      const settled = run !== undefined && isTerminalStatus(run.status);
-      const entries = new Map(store.all().map((e) => [e.key, e]));
       const { env } = this.#who();
-      for (const { key: waitKey, tokenId } of rows) {
-        const entry = entries.get(waitKey);
-        // A completed wait was completed by the token, which removed the row.
-        if (entry?.status === "pending" && !settled) continue;
+      for (const { key: waitKey, tokenId, registered, open } of ended) {
+        if (!registered) continue;
         store.setRegistered(waitKey, false);
-        if (entry === undefined || entry.status === "completed" || run === undefined) continue;
+        if (!open || run === undefined) continue;
         const token = this.#stubFor(tokenDOName(env, tokenId)) as TokenStubApi;
         this.ctx.waitUntil(
           token.unregisterToken({ env, key: tokenId, runId: run.id, waitKey }).catch((err: unknown) => {
@@ -7115,7 +7153,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             status,
             runAttempts: outcome.runAttempts,
             ...(outcome.reason === "run-retry" ? { closeAttempt: { attempt, error: outcome.error } } : {}),
-            tokenWait: parkedOn !== undefined && isDirectoryToken(parkedOn),
+            ...(parkedOn !== undefined && isDirectoryToken(parkedOn)
+              ? { tokenWait: { key: outcome.key!, tokenId: parkedOn } }
+              : {}),
             closesPass: pass,
           });
           // Register a user-keyed token on every pass so `wait.complete(id)`
@@ -7125,7 +7165,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // not start a pass of its own, so the run owes it one now.
           let alreadyDone = false;
           if (outcome.reason === "token" && outcome.key !== undefined) {
-            const entry = this.#memo().all().find((e) => e.key === outcome.key);
+            const entry = this.#memo().entry(outcome.key);
             const tokenId = entry?.tokenId;
             if (entry !== undefined && entry.status === "completed") {
               alreadyDone = true;
@@ -7150,7 +7190,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               // timeout alarm written below would replace, leaving the run
               // parked on a finished wait until the timeout. So look again,
               // and owe the pass from here as for one that landed earlier.
-              const after = this.#memo().all().find((e) => e.key === outcome.key);
+              const after = this.#memo().entry(outcome.key);
               if (after?.status === "completed") alreadyDone = true;
             }
           }
@@ -7250,13 +7290,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (isDirectoryToken(tokenId)) {
         let early: EarlyCompletion | undefined;
         let unreachable = false;
-        // The mark that makes a status write look for registrations to undo
-        // is stored before the token object can take one. A park writes it
-        // with its status; a pass resident on the wait registers before it
-        // writes any, and pays a row for it once.
+        // The wait a status write looks at for a registration to undo is
+        // on the record before the token object can take one. A park writes
+        // it with its status; a pass resident on the wait registers before
+        // it writes any, and pays a row for it once.
         const marked = this.#loadRun();
-        if (marked !== undefined && marked.info.token_reg === undefined) {
-          this.#patchRun({ info: { ...marked.info, token_reg: "1" } });
+        if (marked !== undefined && marked.regs?.[entry.key] === undefined) {
+          this.#patchRun({ regs: { ...marked.regs, [entry.key]: tokenId } });
         }
         try {
           // The wait's memo key goes with the registration, so the token
@@ -7278,7 +7318,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             early = { tokenId, result: registered.buffered, waitKey: entry.key };
           } else {
             // The token object now holds a row for this wait. Should the wait
-            // end without the token, the row is undone (`#releaseEndedTokenWaits`).
+            // end without the token, the row is undone (`#endedTokenWaits`).
             this.#memo().setRegistered(entry.key, true);
           }
           if (this.#meta("token_reg_streak") !== undefined) {
@@ -7353,7 +7393,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // records the wait, which is still in the pass's response stream. An
       // entry this object has not seen yet is held like a pending one; the
       // frame lands in the meantime, and a completion or the timeout answers.
-      const entry = this.#memo().all().find((e) => e.key === args.key);
+      const entry = this.#memo().entry(args.key);
       if (entry?.status === "completed") {
         return {
           state: "completed",
@@ -7803,7 +7843,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // The pass is staying alive inside a wait. The run reads as waiting,
           // and a token it waits on is registered now, the way a parked pass
           // registers it, so a completion can find this run.
-          const entry = this.#memo().all().find((e) => e.key === frame.key);
+          const entry = this.#memo().entry(frame.key);
           if (entry !== undefined && entry.status === "pending" && entry.kind === "token") {
             // A registration that fails here is retried when the pass leaves
             // the wait: it parks, and the park registers again (see
