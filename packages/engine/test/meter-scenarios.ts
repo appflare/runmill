@@ -64,8 +64,9 @@ export interface Measurement {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let envSeq = 0;
-// A scenario's environment. Storage outlives a test file, and each file loads this module afresh, so
-// the names carry a prefix of their own: two files never share an object.
+// A scenario's environment. Storage outlives a test file, and each file
+// loads this module afresh, so the names carry a prefix of their own: two
+// files never share an object.
 const envPrefix = Math.random().toString(36).slice(2, 7);
 const freshEnv = (tag: string) => `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
 
@@ -525,8 +526,9 @@ export async function pruneScenario(): Promise<Measurement[]> {
 
 /**
  * The phase a write belongs to. Schema (with the format row, which carries
- * the object's identity) comes first because it is one-time per object. The rest follows the entry point, the label from
- * its arguments, and for the run object the mark its task body set:
+ * the object's identity) comes first because it is one-time per object. The
+ * rest follows the entry point, the label from its arguments, and for the
+ * run object the mark its task body set:
  *
  * - queue: `enqueue`/`enqueueMany` writes of the item, its idempotency key and
  *   the queue-directory join are "enqueue"; everything after them in that call

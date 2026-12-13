@@ -1,12 +1,11 @@
 /**
- * Storage v15 turns a batch from a grouping into an object. These tests cover
+ * A batch is an object of its own. These tests cover
  * what that object owns: the members streamed into it, the child runs it
  * creates from its own alarm loop, the outcomes it collects, and the single
  * waitpoint it completes on the run that is waiting.
  *
- * The property that matters most is the one the old design could not give: a
- * parent wakes once for the whole batch, so its replay cost and its memo size
- * do not grow with the member count.
+ * The property that matters most: a parent wakes once for the whole batch,
+ * so its replay cost and its memo size do not grow with the member count.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";

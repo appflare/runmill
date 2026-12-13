@@ -194,7 +194,7 @@ describe("row-write budget", () => {
 
   it("a wake reads each step only as often as the replay does, and the run row a few times", { timeout: 120_000 }, async () => {
     // The wake replays every step (`#replayMemo`) and three more places read
-    // the whole memo, as before format 32. Nothing else may scan it on the
+    // the whole memo. Nothing else may scan it on the
     // ordinary path: not a run that never parked on a token looking for
     // registrations, not the span numbering of a fresh instance.
     const n = 200;

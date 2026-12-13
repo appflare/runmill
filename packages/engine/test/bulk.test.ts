@@ -1,5 +1,5 @@
 /**
- * Storage v16 gives every bulk action an object of its own. These tests cover
+ * Every bulk action has an object of its own. These tests cover
  * what that object owns: the targets it resolved, the cancel or replay it ran
  * against each one, the outcome it recorded, and the gate a filter action
  * stops at before it touches anything.

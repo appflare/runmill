@@ -1,10 +1,10 @@
 /**
- * Storage v11 puts three more facts on every index row: the run that triggered
+ * Every index row carries the run that triggered
  * it, the fairness lane it dispatched through, and the schedule that produced
  * it. These tests seed runs of each shape and read them back through the
  * filters `queryRuns` exposes, then follow a three-level parent chain to check
- * that every run under a root points at that root. Storage v12 adds two more
- * facts to the same row: the run's tags and its attempt count.
+ * that every run under a root points at that root. The same row carries the
+ * run's tags and its attempt count.
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";

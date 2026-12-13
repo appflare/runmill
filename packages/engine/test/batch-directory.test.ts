@@ -1,5 +1,5 @@
 /**
- * Storage v17 gives every environment a batch directory, `${env}:batchdir:hub`.
+ * Every environment has a batch directory, `${env}:batchdir:hub`.
  * It is the tokendir pattern applied to batches: the batch object registers
  * itself best effort when it seals, updates its row when it is canceled and
  * again when the last member settles, and a listing reads one table without

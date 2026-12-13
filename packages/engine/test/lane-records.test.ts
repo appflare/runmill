@@ -1,5 +1,5 @@
 /**
- * The lane records of storage v30 on a live queue shard: they stay in step
+ * The lane records on a live queue shard: they stay in step
  * with the items through real enqueues, admissions and finishes across many
  * keys, and a record that drifts anyway is put right by the shard's own check,
  * which lets the lane it was holding back run again.
