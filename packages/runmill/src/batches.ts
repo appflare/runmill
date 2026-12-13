@@ -120,7 +120,7 @@ export type BatchDetailSource = "object" | "directory" | "index";
 /** One batch with its headline, its member runs, and its live progress. */
 export interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows in the window, newest activity first. */
+  /** Member index rows in the window, newest created first. */
   runs: IndexRow[];
   /** Live state from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;
