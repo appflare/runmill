@@ -1,8 +1,10 @@
 /**
  * The runs list's loaded window, and what keeping it live costs.
  *
- * A listing is sorted by `createdAt`, newest first, and a run's row stays
- * where it was created: a run that changes changes in place. So the rows a
+ * A listing is sorted by `listedAt`, newest first: when each run first
+ * entered the listing, which is fixed, so a run that changes changes in
+ * place, and a run new to the listing is newer than every row in it, a
+ * delayed run that only now started included. So the rows a
  * poll has not seen are new runs, at the top of the listing. The window is
  * therefore read once, a page at a time from where it stopped (`loadTail`),
  * and kept live by reading the first page again (`refreshWindow`), not the
@@ -34,7 +36,8 @@
  */
 export interface WindowRow {
   runId: string;
-  createdAt: number;
+  /** When the run first entered the listing, which orders it (`IndexRow.listedAt`). */
+  listedAt: number;
   finishedAt?: number;
 }
 
@@ -87,7 +90,7 @@ function readDownTo(page: { next?: string }): { lo: number; loInclusive: boolean
 }
 
 const covers = (c: Covered, row: WindowRow) =>
-  row.createdAt <= c.hi && (row.createdAt > c.lo || (c.loInclusive && row.createdAt === c.lo));
+  row.listedAt <= c.hi && (row.listedAt > c.lo || (c.loInclusive && row.listedAt === c.lo));
 
 /**
  * Put a fresh read of part of the listing in place of what the window held
@@ -99,7 +102,7 @@ export function mergeRead<R extends WindowRow>(rows: R[], read: R[], covered: Co
   const fresh = new Set(read.map((r) => r.runId));
   const kept = rows.filter((r) => !fresh.has(r.runId) && !covers(covered, r));
   // Stable: rows sharing a time keep the read's order, then the window's.
-  return [...read, ...kept].sort((a, b) => b.createdAt - a.createdAt);
+  return [...read, ...kept].sort((a, b) => b.listedAt - a.listedAt);
 }
 
 /** A window of at most `size` rows: past it, the oldest go and the tail resumes after the last kept. */
@@ -107,7 +110,7 @@ function bounded<R extends WindowRow>(win: RunsWindow<R>): RunsWindow<R> {
   if (win.runs.length <= win.size) return win;
   const runs = win.runs.slice(0, win.size);
   const last = runs[runs.length - 1]!;
-  return { runs, next: `${last.createdAt}:${last.runId}`, tail: "full", size: win.size };
+  return { runs, next: `${last.listedAt}:${last.runId}`, tail: "full", size: win.size };
 }
 
 /**
@@ -136,7 +139,7 @@ const GAP_READS = 2;
  * left as they are.
  *
  * When the first page does not reach the window's newest row, more runs
- * were created than it holds, and they sit between it and the rows the
+ * were listed than it holds, and they sit between it and the rows the
  * window held. Up to `GAP_READS` pages of three first pages each are read on from
  * it to reach them. Still short, the window keeps only what this poll read,
  * and its tail resumes after that.
@@ -155,12 +158,12 @@ export async function refreshWindow<R extends WindowRow>(
   let limit = firstLimit;
   let covered: Covered = { hi: Number.POSITIVE_INFINITY, ...readDownTo(page) };
   const newest = win.runs[0];
-  // Runs created after the window's newest row are new to it; a read that
+  // Runs listed after the window's newest row are new to it; a read that
   // stops above that row may have missed some of them.
   const reached = () =>
     newest === undefined ||
-    covered.lo < newest.createdAt ||
-    (covered.lo === newest.createdAt && covered.loInclusive);
+    covered.lo < newest.listedAt ||
+    (covered.lo === newest.listedAt && covered.loInclusive);
   for (let gapReads = 0; !reached() && page.next !== undefined && gapReads < GAP_READS; gapReads++) {
     limit = firstLimit * 3;
     page = await fetchPage({ after: page.next, limit });

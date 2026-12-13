@@ -10,7 +10,7 @@
  *
  * The listing here is a stand-in for `GET /api/runs` that counts the index
  * buckets each request reads, which is what the real one pays for. Like the
- * real one it lists runs newest created first, and a run that changes keeps
+ * real one it lists runs newest listed first, and a run that changes keeps
  * its place.
  */
 import { describe, expect, it } from "vitest";
@@ -38,20 +38,20 @@ class Listing {
     for (let i = 0; i < count; i++) this.add(`run_${String(i).padStart(5, "0")}`, i * MINUTE, "completed");
   }
 
-  /** A new run, created at `at`. */
+  /** A new run, listed at `at`. */
   add(runId: string, at: number, status: RunStatus): void {
     this.rows.push({
       runId,
       taskId: "t",
       status,
-      createdAt: at,
+      listedAt: at,
       updatedAt: at,
       ...(status === "completed" ? { finishedAt: at } : {}),
     });
-    this.rows.sort((a, b) => b.createdAt - a.createdAt || (a.runId < b.runId ? 1 : -1));
+    this.rows.sort((a, b) => b.listedAt - a.listedAt || (a.runId < b.runId ? 1 : -1));
   }
 
-  /** A run's status changes at `at`: its row stays where it was created. */
+  /** A run's status changes at `at`: its row stays where it was listed. */
   change(runId: string, at: number, status: RunStatus): void {
     // A new object: the window holds the rows it read, as a browser holds a copy.
     const i = this.rows.findIndex((r) => r.runId === runId);
@@ -67,17 +67,17 @@ class Listing {
       const atMs = Number(at);
       from =
         runId === undefined
-          ? listed.findIndex((r) => r.createdAt < atMs)
-          : listed.findIndex((r) => r.createdAt < atMs || (r.createdAt === atMs && r.runId < runId));
+          ? listed.findIndex((r) => r.listedAt < atMs)
+          : listed.findIndex((r) => r.listedAt < atMs || (r.listedAt === atMs && r.runId < runId));
       if (from < 0) from = listed.length;
     }
     const runs = listed.slice(from, from + limit);
     // Every bucket from the first row read through the last.
-    const seen = new Set(runs.map((r) => Math.floor(r.createdAt / BUCKET_MS)));
+    const seen = new Set(runs.map((r) => Math.floor(r.listedAt / BUCKET_MS)));
     this.buckets += Math.max(1, seen.size);
     const last = runs[runs.length - 1];
     const more = from + limit < listed.length;
-    return { runs, next: more && last !== undefined ? `${last.createdAt}:${last.runId}` : undefined };
+    return { runs, next: more && last !== undefined ? `${last.listedAt}:${last.runId}` : undefined };
   };
 
   fetchRun = async (runId: string) => {
@@ -153,7 +153,7 @@ describe("the runs list's poll", () => {
     expect(win.runs).toHaveLength(300);
     const loaded = win.runs.map((r) => r.runId);
 
-    // 250 runs are created between two polls.
+    // 250 runs are listed between two polls.
     for (let i = 0; i < 250; i++) listing.add(`run_burst${String(i).padStart(3, "0")}`, 4_000 * MINUTE + i, "running");
     const poll = await listing.cost(() => refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100));
     win = poll.value;
@@ -218,7 +218,7 @@ describe("the runs list's poll", () => {
     listing.change(deep, 4_000 * MINUTE, "completed");
     const after = await refreshWindow(win, listing.fetchPage, listing.fetchRun, onScreen, 100);
     expect(after.runs.find((r) => r.runId === deep)?.status).toBe("completed");
-    // It keeps its place: the list is in the order runs were created.
+    // It keeps its place: the list is in the order runs were listed.
     expect(after.runs.findIndex((r) => r.runId === deep)).toBe(place);
     // The unfinished rows on screen were read by themselves, and no others.
     expect(listing.runReads).toEqual(onScreen);

@@ -594,7 +594,7 @@ export function RunsPage() {
           // and the list jumped back to the newest runs.
           <span
             className="text-xs text-muted-foreground"
-            title="More runs were created since the last poll than one poll reads, so the list restarted from the newest runs. Scroll down to read the older ones again."
+            title="More runs entered the list since the last poll than one poll reads, so the list restarted from the newest runs. Scroll down to read the older ones again."
           >
             {runsState.data.dropped} older rows let go: too many new runs to keep the place
           </span>
@@ -896,7 +896,7 @@ export function RunsPage() {
             description={
               readTo === undefined
                 ? "Reading older runs…"
-                : `Nothing matched in the runs created since ${formatAbsoluteTime(readTo)}. Older runs in the window are not read yet.`
+                : `Nothing matched in the runs listed since ${formatAbsoluteTime(readTo)}. Older runs in the window are not read yet.`
             }
             action={
               <Button
@@ -1105,7 +1105,7 @@ export function RunsPage() {
                       {shows("created") && (
                         <td
                           className="py-1.5 pr-4 text-xs text-muted-foreground"
-                          title={formatAbsoluteTime(run.createdAt)}
+                          title={`Created ${formatAbsoluteTime(run.createdAt)}; listed ${formatAbsoluteTime(run.listedAt)}, which orders the list`}
                         >
                           {formatRelativeTime(run.createdAt)}
                         </td>
@@ -1732,7 +1732,7 @@ function describeFilter(filter: BulkFilter): string[] {
   if (filter.scheduleKey !== undefined) parts.push(`schedule is ${filter.scheduleKey}`);
   if (filter.batchKey !== undefined) parts.push(`batch is ${filter.batchKey}`);
   if (filter.since !== undefined) {
-    parts.push(`created since ${formatAbsoluteTime(filter.since)}`);
+    parts.push(`listed since ${formatAbsoluteTime(filter.since)}`);
   }
   if (filter.until !== undefined) {
     parts.push(`and before ${formatAbsoluteTime(filter.until)}`);

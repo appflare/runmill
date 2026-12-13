@@ -104,6 +104,12 @@ export interface RunListRow {
   queue?: string;
   errorName?: string;
   createdAt: number;
+  /**
+   * When the run first entered the listing, fixed from then on: when it
+   * started, for one that was delayed or waited in a queue. The list is
+   * ordered by it, newest first.
+   */
+  listedAt: number;
   updatedAt: number;
   /** First replay pass. Absent for a run that never executed. */
   startedAt?: number;
