@@ -16,12 +16,13 @@ Numbers fall into three groups: limits Runmill enforces itself, ceilings
 inherited from the Cloudflare platform, and throughput figures.
 
 The throughput figures are measured, not estimated. They come from a benchmark
-run on 31 August 2026 against a Worker deployed to a `workers.dev` subdomain,
+run on 13 December 2026 against a Worker deployed to a `workers.dev` subdomain,
 driven over HTTPS from a single machine in one location, with every pacing knob
 left at its shipped default. Details of the test shape are in
 [How these numbers were measured](#how-these-numbers-were-measured), and it is
 worth reading before quoting any of them: several depend on how much
-concurrency the caller offers, and one of them is a constant rather than a rate.
+concurrency the caller offers, and the fastest of them is the client's ceiling
+rather than the engine's.
 
 ## Limits Runmill enforces
 
@@ -99,6 +100,13 @@ Runmill terms that is the ceiling for:
 The number of objects is unbounded, so total runs, queues, schedules, tags,
 tokens, batches, and bulk actions have no aggregate storage limit.
 
+One stored value has a ceiling of its own: Cloudflare refuses any single
+key-value entry or SQL cell larger than about 8 MiB with `string or blob too
+big: SQLITE_TOOBIG`. Measured, a key-value string of 8,388,626 characters
+stores and one character more is refused, and a text or blob cell holds
+8,388,635 bytes. Runmill's own 1 MiB inline limit keeps every value it writes
+well below that.
+
 ## Time limits
 
 - **Wall clock: unlimited.** A run that waits parks its object and costs
@@ -111,55 +119,76 @@ tokens, batches, and bulk actions have no aggregate storage limit.
   body and serves completed steps from storage. A run with thousands of steps
   pays for all of them on every wake, so keep steps per run in the low
   thousands and split bigger jobs into child runs.
-- **Alarms have second-level granularity.** Schedules and retries fire within a
-  few seconds of their target time, not at millisecond precision.
+- **Alarms fire close to their target time, without a guarantee.** Measured
+  alarms fired 22 to 53 ms after their target, including on an object that
+  had been evicted from memory and on one whose Worker had been redeployed in
+  between. Cloudflare promises at-least-once delivery, not a deadline, so
+  treat a schedule or retry as due within seconds rather than at a millisecond.
+- **An alarm handler that throws is retried six times, then dropped.**
+  Measured, a handler that always threw ran seven times in all, at gaps of
+  about 2, 5, 9, 18, 35 and 68 seconds; after the seventh the object held no
+  alarm and the handler never ran again. Storage writes the handler made
+  before it threw are kept, and an alarm the handler set for a later time
+  before it threw replaces the retry.
 
 ## Trigger throughput
 
 Two identical tasks were flooded with HTTP triggers at rising client
-concurrency. They differ only in the queue behind them, one unsharded and one
-with eight shards, so the gap between them is the queue object and nothing
-else.
+concurrency, 1,000 triggers per level. They differ only in the queue behind
+them, one unsharded and one with eight shards, so the gap between them is the
+queue object and nothing else. Trigger-to-completed is the run's own
+`finishedAt` minus its `createdAt`, so it leaves out the client's round trip.
 
-| Queue | Client concurrency | Accepted triggers/sec | Accept p50 | Accept p95 |
-| --- | --- | --- | --- | --- |
-| 1 shard | 8 | 86 | 90 ms | 100 ms |
-| 1 shard | 32 | 331 | 93 ms | 115 ms |
-| 1 shard | 64 | 411 | 154 ms | 182 ms |
-| 1 shard | 128 | 444 | 265 ms | 402 ms |
-| 1 shard | 256 | 535 | 452 ms | 749 ms |
-| 8 shards | 32 | 335 | 93 ms | 103 ms |
-| 8 shards | 64 | 663 | 92 ms | 105 ms |
-| 8 shards | 128 | 1,129 | 94 ms | 200 ms |
-| 8 shards | 192 | 1,494 | 94 ms | 252 ms |
-| 8 shards | 384 | 1,191 | 154 ms | 446 ms |
+| Queue | Client concurrency | Accepted triggers/sec | Accept p50 | Accept p95 | Trigger-to-completed p50 | Trigger-to-completed p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 shard | 8 | 68 | 86 ms | 107 ms | 343 ms | 588 ms |
+| 1 shard | 16 | 164 | 91 ms | 132 ms | 488 ms | 704 ms |
+| 1 shard | 32 | 249 | 112 ms | 204 ms | 680 ms | 966 ms |
+| 1 shard | 64 | 250 | 229 ms | 416 ms | 881 ms | 1,347 ms |
+| 1 shard | 128 | 299 | 510 ms | 694 ms | 946 ms | 1,788 ms |
+| 8 shards | 8 | 62 | 95 ms | 115 ms | 244 ms | 456 ms |
+| 8 shards | 16 | 164 | 94 ms | 110 ms | 258 ms | 455 ms |
+| 8 shards | 32 | 304 | 95 ms | 153 ms | 271 ms | 490 ms |
+| 8 shards | 64 | 591 | 94 ms | 148 ms | 309 ms | 602 ms |
+| 8 shards | 128 | 932 | 96 ms | 287 ms | 516 ms | 1,058 ms |
 
-- **One shard accepts about 450 triggers per second.** The knee is at a client
-  concurrency of roughly 64. Below it, accept latency is flat at about 90 ms
-  and throughput rises with concurrency; above it, latency climbs while
+- **One shard accepts about 250 to 300 triggers per second.** The knee is at a
+  client concurrency of roughly 32. Below it, accept latency is flat at about
+  90 ms and throughput rises with concurrency; above it, latency climbs while
   throughput barely moves, which is what queueing at a single-threaded object
   looks like from outside.
-- **Eight shards reach about 1,500 per second, not eight times 450.** Accept
-  latency stays flat at 94 ms all the way to the ceiling, so the limit past the
-  knee is downstream of the enqueue rather than at the shard. Shards buy
-  headroom sub-linearly: budget roughly three times the single-shard rate at
-  eight shards, and add shards up front rather than after the knee.
-- **About 90 ms of every trigger is the engine.** The same flood aimed at a
-  route in the same Worker that touches no Durable Object answered in 14 ms at
-  the median and sustained over 4,000 requests per second, so neither the
-  network nor the client was the limit anywhere in this table.
+- **Eight shards accept over 1,000 per second, and their ceiling is higher
+  than that.** Accept latency stays flat at 94 to 96 ms at every level, so no
+  shard is queueing. At concurrency 128 the eight-shard queue took 932 triggers
+  a second over 1,000 triggers and 1,073 a second over 100,000, more than three
+  times the single shard, while the client's own ceiling at that concurrency
+  was 1,118 requests a second (see below). The figures stop at the client's
+  limit, not the queue's. Add shards up front rather than after the knee.
+- **About 26 ms of a trigger is the engine.** The same flood aimed at a route
+  in the same Worker that touches no Durable Object answered in 66 to 70 ms at
+  the median, against 94 to 96 ms for a trigger on the eight-shard queue. The
+  rest of every latency in this table is the round trip to the edge.
 - **Trigger-to-completed for a trivial task is well under a second when the
-  queue is below its concurrency budget.** Across 5,000 runs at client
-  concurrency 128 and below, the median was 444 ms to 1,096 ms and the slowest
-  single run was 2.3 seconds. Above the budget, see the tail latency section
-  below.
+  queue is below its concurrency budget.** Across the 10,000 runs above, the
+  median was 244 to 946 ms and the 99th percentile at most 1.8 seconds. Two
+  single runs took 7.9 and 9.2 seconds. Above the budget, see the tail latency
+  section below.
+- **The rate holds over 100,000 triggers.** Sent at concurrency 128 to the
+  eight-shard queue, all 100,000 were accepted in 93 seconds, 1,073 a second,
+  with no errors. Accepts ran at 1,106 to 1,128 a second with a median of 101
+  to 104 ms for the first 70 seconds, then at 916 to 931 a second with a median
+  of 130 ms for the next 20 seconds, while the backlog passed 30,000. Every run
+  completed, and the index listed all 100,000: reading them back took 101 pages
+  of 1,000 in 25 seconds. How long those runs waited is under
+  [Tail latency](#tail-latency-at-the-concurrency-ceiling).
 - **Executing runs are unbounded by the engine.** Each run is its own object,
   so ten thousand concurrent runs is not a hot spot anywhere. The real bound is
   the concurrency you configure on your queues, and reaching it has a cost
   described under [Tail latency](#tail-latency-at-the-concurrency-ceiling).
-- **The index plane kept up throughout.** At the default 4 shards it absorbed
-  every one of these runs with no listing errors and no rows missing, and a
-  listing of 5,041 rows read back in 656 ms immediately after a flood level.
+- **The index plane keeps up.** At the default 4 shards it absorbed every one
+  of these runs with no listing errors and no rows missing. Reading back 5,000
+  rows in pages of 1,000 took 6 requests and 1,047 ms in all, immediately after
+  a flood level.
 - **Three hubs are one object per environment.** Each is a single Durable
   Object, so its load is the environment's, not a shard's:
   - The **alert hub**. Rule throttles keep its alert load to a trickle in
@@ -206,24 +235,31 @@ the hub was called on every tick and counted its whole registry on each call
 
 ### Tail latency at the concurrency ceiling
 
-A build before the check for lost dispatches measured this on Cloudflare:
-over 9,541 runs flooded past a queue's `concurrency` budget, 98.7% finished in
-under 10 seconds and 1.3% finished between 60.9 and 62.7 seconds, with nothing
-in between. Those runs executed once, in effectively zero time; the delay was a
-dispatch the queue sent that never reached the run, noticed only by the
-stale-lease watchdog after `leaseTimeoutMs` (60 seconds by default).
+Measured with 100,000 triggers sent at client concurrency 128 to a task on an
+eight-shard queue whose `concurrency` is 200. Triggers arrived at about 1,070 a
+second and the queue ran about 590 a second, so a backlog of up to 42,590 runs
+built up, and every run past the first few thousand waited in it.
+Trigger-to-completed rose steadily, from a median of 5 seconds for runs created
+in the first ten seconds to 69 seconds for runs created in the last, and the
+slowest run took 75 seconds. That is queueing: on any queue run past its
+budget, a run waits for the backlog in front of it. With an empty body a run
+held its slot for about 340 ms of engine round trips, so a queue runs at most
+about `concurrency` divided by 0.34 seconds plus the body's own time.
 
-Runmill now checks for exactly that case: a dispatch not acknowledged
-within one twelfth of `leaseTimeoutMs` (five seconds at the default) is checked
-once and started again if it was lost (see
+Inside each shard, runs started in the order they were created: measured
+against the runs created around it on the same shard, 99% of runs started
+within 266 ms of their neighbours. 359 runs, 0.36%, started 4 to 5.2 seconds
+behind their neighbours, and none later than that. The gap matches the check
+for lost dispatches: a dispatch not acknowledged within one twelfth of
+`leaseTimeoutMs` (five seconds at the default) is checked once and started
+again if it was lost (see
 [Recovering a dispatch that never landed](/docs/concepts/queues#recovering-a-dispatch-that-never-landed)).
-The engine's tests hold that a lost dispatch is recovered at that point rather
-than at the lease timeout, but the flood above has not been re-measured on
-Cloudflare since, so the size of today's tail is not known.
+Every run completed, each in a single attempt.
 
-What still takes the full `leaseTimeoutMs` is a pass that acknowledged its
-dispatch and then went quiet, such as a run object reset mid-pass: the
-stale-lease watchdog dispatches it again after the lease timeout. If p99 start
+A pass that acknowledged its dispatch and then went quiet, such as a run
+object reset mid-pass, waits the full `leaseTimeoutMs`: the stale-lease
+watchdog dispatches it again after the lease timeout. No run in the flood above
+waited that long. If p99 start
 latency matters, keep a queue below its concurrency budget by giving it shards
 and headroom.
 
@@ -233,47 +269,48 @@ have its first dispatches refused by Cloudflare's subrequest depth limit: those
 runs start again at the lost-dispatch check, and the queue's alarm, which
 begins a call chain of its own, drains the rest. Runmill counts the calls it
 makes itself and hands a deep chain to that alarm, but it cannot see the calls
-made before a trigger reached it.
+made before a trigger reached it. Measured, the limit applies between Durable
+Objects as it does between Workers: a chain begun by a Worker request reached
+16 invocations, the Worker included, and the next call was refused with
+`Subrequest depth limit exceeded`. An alarm begins a fresh chain, at least as
+deep as one begun by a request, even when the object that set it was at the
+bottom of a full chain.
 
 ## Read latency
 
-Measured with the read plane polled continuously for thirteen minutes while a
-bulk campaign ran underneath it, which is the situation that matters: an
-operator with the dashboard open while the system is busy.
+Measured with the read plane polled continuously for ten minutes while a bulk
+campaign ran underneath it, which is the situation that matters: an operator
+with the dashboard open while the system is busy. Every figure includes the
+client's round trip of about 66 ms. The batch row comes from 37 reads taken
+while a 5,000 member batch was being created and settled.
 
 | Read | p50 | p95 | p99 | max |
 | --- | --- | --- | --- | --- |
-| `GET /api/runs?since=24h&limit=100` | 1,010 ms | 1,039 ms | 1,165 ms | 5,947 ms |
-| `GET /api/runs?since=24h&limit=5000` (now capped at 1,000) | 1,337 ms | 1,627 ms | 1,741 ms | 6,020 ms |
-| `GET /api/runs?task=…&status=…&since=6h` | 344 ms | 371 ms | 971 ms | 1,167 ms |
-| `GET /api/metrics/runs?range=6h` | 300 ms | 317 ms | 978 ms | 1,096 ms |
-| `GET /api/metrics/queues?range=6h` | 1,260 ms | 1,291 ms | 1,317 ms | 1,320 ms |
-| `GET /api/queues` | 1,260 ms | 1,302 ms | 1,341 ms | 1,397 ms |
-| `GET /api/batches/:id` | 215 ms | 393 ms | 665 ms | 665 ms |
+| `GET /api/runs?since=24h&limit=100` | 94 ms | 134 ms | 237 ms | 378 ms |
+| `GET /api/runs?since=24h&limit=1000` | 151 ms | 350 ms | 381 ms | 402 ms |
+| `GET /api/runs?task=…&status=…&since=6h&limit=200` | 99 ms | 180 ms | 226 ms | 411 ms |
+| `GET /api/metrics/runs?range=6h` | 143 ms | 193 ms | 368 ms | 835 ms |
+| `GET /api/metrics/queues?range=6h` | 332 ms | 495 ms | 880 ms | 988 ms |
+| `GET /api/queues` | 330 ms | 417 ms | 984 ms | 2,362 ms |
+| `GET /api/batches/:id` | 120 ms | 272 ms | 317 ms | 317 ms |
 
-Across 1,125 reads under load there were no failures of any kind: no 5xx, no
+Across 1,080 reads under load there were no failures of any kind: no 5xx, no
 subrequest-limit errors, no overloaded Durable Objects.
 
-Two things are worth reading off this table. **Naming a task made a listing
-about three times faster** (344 ms against 1,010 ms). And **widening `limit`
-from 100 to 5,000 cost less than a third more** (1,337 ms against 1,010 ms),
-because the cost is dominated by the fan-out across index shards for the window
-rather than by the rows returned. Narrow the *window* to make a listing faster,
-not the limit.
+A run listing is cheap at any page size. **Widening `limit` from 100 to 1,000
+adds about 60 ms at the median** (151 ms against 94 ms), and a listing that
+names a task and a status costs about the same as one that does not. Each
+index shard reads newest first in the order runs were listed (`listedAt`) and
+stops once it has `limit` matching rows, so an unfiltered listing reads about
+`limit` rows per shard, and a filter reads further back only as far as it must
+to find its matches. A listing whose newest buckets fill the page stops there;
+one whose newest buckets do not reads further back, one bucket of shards at a
+time, and that fan-out sets its floor. Narrow the *window* to make a slow
+listing faster, not the limit.
 
-These figures come from an earlier build, whose index shards read every row in
-the window and sorted them for every listing, which is why a filter that
-reached fewer rows helped so much. A shard now reads newest first in the order
-runs were listed (`listedAt`) and stops once it has `limit` matching rows, so
-an unfiltered listing reads about `limit` rows per shard, and a filter reads
-further back only as far as it must to find its matches. The fan-out across
-bucket-shard targets is unchanged, and it still sets the floor for a listing
-whose newest buckets do not fill the page. One whose newest buckets do fill it
-now stops there (the figures above read every bucket in the window).
-
-`GET /api/queues` costs about the same as a wide listing because it fans out to
-every shard of every queue, so poll it on a timer measured in seconds rather
-than continuously.
+`GET /api/queues` is the slowest read in the table because it fans out to every
+shard of every queue, so poll it on a timer measured in seconds rather than
+continuously.
 
 ## Fan-out on a single request
 
@@ -355,58 +392,42 @@ takes in wall clock time.
 **Creating a batch's children.** The batch object enqueues about 100 members per
 alarm tick (`batch.createChunk`), re-arming immediately while members remain.
 Measured creation rate is **about 160 members per second sustained**, peaking at
-314 per second: a 5,000 member batch created every child in 31 seconds, and a
-1,000 member batch in 6 seconds. Extrapolating, 10,000 members take about a
-minute and a million take about an hour and forty minutes of background
-creation. The call that started it returned as soon as the batch was sealed, so
-nothing is waiting on that except the batch itself. Sealing 5,000 members over
-HTTP took 1.8 seconds.
+272 per second: a 5,000 member batch created every child in 28 seconds, and a
+1,000 member batch started from inside a run in 3.5 seconds. Extrapolating,
+10,000 members take about a minute and a million take about an hour and three
+quarters of background creation. The call that started it returned as soon as
+the batch was sealed, so nothing is waiting on that except the batch itself.
+Sealing 5,000 members over HTTP took 1.1 seconds.
 
-**Settling a batch takes considerably longer than creating it.** Creation is
-paced and predictable; settlement waits on the children, and the children are
-subject to the same concurrency ceiling as any other run. The 5,000 member batch
-created in 31 seconds and did not fully settle for 255 seconds, with the settle
-curve stalling for 37, 41, and 54 seconds at a time before jumping. Size a batch
-by how long you can wait for the last member, not the first.
-
-Those stalls are **unmeasured since the fix**. Each one is about the length of a
-lease timeout, which is what a child whose dispatch was lost used to cost: the
-whole batch waited a minute for one member, and a batch deep enough stacked
-several of those. Dispatches that never land are now caught in about five
-seconds instead, so the stalls should be far shorter, and the 255 second figure
-should be read as an upper bound from an engine that no longer exists. Nobody
-has re-run the 5,000 member batch to say what it is now.
+**Settling a batch follows creation closely when its queue has room.**
+Settlement waits on the children, and the children are subject to the same
+concurrency ceiling as any other run. With trivial task bodies the 5,000 member
+batch settled fully 31 seconds after it was sealed, 3 seconds after its last
+child was created, at an even rate with no stalls. The 1,000 member batch
+settled in 7.9 seconds and woke the run waiting on it once, 161 ms after it
+settled. Children with real work settle at the rate their queue runs them, so
+size a batch by how long you can wait for the last member, not the first.
 
 **Draining a bulk action.** The acting phase works through about 100 targets per
-tick (`bulk.actChunk`). A cancel target is one Durable Object call and a replay
-target is two, a read of the source run and the enqueue that follows it. The
-measured rate is well below what that arithmetic suggests, and it depends
-strongly on what the targets are:
+tick (`bulk.actChunk`), one target at a time. A cancel target is one Durable
+Object call and a replay target is two, a read of the source run and the enqueue
+that follows it. The measured rate is far below what that arithmetic suggests:
 
 | Action | Targets | Acting rate | Wall clock |
 | --- | --- | --- | --- |
-| Replay of terminal runs | 3,000 | 15/sec mean, 21/sec peak | 3 min 22 s |
-| Cancel of runs still pending in a queue | 2,000 | 2.9/sec mean, 4/sec peak | 11 min 38 s |
+| Replay of terminal runs, by filter | 3,000 | 4/sec mean, 5/sec peak | 12 min 31 s |
+| Cancel of runs in flight on a slow queue, by selection | 2,000 | 4/sec mean, 5/sec peak | 9 min 15 s |
 
-Plan on **roughly 15 targets a second** for an action whose targets are ordinary
-terminal runs: 10,000 targets take about eleven minutes and a million takes
-about a day, not the hour the per-tick arithmetic implies. Bound a bulk action
-to what you are willing to wait for, and prefer several narrow actions to one
-enormous one, since each reports progress independently.
-
-The cancel row is **unmeasured since the fix** and should be read as a floor
-rather than a rate. It was measured when a cancel target cost two Durable Object
-calls, a read of the run followed by the cancel itself. Dropping the read was
-part of making a cancel take effect on a pending run, so a cancel target now
-costs one call, the same as a replay target. Nobody has re-run the 2,000 target
-cancel against the fixed engine, so the honest thing to say is that the number
-above describes an engine that no longer exists and the new one cannot be slower.
+Consecutive targets finished a median of 254 ms apart, for a cancel as for a
+replay. Plan on **roughly 4 targets a second**: 10,000 targets take about 40
+minutes and a million take about three days. Bound a bulk action to what you
+are willing to wait for, and prefer several narrow actions to one enormous one,
+since each reports progress independently and each drains on its own object.
 
 The rescue for lost dispatches, described under
-[queues](/docs/concepts/queues), also changes what a bulk action sees while
-runs are moving underneath it, because a lost dispatch no longer holds a
-concurrency slot for a full minute. None of the figures in this section have
-been re-measured since that change.
+[queues](/docs/concepts/queues), keeps a lost dispatch from holding a
+concurrency slot for a full minute, so runs moving underneath a bulk action do
+not hold it up for a lease timeout.
 
 **Cancelling runs that have not started yet.** A bulk cancel takes effect on a
 run that has been enqueued but not yet dispatched. Such a run has no object
@@ -417,12 +438,9 @@ record into a canceled run without executing the task. The target is recorded as
 committed but the run will not read as canceled until its queue reaches it.
 
 This is the situation where a bulk cancel is most tempting: a large backlog
-behind a slow queue, where most targets are pending rather than running. It is
-also the situation an earlier version got wrong, recording those targets as
-`skipped` with reason `run-not-found` and letting them run about fifty seconds
-later. A measured cancel of 2,000 such runs came back with 28 cancelled and
-1,972 skipped, and every skipped run executed. That is fixed; `run-not-found`
-now belongs to the replay path alone.
+behind a slow queue, where most targets are pending rather than running. A
+cancel never skips a target because no object holds it: `run-not-found` belongs
+to the replay path alone.
 
 A run id nothing ever started, a typo included, gets the same record and the
 same `done`. The record is what a cancel of a pending run is, and the action
@@ -437,21 +455,21 @@ This is the one number worth doing arithmetic on before you use it, because the
 cost is set by the time range rather than by how many runs match.
 
 At the default index layout, 4 shards and 1 hour buckets, a range covers
-`hours x 4` targets. A measured one-tick resolve took 1.3 seconds to sweep a
+`hours x 4` targets. A measured one-tick resolve took 1.2 seconds to sweep a
 sub-hour range and return an exact matched count of 3,000, which sets the scale
 for the rest of the column:
 
 | Filter range | Bucket-shard targets | Roughly |
 | --- | --- | --- |
-| 1 hour | 4 | one tick, about 1.3 seconds (measured) |
+| 1 hour | 4 | one tick, about 1.2 seconds (measured) |
 | 24 hours (the default when the filter names no bounds) | 96 | 12 ticks, seconds |
 | 30 days | 2,880 | 360 ticks, a minute or two |
 | 1 year | 35,040 | 4,380 ticks, tens of minutes |
 | `since: 0` (the epoch) | about 2,000,000 | 245,000 ticks, many hours |
 
 Resolving is cheap next to acting. In the measured replay above, resolving 3,000
-matches took 1.3 seconds and confirming took 142 ms, while acting on them took
-three and a half minutes. Time a filter action by its target count, not by its
+matches took 1.2 seconds and confirming took 143 ms, while acting on them took
+twelve and a half minutes. Time a filter action by its target count, not by its
 range, unless the range is very wide.
 
 `since: 0` is legal and it does what it says: it sweeps every bucket from 1970
@@ -475,26 +493,35 @@ rows, which is why it can be kept indefinitely.
 
 ## How these numbers were measured
 
-Every throughput and latency figure on this page came from one benchmark run on
-31 August 2026. The shape matters, because some of these numbers would move on a
-different shape and some would not.
+Every throughput and latency figure on this page comes from one benchmark run on
+13 December 2026. The shape matters, because some of these numbers would move on
+a different shape and some would not.
 
 - **A Worker deployed to a `workers.dev` subdomain**, with `RUNMILL_ENV` set to
-  `production` so the API was locked behind `RUNMILL_API_KEY`. No custom domain,
+  `production` so the API is locked behind `RUNMILL_API_KEY`. No custom domain,
   no zone, one Durable Object namespace, one R2 bucket for payload spill.
 - **Driven over HTTPS from a single machine in one location.** Every latency
-  includes a real round trip to the nearest Cloudflare edge. None of it is
-  subtracted, because none of it is subtracted for a real caller either.
+  includes a real round trip to the nearest Cloudflare edge, about 66 ms at the
+  median from this machine. None of it is subtracted, because none of it is
+  subtracted for a real caller either.
 - **Every pacing knob at its shipped default**: 4 index shards, 1 hour buckets,
   100 batch members created per tick, 100 bulk targets acted per tick, 8 index
-  targets resolved per tick, 60 second lease timeout. The point was to find out
+  targets resolved per tick, 60 second lease timeout. The point is to find out
   what the defaults do.
-- **Task bodies were as close to empty as the engine allows**, so the figures
+- **Task bodies are as close to empty as the engine allows**, so the figures
   describe the engine rather than user code. Real tasks add their own time on
   top of every latency here.
-- **The client was never the bottleneck.** A control flood against a route in
-  the same Worker that reaches no Durable Object sustained over 4,000 requests
-  per second at 14 ms median, far above any figure on this page.
+- **The client sets the ceiling of the fastest figures.** A control flood
+  against a route in the same Worker that reaches no Durable Object sustained
+  1,118 requests per second at concurrency 128, with a median of 69 ms. The
+  eight-shard queue's 932 triggers a second at the same concurrency, and 1,073
+  a second over 100,000 triggers, are close to that, so the top of the trigger
+  figures measures this client, and the queue's own ceiling is above it.
+- **A freshly deployed `workers.dev` route needs a moment.** For the first
+  seconds after the deploy, 222 triggers got Cloudflare's own HTML 404 without
+  reaching the Worker, and none of them created a run. They fell in the first
+  level, one shard at concurrency 8, whose accept rate counts the 778 triggers
+  that were accepted over the level's whole wall clock and so reads low.
 
 Two caveats worth carrying into your own planning. Concurrency figures are the
 *client's* offered concurrency, not the queue's `concurrency` setting. And a
