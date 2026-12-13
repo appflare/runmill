@@ -355,6 +355,75 @@ describe("the lease each schedule holds on the hub", () => {
     expect(row!.dueAt).toBeGreaterThan(await hubNow());
   }, 300_000);
 
+  it("a kick that answers too late does not report a healthy schedule as missed", async () => {
+    useNs = env.RUNMILL_ALERT;
+    await create("slow", parseDuration("1m"));
+    // Its renewal was lost, so the hub thinks the lease ran out.
+    const now = await hubNow();
+    await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE schedule_registry SET due_at = ?`, now - 1);
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'sweep_at'`);
+    });
+    // The kick reaches it after the hub stopped waiting.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 20_000, maxFaults: 1 });
+    await hubStub().advanceClock(parseDuration("1m"));
+    await new Promise((r) => setTimeout(r, 6_000));
+    expect(missed()).toEqual([]);
+  }, 60_000);
+
+  /** The hub believes the schedule's lease ran out: its renewal was lost. */
+  const lapse = async () => {
+    const now = await hubNow();
+    await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE schedule_registry SET due_at = ?`, now - 1);
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'sweep_at'`);
+    });
+  };
+  const heard = () =>
+    runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) =>
+      Number(state.storage.sql.exec(`SELECT updated_at FROM schedule_registry`).one().updated_at)
+    );
+
+  it("a schedule that stays unreachable is reported once, on the second sweep that cannot reach it", async () => {
+    useNs = env.RUNMILL_ALERT;
+    // Ticks an hour apart, so none comes due by itself while this runs.
+    await create("gone", parseDuration("1h"));
+    await lapse();
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["before"], maxFaults: 1_000 });
+    await hubStub().advanceClock(parseDuration("1m"));
+    // The first sweep that cannot reach it only marks it.
+    expect(chaosFaults(testEnv).length).toBeGreaterThan(0);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+    expect(await heard()).toBeLessThan(0);
+    // Not before the next sweep, a quarter of an hour on.
+    await hubStub().advanceClock(parseDuration("14m"));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+    await hubStub().advanceClock(parseDuration("1m"));
+    await until(async () => missed().length, (n) => n > 0, "the report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+    expect(missed()[0]).toMatchObject({ scheduleId: "tick-log::gone", missedTicks: 1 });
+  }, 60_000);
+
+  it("a late answer clears the unanswered kick, so a later one is not the second in a row", async () => {
+    useNs = env.RUNMILL_ALERT;
+    await create("late-twice", parseDuration("1h"));
+    // Both kicks answer after the hub stopped waiting.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 18_000, maxFaults: 2 });
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    // The late answer is recorded: the row is renewed and no longer marked.
+    await until(heard, (at) => at > 0, "the late answer");
+    expect((await registry())[0]!.dueAt).toBeGreaterThan((await hubNow()) + parseDuration("1h"));
+    await lapse();
+    await hubStub().advanceClock(parseDuration("1m"));
+    await until(heard, (at) => at > 0, "the second late answer");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+  }, 90_000);
+
   it.each([
     { what: "an interval", spec: { everyMs: parseDuration("1m") } },
     { what: "a cron", spec: { cron: "* * * * *", timezone: "America/New_York" } },

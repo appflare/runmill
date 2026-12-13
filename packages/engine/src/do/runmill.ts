@@ -2471,7 +2471,11 @@ const SCHEDULE_SWEEP_MS = 900_000;
 const SCHEDULE_SWEEP_BATCH = 100;
 /** Kicks one sweep has out at a time. */
 const SCHEDULE_SWEEP_PARALLEL = 10;
-/** How long a sweep waits for one kick before it counts the schedule unreachable. */
+/**
+ * How long a sweep waits for one kick before it counts it unanswered. A
+ * schedule is reported unreachable only when two sweeps in a row get no
+ * answer, so one that is truly gone is reported a sweep later than it is found.
+ */
 const SCHEDULE_KICK_TIMEOUT_MS = 15_000;
 
 /**
@@ -13197,7 +13201,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // a batch at a time: a sweep reads what it kicks and nothing else.
       const overdue = this.#sql
         .exec(
-          `SELECT key, task_id, next_tick, version FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
+          `SELECT key, task_id, next_tick, version, updated_at FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
           now,
           SCHEDULE_SWEEP_BATCH
         )
@@ -13209,18 +13213,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             taskId: row.task_id === null ? undefined : String(row.task_id),
             nextTick: Number(row.next_tick),
             version: row.version === null ? null : Number(row.version),
+            heard: Number(row.updated_at),
           };
         });
       // Each row's deadline moves a sweep out before its kick is sent, so a
       // kick that hangs, or a hub reset mid-sweep, leaves it behind the rows
       // that have not been tried rather than first in line again. A kick
-      // that answers sets the real one.
+      // that answers sets the real one. `updated_at` is left alone: it says
+      // when the schedule was last heard from, or marks a kick unanswered.
       this.#tx(() => {
         for (const row of overdue) {
           this.#sql.exec(
-            `UPDATE schedule_registry SET due_at = ?, updated_at = ? WHERE key = ?`,
+            `UPDATE schedule_registry SET due_at = ? WHERE key = ?`,
             now + SCHEDULE_SWEEP_MS,
-            now,
             row.key
           );
         }
@@ -13244,20 +13249,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Kick one overdue schedule for the sweep and record what it answers. */
     async #sweepOne(
       envName: string,
-      row: { key: string; taskId?: string; nextTick: number; version: number | null },
+      row: { key: string; taskId?: string; nextTick: number; version: number | null; heard: number },
       now: number
     ): Promise<void> {
       const { key, taskId } = row;
       let kick: ScheduleKick | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const kicking = retryDOCall(() =>
+        (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule({ fromHub: true })
+      );
+      let timedOut = false;
       try {
         kick = await Promise.race([
-          retryDOCall(() =>
-            (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule({ fromHub: true })
-          ),
+          kicking,
           new Promise<undefined>((resolve) => {
             timer = setTimeout(() => {
               console.error(`[runmill] re-arming schedule "${key}" timed out`);
+              timedOut = true;
               resolve(undefined);
             }, SCHEDULE_KICK_TIMEOUT_MS);
           }),
@@ -13267,45 +13275,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } finally {
         if (timer !== undefined) clearTimeout(timer);
       }
-      if (kick !== undefined && kick.leaseUntil === undefined) {
-        // Paused, deleted, or never configured here: nothing to watch. A
-        // pause or delete whose own removal of this row did not land ends
-        // here, rather than being kicked and reported on every sweep. A
-        // registration that landed while the kick was out is newer than its
-        // answer, and stays.
-        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version IS ?`, key, row.version);
+      if (kick !== undefined) return this.#recordKick(envName, row, kick, now);
+      // A kick the hub stopped waiting for may still answer, and the schedule
+      // takes the lease it answers with as renewed, so the answer is recorded
+      // whenever it comes, while this object is still in memory to take it.
+      if (timedOut) {
+        kicking
+          .then((late) => this.#recordKick(envName, row, late, this.#now()))
+          .catch((err) => console.error(`[runmill] late answer from schedule "${key}" failed`, err));
+      }
+      // Nothing was heard. A schedule that is only slow to answer, and whose
+      // renewal was lost, must not be reported, so the first unanswered kick
+      // is marked on the row (`updated_at` set to minus the sweep time) and
+      // only a second one in a row, with nothing from the schedule between,
+      // is reported, on what this hub knows. A renewal or an answer sets
+      // `updated_at` to when it came, which clears the mark. The deadline
+      // already moved a sweep out, so the schedule is asked again then, and
+      // one that stays unreachable is reported at most once per sweep.
+      const held = this.#sql.exec(`SELECT updated_at FROM schedule_registry WHERE key = ?`, key).toArray()[0];
+      // Gone, or heard from while the kick was out.
+      if (held === undefined || Number(held.updated_at) !== row.heard) return;
+      if (row.heard >= 0) {
+        this.#sql.exec(`UPDATE schedule_registry SET updated_at = ? WHERE key = ?`, -now, key);
         return;
       }
-      if (kick !== undefined) {
-        this.#sql.exec(
-          `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
-          kick.nextTick ?? kick.leaseUntil!,
-          kick.leaseUntil! + SCHEDULE_GRACE_MS,
-          now,
-          key
-        );
-        // Alive, with nothing late: the schedule's renewal never reached
-        // this hub, and the kick renewed it. Nothing was missed.
-        if (kick.late === undefined) return;
-        console.warn(
-          `[runmill] schedule "${key}" lost its alarm: ${kick.late.ticks} tick(s) late; re-armed it`
-        );
-        if (!alertRules.some((rule) => rule.on === "schedule.missed")) return;
-        await this.#routeAlert(envName, {
-          type: "schedule.missed",
-          scheduleId: key,
-          taskId,
-          missedTicks: kick.late.ticks,
-          lastMissedAt: kick.late.last,
-          overdueMs: now - kick.late.first,
-          at: now,
-        });
-        return;
-      }
-      // The schedule could not be reached, or did not answer in time, so it
-      // is reported on what this hub knows. Its deadline already moved a
-      // sweep out, so it is asked again then: a schedule that stays
-      // unreachable is reported at most once per sweep.
       if (!alertRules.some((rule) => rule.on === "schedule.missed")) return;
       await this.#routeAlert(envName, {
         type: "schedule.missed",
@@ -13314,6 +13307,48 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         missedTicks: 1,
         lastMissedAt: row.nextTick,
         overdueMs: now - row.nextTick,
+        at: now,
+      });
+    }
+
+    /** Record a kick's answer on the registry row, and report the ticks it found late. */
+    async #recordKick(
+      envName: string,
+      row: { key: string; taskId?: string; version: number | null },
+      kick: ScheduleKick,
+      now: number
+    ): Promise<void> {
+      const { key, taskId } = row;
+      if (kick.leaseUntil === undefined) {
+        // Paused, deleted, or never configured here: nothing to watch. A
+        // pause or delete whose own removal of this row did not land ends
+        // here, rather than being kicked and reported on every sweep. A
+        // registration that landed while the kick was out is newer than its
+        // answer, and stays.
+        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version IS ?`, key, row.version);
+        return;
+      }
+      this.#sql.exec(
+        `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
+        kick.nextTick ?? kick.leaseUntil,
+        kick.leaseUntil + SCHEDULE_GRACE_MS,
+        now,
+        key
+      );
+      // Alive, with nothing late: the schedule's renewal never reached
+      // this hub, and the kick renewed it. Nothing was missed.
+      if (kick.late === undefined) return;
+      console.warn(
+        `[runmill] schedule "${key}" lost its alarm: ${kick.late.ticks} tick(s) late; re-armed it`
+      );
+      if (!alertRules.some((rule) => rule.on === "schedule.missed")) return;
+      await this.#routeAlert(envName, {
+        type: "schedule.missed",
+        scheduleId: key,
+        taskId,
+        missedTicks: kick.late.ticks,
+        lastMissedAt: kick.late.last,
+        overdueMs: now - kick.late.first,
         at: now,
       });
     }
