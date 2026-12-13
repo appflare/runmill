@@ -5,9 +5,8 @@
  * The schedule owes those rows every change of its state and retries on its
  * alarm until each lands, so a write that fails is not lost. Writes carry the
  * schedule's version, so one that arrives late or twice cannot replace a newer
- * row or bring a deleted one back. A schedule stored before the directories
- * existed registers itself the first time it wakes. And no list query reads
- * past the rows it returns.
+ * row or bring a deleted one back. And no list query reads past the rows it
+ * returns.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -459,38 +458,6 @@ describe("a schedule that does not exist, and one deleted long ago", () => {
     await stub.advanceClock(parseDuration("8d"));
     expect((await stub.scheduleState()).active).toBe(true);
     expect(await tablesOf(stub)).not.toEqual([]);
-  });
-});
-
-describe("a schedule stored before the directories", () => {
-  /**
-   * The shape an older engine stored: a payload and a `${taskId}::${id}` key,
-   * but no id field. Configuring without `id` writes exactly that.
-   */
-  const legacy = (id: string) =>
-    scheduleStub(id).configureSchedule({
-      env: testEnv,
-      key: `${TASK}::${id}`,
-      taskId: TASK,
-      queue: TASK,
-      everyMs: parseDuration("1h"),
-      active: true,
-      payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
-    });
-
-  it("registers itself the first time its alarm fires", async () => {
-    await legacy("old");
-    expect(await shardRows("old")).toEqual([]);
-    await scheduleStub("old").advanceClock(parseDuration("61m"));
-    const [row] = await until(() => shardRows("old"), (r) => r.length === 1, "registration");
-    expect(row).toMatchObject({ id: "old", taskId: TASK, active: true });
-  });
-
-  it("registers itself after a read, through its alarm", async () => {
-    await legacy("read");
-    const state = await scheduleStub("read").scheduleState();
-    expect(state.id).toBe("read");
-    await until(() => shardRows("read"), (r) => r.length === 1, "registration");
   });
 });
 

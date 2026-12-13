@@ -128,28 +128,16 @@ async function seedRegistry(count: number, dueAt: (i: number) => number): Promis
   await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
     const sql = state.storage.sql as unknown as { __orig?: SqlStorage["exec"]; exec: SqlStorage["exec"] };
     const exec = (sql.__orig ?? sql.exec).bind(state.storage.sql);
-    const cols = exec(`SELECT name FROM pragma_table_info('schedule_registry')`)
-      .toArray()
-      .map((r) => String(r.name));
-    const leased = cols.includes("due_at");
     for (let done = 0; done < count; done += 10_000) {
       state.storage.transactionSync(() => {
         for (let i = done; i < Math.min(count, done + 10_000); i++) {
           const at = dueAt(i);
-          if (leased) {
-            exec(
-              `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at, due_at) VALUES (?, 'tick-log', ?, 0, ?)`,
-              `tick-log::seed-${i}`,
-              at,
-              at
-            );
-          } else {
-            exec(
-              `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at) VALUES (?, 'tick-log', ?, 0)`,
-              `tick-log::seed-${i}`,
-              at
-            );
-          }
+          exec(
+            `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at, due_at, version) VALUES (?, 'tick-log', ?, 0, ?, 0)`,
+            `tick-log::seed-${i}`,
+            at,
+            at
+          );
         }
       });
     }
@@ -435,7 +423,7 @@ describe("the lease each schedule holds on the hub", () => {
       taskId: String(row.task_id),
       nextTick: Number(row.next_tick),
       until: untilMs,
-      version: Number(row.version ?? 0) + versionBump,
+      version: Number(row.version) + versionBump,
     });
   };
   /** A schedule whose alarm was lost two hours ago: a kick fires its latest tick and finds the rest late. */
@@ -673,9 +661,9 @@ describe("the lease each schedule holds on the hub", () => {
     expect(after!.dueAt - (await hubNow())).toBeLessThanOrEqual(parseDuration("1h") + parseDuration("30m"));
   });
 
-  it("a schedule stored before leases renews on its next tick", async () => {
-    await create("old", parseDuration("1m"));
-    const s = scheduleStub("tick-log::old");
+  it("a schedule that holds no lease renews on its next tick", async () => {
+    await create("unleased", parseDuration("1m"));
+    const s = scheduleStub("tick-log::unleased");
     await runInDurableObject(s as unknown as DurableObjectStub, async (_i, state) => {
       state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
     });

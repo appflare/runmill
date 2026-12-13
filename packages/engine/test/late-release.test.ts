@@ -42,14 +42,17 @@ interface QueueStub {
   stats(): Promise<QueueStats>;
   release(
     runId: RunId,
-    resumeAt?: number,
-    pendingVersion?: boolean,
-    pass?: undefined,
+    resumeAt: number | undefined,
+    pendingVersion: boolean,
+    pass: { drifted: boolean },
     lease?: number
   ): Promise<{ tracked: boolean; pendingVersion: boolean }>;
   acquire(runId: RunId): Promise<number | boolean>;
   requeuePendingVersion(runId: RunId): Promise<{ tracked: boolean }>;
 }
+
+/** What a run that ran no code reports about its passes. */
+const NO_PASS = { drifted: false };
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
@@ -140,7 +143,7 @@ describe("a late release after a denied wake", () => {
     await waitFor(async () => await queue().stats(), (s) => s.pending === 1 && s.executing === 1);
 
     // The duplicate of the gate's park-time release arrives now.
-    const reply = await queue().release(runId, undefined, false);
+    const reply = await queue().release(runId, undefined, false, NO_PASS);
     expect(reply.tracked).toBe(true);
     const after = await queue().stats();
     expect(after.pending).toBe(1);
@@ -172,7 +175,7 @@ describe("a late release after a denied wake", () => {
     await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
     // A repeat on a parked item re-parks it, and a `pending-version` release
     // is confirmed: the run's own re-release path depends on both.
-    expect(await queue().release(runId, undefined, true)).toEqual({ tracked: true, pendingVersion: true });
+    expect(await queue().release(runId, undefined, true, NO_PASS)).toEqual({ tracked: true, pendingVersion: true });
     expect((await queue().stats()).parked).toBe(1);
   });
 });
@@ -204,8 +207,7 @@ describe("a slot granted to a run that woke itself", () => {
     const old = Date.now() - 10 * LEASE_MS;
     expect((await leasedAt(old)).leasedAt).toBe(old);
 
-    // The grant answers with its lease number, which a run on older code
-    // reads as `true`.
+    // The grant answers with its lease number.
     const reply = await queue().acquire(runId);
     expect(typeof reply).toBe("number");
     expect(reply).toBeGreaterThan(old);
@@ -364,7 +366,7 @@ describe("a resume admitted while the run's last pass is still releasing", () =>
     // lost, and the retry arrives now. It parks the item the admission just
     // made executing, with no resume time, which neither the lease watchdog
     // nor the parked sweep looks at.
-    const reply = await queue().release(runId, undefined, false);
+    const reply = await queue().release(runId, undefined, false, NO_PASS);
     expect(reply.tracked).toBe(true);
     expect((await queue().stats()).parked).toBe(1);
 
@@ -499,7 +501,7 @@ describe("a late release from an earlier lease", () => {
     expect(now.lease).toBeGreaterThan(first);
 
     // The late copy of the first pass's park-time release.
-    expect((await queue().release(runId, undefined, false, undefined, first)).tracked).toBe(true);
+    expect((await queue().release(runId, undefined, false, NO_PASS, first)).tracked).toBe(true);
     expect((await itemOf(runId))!.state).toBe("executing");
 
     // The lane is still full, so another run waits its turn.
@@ -526,11 +528,11 @@ describe("a late release from an earlier lease", () => {
     expect(typeof granted).toBe("number");
     expect(granted as number).toBeGreaterThan(first);
     const resumeAt = Date.now() + 10 * 60_000;
-    await queue().release(runId, resumeAt, false, undefined, granted as number);
+    await queue().release(runId, resumeAt, false, NO_PASS, granted as number);
     expect(await itemOf(runId)).toMatchObject({ state: "parked", resumeAt });
 
     // The late copy of the earlier park, with no resume time, changes nothing.
-    await queue().release(runId, undefined, false, undefined, first);
+    await queue().release(runId, undefined, false, NO_PASS, first);
     expect(await itemOf(runId)).toMatchObject({ state: "parked", resumeAt });
 
     await complete(token);
@@ -702,7 +704,7 @@ describe("a late release from an earlier lease", () => {
 
     // A copy of the re-kicked pass's release, delivered late, carries the
     // lease that pass held. It parks nothing: the newer pass keeps its slot.
-    await queue().release(runId, undefined, false, undefined, swept?.lease);
+    await queue().release(runId, undefined, false, NO_PASS, swept?.lease);
     expect(await itemOf(runId)).toMatchObject({ state: "executing", lease: granted });
     expect(swept?.lease).toBeGreaterThan(first);
 
@@ -737,7 +739,7 @@ describe("a late release from an earlier lease", () => {
 
     const completing = complete(token);
     await hold.reached;
-    await queue().release(runId, undefined, false, undefined, first.lease);
+    await queue().release(runId, undefined, false, NO_PASS, first.lease);
     expect((await itemOf(runId))!.state).toBe("executing");
     expect(await queue().stats()).toMatchObject({ executing: 1, parked: 0 });
     expect((await itemOf(runId))!.lease).toBeGreaterThan(first.lease!);
@@ -774,7 +776,7 @@ describe("a late release from an earlier lease", () => {
     expect((await itemOf(runId))!.lease).toBeGreaterThan(first);
 
     // A copy of the release sent before the reset arrives now.
-    await queue().release(runId, undefined, false, undefined, first);
+    await queue().release(runId, undefined, false, NO_PASS, first);
     expect((await itemOf(runId))!.state).toBe("executing");
     expect(await queue().stats()).toMatchObject({ executing: 1, parked: 0 });
 
@@ -791,7 +793,7 @@ describe("a late release from an earlier lease", () => {
     expect(typeof (await queue().acquire(runId))).toBe("number");
     // Whatever lease it carries, the mark is applied and confirmed: the run
     // keeps releasing until it is.
-    expect(await queue().release(runId, undefined, true, undefined, first)).toEqual({
+    expect(await queue().release(runId, undefined, true, NO_PASS, first)).toEqual({
       tracked: true,
       pendingVersion: true,
     });
@@ -810,18 +812,7 @@ describe("a late release from an earlier lease", () => {
   });
 });
 
-/**
- * A rolling deploy puts runs and queue shards on either side of the lease
- * number for a while, and each side must work with the other.
- */
-describe("releases across a deploy of the dispatch lease", () => {
-  const leaseOf = (runId: RunId) =>
-    runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
-      const v = state.storage.sql
-        .exec(`SELECT dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
-        .toArray()[0]?.dispatch_lease;
-      return v === null || v === undefined ? undefined : Number(v);
-    });
+describe("a release with no lease", () => {
   const complete = (token: string) =>
     stub<TokenStub>(tokenDOName(testEnv, token)).completeTokenById({
       env: testEnv,
@@ -829,7 +820,7 @@ describe("releases across a deploy of the dispatch lease", () => {
       resultJson: payload({ ok: true }),
     });
 
-  it("a run on older code: its grant is truthy and its release parks", { timeout: 60_000 }, async () => {
+  it("parks the item, though the item holds a lease", { timeout: 60_000 }, async () => {
     const token = `tok-${testEnv}`;
     const { runId } = await queue().enqueue({
       env: testEnv,
@@ -838,76 +829,13 @@ describe("releases across a deploy of the dispatch lease", () => {
       payload: payload({ token }),
     });
     await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
-    // An older run asks for its slot and reads any truthy answer as a grant.
-    const granted = await queue().acquire(runId);
-    expect(granted).toBeTruthy();
-    expect(typeof granted).toBe("number");
-    expect((await queue().stats()).executing).toBe(1);
-    // Its release sends no lease, and the item parks as it always did.
-    await queue().release(runId, undefined, false);
-    expect(await queue().stats()).toMatchObject({ executing: 0, parked: 1 });
-
-    await complete(token);
-    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
-  });
-
-  it("an item leased before the number: a new lease is above the stamp it holds", { timeout: 60_000 }, async () => {
-    // An item from before storage v28 holds only its lease stamp, which its
-    // run noted as the dispatch it served. If the queue's clock has since
-    // stepped back, a lease taken from the clock alone would fall below that
-    // stamp, and the run would take a lost dispatch for one it served.
-    const token = `tok-${testEnv}`;
-    const { runId } = await queue().enqueue({
-      env: testEnv,
-      queue: "solo",
-      taskId: "gate",
-      payload: payload({ token }),
-    });
-    await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
-    const ahead = Date.now() + 60 * 60_000;
-    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
-      state.storage.sql.exec(
-        `UPDATE queue_item SET dispatch_lease = NULL, leased_at = ? WHERE run_id = ?`,
-        ahead,
-        runId
-      );
-    });
-    const granted = await queue().acquire(runId);
-    expect(typeof granted).toBe("number");
-    expect(granted as number).toBeGreaterThan(ahead);
-    await queue().release(runId, undefined, false, undefined, granted as number);
-
-    await complete(token);
-    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
-  });
-
-  it("a queue on older code: a pass with no lease still parks", { timeout: 60_000 }, async () => {
-    const token = `tok-${testEnv}`;
-    const { runId } = await queue().enqueue({
-      env: testEnv,
-      queue: "solo",
-      taskId: "gate",
-      payload: payload({ token }),
-    });
-    await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
-    // The slot is granted, and the run is resumed the way a queue from before
-    // the dispatch lease (or the parked sweep) resumes it: with no lease. Its
-    // pass parks again, and that release, carrying none, parks the item even
-    // though the item holds a lease.
+    // The slot is granted, and the run is resumed the way the parked sweep
+    // resumes it: with no lease. Its pass parks again, and that release,
+    // carrying none, parks the item even though the item holds a lease.
     expect(typeof (await queue().acquire(runId))).toBe("number");
     await runStub(runId).resume();
     await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, 5_000);
 
-    // An item an older queue admitted holds no lease: a grant on it answers
-    // `true`, as an older queue does, and the run takes that as its slot.
-    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
-      state.storage.sql.exec(
-        `UPDATE queue_item SET state = 'executing', dispatch_lease = NULL WHERE run_id = ?`,
-        runId
-      );
-    });
-    expect(await leaseOf(runId)).toBeUndefined();
-    expect(await queue().acquire(runId)).toBe(true);
     await complete(token);
     await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
     await waitFor(

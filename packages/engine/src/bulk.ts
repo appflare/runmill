@@ -1,7 +1,7 @@
 /**
  * A bulk action is an operator operation over runs that already exist: replay
  * everything that failed in the last hour, cancel the twelve runs selected in
- * the dashboard. Storage v16 gives each action an object of its own,
+ * the dashboard. Each action has an object of its own,
  * `${env}:bulk:<bulkId>`, which resolves its targets, drains them on its own
  * alarm, and records one outcome per target.
  *

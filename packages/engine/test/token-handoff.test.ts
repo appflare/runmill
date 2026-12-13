@@ -46,7 +46,8 @@ interface TokenStub {
     env: string;
     key: string;
     runId: RunId;
-    waitKey?: string;
+    waitKey: string;
+    createdAt?: number;
   }): Promise<{ buffered?: string }>;
 }
 
@@ -69,7 +70,7 @@ const start = (runId: RunId, taskId: string, key: string): Promise<RunSnapshot> 
 const complete = (key: string, payload: unknown): Promise<boolean> =>
   tokenObj(key).completeTokenById({ env: testEnv, key, resultJson: superjson.stringify(payload) });
 
-const register = (key: string, runId: RunId, waitKey?: string) =>
+const register = (key: string, runId: RunId, waitKey: string) =>
   tokenObj(key).registerToken({ env: testEnv, key, runId, waitKey });
 
 const output = (s: RunSnapshot) => (s.output === undefined ? undefined : superjson.parse(s.output));
@@ -89,19 +90,19 @@ async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20
 const settled = (s: RunSnapshot) => s.status !== "waiting" && s.status !== "running";
 
 /**
- * The run the token object last registered, read from its storage. An object
- * nothing has reached yet has no tables at all.
+ * The runs the token object holds a waiter row for, read from its storage.
+ * An object nothing has reached yet has no tables at all.
  */
-const tokenRun = (key: string) =>
+const tokenWaiters = (key: string) =>
   runInDurableObject(tokenObj(key) as unknown as DurableObjectStub, async (_i, state) => {
     const tables = state.storage.sql
       .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
       .toArray();
-    if (tables.length === 0) return undefined;
-    const row = state.storage.sql
-      .exec(`SELECT value FROM _rm_meta WHERE key = 'token_run'`)
-      .toArray()[0];
-    return row === undefined ? undefined : String(row.value);
+    if (tables.length === 0) return [];
+    return state.storage.sql
+      .exec(`SELECT key FROM _rm_meta WHERE key LIKE 'token_waiter:%'`)
+      .toArray()
+      .map((r) => String(r.key));
   });
 
 /** Arm faults on the run's calls to `registerToken` only. */
@@ -181,7 +182,7 @@ describe("a registration that never lands", () => {
     const held = await runStub(runId).dropAlarm();
     if (held) {
       // The token object does not know the run, so this completion buffers.
-      expect(await tokenRun(key)).toBeUndefined();
+      expect(await tokenWaiters(key)).toEqual([]);
     }
     expect(await complete(key, { note: "meanwhile" })).toBe(true);
     // The retry comes due: the wake its alarm would have made.
@@ -246,7 +247,7 @@ describe("who a taken completion belongs to", () => {
     });
     // Another run, whatever wait it names, finds the token spent.
     expect(await register(key, b, "$token:reused#0")).toEqual({});
-    expect(await register(key, b)).toEqual({});
+    expect(await register(key, b, "$token:reused#1")).toEqual({});
     // The run that took it can still be handed it: its reply may be the one
     // that was lost.
     expect(await register(key, a, "$token:reused#0")).toEqual({
@@ -257,13 +258,4 @@ describe("who a taken completion belongs to", () => {
     expect(await register(key, a, "$token:reused#0")).toEqual({});
   });
 
-  it("leaves with the first registration of a run that names no wait", async () => {
-    const key = "old-shape";
-    expect(await complete(key, { note: "one" })).toBe(true);
-    const a = "run_old-shape" as RunId;
-
-    expect(await register(key, a)).toEqual({ buffered: superjson.stringify({ note: "one" }) });
-    expect(await register(key, a)).toEqual({});
-    expect(await register(key, a, "$token:old-shape#0")).toEqual({});
-  });
 });

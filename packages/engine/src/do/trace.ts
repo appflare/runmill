@@ -1,6 +1,7 @@
 import type { RunId } from "../id";
 import type { SerializedError } from "../serialize";
-import type { LogLine, RunStatus } from "./runmill";
+import type { RunStatus } from "./model";
+import type { LogLine } from "./runmill";
 import type { RunSessionInfo } from "../protocol";
 import type { RunVersionChange } from "../version";
 
@@ -106,8 +107,7 @@ export interface RunTrace {
   truncated: boolean;
   /**
    * Where the run's code changed between passes, oldest first, as the run
-   * snapshot's `version.history` reports it. Empty for a run with no record,
-   * which is any run whose engine predates storage v23 and had no pass since.
+   * snapshot's `version.history` reports it. Empty for a run with no record.
    */
   versions: RunVersionChange[];
 }
@@ -185,10 +185,8 @@ function runStatusAsSpan(status: RunStatus): TraceSpanStatus {
 }
 
 /**
- * Assemble the trace from stored rows. Rows written before this engine version
- * do not exist, so every part is optional: a run with no span rows still
- * returns its queue and attempt framing, and a run with no attempt rows falls
- * back to a single attempt derived from the run's own timestamps.
+ * Assemble the trace from stored rows. A run with no span rows still returns
+ * its queue and attempt framing.
  */
 export function buildTrace(input: {
   run: RunTraceHeader;
@@ -258,23 +256,6 @@ export function buildTrace(input: {
       status: "completed",
     });
   }
-  // A run stored before attempt records existed still shows one bar, drawn
-  // from the run's own lifecycle stamps.
-  let fallbackAttemptId: string | undefined;
-  if (attempts.length === 0 && run.startedAt !== undefined) {
-    fallbackAttemptId = attemptSpanId(1);
-    attemptIds.add(fallbackAttemptId);
-    spans.push({
-      id: fallbackAttemptId,
-      kind: "attempt",
-      name: "attempt 1",
-      startedAt: run.startedAt,
-      endedAt: run.finishedAt,
-      attempt: 1,
-      status: runStatusAsSpan(run.status),
-    });
-  }
-
   // One dispatch span per app pass, from the request leaving the engine to
   // the app's first frame. It is where a cold start shows, and where a pass
   // that never attached shows what went wrong.
@@ -299,7 +280,7 @@ export function buildTrace(input: {
       id: `dispatch:${session.pass}`,
       parentId: attemptIds.has(attemptSpanId(session.attempt))
         ? attemptSpanId(session.attempt)
-        : fallbackAttemptId,
+        : undefined,
       kind: "dispatch",
       name: `dispatch to ${session.app}`,
       startedAt: session.dispatchedAt,
@@ -323,7 +304,7 @@ export function buildTrace(input: {
     if (version !== undefined) meta.codeVersion = version;
     spans.push({
       id: `interrupted:${cut.pass}`,
-      parentId: attemptIds.has(attemptSpanId(cut.attempt)) ? attemptSpanId(cut.attempt) : fallbackAttemptId,
+      parentId: attemptIds.has(attemptSpanId(cut.attempt)) ? attemptSpanId(cut.attempt) : undefined,
       kind: "interrupted",
       name: `pass ${cut.pass} interrupted`,
       startedAt: cut.startedAt,
@@ -341,7 +322,7 @@ export function buildTrace(input: {
   for (const row of input.spans) {
     const parentId = attemptIds.has(attemptSpanId(row.attempt))
       ? attemptSpanId(row.attempt)
-      : fallbackAttemptId;
+      : undefined;
     const meta: Record<string, string | number | boolean> = {
       memoKey: row.memoKey,
       execution: row.execution,

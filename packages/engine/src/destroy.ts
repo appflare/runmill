@@ -1,11 +1,9 @@
 /**
  * Retiring an environment is a walk over every object it owns, and that walk
- * does not fit in a request. A Worker request may make 1,000 subrequests and a
- * run costs about two, so the inline version this replaces cleared roughly 450
- * runs and then died, with no summary and no cursor: the response could not
- * even say how far it got.
+ * does not fit in a request: a Worker request may make 1,000 subrequests and a
+ * run costs about two.
  *
- * Storage v20 gives the walk an object of its own, `${env}:destroyer:hub`,
+ * The walk has an object of its own, `${env}:destroyer:hub`,
  * which is the same answer batches and bulk actions already use for work whose
  * size a caller should not have to hold a request open for. The object records
  * what it has to do, does a bounded slice of it per alarm tick, and re-arms

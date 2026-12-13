@@ -33,22 +33,14 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  * counter bump or status flip that depends on it. Each one runs inside a
  * `transactionSync`, so a throw between the two statements rolls both back.
  *
- * The two `-repair` sites are not coupled writes. They are the settle-time
- * recounts that repair counter drift, and a test suppresses them to reproduce a
- * record written by an engine that had neither the transaction nor the recount,
- * which is the only way to reach the heal-on-read paths now that a live drift
- * is repaired the moment it appears.
- *
  * `run-status` is a run's status write: its record, in key-value storage,
  * and the SQL rows the same change removes (see `#update`).
  */
 export type CoupledWriteSite =
   | "bulk-outcome"
   | "bulk-abort"
-  | "bulk-repair"
   | "batch-outcome"
   | "batch-create"
-  | "batch-repair"
   | "queue-admit"
   | "run-status";
 
@@ -62,8 +54,8 @@ export interface CoupledWriteArgs {
 /**
  * What the engine should do at this site. An `Error` is thrown, which is the
  * transient storage fault the transaction exists to absorb. `"skip"` drops the
- * dependent write and lets the tick carry on, which is the damage the engine
- * used to leave behind. Anything else proceeds normally.
+ * dependent write and lets the tick carry on, which the settle-time recounts
+ * must repair. Anything else proceeds normally.
  */
 export type CoupledWriteVerdict = Error | "skip" | undefined;
 

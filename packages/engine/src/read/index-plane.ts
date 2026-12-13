@@ -107,18 +107,15 @@ export interface IndexRow {
   listedAt: number;
   updatedAt: number;
   /**
-   * First replay pass. Absent for a run that never executed and for rows an
-   * engine older than storage v10 wrote.
+   * First replay pass. Absent for a run that never executed.
    */
   startedAt?: number;
   /**
-   * First terminal status. Absent while the run is still live and for rows an
-   * engine older than storage v10 wrote.
+   * First terminal status. Absent while the run is still live.
    */
   finishedAt?: number;
   /**
-   * Run that triggered this one. Absent for a root run and for rows an engine
-   * older than storage v11 wrote.
+   * Run that triggered this one. Absent for a root run.
    */
   parentRunId?: RunId;
   /** Fairness lane the run dispatched through, when the trigger set one. */
@@ -129,36 +126,31 @@ export interface IndexRow {
    */
   scheduleKey?: string;
   /**
-   * Tags the run was triggered with. Absent for an untagged run and for rows
-   * an engine older than storage v12 wrote.
+   * Tags the run was triggered with. Absent for an untagged run.
    */
   tags?: string[];
   /**
-   * Task body attempts the run has opened, counting one in flight. Absent for
-   * rows an engine older than storage v12 wrote.
+   * Task body attempts the run has opened, counting one in flight.
    */
   attempts?: number;
   /**
-   * Batch trigger that started this run. Absent for a run no batch started and
-   * for rows an engine older than storage v14 wrote.
+   * Batch trigger that started this run. Absent for a run no batch started.
    */
   batchKey?: BatchId;
   /**
    * True once a replay pass recorded drift: the task's code changed shape
-   * under the run. Absent for a run with no drift and for rows an engine
-   * older than storage v23 wrote.
+   * under the run. Absent for a run with no drift.
    */
   drifted?: boolean;
   /**
    * Code version the run's most recent pass ran on: the Worker version id, or
    * the app's deployment id for a task an app serves. Absent when that pass
-   * reported none and for rows an engine older than storage v23 wrote.
+   * reported none.
    */
   codeVersion?: string;
   /**
    * Tag of that version, when the Worker deploy set one with `--tag`. Absent
-   * for an untagged version, an app deployment, and rows an engine older
-   * than storage v24 wrote.
+   * for an untagged version and an app deployment.
    */
   codeTag?: string;
 }
@@ -181,29 +173,17 @@ export interface RunsQuery {
   until: number;
   status?: RunStatus;
   taskId?: string;
-  /**
-   * Keep only runs no other run triggered. Rows an engine older than storage
-   * v11 wrote carry no parentage and never match.
-   */
+  /** Keep only runs no other run triggered. */
   rootOnly?: boolean;
   /** Exact fairness lane. */
   concurrencyKey?: string;
   /** Exact schedule id that produced the run. */
   scheduleKey?: string;
-  /**
-   * Exact batch the run belongs to. Rows an engine older than storage v14
-   * wrote carry no batch and never match.
-   */
+  /** Exact batch the run belongs to. */
   batchKey?: BatchId;
-  /**
-   * Keep only runs a pass recorded drift on. Rows an engine older than storage
-   * v23 wrote never match.
-   */
+  /** Keep only runs a pass recorded drift on. */
   drifted?: boolean;
-  /**
-   * Exact code version of the run's most recent pass. Rows an engine older
-   * than storage v23 wrote never match.
-   */
+  /** Exact code version of the run's most recent pass. */
   codeVersion?: string;
   limit?: number;
   /**
@@ -278,15 +258,6 @@ export const MAX_LIST_SPAN_MS = 366 * 86_400_000;
 const WAVE_ROW_BUDGET = 20_000;
 /** Index objects read at once, at most. */
 const MAX_WAVE_TARGETS = 128;
-
-/** Whether `row` comes after `cursor` in listing order (see `RunsCursor`). */
-export function afterCursor(row: { listedAt: number; runId: RunId }, cursor: RunsCursor, shards: number): boolean {
-  if (cursor.runId === undefined || row.listedAt !== cursor.listedAt) return row.listedAt < cursor.listedAt;
-  const rowShard = shardOf(row.runId, shards);
-  const cursorShard = shardOf(cursor.runId, shards);
-  if (rowShard !== cursorShard) return rowShard > cursorShard;
-  return row.runId < cursor.runId;
-}
 
 export function shardOf(runId: RunId, shards: number): number {
   return parseInt(hashStepId(runId), 16) % shards;
@@ -452,11 +423,7 @@ export async function queryRunsPage(
       const { bucket, shard } = wave[w]!;
       // The position this object had when every object was read in order.
       const t = (bucket - firstBucket) * shards + shard;
-      rows.forEach((row, p) => {
-        // An index object on older code ignores `before`.
-        if (cursor !== undefined && !afterCursor(row, cursor, shards)) return;
-        ranked.push({ row, t, p });
-      });
+      rows.forEach((row, p) => ranked.push({ row, t, p }));
     });
     kept = topRows(kept.concat(ranked), limit);
     if (kept.length >= limit) {

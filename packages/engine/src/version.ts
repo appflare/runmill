@@ -50,18 +50,14 @@ export interface RunVersionChange {
   at: number;
   /**
    * The code from this pass on. Absent when the pass reported no version: a
-   * Worker without the binding, an app with no deployment id, or the passes a
-   * run took before its engine recorded versions at all.
+   * Worker without the binding, or an app with no deployment id.
    */
   version?: CodeVersion;
 }
 
 /** What a run snapshot reports about the code its passes ran on. */
 export interface RunCodeVersions {
-  /**
-   * Version of the run's first pass. Absent when that pass reported none,
-   * including a run that started before this engine recorded versions.
-   */
+  /** Version of the run's first pass. Absent when that pass reported none. */
   started?: CodeVersion;
   /** Version of the most recent pass. Absent when that pass reported none. */
   latest?: CodeVersion;

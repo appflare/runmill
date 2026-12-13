@@ -323,50 +323,6 @@ describe("the pre-deploy check", () => {
     expect(await listed()).toEqual(["a", "b#1", `pf-gone-${uniq}`].sort());
   });
 
-  it("lists a shard that held items before the upgrade once it next dispatches", async () => {
-    const runId = await trigger(sleeperId, null, { queue: "legacy" });
-    await waitFor(runId, (s) => s.status === "waiting", "waiting");
-    await parked(runId, "legacy");
-    // What a shard upgraded from v22 looks like: items, and no directory entry.
-    await runInDurableObject(queue("legacy") as unknown as DurableObjectStub, async (_instance, state) => {
-      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'queue_dir'`);
-    });
-    await runInDurableObject(stub<DurableObjectStub>(queueDirDOName(testEnv)), async (_instance, state) => {
-      state.storage.sql.exec(`DELETE FROM queue_dir WHERE shard_key = 'legacy'`);
-    });
-    expect(await listed()).not.toContain("legacy");
-    // Its next dispatch, here its alarm, joins it. No enqueue is involved.
-    await queue("legacy").advanceClock(0);
-    expect(await listed()).toContain("legacy");
-  });
-
-  it("enrols a shard that held only untimed waits through the upgrade when a check reads it", async () => {
-    const runId = await trigger(tokenId, { token: `pf-wait-${uniq}` }, { queue: "untimed" });
-    await waitFor(runId, (s) => s.status === "waiting", "waiting");
-    // The release that parks the item dispatches too; let it land first.
-    await until(
-      () =>
-        runInDurableObject(queue("untimed") as unknown as DurableObjectStub, async (_instance, state) =>
-          state.storage.sql.exec(`SELECT state FROM queue_item`).toArray().map((r) => String(r.state))
-        ),
-      (states) => states.length === 1 && states[0] === "parked",
-      "the item parked"
-    );
-    // Upgraded from v22 with nothing timed to wake it: no dispatch is coming.
-    await runInDurableObject(queue("untimed") as unknown as DurableObjectStub, async (_instance, state) => {
-      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'queue_dir'`);
-    });
-    await runInDurableObject(stub<DurableObjectStub>(queueDirDOName(testEnv)), async (_instance, state) => {
-      state.storage.sql.exec(`DELETE FROM queue_dir WHERE shard_key = 'untimed'`);
-    });
-    expect(await listed()).not.toContain("untimed");
-    // The first check reads it because its queue is configured, and it joins
-    // then, so a later check still finds it once the queue is not.
-    const report = await preflightQueues(ns(), { env: testEnv, shardKeys: ["untimed"] });
-    expect(report.tasks[0]).toMatchObject({ taskId: tokenId, inFlight: 1 });
-    expect(await listed()).toContain("untimed");
-  });
-
   it("admits a trigger while the queue directory is down, and joins once it answers", async () => {
     setChaosInjector(testEnv, { seed: 9, rate: 1, roles: ["queuedir"], modes: ["before"] });
     try {
@@ -386,21 +342,6 @@ describe("the pre-deploy check", () => {
     expect(alarm).not.toBeNull();
     await queue("dir-down").advanceClock(10_000);
     expect(await listed()).toContain("dir-down");
-  });
-
-  it("reports an item that has not parked since the upgrade under an unknown version, in flight", async () => {
-    const runId = await trigger(sleeperId);
-    await waitFor(runId, (s) => s.status === "waiting", "waiting");
-    await parked(runId);
-    // What an item written before v24 looks like: no report from its run.
-    await runInDurableObject(queue("pf") as unknown as DurableObjectStub, async (_instance, state) => {
-      state.storage.sql.exec(
-        `UPDATE queue_item SET code_version = NULL, code_tag = NULL, drifted = NULL, parked_at = NULL`
-      );
-    });
-    const report = await check([sleeperId]);
-    expect(report.tasks[0]).toMatchObject({ inFlight: 1, waiting: 1, notStarted: 0 });
-    expect(report.tasks[0]!.versions).toEqual([{ runs: 1, drifted: 0 }]);
   });
 
   it("reads a shard that never held work without creating it, and merges pages in any order", async () => {

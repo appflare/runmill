@@ -19,7 +19,6 @@ import {
   MAX_DRIFT_STEP_IDS,
   MAX_SPAWN_MISSES,
   UNORDERED_SEQ,
-  type ChildResult,
   type MemoEntry,
   type ReplayDrift,
   type ReplayOptions,
@@ -282,8 +281,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   /**
    * Keys of the child and batch tokens whose spawn this pass met, for spawns
    * whose token unchanged code awaits right after the spawn returns: a batch
-   * the run waits on, and a single child. A legacy batch of several children
-   * is left out, because it awaits them one by one across passes.
+   * the run waits on, and a single child.
    */
   const spawnedWaits = new Set<string>();
 
@@ -840,12 +838,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * is then a promise); identical calls share a digest, so which of them
    * counts first does not matter.
    *
-   * A run recorded by an engine that keyed every spawn by its position holds
-   * `$spawn` entries under `hashStepId("$spawn")#<n>`. Every call still counts
-   * that position, and a call that its key or payload does not match takes
-   * the entry recorded at its position, which is what that engine would have
-   * handed it. A new run has no such entry, so this never applies to it.
-   *
    * `waited` names a call the body waits on (`triggerAndWait`,
    * `batchTriggerAndWait`), which a payload that changes on every pass inside
    * concurrent code would keep waiting on a new child forever; see
@@ -858,8 +850,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     start: (key: string) => Promise<Record<string, unknown>>
   ): Promise<unknown> {
     if (closedGuard(call.label)) return never();
-    const legacy = peekKey("$spawn");
-    counters.set("$spawn", (counters.get("$spawn") ?? 0) + 1);
     const order = calls;
     const mySeq = takePosition();
     // Waited and unwaited batches share a scope (see `fits`).
@@ -885,7 +875,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       const n = countCall(scope, t);
       const known = matchKnown(scope, t, kind);
       if (known.key !== undefined) return enter(known.key, false);
-      if (hasLegacySpawns && legacyFits(legacy, call)) return enter(legacy, false);
       const decided = matchByOrder(scope, t, n, kind, call, known.shifted);
       if (!(decided instanceof Promise)) return act(decided);
       return decided.then((d) => {
@@ -916,11 +905,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * fire-and-forget batch never had one.
    */
   function noteSpawn(memoized: unknown): void {
-    const legacy = legacySpawn(memoized);
-    if (legacy) {
-      if (legacy.runIds.length === 1) {
-        spawnedWaits.add(`${hashStepId(`$token:$child:${legacy.runIds[0]}`)}#0`);
-      }
+    const child = spawnedChild(memoized);
+    if (child !== undefined) {
+      spawnedWaits.add(`${hashStepId(`$token:$child:${child}`)}#0`);
       return;
     }
     const batchId = (memoized as { batchId?: unknown } | null)?.batchId;
@@ -956,7 +943,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       return { runIds: [childRunId] };
     });
     noteSpawn(memoized);
-    const [childRunId] = legacySpawn(memoized)?.runIds ?? [];
+    const childRunId = spawnedChild(memoized);
     if (childRunId === undefined) {
       throw new EngineError(`triggerAndWait of "${taskId}" found a spawn record with no child in it`);
     }
@@ -974,19 +961,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       options: item.options,
     }));
 
-  /**
-   * Read back a spawn memo an engine before storage v15 wrote: either the bare
-   * array of run ids, or `{ batchId, runIds }`. A run holding one of those
-   * keeps the child-per-waitpoint path it started on, because its children
-   * were enqueued to settle against it and no batch object exists for them.
-   */
-  function legacySpawn(memoized: unknown): { batchId?: BatchId; runIds: RunId[] } | undefined {
-    if (Array.isArray(memoized)) return { runIds: memoized as RunId[] };
-    const record = memoized as { batchId?: BatchId; runIds?: unknown } | null;
-    if (record && Array.isArray(record.runIds)) {
-      return { batchId: record.batchId, runIds: record.runIds as RunId[] };
-    }
-    return undefined;
+  /** The child a `triggerAndWait` spawn memo (`{ runIds: [id] }`) names. */
+  function spawnedChild(memoized: unknown): RunId | undefined {
+    const runIds = (memoized as { runIds?: unknown } | null)?.runIds;
+    return Array.isArray(runIds) && runIds.length === 1 ? (runIds[0] as RunId) : undefined;
   }
 
   /** Stream one batch's members into its object and seal it, exactly once. */
@@ -1013,8 +991,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     // The appends and the seal are the side effect the memo guards, so the
     // whole streaming sequence happens inside the step. The memo that survives
     // is a few dozen bytes at any batch size. The host hook is required only
-    // when the step actually runs, so a run replaying a batch an older engine
-    // already created never needs it.
+    // when the step actually runs, so a run replaying a batch already created
+    // never needs it.
     return spawnStep("$spawn:$batch", payloadTagAsync(batchIdentity(members)), call, async (key) => {
       const create = opts.createBatch;
       if (!create) {
@@ -1045,51 +1023,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     };
   }
 
-  /**
-   * Await the children of a batch an older engine spawned, one waitpoint each,
-   * and report them in the shape a batch reports today. Nothing here reaches a
-   * batch object, because that batch never had one.
-   */
-  async function legacyBatchWait(
-    items: BatchItem[],
-    spawned: { batchId?: BatchId; runIds: RunId[] }
-  ): Promise<BatchRunResult<unknown>> {
-    for (const id of spawned.runIds) preCreateChildToken(id);
-    const results: ChildResult[] = [];
-    for (const id of spawned.runIds) {
-      results.push((await forToken({ id: `$child:${id}` })) as ChildResult);
-    }
-    const rows = results.map((result, ordinal) => ({
-      ordinal,
-      taskId: items[ordinal]?.taskId ?? "unknown",
-      runId: spawned.runIds[ordinal],
-      ...(result.ok
-        ? { ok: true as const, output: result.output }
-        : { ok: false as const, error: result.error }),
-    }));
-    const canceled = rows.filter((r) => !r.ok && r.error.name === "RunCanceled").length;
-    const succeeded = rows.filter((r) => r.ok).length;
-    return {
-      batchId: spawned.batchId,
-      total: rows.length,
-      succeeded,
-      failed: rows.length - succeeded - canceled,
-      canceled,
-      outcomes: async (query = {}) => {
-        const from = query.cursor ?? 0;
-        const limit = Math.min(Math.max(1, Math.floor(query.limit ?? 100)), 1_000);
-        const page = rows.slice(from, from + limit);
-        const next = from + page.length;
-        return { outcomes: page, cursor: next < rows.length ? next : undefined };
-      },
-    };
-  }
-
   async function batchTriggerAndWait(items: BatchItem[]): Promise<BatchRunResult<unknown>> {
     const memoized = await sealBatch(items, true);
     noteSpawn(memoized);
-    const legacy = legacySpawn(memoized);
-    if (legacy) return legacyBatchWait(items, legacy);
     const { batchId, total } = memoized as { batchId: BatchId; total: number };
     // Park on the batch, never on its members: one waitpoint, one wake.
     preCreateBatchToken(batchId);
@@ -1117,13 +1053,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   async function batchTrigger(items: BatchItem[]): Promise<BatchTriggerResult> {
     const memoized = await sealBatch(items, false);
     noteSpawn(memoized);
-    const legacy = legacySpawn(memoized);
-    // A fire-and-forget batch is newer than every legacy memo shape, so this
-    // only fires if a task body swapped one batch call for the other between
-    // deploys. The already created children are reported rather than repeated.
-    if (legacy) {
-      return { batchId: legacy.batchId ?? newBatchId(), total: legacy.runIds.length };
-    }
     const { batchId, total } = memoized as BatchTriggerResult;
     return { batchId, total };
   }
@@ -1472,26 +1401,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     });
   }
 
-  /** Whether the run holds a spawn recorded under its position (see `spawnStep`). */
-  const hasLegacySpawns = [...recorded].some((key) => !key.startsWith("$spawn:") && entries.get(key)?.id === "$spawn");
-
-  /**
-   * Whether a call may take the spawn an older engine recorded at its
-   * position. A `triggerAndWait` never takes a batch's record: that engine
-   * handed it one after a deploy swapped the calls, and it then waited on a
-   * child that does not exist. It starts its own child instead.
-   */
-  function legacyFits(key: string, call: SpawnCall): boolean {
-    if (!recorded.has(key)) return false;
-    if (call.taskId === undefined) return true;
-    const result = entries.get(key)?.result;
-    if (result === undefined) return true;
-    try {
-      return (legacySpawn(superjson.parse(result))?.runIds.length ?? 0) === 1;
-    } catch {
-      return false;
-    }
-  }
   /** Calls this pass made that took a new entry. */
   const missed: Array<{ scope: string; key: string; call: SpawnCall }> = [];
   const unmatchedWarned = new Set<string>();
@@ -2091,9 +2000,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    *   seen every branch through, so only it judges those entries.
    *
    * Child-completion and batch tokens are created as a side effect of the
-   * `$spawn` step that starts the children, not by a call in the body, and a
-   * legacy batch awaits its children one by one across passes. They are
-   * judged only when this pass met the spawn and unchanged code would have
+   * `$spawn` step that starts the children, not by a call in the body. They
+   * are judged only when this pass met the spawn and unchanged code would have
    * awaited the token right after it, on a pass with a single chain of
    * operations. Otherwise the `$spawn` entry stands for them.
    */
@@ -2129,13 +2037,12 @@ function isSpawnedWait(entry: MemoEntry): boolean {
  */
 function scheduleInfoOf(tick: ScheduleTickInfo | undefined): ScheduleInfo | undefined {
   if (tick === undefined || tick === null || typeof tick !== "object") return undefined;
-  if (typeof tick.id !== "string" || typeof tick.scheduledAt !== "number") return undefined;
+  if (typeof tick.id !== "string" || typeof tick.key !== "string" || typeof tick.scheduledAt !== "number") {
+    return undefined;
+  }
   return {
     id: tick.id,
-    // A tick without its key is from an engine before ticks carried one, on
-    // a run with no schedule origin to take it from: a code-defined
-    // schedule's key is its id.
-    key: typeof tick.key === "string" ? tick.key : tick.id,
+    key: tick.key,
     externalId: typeof tick.externalId === "string" ? tick.externalId : undefined,
     scheduledAt: new Date(tick.scheduledAt),
     lastScheduledAt:

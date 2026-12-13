@@ -404,7 +404,6 @@ export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Prom
   const e = freshEnv(`app${n}`);
   appControl.mode = "normal";
   appControl.ns = ns;
-  appControl.stepsWithoutAt = false;
   const manifest: AppManifest = {
     version: 1,
     app: "meter",
@@ -461,7 +460,6 @@ export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Pro
   const e = freshEnv("apptoken");
   appControl.mode = "normal";
   appControl.ns = ns;
-  appControl.stepsWithoutAt = false;
   appControl.residentMs = 10_000;
   const manifest: AppManifest = {
     version: 1,

@@ -121,13 +121,10 @@ export interface PassBegin {
     concurrencyKey?: string;
     rootId?: string;
     env: string;
-    /**
-     * The schedule tick the run is for, in epoch ms. An app on an older SDK
-     * ignores it, and an engine older than this field sends none, so either
-     * side reads it as optional.
-     */
+    /** The schedule tick the run is for, in epoch ms. Absent on a run no schedule made. */
     schedule?: {
       id: string;
+      key: string;
       externalId?: string;
       scheduledAt: number;
       lastScheduledAt?: number;
@@ -144,10 +141,9 @@ export type PassFrame =
   /**
    * A memo write. `at` is the app's clock when it was made, which is when the
    * execution it settles ended: the engine closes that execution's span in
-   * the same write. An app that does not send it closes the span with the
-   * `span` frame that follows.
+   * the same write.
    */
-  | { t: "step"; entry: MemoEntry; at?: number }
+  | { t: "step"; entry: MemoEntry; at: number }
   | { t: "span"; span: SpanEvent }
   | { t: "log"; level: LogLevel; message: string; data?: string }
   | { t: "metadata"; op: "set" | "append"; key: string; value: string }

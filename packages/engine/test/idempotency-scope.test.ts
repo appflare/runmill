@@ -1,15 +1,12 @@
 /**
  * A caller's idempotency key is unique per task. Two tasks that share a queue
  * shard and use the same key each get a run of their own; a repeat of one
- * task's key still returns that task's run. A row written before keys were
- * scoped, under the caller's raw key, still answers a repeat of that key until
- * it expires.
+ * task's key still returns that task's run.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import { queueDOName, ReservedIdempotencyKeyError, assertCallerKey, type RunId } from "../src/index";
-import { createTable } from "../src/do/layout";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -92,38 +89,6 @@ describe("idempotency key scope", () => {
     expect(first.deduplicated).toBe(false);
     expect(second).toEqual({ runId: "run_sep-2", deduplicated: false });
     expect(await idemKeys()).toHaveLength(2);
-  });
-
-  it("still answers a repeat from a row stored under the raw key before keys were scoped", async () => {
-    const q = await pausedQueue();
-    // A row an engine at storage version 25 wrote: the caller's key, as sent.
-    // (A lean shard creates its key table with its first key.)
-    await runInDurableObject(queueStub(), async (_i, state) => {
-      createTable(state.storage.sql, "idem");
-      state.storage.sql.exec(
-        `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`,
-        "legacy-order",
-        "run_legacy-1",
-        Date.now() + 86_400_000
-      );
-    });
-    expect(await enqueue(q, "simple", "legacy-order", "run_legacy-2")).toEqual({
-      runId: "run_legacy-1",
-      deduplicated: true,
-    });
-    // An expired legacy row deduplicates nothing, as before.
-    await runInDurableObject(queueStub(), async (_i, state) => {
-      state.storage.sql.exec(
-        `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`,
-        "legacy-old",
-        "run_legacy-3",
-        Date.now() - 1
-      );
-    });
-    expect(await enqueue(q, "simple", "legacy-old", "run_legacy-4")).toEqual({
-      runId: "run_legacy-4",
-      deduplicated: false,
-    });
   });
 
   it("reserves the prefix scoped keys are stored under", () => {

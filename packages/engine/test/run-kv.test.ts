@@ -325,9 +325,9 @@ describe("a run object's format", () => {
     expect((await settled(() => earlyStub().destroy())).error).toContain(refused);
     expect({ parked: await contents(parked), early: await contents(early) }).toEqual(before);
 
-    // An older format than this engine's was never written, and is not opened either.
+    // A format below this engine's is not opened either.
     await setFormat(parked, ENGINE_FORMAT_VERSION - 1);
-    expect((await settled(() => parkedStub().getState())).error).toMatch(/migration sequence is incomplete/);
+    expect((await settled(() => parkedStub().getState())).error).toMatch(/which no engine wrote/);
 
     // Put back, the run carries on.
     await setFormat(parked, ENGINE_FORMAT_VERSION);

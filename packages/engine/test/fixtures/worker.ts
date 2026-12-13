@@ -1568,11 +1568,9 @@ export const appControl: {
   calls: PassBegin[];
   /** Deployment id the fake app reports in its first frame. */
   deploymentId?: string;
-  /** Leave the clock off step frames, as an app on an SDK before it does. */
-  stepsWithoutAt?: boolean;
   /**
    * Replace the name and message of every error the app sends with text of
-   * these lengths, as an app on an SDK that does not cut them would send.
+   * these lengths, as an app that does not cut them would send.
    */
   inflateErrors?: { name: number; message: number };
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
@@ -1825,7 +1823,7 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
         }),
     },
   });
-  let sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  let sent = frames;
   if (appControl.inflateErrors) sent = sent.pipeThrough(withInflatedErrors(appControl.inflateErrors));
   return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
 }
@@ -1853,28 +1851,6 @@ function withInflatedErrors(size: { name: number; message: number }): TransformS
       for (const line of lines) {
         const frame = line ? (JSON.parse(line) as unknown) : undefined;
         inflate(frame);
-        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
-      }
-    },
-    flush(c) {
-      if (buffered) c.enqueue(encoder.encode(buffered));
-    },
-  });
-}
-
-/** Frames as an older SDK sends them: a step frame without its clock. */
-function withoutStepAt(): TransformStream<Uint8Array, Uint8Array> {
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let buffered = "";
-  return new TransformStream({
-    transform(chunk, c) {
-      buffered += decoder.decode(chunk, { stream: true });
-      const lines = buffered.split("\n");
-      buffered = lines.pop()!;
-      for (const line of lines) {
-        const frame = line ? (JSON.parse(line) as { t: string; at?: number }) : undefined;
-        if (frame?.t === "step") delete frame.at;
         c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
       }
     },

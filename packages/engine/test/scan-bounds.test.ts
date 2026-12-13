@@ -21,6 +21,7 @@ import {
 } from "../src/index";
 import { alertDeliveries } from "./fixtures/worker";
 import { createTable } from "../src/do/layout";
+import { taskIdemKey } from "../src/keys";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -449,8 +450,8 @@ describe("queue shards", () => {
     await stub.pauseQueue();
     await stub.resumeQueue();
     const now = Date.now();
-    await fill(stub, IDEM, 450, (i) => [`expired-${i}`, `run_e${i}`, now - 1_000 - i]);
-    await fill(stub, IDEM, 10, (i) => [`live-${i}`, `run_l${i}`, now + 86_400_000]);
+    await fill(stub, IDEM, 450, (i) => [taskIdemKey("simple", `expired-${i}`), `run_e${i}`, now - 1_000 - i]);
+    await fill(stub, IDEM, 10, (i) => [taskIdemKey("simple", `live-${i}`), `run_l${i}`, now + 86_400_000]);
     // An expired key whose run is still waiting in the queue: dispatch reads
     // it back to stamp the run, so it stays until the item is gone.
     await fill(stub, IDEM, 1, () => [`sched:nightly:1`, `run_waiting`, now - 1_000]);
@@ -464,8 +465,8 @@ describe("queue shards", () => {
       // At most one batch of 200 expired keys, read to find and to delete.
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 60);
     }
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'expired-%'`)).toBe(0);
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'live-%'`)).toBe(10);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE '%:expired-%'`)).toBe(0);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE '%:live-%'`)).toBe(10);
     expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key = 'sched:nightly:1'`)).toBe(1);
 
     // A live key still deduplicates; a purged one admits new work, as an

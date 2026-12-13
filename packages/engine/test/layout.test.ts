@@ -222,7 +222,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule"] },
   tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule"] },
   queuedir: { tables: ["_rm_meta", "queue_dir"] },
-  token: { tables: ["_rm_meta"], lazy: ["token_result"] },
+  token: { tables: ["_rm_meta"], lazy: [] },
   tokendir: { tables: ["_rm_meta", "token_directory"] },
   schedule: { tables: ["_rm_meta"] },
   schedowner: { tables: ["_rm_meta", "sched_dir", "sched_dir_gone"], indexes: ["sched_dir_gone_at"] },
@@ -352,6 +352,8 @@ describe("a new object of each role", () => {
             env: e,
             key: "tok",
             runId: "run_layout4",
+            waitKey: "k",
+            createdAt: Date.now(),
           }),
       ],
       ...(["schedowner", "schedshard"] as const).map(
@@ -387,7 +389,8 @@ describe("a new object of each role", () => {
       const meta = await stored(name);
       expect(meta.format_version, role).toBe(String(ENGINE_FORMAT_VERSION));
       expect(JSON.parse(meta.object!), role).toMatchObject({ role, env: e });
-      expect(Object.keys(meta).sort(), role).toEqual(["format_version", "object"]);
+      // The identity is on the format row alone: no `do_` row beside it.
+      expect(Object.keys(meta).filter((k) => k.startsWith("do_")), role).toEqual([]);
     }
   });
 
@@ -534,14 +537,14 @@ describe("a lazy table", () => {
       completeTokenById(a: unknown): Promise<boolean>;
     };
     const waited = tokenDOName(e, "waited");
-    await stubOf<TokenStub>(waited).registerToken({ env: e, key: "waited", runId: "run_tok1" });
+    await stubOf<TokenStub>(waited).registerToken({ env: e, key: "waited", runId: "run_tok1", waitKey: "k", createdAt: Date.now() });
     expect((await namesIn(waited)).tables).toEqual(["_rm_meta"]);
 
     // A completion with nobody registered is kept in a row of `_rm_meta`.
     const early = tokenDOName(e, "early");
     await stubOf<TokenStub>(early).completeTokenById({ env: e, key: "early", resultJson: superjson.stringify(1) });
     expect((await namesIn(early)).tables).toEqual(["_rm_meta"]);
-    const handed = await stubOf<TokenStub>(early).registerToken({ env: e, key: "early", runId: "run_tok2" });
+    const handed = await stubOf<TokenStub>(early).registerToken({ env: e, key: "early", runId: "run_tok2", waitKey: "k", createdAt: Date.now() });
     expect(handed.buffered).toBe(superjson.stringify(1));
   });
 });

@@ -46,7 +46,7 @@ interface TokenStub {
     env: string;
     key: string;
     runId: RunId;
-    waitKey?: string;
+    waitKey: string;
     createdAt?: number;
   }): Promise<{ buffered?: string }>;
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
@@ -245,34 +245,6 @@ describe("a delivery larger than one wave", () => {
 });
 
 describe("the token object's state row", () => {
-  it("finishes a delivery an engine before this one began in two rows", async () => {
-    const key = "legacy-rows";
-    const runId = "run_legacy1" as RunId;
-    expect((await start(runId, key)).status).toBe("waiting");
-    // What that engine left when it was cut off before its first offer: the
-    // delivery and its result in rows of their own, and the id marked used.
-    await runInDurableObject(tokenDO(key), async (_i, state) => {
-      const sql = state.storage.sql;
-      const put = (k: string, v: string) =>
-        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, k, v);
-      put("token_delivery", JSON.stringify({ id: "legacy-delivery", at: Date.now(), cursor: "token_waiter:", accepted: false }));
-      put("token_delivery_result", superjson.stringify({ note: "old" }));
-      put("token_used", "1");
-      await state.storage.setAlarm(Date.now() + 60_000);
-    });
-    expect(await delivering(key)).toBe(false);
-    expect(await runDurableObjectAlarm(tokenDO(key))).toBe(true);
-    const done = await waitFor(() => runStub(runId).getState(), settled);
-    expect(output(done)).toEqual({ token: key, decision: { note: "old" } });
-    const rows = await runInDurableObject(tokenDO(key), async (_i, state) =>
-      state.storage.sql
-        .exec(`SELECT key, value FROM _rm_meta WHERE key LIKE 'token_%' ORDER BY key`)
-        .toArray()
-        .map((r) => [r.key, r.value])
-    );
-    expect(rows).toEqual([["token_used", "1"]]);
-  });
-
   it("keeps the id used once its only waiter row goes without a delivery", async () => {
     const key = "used-after-unregister";
     const token = tokenObj(key) as unknown as TokenStub & {

@@ -315,7 +315,6 @@ export {
   LIST_LOOKAHEAD_MS,
   DEFAULT_INDEX_SHARDS,
   DEFAULT_INDEX_BUCKET_MS,
-  afterCursor,
   MAX_LIST_SPAN_MS,
   type IndexRow,
   type IndexConfig,

@@ -1,6 +1,6 @@
 /**
- * A batch is the set of runs one call created together. Storage v15 turns it
- * from a grouping into an object of its own: the caller streams member specs to
+ * A batch is the set of runs one call created together, with an object of its
+ * own: the caller streams member specs to
  * `${env}:batch:<batchId>`, seals it, and the batch object creates the children
  * from its own alarm loop and collects their outcomes.
  *
@@ -124,11 +124,8 @@ export interface BatchProgress {
  * every replay pass without memoizing it.
  */
 export interface BatchTotals {
-  /**
-   * Batch the members belong to. Absent only for a batch whose spawn step an
-   * engine older than storage v15 memoized, which minted no object.
-   */
-  batchId?: BatchId;
+  /** Batch the members belong to. */
+  batchId: BatchId;
   total: number;
   succeeded: number;
   failed: number;

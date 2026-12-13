@@ -373,7 +373,7 @@ describe("run listing in waves", () => {
     expect(budgetStops).toBeGreaterThan(0);
   });
 
-  it("a cursor from before the read budget, a row's own, still pages strictly", async () => {
+  it("a cursor that names a row pages strictly after it", async () => {
     const envName = `waves-oldcursor-${crypto.randomUUID().slice(0, 8)}`;
     const rand = mulberry32(99);
     const end = (Math.floor(Date.now() / BUCKET) + 1) * BUCKET;

@@ -121,29 +121,4 @@ describe("retention", () => {
     setChaosInjector(testEnv, undefined);
   });
 
-  it("starts for a run whose list an earlier engine recorded with its old prune duty", async () => {
-    const runId = await enqueueSimple();
-    await until(() => readDuties(runId), (v) => v.duties?.p.length === 0, "duties never landed");
-    // The list as an earlier engine left it: retention still owed as a duty.
-    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
-      editRun(state, (run) => {
-        run.duties = { p: ["notify", "prune"], a: 0 };
-        delete run.pruneAt;
-      });
-      await state.storage.deleteAlarm();
-      try {
-        state.abort("reset after a raw edit");
-      } catch {
-        // abort() throws by design once it has scheduled the reset.
-      }
-    }).catch(() => {});
-    await until(
-      () => stub<{ getState(): Promise<unknown> }>(runDOName(testEnv, runId)).getState().then(() => readDuties(runId)),
-      (v) => v.duties?.p.length === 0,
-      "the old list never drained"
-    );
-    const after = await readDuties(runId);
-    expect(after.pruneAt).toBeGreaterThan(Date.now() + 60_000);
-    expect(after.alarm).toBe(after.pruneAt);
-  });
 });

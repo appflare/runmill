@@ -40,7 +40,7 @@ interface TokenStub {
     env: string;
     key: string;
     runId: RunId;
-    waitKey?: string;
+    waitKey: string;
     createdAt?: number;
   }): Promise<{ buffered?: string }>;
   advanceClock(ms: number): Promise<void>;

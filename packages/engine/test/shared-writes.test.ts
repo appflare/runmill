@@ -335,7 +335,7 @@ describe("runs enqueued together", () => {
           if (/^\s*INSERT INTO _rm_meta/i.test(query) && bindings[0] === "rate_admits") {
             windows.push(JSON.parse(String(bindings[1])) as number[]);
           }
-          if (/^\s*INSERT OR IGNORE INTO queue_item/i.test(query)) tokens.push(Number(bindings[18]));
+          if (/^\s*INSERT OR IGNORE INTO queue_item/i.test(query)) tokens.push(Number(bindings[17]));
           return exec(query, ...bindings);
         },
       });

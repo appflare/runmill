@@ -18,7 +18,7 @@ declare module "cloudflare:test" {
 }
 
 interface TokenStub {
-  registerToken(args: { env: string; key: string; runId: RunId; waitKey?: string }): Promise<{ buffered?: string }>;
+  registerToken(args: { env: string; key: string; runId: RunId; waitKey: string }): Promise<{ buffered?: string }>;
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
 }
 

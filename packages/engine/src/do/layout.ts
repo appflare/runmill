@@ -253,7 +253,6 @@ export const TABLES = {
       parent_run_id TEXT,
       root_run_id TEXT,
       batch_id TEXT,
-      batch_settle INTEGER,
       resume_at INTEGER,
       dispatch_ack INTEGER NOT NULL DEFAULT 0,
       pending_version INTEGER,
@@ -386,14 +385,6 @@ export const TABLES = {
   // `WAITPOINT_DIRECTORY_CAP` (2,000) rows, so a listing or a trim sorts at
   // most that many rows read, and an index would cost a row written for
   // every token that parks a run.
-  token_result: {
-    table: `CREATE TABLE IF NOT EXISTS token_result (
-      key TEXT PRIMARY KEY,
-      result TEXT NOT NULL,
-      completed_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
-    ) WITHOUT ROWID`,
-  },
   token_directory: {
     table: `CREATE TABLE IF NOT EXISTS token_directory (
       token_id TEXT PRIMARY KEY,
@@ -442,11 +433,11 @@ export const TABLES = {
   schedule_registry: {
     table: `CREATE TABLE IF NOT EXISTS schedule_registry (
       key TEXT PRIMARY KEY,
-      task_id TEXT,
+      task_id TEXT NOT NULL,
       next_tick INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
-      due_at INTEGER,
-      version INTEGER
+      due_at INTEGER NOT NULL,
+      version INTEGER NOT NULL
     ) WITHOUT ROWID`,
     indexes: [`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`],
   },
@@ -727,9 +718,8 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   tag: { eager: ["index_run"], lazy: [] },
   queuedir: { eager: ["queue_dir"], lazy: [] },
   // A token object keeps its waiters and the completions no waiting run took
-  // in `_rm_meta`. `token_result` is where an engine before this one held a
-  // completion; it is read only to move one found there.
-  token: { eager: [], lazy: ["token_result"] },
+  // in `_rm_meta`.
+  token: { eager: [], lazy: [] },
   tokendir: { eager: ["token_directory"], lazy: [] },
   schedule: { eager: [], lazy: [] },
   schedowner: { eager: ["sched_dir", "sched_dir_gone"], lazy: [] },
