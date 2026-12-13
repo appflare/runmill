@@ -1831,7 +1831,8 @@ Each `members` entry:
 Skipping is not failure. A cancel of a run that had already settled did what was
 asked of it (`already-terminal`), and a run id no object holds cannot be acted
 on at all (`run-not-found`). `aborted` marks a target the action never reached
-because a human stopped it.
+because a human stopped it, or one it had acted on when its object restarted
+(see [abort](#post-apibulkidabort)).
 
 A malformed id returns `400` and an unknown one `404`:
 
@@ -1878,6 +1879,10 @@ outcome. Operations already issued are not undone: a run that was canceled stays
 enqueued keeps running, because a bulk action drives ordinary runs and there is
 nothing to roll back. Whatever was never reached is recorded as skipped, so the
 counters still add up to `matched`.
+
+A restart of the action's object while targets are in flight loses what those
+calls came to, so the targets stay pending; an abort before the next tick
+records them as `aborted` although their cancel or replay may have happened.
 
 ```bash
 curl -X POST "https://example.com/admin/runmill/api/bulk/bulk_01k9w4p9y1g3bc8de0fhi5klno/abort" \

@@ -15871,6 +15871,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         await this.#publishBulk();
       }
+      // An action aborted while acting is finished by the settle below, which
+      // must not sweep members whose calls a tick still has out.
+      await this.#bulkTickEnded();
       await this.#settleBulkIfDone(); // An action that matched nothing is done.
       await this.#armBulkAlarm();
       return this.#bulkView();
@@ -15892,6 +15895,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * nothing to roll back. Whatever was never reached is recorded as skipped
      * for the reason `aborted`, so the counters still add up to the matched
      * total.
+     *
+     * Nothing settles an action under a tick that is running: the sweep waits
+     * for the tick, so a target whose call is out keeps the outcome it
+     * reaches. A reset of the object is the exception. It loses the tick, and
+     * with it whatever the calls it had out came to, so a member the sweep
+     * then records as aborted may have been canceled or replayed.
      */
     async abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
       this.#ensure();
@@ -15910,12 +15919,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#setAlarm(Date.now() + 1);
         return this.#bulkView();
       }
+      // A resolve tick may be in flight, about to add members.
+      await this.#bulkTickEnded();
       await this.#settleBulkIfDone();
       return this.#bulkView();
     }
 
     /** The bulk tick this instance is running, which a second caller joins. */
     #bulkTick: Promise<void> | undefined;
+
+    /**
+     * Wait until this instance has no bulk tick running, whatever it ended
+     * in: a tick that threw is the alarm's to retry, not the waiter's. The
+     * caller goes on with no await between this and its decision, so no tick
+     * can start in between.
+     */
+    async #bulkTickEnded(): Promise<void> {
+      while (this.#bulkTick !== undefined) {
+        try {
+          await this.#bulkTick;
+        } catch {
+          // The tick's own caller reports it.
+        }
+      }
+    }
 
     /**
      * One drain tick: resolve or act, then settle and re-arm.

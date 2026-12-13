@@ -48,6 +48,7 @@ interface BulkStub {
   bulkMembers(args: { env: string; bulkId: BulkId; limit?: number }): Promise<BulkMemberPage>;
   kickBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
   abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
+  confirmBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
 }
 
 let uniq = 0;
@@ -345,6 +346,29 @@ describe("bulk targets acted on at once", () => {
     const members = await membersOf(wide, bulkId);
     expect(members.filter((m) => m.reason === "aborted")).toHaveLength(8);
     expect(members.filter((m) => m.state === "done")).toHaveLength(4);
+  });
+
+  it("settles an aborted action only once the targets already out have answered", { timeout: 90_000 }, async () => {
+    // The abort lands while four cancels are out, and a confirm follows it at
+    // once. The confirm settles the aborted action, but only after the tick:
+    // the four keep the outcome their calls reached instead of being swept up
+    // as aborted underneath it.
+    const warn = vi.spyOn(console, "warn");
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(12));
+    await waitFor(
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 4
+    );
+    await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
+    const record = (await bulkOf(wide, bulkId).confirmBulk({ env: testEnv, bulkId }))!;
+    expect(record.status).toBe("aborted");
+    expect([record.done, record.skipped, record.failed]).toEqual([4, 8, 0]);
+    const members = await membersOf(wide, bulkId);
+    expect(members.filter((m) => m.state === "done")).toHaveLength(4);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes("counter drift"))).toBe(false);
+    warn.mockRestore();
   });
 
   it("stops every worker when its own storage throws, and throws out of the tick", { timeout: 90_000 }, async () => {

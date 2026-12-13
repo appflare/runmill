@@ -1827,6 +1827,11 @@ bulk action drives ordinary runs and there is nothing to roll back. Whatever was
 never reached is recorded as skipped, so `done + skipped + failed` still equals
 `matched` however the action ended.
 
+The one exception is a restart of the action's object while targets are in
+flight. It loses what those calls came to, so the targets stay pending, and an
+abort before the next tick records them as `aborted` although their cancel or
+replay may have happened.
+
 ### BulkId
 
 ```ts

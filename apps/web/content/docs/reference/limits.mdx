@@ -443,7 +443,9 @@ at most `bulk.actConcurrency`, finish and keep their outcome. A reset of the
 action's object loses only the outcomes of the targets in flight, which the
 next tick acts on again: a cancel is idempotent, and a replay's run id is
 derived from the action and the run it replays, so acting on it again makes no
-second run. Bound a bulk action to what you are willing to wait for, and prefer
+second run. An abort that lands after such a reset, before the next tick,
+records those members as skipped for the reason `aborted`, although their
+cancel or replay may have happened. Bound a bulk action to what you are willing to wait for, and prefer
 several narrow actions to one enormous one, since each reports progress
 independently and each drains on its own object.
 
