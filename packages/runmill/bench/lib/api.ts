@@ -49,6 +49,10 @@ export function classify(status: number, body: string, thrown?: unknown): string
     return "io-context";
   if (lower.includes("exceeded memory")) return "do-oom";
   if (lower.includes("internal error") || lower.includes("worker threw")) return "worker-exception";
+  // Cloudflare's own HTML 404, answered at the edge without invoking the
+  // Worker: a workers.dev route a freshly deployed script has not reached on
+  // every edge yet looks like this, and the trigger it refused created nothing.
+  if (status === 404 && lower.startsWith("<!doctype html")) return "edge-404-no-worker";
   if (status === 429) return "rate-limited";
   if (status === 503) return "503-unavailable";
   if (status === 502) return "502-bad-gateway";

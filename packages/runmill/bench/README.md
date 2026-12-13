@@ -51,6 +51,7 @@ batches.ts          B: 5,000 member fire-and-forget, 1,000 member wait tree
 bulk.ts             C: selection cancel mid-flight, filter replay through the gate
 readplane.ts        D: dashboard reads while a campaign runs
 soak.ts             E: 20 minutes of mixed low-rate load with invariant probes
+sustained.ts        F: one long flood at one level, latency over time
 sweep.ts            the invariant sweep and final verdict, over HTTP
 destroy.ts          empty the environment and prove it is empty
 ```
@@ -105,6 +106,10 @@ bun packages/runmill/bench/readplane.ts --seconds=600
 
 # E: soak, then the verdict.
 bun packages/runmill/bench/soak.ts --minutes=20 --rate=2
+bun packages/runmill/bench/sweep.ts --since=6h
+
+# F: one sustained flood at the best level from A, then the verdict again.
+bun packages/runmill/bench/sustained.ts --runs=100000 --concurrency=128
 bun packages/runmill/bench/sweep.ts --since=6h
 
 # Cleanup. Leaves the Worker deployed. Follows the walk and prints the curve.
