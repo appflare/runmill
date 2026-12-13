@@ -129,8 +129,9 @@ import {
   BULK_ACT_CHUNK,
   BULK_ACT_CONCURRENCY,
   BULK_ACT_MAX,
-  BULK_RETRY_BACKOFF_MS,
-  BULK_RETRY_TICKS,
+  BULK_GIVE_UP_MS,
+  BULK_RETRY_WAIT_MAX_MS,
+  BULK_RETRY_WAIT_MIN_MS,
   BULK_CLOCK_SLACK_MS,
   BULK_DEFAULT_WINDOW_MS,
   BULK_DIRECTORY_CAP,
@@ -145,6 +146,7 @@ import {
   type BulkMemberRow,
   type BulkOutcome,
   type BulkRecord,
+  type BulkRetrying,
   type BulkDoneDetail,
   type BulkSkipReason,
   type BulkSource,
@@ -1539,10 +1541,19 @@ interface RunCancelStubApi {
 }
 
 /**
- * The `_rm_meta` key a bulk action counts its ticks in a row with a transient
- * fault under (see `BULK_RETRY_BACKOFF_MS`). Absent while none has failed.
+ * The `_rm_meta` key holding the target a bulk action is waiting on, as JSON
+ * (`BulkBlocked`): the lowest pending member whose call failed transiently on
+ * the last tick, when it first failed, and its last error (see
+ * `BULK_GIVE_UP_MS`). Absent while nothing is blocking the action: a tick
+ * with no transient fault removes it, which an action that completes has had,
+ * and so does an abort.
  */
-const BULK_RETRY_KEY = "bulk_retry_ticks";
+const BULK_BLOCKED_KEY = "bulk_blocked";
+
+/** What `BULK_BLOCKED_KEY` holds: the record's `retrying`, and the member's ordinal. */
+interface BulkBlocked extends BulkRetrying {
+  ordinal: number;
+}
 
 /** What one bulk target came to, as its member row records it. */
 type BulkTargetResult = {
@@ -16120,15 +16131,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `actConcurrency`, finish and keep the outcome they reached, and the
      * settle that follows records the rest as aborted.
      *
-     * A call that fails with an error the engine retries, after its own
-     * retries, is a transient fault on the far side and not the target's
-     * outcome: the target stays pending, no worker takes another target, and
-     * the action waits before its next tick, longer for each such tick in a
-     * row (`BULK_RETRY_BACKOFF_MS`). On the tick that makes `BULK_RETRY_TICKS`
-     * in a row, about four minutes after the first, a target whose call still
-     * fails that way is recorded failed with the error, so an object that stays
-     * broken cannot hold the action for ever. Any other error is the target's
-     * outcome at once. Returns the wait before the next tick when one is owed.
+     * A call that fails with a transient error, after its own retries, is a
+     * fault on the far side and not the target's outcome: the target stays
+     * pending, no worker takes another target, and the action waits before
+     * its next tick. The lowest member whose call failed that way is stored as
+     * what is blocking the action (`BULK_BLOCKED_KEY`), with when it first
+     * failed if it was already the one blocking it, or now if not. The wait is
+     * the time it has been blocking, held from a second to a minute, and once
+     * it has been failing for `BULK_GIVE_UP_MS` its next transient failure is
+     * recorded as failed with the error, so an object that stays broken cannot
+     * hold the action for ever. A tick with no transient fault removes the
+     * value. Any other error is the target's outcome at once. Returns the wait
+     * before the next tick when one is owed.
      *
      * A tick takes no new target once it has run for `BULK_TICK_MS`; the
      * targets already out finish, and the next tick follows at once.
@@ -16144,10 +16158,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #drainBulkAct(): Promise<number | undefined> {
       const meta = this.#bulkRow()!;
-      // Ticks in a row that met a transient fault, and whether this one gives
-      // up on a target that meets another.
-      const retries = Number(this.#meta(BULK_RETRY_KEY) ?? "0");
-      const giveUp = retries >= BULK_RETRY_TICKS - 1;
+      const blocked = this.#bulkBlocked();
       const targets = this.#sql
         .exec(
           `SELECT ordinal, run_id FROM bulk_member WHERE state = 'pending'
@@ -16162,15 +16173,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const until = Date.now() + BULK_TICK_MS;
       let next = 0;
       let stopped = false;
-      let transient = false;
+      // The lowest member whose call failed transiently this tick.
+      let fault: { ordinal: number; runId: RunId; error: BulkRetrying["error"] } | undefined;
       const worker = async (): Promise<void> => {
         try {
           while (!stopped && next < targets.length && Date.now() < until && !this.#bulkAborting()) {
             const { ordinal, runId } = targets[next++]!;
+            // Given up on only when this member is the one that has been
+            // blocking the action, for long enough.
+            const giveUp =
+              blocked !== undefined && blocked.ordinal === ordinal && this.#now() - blocked.since >= BULK_GIVE_UP_MS;
             const acted = await this.#bulkTargetOutcome(meta, runId, giveUp);
-            if (acted.transient) {
-              transient = true;
+            if (acted.fault !== undefined) {
               stopped = true;
+              if (fault === undefined || ordinal < fault.ordinal) fault = { ordinal, runId, error: acted.fault };
             }
             if (acted.result !== undefined && this.#recordBulkOutcome(ordinal, acted.result)) {
               counted[acted.result.outcome]++;
@@ -16197,41 +16213,48 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const thrown = ended.find((end): end is PromiseRejectedResult => end.status === "rejected");
       if (thrown !== undefined) throw thrown.reason;
-      // The count of ticks in a row with a transient fault, kept as the
-      // environment destroyer keeps its own, and the wait it earns.
-      if (!transient) {
-        if (retries > 0) this.#dropMeta(BULK_RETRY_KEY);
+      if (fault === undefined) {
+        if (blocked !== undefined) this.#dropMeta(BULK_BLOCKED_KEY);
         return undefined;
       }
-      this.#setMeta(BULK_RETRY_KEY, String(retries + 1));
-      return BULK_RETRY_BACKOFF_MS[Math.min(retries, BULK_RETRY_BACKOFF_MS.length - 1)];
+      // The clock keeps running only while the same member is the one
+      // failing; a different one starts it again.
+      const now = this.#now();
+      const since = blocked?.ordinal === fault.ordinal ? blocked.since : now;
+      this.#setMeta(BULK_BLOCKED_KEY, JSON.stringify({ ...fault, since } satisfies BulkBlocked));
+      return Math.min(BULK_RETRY_WAIT_MAX_MS, Math.max(BULK_RETRY_WAIT_MIN_MS, now - since));
+    }
+
+    /** The target this action is waiting on, if any (see `BULK_BLOCKED_KEY`). */
+    #bulkBlocked(): BulkBlocked | undefined {
+      const raw = this.#meta(BULK_BLOCKED_KEY);
+      return raw === undefined ? undefined : (JSON.parse(raw) as BulkBlocked);
     }
 
     /**
      * Act on one target and say what it came to, without throwing. A call that
-     * fails after its retries with an error the engine retries is `transient`
-     * and has no outcome, unless this tick gives up, when it is `failed` with
-     * the error as any other failed call is.
+     * fails after its retries with a transient error has no outcome and
+     * reports the error as its `fault`, unless the tick gives up on this
+     * target, when it is `failed` with the error as any other failed call is.
      */
     async #bulkTargetOutcome(
       meta: BulkMetaRow,
       runId: RunId,
       giveUp: boolean
-    ): Promise<{ result?: BulkTargetResult; transient: boolean }> {
+    ): Promise<{ result?: BulkTargetResult; fault?: BulkRetrying["error"] }> {
       try {
-        return { result: await this.#actOnBulkTarget(meta.kind, runId), transient: false };
+        return { result: await this.#actOnBulkTarget(meta.kind, runId) };
       } catch (err) {
-        const transient = isRetryableDOError(err);
-        if (transient && !giveUp) {
-          console.warn(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} met a transient fault; waiting`, err);
-          return { transient };
-        }
-        console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
         const error = {
           name: err instanceof Error ? err.name : "Error",
           message: err instanceof Error ? err.message : String(err),
         };
-        return { result: { outcome: "failed", error }, transient };
+        if (isRetryableDOError(err) && !giveUp) {
+          console.warn(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} met a transient fault; waiting`, err);
+          return { fault: error };
+        }
+        console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
+        return { result: { outcome: "failed", error } };
       }
     }
 
@@ -16387,6 +16410,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             now,
             now
           );
+          // An aborted action waits on nothing. One that completes has had a
+          // tick with no transient fault, which removed the value already.
+          this.#dropMeta(BULK_BLOCKED_KEY);
         });
         await this.#publishBulk();
         return;
@@ -16582,6 +16608,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #bulkView(): BulkRecord {
       const meta = this.#bulkRow()!;
+      const retrying = this.#bulkBlocked();
       return {
         bulkId: meta.bulkId,
         kind: meta.kind,
@@ -16600,6 +16627,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         createdAt: meta.createdAt,
         updatedAt: meta.updatedAt,
         finishedAt: meta.finishedAt,
+        retrying: retrying === undefined ? undefined : { runId: retrying.runId, since: retrying.since, error: retrying.error },
       };
     }
 

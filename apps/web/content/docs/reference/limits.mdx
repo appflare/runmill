@@ -460,15 +460,18 @@ independently and each drains on its own object.
 **When a target's call fails.** A call is tried three times within a tick. If
 it still fails with an error Cloudflare marks as transient (an overloaded or
 reset object, a dropped connection), the target stays pending and the tick
-takes no new targets. The next tick waits 1 second, then 2, 4, 8, 16, 32 and
-60, and 60 for every tick after that; a tick in which no call failed that way
-starts the count again. The tenth such tick in a row, about four minutes after
-the first, gives up: a target whose call fails on it is recorded `failed` with
-the error, and the tick after it waits a minute, so a callee that stays down
-costs the action at most `bulk.actConcurrency` targets a minute. An error that
-is not transient, such as a run that refuses the replay, records the target
-`failed` at once. The action keeps only the count of ticks in a row; the error
-of a call it waits on is logged, not stored.
+takes no new targets. The action records which target is blocking it, since
+when, and the last error, and shows them on its record as `retrying`. The wait
+before the next tick is how long that target has been failing, at least a
+second and at most a minute, so the attempts come at 0, 1, 2, 4, 8, 16, 32 and
+64 seconds and then a minute apart. Once the target has itself been failing for
+four minutes, its next failure is recorded `failed` with the error, at about
+244 seconds and the eleventh attempt; a callee that stays down costs the action
+one target every four minutes. The clock is the target's own: a tick in which
+it goes through clears it, and a different target failing starts a new one. A
+kick or a confirm while the action waits is one more attempt now and does not
+bring the give-up forward. An error that is not transient, such as a run that
+refuses the replay, records the target `failed` at once.
 
 The rescue for lost dispatches, described under
 [queues](/docs/concepts/queues), keeps a lost dispatch from holding a

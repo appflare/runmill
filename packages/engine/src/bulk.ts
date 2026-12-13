@@ -81,28 +81,47 @@ export const BULK_ACT_MAX = 166;
 export const BULK_TICK_MS = 5_000;
 
 /**
- * Wait before the next tick after a tick in which a target's call failed with
- * an error the engine retries (a reset, an overloaded object, a lost
- * connection), by how many such ticks there have been in a row. The last
- * entry repeats. A transient fault on the far side is not the target's
- * outcome: the target stays pending, the tick stops taking new ones, and the
- * action waits, so a callee in trouble sees the action slow down instead of
- * having the action's list burned against it. A tick in which no call failed
- * that way starts the count again.
+ * How long one target's call may keep failing with a transient error (a reset,
+ * an overloaded object, a lost connection) before the target is recorded
+ * `failed`, measured from the first failure of that target.
+ *
+ * A transient fault on the far side is not the target's outcome. The target
+ * stays pending, the tick takes no new targets, and the action waits, so a
+ * callee in trouble sees the action slow down instead of having the action's
+ * list burned against it. The action keeps which target is blocking it and
+ * since when (see `BulkRetrying`), and nothing else: the wait before the next
+ * tick is the time it has been blocked, held between `BULK_RETRY_WAIT_MIN_MS`
+ * and `BULK_RETRY_WAIT_MAX_MS`, which doubles it from a second up to a minute.
+ * A tick in which that target goes through, or in which a different target is
+ * the one failing, starts the clock again. So a target is given up on only
+ * once it has itself been failing for four minutes, about eleven attempts
+ * (at 0, 1, 2, 4, 8, 16, 32, 64, 124, 184 and 244 seconds), and an extra
+ * tick, a kick or a confirm, is one more attempt now that cannot bring the
+ * give-up forward. A callee that is down for good costs the action one target
+ * per four minutes.
  */
-export const BULK_RETRY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000];
+export const BULK_GIVE_UP_MS = 240_000;
+
+/** Shortest wait before the tick after a transient fault (see `BULK_GIVE_UP_MS`). */
+export const BULK_RETRY_WAIT_MIN_MS = 1_000;
+
+/** Longest wait before the tick after a transient fault (see `BULK_GIVE_UP_MS`). */
+export const BULK_RETRY_WAIT_MAX_MS = 60_000;
 
 /**
- * Ticks in a row with a transiently failed call, counting the one that gives
- * up. On that tick a target whose call still fails is recorded `failed` with
- * the error, so one object that stays broken cannot hold an action for ever.
- * The nine waits before it come to 243 seconds (1 + 2 + 4 + 8 + 16 + 32 + 60
- * + 60 + 60), so a target is given up on about four minutes after its first
- * failure. The wait after a tick that gave up is the last, a minute, so a
- * callee that is down for good costs the action at most `actConcurrency`
- * targets a minute.
+ * The target a bulk action is waiting on: its call failed with a transient
+ * error on the last tick, as it had on every tick since `since`. It is the
+ * lowest pending member whose call failed, so the action cannot get past it
+ * without either the call going through or the target being given up on.
  */
-export const BULK_RETRY_TICKS = 10;
+export interface BulkRetrying {
+  /** The target's run. */
+  runId: RunId;
+  /** When its call first failed, in this run of failures, as epoch ms. */
+  since: number;
+  /** The error its last call failed with. */
+  error: { name: string; message: string };
+}
 
 /**
  * Run ids a single `POST /api/bulk` body may carry. This bounds request
@@ -259,6 +278,13 @@ export interface BulkRecord {
   updatedAt: number;
   /** First time the action reached `completed` or `aborted`. */
   finishedAt?: number;
+  /**
+   * The target the action is waiting on while a callee fails transiently, and
+   * since when. Absent when nothing is blocking it. While it is set the
+   * action is backing off, not stuck: its alarm is armed for the next attempt
+   * (see `BULK_GIVE_UP_MS`).
+   */
+  retrying?: BulkRetrying;
 }
 
 /** One target and what the action did to it. */

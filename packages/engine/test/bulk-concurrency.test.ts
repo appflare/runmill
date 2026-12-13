@@ -16,8 +16,9 @@ import {
   chaosPeakInFlight,
   newBulkId,
   BULK_ACT_MAX,
-  BULK_RETRY_BACKOFF_MS,
-  BULK_RETRY_TICKS,
+  BULK_GIVE_UP_MS,
+  BULK_RETRY_WAIT_MAX_MS,
+  BULK_RETRY_WAIT_MIN_MS,
   BULK_TICK_MS,
   newRunId,
   queryRunsPage,
@@ -49,6 +50,7 @@ interface BulkStub {
   kickBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
   abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
   confirmBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
+  advanceClock(ms: number): Promise<void>;
 }
 
 let uniq = 0;
@@ -270,11 +272,11 @@ describe("bulk targets acted on at once", () => {
   it("waits instead of failing targets while their calls fail transiently", { timeout: 90_000 }, async () => {
     // Every cancel is refused with an error the engine retries. The first
     // tick sends its four, each through its three attempts, records nothing,
-    // and waits a second; the next waits two. Before, the whole list was
-    // burned through as failed within the first second.
+    // and waits a second; the record names the target it is waiting on.
     const wide = env.RUNMILL_BULK_WIDE;
+    const ids = unstarted(40);
     arm({ rate: 1, modes: ["before"], roles: ["run"], methods: ["cancel"] });
-    const bulkId = await startBulk(wide, "cancel", unstarted(40));
+    const bulkId = await startBulk(wide, "cancel", ids);
     await waitFor(
       async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
       (n) => n >= 12
@@ -283,44 +285,94 @@ describe("bulk targets acted on at once", () => {
     const record = (await bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }))!;
     expect(record.status).toBe("acting");
     expect([record.done, record.skipped, record.failed]).toEqual([0, 0, 0]);
-    // Two ticks at most in two and a half seconds, four targets each, three
-    // attempts a target.
-    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBeLessThanOrEqual(24);
-    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(500);
+    expect(record.retrying).toMatchObject({ runId: ids[0] });
+    expect(record.retrying!.error.message).toBeTruthy();
+    // Two or three ticks at most in two and a half seconds, four targets each,
+    // three attempts a target.
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBeLessThanOrEqual(36);
+    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(0);
+    // An abort finishes the action, which then waits on nothing.
     await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
+    const aborted = await driven(wide, bulkId);
+    expect(aborted.status).toBe("aborted");
+    expect(aborted.retrying).toBeUndefined();
   });
 
-  it("gives up on a target whose call keeps failing transiently, after about four minutes of ticks", { timeout: 90_000 }, async () => {
+  it("gives up on a target only once it has itself been failing for four minutes", { timeout: 90_000 }, async () => {
     // One target's object refuses every call with an error the engine
-    // retries; the other eleven answer. The ticks are driven by hand rather
-    // than waited for, and each reports the wait it set. The target stays
-    // pending through nine ticks and is recorded failed on the tenth.
+    // retries; the other eleven answer. Kicks are attempts now and do not
+    // move the give-up; only time does, which the test moves by hand.
     const wide = env.RUNMILL_BULK_WIDE;
     const ids = unstarted(12);
     const broken = runDOName(testEnv, ids[0]!);
     arm({ rate: 1, modes: ["before"], targets: [broken], methods: ["cancel"] });
     const bulkId = await startBulk(wide, "cancel", ids);
-    const waits: number[] = [];
-    let record: BulkRecord | undefined;
-    for (let kick = 0; kick < 3 * BULK_RETRY_TICKS; kick++) {
-      record = await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId });
-      if (record!.status === "completed") break;
-      const [first] = await membersOf(wide, bulkId);
-      expect(first!.state).toBe("pending");
-      waits.push(await alarmIn(wide, bulkId));
-    }
-    expect(record!.status).toBe("completed");
-    expect([record!.done, record!.failed]).toEqual([11, 1]);
+    const bulk = bulkOf(wide, bulkId);
+    let record = (await bulk.kickBulk({ env: testEnv, bulkId }))!;
+    const since = record.retrying!.since;
+    expect(record.retrying!.runId).toBe(ids[0]);
+    expect(await alarmIn(wide, bulkId)).toBeLessThanOrEqual(BULK_RETRY_WAIT_MIN_MS);
+    // Twenty kicks with no time passing are twenty attempts, and give nothing up.
+    for (let i = 0; i < 20; i++) record = (await bulk.kickBulk({ env: testEnv, bulkId }))!;
+    expect(record.failed).toBe(0);
+    expect(record.done).toBe(11);
+    expect(record.retrying!.since).toBe(since);
+    // The wait is the time the target has been blocking.
+    await bulk.advanceClock(30_000);
+    const wait = await alarmIn(wide, bulkId);
+    expect(wait).toBeGreaterThan(25_000);
+    expect(wait).toBeLessThan(45_000);
+    await bulk.advanceClock(BULK_GIVE_UP_MS - 30_000 - 20_000);
+    expect(await alarmIn(wide, bulkId)).toBeLessThanOrEqual(BULK_RETRY_WAIT_MAX_MS);
+    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(BULK_RETRY_WAIT_MAX_MS - 5_000);
+    record = (await bulk.bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.failed).toBe(0);
+    // Past four minutes, its next failure is its outcome.
+    await bulk.advanceClock(20_000);
+    record = (await bulk.bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.status).toBe("completed");
+    expect([record.done, record.failed]).toEqual([11, 1]);
+    expect(record.retrying).toBeUndefined();
     const [first] = await membersOf(wide, bulkId);
     expect(first!.state).toBe("failed");
     expect(first!.error?.message).toBeTruthy();
-    // Ten ticks took the target, three attempts each.
-    expect(chaosFaults(testEnv).filter((f) => f.target === broken)).toHaveLength(3 * BULK_RETRY_TICKS);
-    // The waits doubled up to the ceiling, and the action held there.
-    const ceiling = BULK_RETRY_BACKOFF_MS[BULK_RETRY_BACKOFF_MS.length - 1]!;
-    expect(Math.max(...waits)).toBeGreaterThan(ceiling - 2_000);
-    expect(Math.max(...waits)).toBeLessThanOrEqual(ceiling);
-    for (let i = 1; i < waits.length; i++) expect(waits[i]).toBeGreaterThan(waits[i - 1]! - 2_000);
+  });
+
+  it("starts the clock again when a different target is the one failing", { timeout: 90_000 }, async () => {
+    // The first target fails for over three minutes and then answers; the
+    // next pending one starts failing in the same tick. It has been failing
+    // for no time at all, so it is waited on, not given up on with the
+    // first's time.
+    const wide = env.RUNMILL_BULK_WIDE;
+    const ids = unstarted(96);
+    arm({ rate: 1, modes: ["before"], targets: [runDOName(testEnv, ids[0]!)], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", ids);
+    const bulk = bulkOf(wide, bulkId);
+    await bulk.kickBulk({ env: testEnv, bulkId });
+    await bulk.advanceClock(200_000);
+    let record = (await bulk.bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.retrying!.runId).toBe(ids[0]);
+    const members = (await bulk.bulkMembers({ env: testEnv, bulkId, limit: 100 })).members;
+    const second = members.find((m) => m.ordinal > 0 && m.state === "pending")!.runId;
+    arm({ rate: 1, modes: ["before"], targets: [runDOName(testEnv, second)], methods: ["cancel"] });
+    await bulk.advanceClock(50_000);
+    record = (await bulk.bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.failed).toBe(0);
+    expect(record.retrying!.runId).toBe(second);
+    const since = record.retrying!.since;
+    // And it keeps its own clock on the next attempt.
+    await bulk.advanceClock(1_000);
+    record = (await bulk.bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.failed).toBe(0);
+    expect(record.retrying!.since).toBe(since);
+    expect(await alarmIn(wide, bulkId)).toBeLessThanOrEqual(5_000);
+    // Once it answers, the action is waiting on nothing.
+    setChaosInjector(testEnv, undefined);
+    await bulk.advanceClock(1_000);
+    record = (await bulk.bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.status).toBe("acting");
+    expect(record.retrying).toBeUndefined();
+    await bulk.abortBulk({ env: testEnv, bulkId });
   });
 
   it("starts no target once an abort lands, and finishes the ones already out", { timeout: 90_000 }, async () => {

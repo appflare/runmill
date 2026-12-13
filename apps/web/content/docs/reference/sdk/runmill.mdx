@@ -1628,11 +1628,10 @@ because its caller already chose the runs.
 
 A target whose call fails with an error the engine treats as transient (an
 overloaded or reset object, a dropped connection) is not failed: it stays
-pending, and the action backs off, waiting 1 second before its next tick, then
-2, 4, 8, 16, 32 and 60, and 60 after that, starting again after a tick in which
-no call failed that way. On the tenth such tick in a row, about four minutes
-after the first, a target whose call still fails is recorded `failed`. Any other
-error records the target `failed` at once. See
+pending, the record names it under `retrying`, and the action backs off,
+waiting as long as the target has been failing, from a second up to a minute.
+A target that has itself been failing for four minutes is recorded `failed` at
+its next failure. Any other error records the target `failed` at once. See
 [Limits: Batches and bulk actions](/docs/reference/limits#batches-and-bulk-actions).
 
 ### bulk.replay

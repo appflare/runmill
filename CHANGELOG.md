@@ -144,10 +144,12 @@ describes what this release does rather than what it changes.
   [Limits: Batches and bulk actions](apps/web/content/docs/reference/limits.mdx).
 - **A failing callee slows a bulk action down instead of failing its
   targets.** A target whose call fails with a transient error stays pending,
-  and the action waits before its next tick: 1 second, doubling to a minute,
-  and starting again after a tick with no such failure. The tenth such tick in
-  a row, about four minutes after the first, records the target `failed`. An
-  error that is not transient records `failed` at once.
+  the record shows it as `retrying` (`runId`, `since`, `error`), and the
+  action waits before its next tick as long as that target has been failing,
+  from a second to a minute. A target that has itself been failing for four
+  minutes is recorded `failed`; a kick or a confirm meanwhile is one more
+  attempt and does not hasten that. An error that is not transient records
+  `failed` at once.
 - **A bulk replay makes one run per target.** The replay's run id is derived
   from the action and the run it replays (`deriveBulkReplayRunId`), so a
   target the action acts on again, because its object restarted after the
