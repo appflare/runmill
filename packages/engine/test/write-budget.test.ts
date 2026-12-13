@@ -153,7 +153,7 @@ const BUSY_BUDGET: Record<string, Record<string, number>> = {
   "busy: keyed, behind a backlog": { queue: 12, run: 3, index: 2, depth: 8 },
   "busy: many keyed lanes": { queue: 11, run: 3, index: 2, depth: 24 },
   "busy: mixed lanes": { queue: 10.5, run: 3, index: 2, depth: 12 },
-  "busy: sleeping, overlapped": { queue: 8, run: 9, index: 3, depth: 6 },
+  "busy: sleeping, overlapped": { queue: 8, run: 9, index: 3, depth: 5 },
 };
 
 /**
@@ -317,11 +317,13 @@ describe("row-write budget", () => {
       const m = await busyScenarios[name]!();
       const price = pricePerRun(m);
       seen[name] = { ...Object.fromEntries(price), depth: depthRows(m) };
+      // Soft, so one run reports every scenario over its budget rather than
+      // stopping at the first.
       for (const [role, budget] of Object.entries(budgets)) {
         const rows = price.get(role) ?? 0;
-        expect(rows, `${name}: a run wrote ${rows} rows to its ${role} object\n${formatMeasurement(m)}`).toBeLessThanOrEqual(budget);
+        expect.soft(rows, `${name}: a run wrote ${rows} rows to its ${role} object\n${formatMeasurement(m)}`).toBeLessThanOrEqual(budget);
       }
-      expect(depthRows(m), `${name}: the depth sample wrote ${depthRows(m)} rows\n${formatMeasurement(m)}`).toBeLessThanOrEqual(depth!);
+      expect.soft(depthRows(m), `${name}: the depth sample wrote ${depthRows(m)} rows\n${formatMeasurement(m)}`).toBeLessThanOrEqual(depth!);
     }
     // Printed so a cut can lower the budgets to what it measures.
     console.log(`rows per run on a busy queue, alarms not counted: ${JSON.stringify(seen)}`);
