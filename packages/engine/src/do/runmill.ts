@@ -893,12 +893,11 @@ function canonicalJson(value: unknown): string {
 
 /**
  * What a run object's `run` key holds before its run's first start, when a
- * cancel arrived first: the format, when the cancel came, and when the
- * record expires. It has no `id`, which is how it is told from a run.
+ * cancel arrived first: the format, and when the record expires. It has no
+ * `id`, which is how it is told from a run.
  */
 interface CancelRecord {
   format: number;
-  cancelRequested: number;
   pruneAt: number;
 }
 
@@ -3265,20 +3264,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * `transactionSync`, forgetting what this instance holds of what it rolls
-     * back: the lean table list (a lazy table created inside is gone again),
-     * the run record, and the spans the pass holds and has numbered (a span
-     * a write inside took into storage is held again).
+     * back: the lean table list (a lazy table created inside is gone again)
+     * and the run record. The one transaction a run object runs is its
+     * status write (`#update`), which writes a record that is already there
+     * and leaves the spans alone.
      */
     #tx<T>(apply: () => T): T {
-      const restoreSpans = this.#spans?.hold();
       try {
         return this.ctx.storage.transactionSync(apply);
       } catch (err) {
-        restoreSpans?.();
         this.#tables = undefined;
         this.#runRecord = undefined;
-        // A run object's first write may have been the one rolled back.
-        if (this.#object?.role === "run") this.#stored = this.#kv.get(RUN_KEY) !== undefined;
         throw err;
       }
     }
@@ -5974,9 +5970,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * never reaches this.
      */
     async #keepCancelRecord(): Promise<void> {
-      const now = Date.now();
-      const at = now + cancelRecordTtlMs;
-      this.#putCancelRecord({ cancelRequested: now, pruneAt: at });
+      const at = Date.now() + cancelRecordTtlMs;
+      this.#putCancelRecord({ pruneAt: at });
       await this.#armAlarmAt(at);
     }
 

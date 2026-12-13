@@ -456,23 +456,6 @@ export class SpanLog {
     this.#numbered.clear();
   }
 
-  /**
-   * What this holds now, as a function that puts it back: for a transaction
-   * that rolls back the writes that took a held span into storage, or
-   * numbered one. A held span is replaced, never changed, so a copy of
-   * each map is enough.
-   */
-  hold(): () => void {
-    const live = new Map(this.live);
-    const numbered = new Map(this.#numbered);
-    return () => {
-      this.live.clear();
-      for (const [k, s] of live) this.live.set(k, s);
-      this.#numbered.clear();
-      for (const [pass, n] of numbered) this.#numbered.set(pass, n);
-    };
-  }
-
   /** A pass opened here: it has numbered nothing yet. */
   beginPass(pass: number): void {
     this.#numbered.set(pass, 0);

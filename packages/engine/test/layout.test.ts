@@ -580,7 +580,7 @@ describe("a new object of each role", () => {
       }));
     const marked = await runKey();
     expect(marked.keys).toEqual(["run"]);
-    expect(Object.keys(marked.run!).sort()).toEqual(["cancelRequested", "format", "pruneAt"]);
+    expect(Object.keys(marked.run!).sort()).toEqual(["format", "pruneAt"]);
     expect(marked.run!.format).toBe(ENGINE_FORMAT_VERSION);
     const snap = await run.start({ env: e, runId, taskId: "simple", payload: superjson.stringify({ n: 1 }) });
     expect(snap.status).toBe("canceled");
