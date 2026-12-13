@@ -15,6 +15,7 @@ import {
   isFormatRefusal,
   isPayloadTooLarge,
   isMetricsRange,
+  ReplayPayloadUnavailableError,
   isRunId,
   parseDuration,
   parseSince,
@@ -799,6 +800,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         if (err instanceof PayloadValidationError) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
+        // The source's payload cannot be read: replaying it is not possible
+        // in the state it is in, though one with a payload of its own is.
+        if (err instanceof ReplayPayloadUnavailableError) return json({ error: err.message }, 409);
         throw err;
       }
     }

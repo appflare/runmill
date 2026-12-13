@@ -130,6 +130,7 @@ export {
   EngineError,
   IndexWindowTooWideError,
   PayloadTooLargeError,
+  ReplayPayloadUnavailableError,
   StepError,
   WaitpointTimeoutError,
   queryRuns,

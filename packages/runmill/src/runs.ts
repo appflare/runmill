@@ -6,6 +6,8 @@ import { type BatchId,
   type RunId,
   EngineError,
   engineLinkOf,
+  isReplayPayloadUnavailable,
+  ReplayPayloadUnavailableError,
   LIST_LOOKAHEAD_MS,
   MAX_LIST_LIMIT,
   parseSince,
@@ -351,10 +353,13 @@ export const runs = {
    * run is unknown or expired.
    *
    * Without a `payload` option the stored payload is enqueued as it was
-   * recorded, so a task with a schema does not validate it a second time, and
-   * a spilled payload is reused rather than copied. With one, the new value
-   * takes the trigger path: it is validated against the task's schema and
-   * spills on its own if it is oversized.
+   * recorded, so a task with a schema does not validate it a second time. A
+   * payload the source kept in R2 is copied for the new run, which owns its
+   * copy; when that object is gone, or this deployment has no `payloads`
+   * option, the replay throws `ReplayPayloadUnavailableError` and starts no
+   * run. With a `payload` option, the new value takes the trigger path: it is
+   * validated against the task's schema and spills on its own if it is
+   * oversized.
    */
   async replay(runId: RunId, opts: ReplayOptions = {}): Promise<{ runId: RunId } | undefined> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
@@ -393,23 +398,32 @@ export const runs = {
     const caller = currentTaskContext();
     const link = caller ? engineLinkOf(caller) : undefined;
     const chain = link ? link.chain() + 1 : undefined;
-    const enqueued = await retryDOCall(() => {
-      const stub = ns.get(
-        ns.idFromName(queueDOName(envName, shardKey))
-      ) as unknown as QueueEnqueueStub;
-      return stub.enqueue({
-        env: envName,
-        queue: shardKey,
-        taskId: source.taskId,
-        payload,
-        runId: replayRunId,
-        tags: source.tags,
-        replayOf: runId,
-        // A replay of a scheduled run reports the tick the source ran for.
-        scheduleTick: source.scheduleTick,
-        chain,
+    let enqueued: { runId: RunId };
+    try {
+      enqueued = await retryDOCall(() => {
+        const stub = ns.get(
+          ns.idFromName(queueDOName(envName, shardKey))
+        ) as unknown as QueueEnqueueStub;
+        return stub.enqueue({
+          env: envName,
+          queue: shardKey,
+          taskId: source.taskId,
+          payload,
+          runId: replayRunId,
+          tags: source.tags,
+          replayOf: runId,
+          // A replay of a scheduled run reports the tick the source ran for.
+          scheduleTick: source.scheduleTick,
+          chain,
+        });
       });
-    });
+    } catch (err) {
+      // Only the message survives the hop from the queue shard.
+      if (isReplayPayloadUnavailable(err) && !(err instanceof ReplayPayloadUnavailableError)) {
+        throw new ReplayPayloadUnavailableError((err as Error).message);
+      }
+      throw err;
+    }
     return { runId: enqueued.runId };
   },
 };

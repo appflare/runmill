@@ -2,11 +2,12 @@
  * Run control over the HTTP API and the SDK: canceling a waiting run, a run
  * that is still queued, and replaying a finished run.
  */
-import { env, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
-import { queueDOName, type QueueStats, type RunSnapshot } from "@runmill/engine";
-import { runs } from "../src/index";
+import { queueDOName, runDOName, type QueueStats, type RunSnapshot } from "@runmill/engine";
+import { editRun } from "../../engine/test/fixtures/run-record";
+import { ReplayPayloadUnavailableError, runs } from "../src/index";
 import { sendReceipt } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -202,6 +203,34 @@ describe("cancel and replay", () => {
     await expect(
       runs.replay(sourceId as `run_${string}`, { env: vars, payload: { email: "nope" } })
     ).rejects.toThrow(/invalid payload/);
+  });
+
+  it("refuses with 409 a replay whose source payload it cannot read, and starts no run", async () => {
+    const sourceId = await trigger("send-receipt", { orderId: "replay-gone", to: "r@b.c" });
+    await pollRun(sourceId, (run) => run.status === "completed");
+    // The source's payload is kept in R2, and this deployment has no payloads
+    // option to read it with.
+    const run = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName("sdktest", sourceId as `run_${string}`)));
+    await runInDurableObject(run, async (_i, state) => {
+      editRun(state, (record) => {
+        record.payload = JSON.stringify({ __runmillR2__: `runmill/spill/sdktest/${sourceId}/payload-gone`, bytes: 9_000 });
+      });
+    });
+    await runInDurableObject(run, async (_i, state) => {
+      try {
+        state.abort("read the record again");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+
+    const res = await api(`/api/runs/${sourceId}/replay`, { method: "POST" });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toMatch(/payload to replay/);
+    const vars = env as unknown as Record<string, unknown>;
+    await expect(runs.replay(sourceId as `run_${string}`, { env: vars })).rejects.toBeInstanceOf(
+      ReplayPayloadUnavailableError
+    );
   });
 
   it("returns 404 when replaying an unknown run", async () => {
