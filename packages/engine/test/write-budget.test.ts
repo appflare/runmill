@@ -11,6 +11,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setRunRowCheck } from "../src/index";
 import {
+  tokenWaitEnds,
   appResidentTokenWait,
   appSteps,
   formatMeasurement,
@@ -22,6 +23,12 @@ import {
   wakeOfSteps,
 } from "./meter-scenarios";
 import { meter, type MeterRow } from "./meter";
+
+const groupBy = (rows: MeterRow[]) => {
+  const m = new Map<string, number>();
+  for (const r of rows) if (r.written > 0) m.set(`${r.table}:${r.kind}`, (m.get(`${r.table}:${r.kind}`) ?? 0) + r.written);
+  return m;
+};
 import { ROLE_TABLES } from "../src/do/layout";
 
 /**
@@ -53,14 +60,6 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 10, perStep: 1, trivial: 5 };
  */
 const PARKED_RUN_BUDGET = { sleep: 12, token: 10 };
 
-/**
- * Writes of the run record by a run an app runs that waits, resident, on a
- * directory token, then is completed: its start; the app pass's opening and
- * its version; the waiting status, with the wait; the pass's park; the pass
- * that the completion's alarm opens, and the settle; the duty list's last
- * write.
- */
-const APP_TOKEN_WAIT_RECORD_WRITES = 8;
 
 /**
  * Memo rows a parent writes for each further child it awaits in turn: the
@@ -237,7 +236,22 @@ describe("row-write budget", () => {
     const waits = changes.findIndex((c) => c.includes("regs"));
     expect(records[waits]?.after?.status, report).toBe("waiting");
     expect(records[waits]?.before?.status, report).toBe("running");
-    expect(records.length, report).toBeLessThanOrEqual(APP_TOKEN_WAIT_RECORD_WRITES);
+    // No record write is the wait's alone. Measured: 8 record writes in all
+    // (the start; the pass's opening and its version; the waiting status
+    // with the wait; the park; the next pass's opening; the settle; the duty
+    // list's last write), and 9 when the wait had a write of its own.
+    expect(changes.filter((c) => c.length === 1 && c[0] === "regs"), report).toEqual([]);
+  });
+
+  it("a token wait that ends without its token writes its step once", { timeout: 60_000 }, async () => {
+    // The wait is written when it is made, and once more when it times out;
+    // a cancel leaves it as it was. Its end on the token object is the token
+    // object's write, not the step's.
+    for (const [how, steps] of [["timeout", 2], ["cancel", 1]] as const) {
+      const rows = await tokenWaitEnds(how);
+      const report = JSON.stringify(Object.fromEntries(groupBy(rows)));
+      expect(total(rows, (r) => r.table === "memo").written, `${how}: ${report}`).toBe(steps);
+    }
   });
 
   it("a warm run writes to each shared object within budget", async () => {

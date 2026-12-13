@@ -913,6 +913,13 @@ function copyRun(run: RunRow): RunRow {
   return { ...structuredClone(rest), payload, output };
 }
 
+/** A wait on a directory token that ended, and whether its token may still hold a row for it. */
+interface EndedTokenWait {
+  key: string;
+  tokenId: string;
+  open: boolean;
+}
+
 interface RunRow {
   id: RunId;
   /**
@@ -5549,23 +5556,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * directory token the run parked on and that are open, so the cost does
      * not grow with the run's steps.
      */
-    #endedTokenWaits(
-      regs: Record<string, string>,
-      settling: boolean
-    ): Array<{ key: string; tokenId: string; registered: boolean; open: boolean }> {
+    #endedTokenWaits(regs: Record<string, string>, settling: boolean): EndedTokenWait[] {
       const store = this.#memo();
-      const ended: Array<{ key: string; tokenId: string; registered: boolean; open: boolean }> = [];
+      const ended: EndedTokenWait[] = [];
       for (const [key, tokenId] of Object.entries(regs)) {
-        const wait = store.wait(key);
-        if (wait?.status === "pending" && !settling) continue;
+        const status = store.status(key);
+        if (status === "pending" && !settling) continue;
         // A wait its token completed has no row to undo: the token object
         // removed its own.
-        ended.push({
-          key,
-          tokenId,
-          registered: wait?.registered === true,
-          open: wait !== undefined && wait.status !== "completed",
-        });
+        ended.push({ key, tokenId, open: status !== undefined && status !== "completed" });
       }
       return ended;
     }
@@ -5577,14 +5576,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * costs the token one offer, which this run answers by saying it is not
      * waiting.
      */
-    #releaseTokenWaits(ended: Array<{ key: string; tokenId: string; registered: boolean; open: boolean }>): void {
+    #releaseTokenWaits(ended: EndedTokenWait[]): void {
       if (ended.length === 0) return;
-      const store = this.#memo();
       const run = this.#loadRun();
       const { env } = this.#who();
-      for (const { key: waitKey, tokenId, registered, open } of ended) {
-        if (!registered) continue;
-        store.setRegistered(waitKey, false);
+      for (const { key: waitKey, tokenId, open } of ended) {
         if (!open || run === undefined) continue;
         const token = this.#stubFor(tokenDOName(env, tokenId)) as TokenStubApi;
         this.ctx.waitUntil(
@@ -7301,12 +7297,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
           // A rolling deploy can pair this run with a token object still
           // running code that returns nothing from registerToken.
+          // Otherwise the token object now holds a row for this wait, which
+          // is undone should the wait end without the token (see
+          // `#endedTokenWaits`).
           if (registered?.buffered !== undefined) {
             early = { tokenId, result: registered.buffered, waitKey: entry.key };
-          } else {
-            // The token object now holds a row for this wait. Should the wait
-            // end without the token, the row is undone (`#endedTokenWaits`).
-            this.#memo().setRegistered(entry.key, true);
           }
           if (this.#meta("token_reg_streak") !== undefined) {
             this.#dropMeta("token_reg_streak");

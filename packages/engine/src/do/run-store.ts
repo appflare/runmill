@@ -116,7 +116,8 @@ export function unpackRun<T extends RunText>(stored: PackedRun<T>): T {
  * batch tokens, and engine-generated ids stay inside the run that created
  * them: their completion comes from another engine object rather than from a
  * person, so listing them would only add rows nobody can act on. A wait on
- * such a token is one its token object may take a row for (`tokenReg`).
+ * such a token is one its token object may take a row for (see the run
+ * record's `regs`).
  */
 export function isDirectoryToken(tokenId: string): boolean {
   return (
@@ -279,8 +280,6 @@ export interface StoredMemo {
   span?: StoredSpan;
   /** The delivery a token wait took (see `RunMemoStore.complete`). */
   took?: string;
-  /** Set while the token object may hold a row for this wait. */
-  tokenReg?: true;
 }
 
 /** The run's steps in key-value storage, by memo key. */
@@ -810,9 +809,8 @@ export class RunMemoStore implements MemoStore {
 
   /**
    * Complete the pending wait under `key`: its result, and in the same write
-   * the delivery it took (answered as taken from then on, see `took`), the
-   * end of its registration, since the token object that completed it
-   * removed its own row, and the end of its span at `at`, which is when the
+   * the delivery it took (answered as taken from then on, see `took`), and
+   * the end of its span at `at`, which is when the
    * wait ended (the pass that resumes the run finds it closed, and writes
    * nothing for it). Returns false when the wait is not pending.
    */
@@ -821,7 +819,6 @@ export class RunMemoStore implements MemoStore {
     if (row === undefined || row.status !== "pending") return false;
     const next: StoredMemo = { ...row, status: "completed", result: utf8(resultJson) };
     delete next.resumeAt;
-    delete next.tokenReg;
     if (delivery !== undefined) next.took = delivery;
     if (next.span !== undefined && next.span.ended_at === undefined) {
       next.span = { ...next.span, status: "completed", ended_at: at };
@@ -869,28 +866,7 @@ export class RunMemoStore implements MemoStore {
     return m === undefined ? undefined : toEntry(key, m);
   }
 
-  /**
-   * The status of the wait under `key`, and whether its token object holds a
-   * row for it (see `setRegistered`); undefined when there is none.
-   */
-  wait(key: string): { status: MemoEntry["status"]; registered: boolean } | undefined {
-    const m = this.#rows.get(key);
-    return m === undefined ? undefined : { status: m.status, registered: m.tokenReg === true };
-  }
 
-  /**
-   * Record whether the token object holds a row for the wait under `key`. A
-   * record that says so already is not written: a wait on a directory token
-   * is stored registered (see `put`).
-   */
-  setRegistered(key: string, registered: boolean): void {
-    const row = this.#rows.get(key);
-    if (row === undefined || (row.tokenReg === true) === registered) return;
-    const next = { ...row };
-    if (registered) next.tokenReg = true;
-    else delete next.tokenReg;
-    this.#rows.put(key, next);
-  }
 
   /** How many entries the run holds. */
   count(): number {
@@ -930,12 +906,7 @@ export class RunMemoStore implements MemoStore {
     }
     // An entry's identity (its id, kind, call position, token, creation and
     // body attempt) is what it was first stored with; a write changes its
-    // state. A new wait on a directory token is stored as one its token
-    // object may hold a row for (`tokenReg`), before the registration that
-    // makes one: the park that registers it then has nothing more to write,
-    // and a registration that landed but whose reply was lost is undone like
-    // any other once the wait ends (`#endedTokenWaits`). A wait the
-    // put completes was completed by its token, which keeps no row for it.
+    // state.
     const next: StoredMemo =
       row !== undefined
         ? { ...row }
@@ -948,9 +919,6 @@ export class RunMemoStore implements MemoStore {
             createdAt: e.createdAt,
             ...(e.tokenId === undefined ? {} : { tokenId: e.tokenId }),
             ...(e.bodyAttempt === undefined ? {} : { bodyAttempt: e.bodyAttempt }),
-            ...(e.kind === "token" && e.status === "pending" && e.tokenId !== undefined && isDirectoryToken(e.tokenId)
-              ? { tokenReg: true as const }
-              : {}),
           };
     next.status = e.status;
     next.attempts = e.attempts;
@@ -959,7 +927,6 @@ export class RunMemoStore implements MemoStore {
     setOrDrop(next, "resumeAt", e.resumeAt);
     setOrDrop(next, "aborted", e.aborted ? (true as const) : undefined);
     if (span !== undefined) next.span = span;
-    if (row !== undefined && e.status === "completed") delete next.tokenReg;
     this.#rows.put(e.key, next);
     if (history !== undefined && row !== undefined) this.spans!.log.keep(e.key, row, history);
   }

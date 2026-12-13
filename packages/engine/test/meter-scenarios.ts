@@ -435,6 +435,34 @@ export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Prom
 }
 
 /**
+ * A run parked on a directory token whose wait then ends without it: timed
+ * out, or the run canceled. The rows the run's own object writes, from the
+ * start to its retention alarm.
+ */
+export async function tokenWaitEnds(how: "timeout" | "cancel", ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`tokenend${how}`);
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  type RunStub = {
+    start(a: unknown): Promise<{ status: string }>;
+    cancel(): Promise<unknown>;
+    advanceClock(ms: number): Promise<void>;
+  };
+  const run = stub<RunStub>(ns, runDOName(e, runId));
+  const parked = await run.start({
+    env: e,
+    runId,
+    taskId: "gate-timeout",
+    payload: superjson.stringify({ token: `end-${e}`, timeout: "1h" }),
+  });
+  if (parked.status !== "waiting") throw new Error(`meter: the run did not park (${parked.status})`);
+  if (how === "timeout") await run.advanceClock(2 * 3_600_000);
+  else await run.cancel();
+  await settle(e, (rows) => retained(rows) >= 1, `token wait ${how}`);
+  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+}
+
+/**
  * An app pass that stays resident in a wait on a directory token, which is
  * then completed: the rows the run's own object writes.
  */

@@ -409,12 +409,11 @@ describe("a reset at a run store write", () => {
       runInDurableObject(object(name), async (_i, state) =>
         readSteps(state).find((m) => m.kind === "token")!
       );
-    // The result, the delivery taken, the registration's end and the end of
-    // the wait's span: one write.
+    // The result, the delivery taken and the end of the wait's span: one
+    // write.
     const written = await memo();
     expect(written.status).toBe("completed");
     expect(written.took).toBeDefined();
-    expect(written.tokenReg).toBeUndefined();
     expect(written.span).toMatchObject({ status: "completed", ended_at: expect.any(Number) });
     await reset(name);
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
