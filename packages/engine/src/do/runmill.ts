@@ -7268,14 +7268,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (isDirectoryToken(tokenId)) {
         let early: EarlyCompletion | undefined;
         let unreachable = false;
-        // The wait a status write looks at for a registration to undo is
-        // on the record before the token object can take one. A park, and a
-        // pass that reports it waits, write it with their status; a caller
-        // that did not pays a row for it here.
-        const marked = this.#loadRun();
-        if (marked !== undefined && marked.regs?.[entry.key] === undefined) {
-          this.#patchRun({ regs: { ...marked.regs, [entry.key]: tokenId } });
-        }
+        // The wait a status write looks at for a registration to undo is on
+        // the record before the token object can take one: both callers, a
+        // park and a pass that reports it waits, wrote it with their status
+        // (`tokenWait`).
         try {
           // The wait's memo key goes with the registration, so the token
           // object can hand a buffered completion to this wait again when

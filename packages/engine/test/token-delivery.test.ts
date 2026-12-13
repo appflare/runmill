@@ -19,12 +19,14 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   chaosFaults,
+  hashStepId,
   runDOName,
   setChaosInjector,
   tokenDOName,
   type RunId,
   type RunSnapshot,
 } from "../src/index";
+import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -376,5 +378,72 @@ describe("a kept completion", () => {
     ).toBeGreaterThan(Date.now() + 29 * 86_400_000);
     await runDurableObjectAlarm(tokenDO(key));
     expect(await held()).toBe(0);
+  });
+});
+
+describe("the waits a run keeps on its record", () => {
+  // `regs` holds the run's open waits on directory tokens, which is where a
+  // status write looks for rows to undo on the token objects.
+  const regsOf = (runId: RunId) =>
+    runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => readRun(state)?.regs);
+  /** The memo key of the `n`-th wait on token `key`. */
+  const waitKey = (key: string, n = 0) => `${hashStepId(`$token:${key}`)}#${n}`;
+
+  it("holds a parked wait, and drops it once the token completed it", async () => {
+    const key = "regs-done";
+    const runId = "run_regsdone" as RunId;
+    expect((await start(runId, key)).status).toBe("waiting");
+    expect(await regsOf(runId)).toEqual({ [waitKey(key)]: key });
+    expect(await complete(key, { note: "ok" })).toBe(true);
+    expect((await waitFor(() => runStub(runId).getState(), settled)).status).toBe("completed");
+    expect(await regsOf(runId)).toBeUndefined();
+  });
+
+  it("holds only the open wait on a token awaited twice", async () => {
+    const key = "regs-twice";
+    const runId = "run_regstwice" as RunId;
+    expect((await start(runId, key, "gate-twice")).status).toBe("waiting");
+    expect(await regsOf(runId)).toEqual({ [waitKey(key, 0)]: key });
+    expect(await complete(key, { note: "first" })).toBe(true);
+    // The run parks again, on the second wait; the first has ended.
+    expect(await waitFor(() => regsOf(runId), (r) => r?.[waitKey(key, 1)] !== undefined)).toEqual({ [waitKey(key, 1)]: key });
+  });
+
+  it("drops a wait that timed out, and its row on the token object", async () => {
+    const key = "regs-timeout";
+    const runId = "run_regstimeout" as RunId;
+    expect((await start(runId, key, "gate-timeout", { timeout: "1h" })).status).toBe("waiting");
+    expect(await regsOf(runId)).toEqual({ [waitKey(key)]: key });
+    await runStub(runId).advanceClock(2 * 3_600_000);
+    expect(output(await waitFor(() => runStub(runId).getState(), settled))).toBe("timed-out");
+    expect(await regsOf(runId)).toBeUndefined();
+    await waitFor(() => waiterRows(key), (rows) => rows.length === 0);
+  });
+
+  it("drops the open wait of a run canceled, and its row on the token object", async () => {
+    const key = "regs-cancel";
+    const runId = "run_regscancel" as RunId;
+    expect((await start(runId, key)).status).toBe("waiting");
+    expect(await waiterRows(key)).toEqual([runId]);
+    await runStub(runId).cancel();
+    expect(await regsOf(runId)).toBeUndefined();
+    await waitFor(() => waiterRows(key), (rows) => rows.length === 0);
+  });
+
+  it("holds the wait once across a park again after a registration that was lost", async () => {
+    const key = "regs-lost";
+    const runId = "run_regslost" as RunId;
+    // Every try of the first registration fails; the run parks, and comes
+    // back to register again.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, roles: ["token"], methods: ["registerToken"], modes: ["before"], maxFaults: 3 });
+    expect((await start(runId, key)).status).toBe("waiting");
+    expect(chaosFaults(testEnv)).toHaveLength(3);
+    expect(await regsOf(runId)).toEqual({ [waitKey(key)]: key });
+    // The token object holds nothing until a registration lands.
+    await waitFor(() => waiterRows(key).catch(() => []), (rows) => rows.length === 1);
+    expect(await regsOf(runId)).toEqual({ [waitKey(key)]: key });
+    expect(await complete(key, { note: "after" })).toBe(true);
+    expect((await waitFor(() => runStub(runId).getState(), settled)).status).toBe("completed");
+    expect(await regsOf(runId)).toBeUndefined();
   });
 });
