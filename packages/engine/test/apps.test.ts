@@ -26,6 +26,8 @@ import {
   type RunTrace,
 } from "../src/index";
 import { appControl, appCounters, appHold, appRegistry, counters } from "./fixtures/worker";
+import { editRun } from "./fixtures/run-record";
+import { MAX_ERROR_MESSAGE, MAX_ERROR_NAME } from "../src/serialize";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -258,7 +260,10 @@ describe("a pass that runs in an app", () => {
     // the settle written, so the pass log has not recorded it as settled.
     const object = stub<DurableObjectStub>(runDOName(testEnv, runId));
     await runInDurableObject(object, async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET status = 'running', pass_log = json_remove(pass_log, '$.end')`);
+      editRun(state, (run) => {
+        run.status = "running";
+        delete run.passLog.end;
+      });
     });
     await runInDurableObject(object, async (_i, state) => {
       try {
@@ -374,6 +379,40 @@ describe("a pass that runs in an app", () => {
     const runId = await trigger("app-observant", { n: 1 });
     const parked = await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
     expect(parked.session).toBeUndefined();
+  });
+});
+
+describe("an app's errors", () => {
+  // An app on an SDK that does not cut its errors sends them whole; the
+  // engine cuts them as it cuts its own, wherever the app reports one.
+  afterEach(() => {
+    appControl.inflateErrors = undefined;
+  });
+  const cut = (max: number) => expect.stringMatching(new RegExp(`^.{${max}}… \\[\\d+ more characters cut\\]$`, "s"));
+  const bounded = { name: cut(MAX_ERROR_NAME), message: cut(MAX_ERROR_MESSAGE) };
+
+  it("are cut on a failed outcome, the name to its cap", async () => {
+    await registerApp();
+    appControl.inflateErrors = { name: 1_000, message: 20_000 };
+    const runId = await trigger("app-fails", null);
+    const done = await waitFor(runId, (s) => s.status === "failed", "failed");
+    expect(done.error).toMatchObject(bounded);
+  });
+
+  it("are cut on a step's error", async () => {
+    await registerApp();
+    appControl.inflateErrors = { name: 1_000, message: 20_000 };
+    const runId = await trigger("app-step-fails", null);
+    const done = await waitFor(runId, (s) => s.status === "failed", "failed");
+    expect(done.steps.find((s) => s.id === "fails")?.error).toMatchObject(bounded);
+  });
+
+  it("are cut on the attempt a body retry ends", async () => {
+    await registerApp();
+    appControl.inflateErrors = { name: 1_000, message: 20_000 };
+    const runId = await trigger("app-retries-once", { key: testEnv });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(done.attempts?.[0]?.error).toMatchObject(bounded);
   });
 });
 

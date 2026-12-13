@@ -1,3 +1,5 @@
+import { EngineError } from "./errors";
+
 /**
  * Prefix of the deduplication key a derived child run holds on its queue
  * shard, `child:<runId>`. A spawn, a batch member, and a trigger inside a task
@@ -77,9 +79,42 @@ export class ReservedIdempotencyKeyError extends Error {
   }
 }
 
-/** Refuse a caller's idempotency key that starts with an engine prefix. */
+/**
+ * The longest idempotency key a caller may send, in characters. The key is
+ * kept on the run's record and on its queue shard, so it is bounded like
+ * every other label a run is triggered with.
+ */
+export const MAX_IDEMPOTENCY_KEY_LENGTH = 512;
+
+/**
+ * The longest waitpoint token id a caller may give, in characters. A run
+ * keeps the id on each wait on it and on its record while it waits.
+ */
+export const MAX_TOKEN_ID_LENGTH = 512;
+
+/** Refuse a caller's token id longer than `MAX_TOKEN_ID_LENGTH`, as every label's. */
+export function assertTokenId(id: string, what: string): void {
+  if (id.length > MAX_TOKEN_ID_LENGTH) {
+    throw new EngineError(
+      `${what}: invalid waitpoint token id of ${id.length} characters; expected at most ${MAX_TOKEN_ID_LENGTH}`
+    );
+  }
+}
+
+/** The error for a caller's idempotency key longer than `MAX_IDEMPOTENCY_KEY_LENGTH`, as every label's. */
+export function idempotencyKeyTooLong(length: number): EngineError {
+  return new EngineError(
+    `invalid idempotency key of ${length} characters; expected at most ${MAX_IDEMPOTENCY_KEY_LENGTH}`
+  );
+}
+
+/**
+ * Refuse a caller's idempotency key that starts with an engine prefix, or
+ * is longer than `MAX_IDEMPOTENCY_KEY_LENGTH`.
+ */
 export function assertCallerKey(key: string | undefined): void {
   if (key === undefined) return;
   const prefix = reservedKeyPrefix(key);
   if (prefix !== undefined) throw new ReservedIdempotencyKeyError(key, prefix);
+  if (key.length > MAX_IDEMPOTENCY_KEY_LENGTH) throw idempotencyKeyTooLong(key.length);
 }

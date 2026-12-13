@@ -4,6 +4,7 @@
  * each matching shard and merge the results without using D1.
  */
 import { env, runInDurableObject } from "cloudflare:test";
+import { readRun } from "./fixtures/run-record";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunId,
@@ -436,12 +437,9 @@ describe("index rows the run must not lose or leave behind", () => {
 describe("the time a run is listed under", () => {
   const HOUR = DEFAULT_INDEX_BUCKET_MS;
 
-  /** The listing time the run's start stored on its own row. */
+  /** The listing time the run's start stored on its record. */
   const storedListedAt = (runId: RunId) =>
-    runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
-      const raw = state.storage.sql.exec(`SELECT index_state FROM run`).one().index_state;
-      return (JSON.parse(String(raw)) as { listedAt?: number }).listedAt;
-    });
+    runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => readRun(state)?.indexState.listedAt);
 
   /** Reset an object: its instance goes, and the next call gets a new one. */
   const reset = (name: string) =>

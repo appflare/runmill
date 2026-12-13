@@ -24,6 +24,7 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { counters, passHold, slotHold } from "./fixtures/worker";
+import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -438,7 +439,7 @@ describe("a late release from an earlier lease", () => {
   /** The run row's `pass_lease`: the pass number and the lease it holds. */
   const passLeaseOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
-      const v = state.storage.sql.exec(`SELECT pass_lease AS value FROM run`).toArray()[0]?.value;
+      const v = readRun(state)?.passLease;
       if (v === undefined || v === null) return undefined;
       const [pass, lease] = String(v).split(":");
       return { pass: Number(pass), lease: lease ? Number(lease) : undefined };
@@ -446,7 +447,7 @@ describe("a late release from an earlier lease", () => {
   /** The highest lease the run has noted a dispatch for. */
   const notedOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
-      num(state.storage.sql.exec(`SELECT dispatch_lease AS value FROM run`).toArray()[0]?.value)
+      num(readRun(state)?.dispatchLease)
     );
   /** Stop the run's pass numbered `pass` inside the `gate-hold` body. */
   const holdPassAt = (pass: number) => {

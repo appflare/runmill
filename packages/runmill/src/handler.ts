@@ -46,8 +46,10 @@ import {
   MAX_QUERY_TARGETS,
   MAX_QUERY_TARGETS_LIMIT,
   MAX_LIST_LIMIT,
+  MAX_TOKEN_ID_LENGTH,
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
+  validateRunLabels,
   type AppManifest,
   type BatchMemberSpec,
 } from "@runmill/engine";
@@ -476,6 +478,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
+      // A tag, concurrency key or idempotency key the engine would refuse is
+      // the caller's to fix: say so with the engine's own words, before the
+      // queue object refuses it with an error this side cannot tell apart.
+      try {
+        validateRunLabels(body.tags, body.concurrencyKey, body.idempotencyKey);
+      } catch (err) {
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
+      }
       const payload =
         body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
       const parentRunId = isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined;
@@ -830,6 +841,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if ((m = /^\/api\/waitpoints\/([^/]+)\/complete$/.exec(rest)) && req.method === "POST") {
       const key = decodeURIComponent(m[1]!);
       if (!allow(`waitpoint:${key}`)) return json({ error: "unauthorized" }, 401);
+      if (key.length > MAX_TOKEN_ID_LENGTH) {
+        return json(
+          { error: `invalid waitpoint token id of ${key.length} characters; expected at most ${MAX_TOKEN_ID_LENGTH}` },
+          400
+        );
+      }
       let resultJson: string;
       try {
         const text = await req.text();

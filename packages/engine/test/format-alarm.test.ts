@@ -19,7 +19,9 @@ import {
   ENGINE_FORMAT_VERSION,
   ensureFormat,
   queueDOName,
+  runDOName,
   type QueueStats,
+  type RunSnapshot,
   type RunId,
 } from "../src/index";
 
@@ -200,6 +202,76 @@ describe("an alarm on storage this engine cannot open", () => {
         state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
       ));
       expect(version).toBe(String(ENGINE_FORMAT_VERSION));
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("keeps re-arming on a run object whose format is newer, without touching its run, and resumes once it can be read", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // A run parked on a day's sleep: its alarm is the only thing that
+      // will wake it. A run object keeps its format on its `run` key.
+      const runId = `run_fmtalarm${uniq}` as RunId;
+      const run = () => env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(testEnv, runId)));
+      type RunStub = { start(a: unknown): Promise<RunSnapshot>; getState(): Promise<RunSnapshot> };
+      const parked = await (run() as unknown as RunStub).start({
+        env: testEnv,
+        runId,
+        taskId: "catch-sleep",
+        payload: superjson.stringify(null),
+      });
+      expect(parked.status).toBe("waiting");
+      /** Change the run key and the clock, then drop the instance. */
+      const rewriteRun = async (format: number) => {
+        await reopened(() =>
+          runInDurableObject(run(), async (_i, state) => {
+            const held = state.storage.kv.get<Record<string, unknown>>("run")!;
+            state.storage.kv.put("run", { ...held, format });
+            state.storage.kv.put("meta:clock_offset", String(86_400_000 + 1_000));
+          })
+        );
+        await runInDurableObject(run(), async (_i, state) => {
+          try {
+            state.abort("reopen");
+          } catch {
+            // abort() throws by design once it has scheduled the reset.
+          }
+        }).catch(() => {});
+      };
+      const runState = () =>
+        reopened(() =>
+          runInDurableObject(run(), async (_i, state) => ({
+            run: state.storage.kv.get("run"),
+            keys: [...state.storage.kv.list()].map(([k]) => k).filter((k) => !k.startsWith("runmill:")),
+            alarm: await state.storage.getAlarm(),
+          }))
+        );
+      await rewriteRun(ENGINE_FORMAT_VERSION + 1);
+      const before = await runState();
+      const delays: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const fired = Date.now();
+        expect(await reopened(() => runDurableObjectAlarm(run()))).toBe(true);
+        const after = await runState();
+        expect(after.alarm).not.toBeNull();
+        delays.push(Math.round((after.alarm! - fired) / 60_000));
+        // Nothing but the alarm and the refusal count was touched.
+        expect({ ...after, alarm: null }).toEqual({ ...before, alarm: null });
+      }
+      expect(delays).toEqual([1, 2, 4, 8]);
+      expect(errors.mock.calls.filter((c) => /storage format/.test(String(c.join(" ")))).length).toBe(4);
+
+      // Readable again, the next firing wakes the run, which finishes.
+      await rewriteRun(ENGINE_FORMAT_VERSION);
+      expect(await reopened(() => runDurableObjectAlarm(run()))).toBe(true);
+      const deadline = Date.now() + 15_000;
+      let done = await reopened(() => (run() as unknown as RunStub).getState());
+      while (done.status !== "completed" && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+        done = await reopened(() => (run() as unknown as RunStub).getState());
+      }
+      expect(done.status).toBe("completed");
     } finally {
       errors.mockRestore();
     }

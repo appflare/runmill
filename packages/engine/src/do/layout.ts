@@ -23,6 +23,13 @@ import { EngineError } from "../errors";
  * format row has no such column, or none set, is full. The engine never
  * infers a layout from the tables it finds.
  *
+ * A run object has no `_rm_meta` at all, and is created one way whatever
+ * the layout of other objects: its format and its name are fields of its run
+ * record, and its run, its steps and its other `_rm_meta` keys are in the
+ * object's key-value storage (see `run-store.ts`, which states the rule a
+ * run object's format follows). `StoredObject`, `createStoredObject` and
+ * `writeStoredObject` are for every other role.
+ *
  * This module imports nothing from the ladder (`schema.ts`), so rungs can
  * import `ifTable` from it.
  *
@@ -92,7 +99,7 @@ function storedObjectJson(o: StoredObject): string {
   return JSON.stringify(value);
 }
 
-/** A new lean object's format row, with what it is: one row. */
+/** A new lean object's format row, with what it is: one row. Not for a run object. */
 export function createStoredObject(sql: SqlStorage, format: number, o: StoredObject): void {
   sql.exec(
     `INSERT INTO _rm_meta (key, value, object) VALUES (?, ?, ?)
@@ -145,55 +152,9 @@ export const LEAN_TABLES = {
     table: `CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, object TEXT) WITHOUT ROWID`,
   },
 
-  // Run objects.
-  run: {
-    table: `CREATE TABLE IF NOT EXISTS run (
-      id TEXT PRIMARY KEY,
-      task_id TEXT NOT NULL,
-      status TEXT NOT NULL,
-      payload TEXT NOT NULL,
-      output TEXT,
-      error TEXT,
-      run_attempts INTEGER NOT NULL DEFAULT 0,
-      run_format INTEGER NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      tags TEXT,
-      dequeued_at INTEGER,
-      started_at INTEGER,
-      finished_at INTEGER,
-      info TEXT,
-      pass INTEGER,
-      pass_lease TEXT,
-      dispatch_lease INTEGER,
-      attempt TEXT,
-      version TEXT,
-      duties TEXT,
-      prune_at INTEGER,
-      index_state TEXT,
-      pass_log TEXT
-    ) WITHOUT ROWID`,
-  },
-  memo: {
-    table: `CREATE TABLE IF NOT EXISTS memo (
-      key TEXT PRIMARY KEY,
-      id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      seq INTEGER NOT NULL,
-      status TEXT NOT NULL,
-      attempts INTEGER NOT NULL,
-      result TEXT,
-      error TEXT,
-      resume_at INTEGER,
-      token_id TEXT,
-      aborted INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL,
-      body_attempt INTEGER,
-      span TEXT,
-      took TEXT,
-      token_reg INTEGER
-    ) WITHOUT ROWID`,
-  },
+  // Run objects. A run's record and its steps are not here: see
+  // `run-store.ts`. A full object keeps the ladder's `run` and `memo`, empty
+  // once its run moved out of them.
   run_attempt: {
     table: `CREATE TABLE IF NOT EXISTS run_attempt (
       attempt INTEGER PRIMARY KEY,
@@ -778,18 +739,20 @@ export type LeanTable = keyof typeof LEAN_TABLES;
 /**
  * The tables of each role. `eager` ones are created with the object; `lazy`
  * ones by the first write that needs them (and a read before that answers
- * as an empty table would). `_rm_meta` is every role's and always eager.
+ * as an empty table would). `_rm_meta` is every role's but the run's, and
+ * always eager. `run` and `memo` are no role's: only an object the ladder
+ * built has them, and no run is kept there.
  */
 export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: readonly LeanTable[] }> = {
-  // Every run writes its row (see `run-store.ts`). The rest are features a
-  // run may not use: steps (a body that runs none never creates `memo`),
-  // earlier body attempts, earlier code versions and spans a step's row no
-  // longer carries, logs, metadata, streams, children, app sessions, drift
-  // findings, and completions that arrive before their wait.
+  // A run's record, its steps and its `_rm_meta` keys are in key-value
+  // storage (see `run-store.ts`), so a new run object creates no table.
+  // These are features a run may not use: earlier body attempts,
+  // earlier code versions and spans a step no longer carries, logs,
+  // metadata, streams, children, app sessions, drift findings, and
+  // completions that arrive before their wait.
   run: {
-    eager: ["run"],
+    eager: [],
     lazy: [
-      "memo",
       "run_attempt",
       "run_span",
       "run_version",
@@ -835,9 +798,11 @@ export function createLeanTable(sql: SqlStorage, table: LeanTable): void {
 
 /**
  * Create a new object's lean layout for `role`: `_rm_meta` and the role's
- * eager tables. The caller writes the format row (`createStoredObject`).
+ * eager tables. The caller writes the format row (`createStoredObject`). A
+ * run object has none: it creates its lazy tables as it needs them.
  */
 export function createLeanLayout(sql: SqlStorage, role: DORole): void {
+  if (role === "run") throw new EngineError("a run object has no SQL layout to create (see `run-store.ts`)");
   createLeanTable(sql, "_rm_meta");
   // Tables first, then the triggers that write from one to another.
   const tables = ROLE_TABLES[role].eager;

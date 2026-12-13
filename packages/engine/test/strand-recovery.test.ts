@@ -36,6 +36,7 @@ import {
   type RunId,
   type RunSnapshot,
 } from "../src/index";
+import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -273,8 +274,8 @@ describe("a duty pass in flight", () => {
     const read = () =>
       runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) => ({
         alarm: await state.storage.getAlarm(),
-        duties: state.storage.sql.exec(`SELECT duties FROM run`).toArray()[0]?.duties,
-        pruneAt: Number(state.storage.sql.exec(`SELECT prune_at FROM run`).toArray()[0]?.prune_at),
+        duties: JSON.stringify(readRun(state)?.duties),
+        pruneAt: Number(readRun(state)?.pruneAt),
       }));
     const deadline = Date.now() + 10_000;
     while (JSON.parse(String((await read()).duties ?? "{}")).p?.length !== 0) {
@@ -310,8 +311,7 @@ describe("touching a terminal run re-drives what it still owes", () => {
     // witness to the debt.
     const duties = () =>
       runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) => {
-        const raw = state.storage.sql.exec(`SELECT duties FROM run`).toArray()[0]?.duties;
-        return (JSON.parse(String(raw ?? "{}")) as { p?: string[] }).p ?? [];
+        return (readRun(state)?.duties as { p?: string[] } | undefined)?.p ?? [];
       });
     expect(await duties()).toContain("finish");
 

@@ -5,6 +5,7 @@ import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
 import { deserializeError, serializeError } from "../serialize";
 import { byteLength } from "../storage/spill";
+import { assertTokenId } from "../keys";
 import {
   decodeBatchOutcome,
   type BatchMemberOptions,
@@ -715,6 +716,13 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   function forTokenUntracked(tokenOpts: TokenOptions): Promise<unknown> {
+    if (tokenOpts.id !== undefined) {
+      try {
+        assertTokenId(tokenOpts.id, "wait.forToken");
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
     const stepId = tokenOpts.id !== undefined ? `$token:${tokenOpts.id}` : "$token";
     if (closedGuard(`wait.forToken ("${stepId}")`)) return never();
     const { key, mySeq } = nextKey(stepId);

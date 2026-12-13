@@ -14,6 +14,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
   past. Before a deploy that crosses v26 or v30 on an object with millions of
   idempotency keys, index rows or queue items, raise `limits.cpu_ms`. See
   [Deploy: Rolling back](apps/web/content/docs/guides/deploy.mdx).
+- **Running the engine locally needs `ctx.storage.kv`**, the synchronous
+  key-value storage of SQLite-backed Durable Objects, which a run object keeps
+  its run in. Cloudflare has it everywhere; `wrangler dev` and
+  `@cloudflare/vitest-pool-workers` have it from their September 2025
+  releases (wrangler 4.35, vitest-pool-workers 0.8.71). On an older local
+  runtime a run fails with an `EngineError` that says to update.
 - **`runs.list()` returns a page**, `{ runs, next }`, not an array. Pass `next`
   as `after` to read on; no `next` means the end. `limit` is a whole number
   from 1 to 1,000. The external client's `runs.list` and `GET /api/runs`
@@ -130,18 +136,44 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Changed
 
+- A run keeps at most 256 characters of an error's name, 8,192 of its message
+  and 16,384 of its stack, and cuts longer text with a mark saying how much
+  was cut. An error large enough that the run could not store it left the
+  run running, with nothing stored, and ran its body again on every start.
+- An idempotency key is at most 512 characters; a longer one is refused at
+  trigger with an `EngineError`, as a long tag or concurrency key is. A
+  waitpoint token id is at most 512 characters too: `wait.forToken` fails the
+  run with an `EngineError`, `wait.createToken` and `wait.complete` throw one,
+  and `POST /api/waitpoints/:id/complete` answers `400`. `payloads.threshold`
+  is at most 1 MiB, the most a run's record holds of one value; a larger one
+  is refused at startup. A run
+  whose record storage refuses when it completes fails with an `EngineError`
+  that says so, without its output, instead of staying running; a step that
+  storage refuses fails with one too, not a bare `SQLITE_TOOBIG`.
 - Run objects, queue shards, index shards, tag objects, token objects and
   schedules created at format 32 write fewer rows, which is what Cloudflare
-  bills SQLite storage by. Measured locally per warm run: a run object 2 fewer
-  (12 to 10 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
+  bills SQLite storage by. Measured locally per warm run: a run object 7 fewer
+  (12 to 5 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
   run that starts when it is triggered (a queue with room and nothing
-  waiting), an index shard 5 to 4, a tag object 1 fewer per tag, a schedule 4
-  to 2 per tick, and a token wait 21 to 17 on its run object, 12 to 8 on the
+  waiting), an index shard 5 to 2, a tag object 1 fewer per tag, a schedule 4
+  to 2 per tick, and a token wait 21 to 10 on its run object, 12 to 8 on the
   token object and 3 to 2 on the token directory. A new object's schema and
   identity cost one row fewer (its identity is kept on its format row), and a
   new queue shard's 29 to 23. Objects created before keep their layout and
   their costs. Such a run is stored already started and is started by the
   trigger call itself; a run that has to wait is queued as before.
+- A run object keeps its run and its steps in the object's key-value storage
+  (`ctx.storage.kv`), not in SQL tables, and has no `_rm_meta` table: its
+  format and its name are fields of the run record, under the key `run`. The
+  start, each step and the settle are a row each, with nothing to create
+  first. A cancel that comes before a run's first start is that one key too,
+  holding the format, so it costs a row and its expiry alarm. A run object
+  that holds anything has the `run` key, and an engine refuses one whose
+  format it does not know without writing. A 5-step run writes 10 rows to its
+  run object, and 17 in all warm (5 on its queue shard, 2 on its index
+  shard). Completing a waitpoint and a run's status write read the waits they
+  need by their keys, so they cost the same on a run of 1,000 steps as on a
+  run of one.
 - The retention cleanup of an index shard or tag object created at format 32
   walks its rows in update order from where it last stopped, deleting expired
   completed and canceled rows on one walk and expired failed rows on another,
@@ -176,8 +208,8 @@ dashboard would notice. Internal fixes that change no answer are left out.
   deliver one twice, but never not at all.
 - An alarm that finds storage it cannot open (after a rollback) logs, puts
   itself back a minute out and backs off to once every 15 minutes, instead of
-  being dropped after Cloudflare's retries. The count lives in the object's
-  key-value storage, which no engine version uses otherwise. A migration
+  being dropped after Cloudflare's retries. The count lives under a key of
+  the object's key-value storage that no engine version uses otherwise. A migration
   that runs out of CPU ends before it is counted, and retries every minute.
 - An alarm whose handler fails through the last of Cloudflare's retries logs
   the object and the error and puts itself back, a minute out the first time

@@ -89,28 +89,17 @@ async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: stri
   }
 }
 
-/**
- * A write that starts a run's retention: `prune_at` set on the run row (from
- * format 32), or the `_rm_meta` key an older engine kept it in.
- */
+/** A write that starts a run's retention: the run record's first with `pruneAt`. */
 export const setsPruneAt = (r: MeterRow): boolean =>
-  r.metaKey === "prune_at" ||
-  (r.table === "run" &&
-    r.kind === "UPDATE" &&
-    /\bprune_at = /.test(r.sql) &&
-    typeof r.bindings?.[r.bindings.length - 1] === "number");
+  (r.table === "run" && r.kind === "put" && r.after?.pruneAt !== undefined && r.before?.pruneAt === undefined);
 
 /**
- * A write that commits a settled run's duty list: the terminal status flip on
- * the run row (from format 32), or the `_rm_meta` key an older engine kept it
- * in.
+ * A write that commits a settled run's duty list: the terminal status flip,
+ * the first write of a stored run record with duties. A run born canceled
+ * stores its duties with the record itself, which is its start.
  */
 export const commitsDuties = (r: MeterRow): boolean =>
-  (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") ||
-  (r.table === "run" &&
-    r.kind === "UPDATE" &&
-    /\bduties = COALESCE/.test(r.sql) &&
-    (r.bindings ?? []).some((b) => typeof b === "string" && b.startsWith('{"p":[')));
+  (r.table === "run" && r.kind === "put" && r.before !== undefined && r.before.duties === undefined && r.after?.duties !== undefined);
 
 /** Runs whose retention alarm is armed, which is the last duty of a settled run. */
 const retained = (rows: MeterRow[]) =>
@@ -368,12 +357,11 @@ async function scheduleTicks(): Promise<Measurement[]> {
   for (const temp of ["cold", "warm"] as const) {
     if (temp === "warm") await warmIndexShards(e, ns);
     meter.reset();
-    // A whole tick: a run whose identity and retention are both in this window.
+    // A whole tick: a run whose first write and retention are both in this
+    // window. A run object's first write is its run record (see `RUN_KEY`).
     const whole = (rows: MeterRow[]) => {
       const born = new Set(
-        rows
-          .filter((r) => r.role === "run" && (r.metaKey === "format_version" || r.metaKey === "do_role"))
-          .map((r) => r.obj)
+        rows.filter((r) => r.role === "run" && r.kind === "put" && r.table === "run" && r.before === undefined).map((r) => r.obj)
       );
       return rows.some((r) => setsPruneAt(r) && born.has(r.obj));
     };
@@ -444,6 +432,70 @@ export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Prom
   await trigger(ns, e, "app-n-steps", { n }, { runId });
   await settle(e, (rows) => retained(rows) >= 1, "app run");
   return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+}
+
+/**
+ * A run parked on a directory token whose wait then ends without it: timed
+ * out, or the run canceled. The rows the run's own object writes, from the
+ * start to its retention alarm.
+ */
+export async function tokenWaitEnds(how: "timeout" | "cancel", ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv(`tokenend${how}`);
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  type RunStub = {
+    start(a: unknown): Promise<{ status: string }>;
+    cancel(): Promise<unknown>;
+    advanceClock(ms: number): Promise<void>;
+  };
+  const run = stub<RunStub>(ns, runDOName(e, runId));
+  const parked = await run.start({
+    env: e,
+    runId,
+    taskId: "gate-timeout",
+    payload: superjson.stringify({ token: `end-${e}`, timeout: "1h" }),
+  });
+  if (parked.status !== "waiting") throw new Error(`meter: the run did not park (${parked.status})`);
+  if (how === "timeout") await run.advanceClock(2 * 3_600_000);
+  else await run.cancel();
+  await settle(e, (rows) => retained(rows) >= 1, `token wait ${how}`);
+  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+}
+
+/**
+ * An app pass that stays resident in a wait on a directory token, which is
+ * then completed: the rows the run's own object writes.
+ */
+export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Promise<MeterRow[]> {
+  const e = freshEnv("apptoken");
+  appControl.mode = "normal";
+  appControl.ns = ns;
+  appControl.stepsWithoutAt = false;
+  appControl.residentMs = 10_000;
+  const manifest: AppManifest = {
+    version: 1,
+    app: "meter",
+    url: "https://meter.test/api/runmill",
+    deploymentId: "dpl_meter",
+    tasks: [{ id: "app-gate-hold", kind: "task", queue: "app-gate-hold", hasSchema: false }],
+    queues: {},
+  };
+  await stub<{ registerApp(a: unknown): Promise<unknown> }>(ns, appsDOName(e)).registerApp({
+    env: e,
+    manifest,
+    bypass: "byp",
+  });
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  const token = `gate-${e}`;
+  await trigger(ns, e, "app-gate-hold", { token }, { runId });
+  const runRows = () => meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+  // The pass is resident once the run reads as waiting.
+  await settle(e, () => runRows().some((r) => r.table === "run" && r.after?.status === "waiting"), "app wait");
+  const tokenStub = stub<{ completeTokenById(a: unknown): Promise<boolean> }>(ns, tokenDOName(e, token));
+  await tokenStub.completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
+  await settle(e, (rows) => retained(rows) >= 1, "app token run");
+  return runRows();
 }
 
 /**

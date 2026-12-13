@@ -16,6 +16,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chaosFaults, queueDOName, runDOName, setChaosInjector, type RunId } from "../src/index";
+import { editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -55,15 +56,9 @@ describe("a duty pass that outlasts the retry alarm standing for it", () => {
       });
       const read = () =>
         runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
-          let duties: string | undefined;
-          let pruneAt: number | undefined;
-          try {
-            const row = state.storage.sql.exec(`SELECT duties, prune_at FROM run`).toArray()[0];
-            duties = (row?.duties ?? undefined) as string | undefined;
-            pruneAt = Number(row?.prune_at ?? NaN);
-          } catch {
-            // Not created yet.
-          }
+          const run = readRun(state);
+          const duties = run?.duties === undefined ? undefined : JSON.stringify(run.duties);
+          const pruneAt = Number(run?.pruneAt ?? NaN);
           return { alarm: await state.storage.getAlarm(), duties, pruneAt };
         });
       const deadline = Date.now() + 15_000;
@@ -88,16 +83,11 @@ describe("a duty pass that outlasts the retry alarm standing for it", () => {
 /** The run row's duty list, retention time and alarm. */
 const readDuties = (runId: RunId) =>
   runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
-    let row: Record<string, SqlStorageValue> | undefined;
-    try {
-      row = state.storage.sql.exec(`SELECT duties, prune_at FROM run`).toArray()[0];
-    } catch {
-      // Not created yet.
-    }
+    const run = readRun(state);
     return {
       alarm: await state.storage.getAlarm(),
-      duties: row?.duties == null ? undefined : (JSON.parse(String(row.duties)) as { p: string[]; a: number }),
-      pruneAt: row?.prune_at == null ? undefined : Number(row.prune_at),
+      duties: run?.duties as { p: string[]; a: number } | undefined,
+      pruneAt: run?.pruneAt as number | undefined,
     };
   });
 
@@ -136,7 +126,10 @@ describe("retention", () => {
     await until(() => readDuties(runId), (v) => v.duties?.p.length === 0, "duties never landed");
     // The list as an earlier engine left it: retention still owed as a duty.
     await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET duties = '{"p":["notify","prune"],"a":0}', prune_at = NULL`);
+      editRun(state, (run) => {
+        run.duties = { p: ["notify", "prune"], a: 0 };
+        delete run.pruneAt;
+      });
       await state.storage.deleteAlarm();
       try {
         state.abort("reset after a raw edit");

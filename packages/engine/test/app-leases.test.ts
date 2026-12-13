@@ -30,6 +30,7 @@ import {
 } from "../src/index";
 import { appControl, appRegistry, passHold } from "./fixtures/worker";
 import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
+import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -131,7 +132,7 @@ const itemOf = (runId: RunId) =>
 /** The run row's `pass_lease`: the pass number and the lease it holds. */
 const passLeaseOf = (runId: RunId) =>
   runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
-    const v = state.storage.sql.exec(`SELECT pass_lease AS value FROM run`).toArray()[0]?.value;
+    const v = readRun(state)?.passLease;
     if (v === undefined || v === null) return undefined;
     const [pass, lease] = String(v).split(":");
     return { pass: Number(pass), lease: lease ? Number(lease) : undefined };

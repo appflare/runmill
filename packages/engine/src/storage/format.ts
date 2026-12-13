@@ -3,6 +3,20 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 /**
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
+ *
+ * Where an object keeps it depends on its role, and is read before anything
+ * else on it:
+ *
+ * - A run object keeps it in the `format` field of its key-value `run` key,
+ *   which a run object that holds anything has (see `RUN_KEY` in
+ *   `run-store.ts`). Run objects have no rungs yet: one at a newer format is
+ *   refused, and one at an older format is not opened either, so raising
+ *   this number needs a way for run objects to climb too (see `#ensure` in
+ *   `runmill.ts`).
+ * - Every other object keeps it in the `format_version` row of its
+ *   `_rm_meta` table, and climbs `MIGRATIONS`.
+ *
+ * An object with neither holds nothing.
  */
 export const ENGINE_FORMAT_VERSION = 32;
 

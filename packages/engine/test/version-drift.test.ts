@@ -15,13 +15,11 @@ import {
   appsDOName,
   bootstrapMeta,
   DO_MIGRATIONS,
-  ENGINE_FORMAT_VERSION,
   ensureFormat,
   parseDuration,
   queryRuns,
   queueDOName,
   runDOName,
-  setLegacyLayout,
   setTestEnvOverride,
   tokenDOName,
   type AlertEvent,
@@ -30,7 +28,6 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
-import { rebuildAtFormat } from "./legacy-run";
 import {
   alertDeliveries,
   appControl,
@@ -488,62 +485,7 @@ describe("concurrent waits in an app pass", () => {
   });
 });
 
-describe("upgrading a run stored at v22", () => {
-  it("migrates a parked run, says its early passes are unknown, and carries on", async () => {
-    const envName = `upgrade${++seq}`;
-    // An object the ladder built: v22 predates lean objects.
-    setLegacyLayout(envName, true);
-    const vars: Record<string, unknown> = {};
-    setTestEnvOverride(envName, vars);
-    const run = freshRun(env.RUNMILL, envName);
-    expect((await run.start()).status).toBe("waiting");
-
-    // Put the object back the way an engine at v22 left it (see
-    // `rebuildAtFormat`). Then drop the instance, so the next call migrates
-    // the way a fresh deploy would.
-    await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
-      rebuildAtFormat(state.storage.sql, 22);
-    });
-    await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
-      try {
-        state.abort("reset to replay the upgrade");
-      } catch {
-        // abort() throws by design once it has scheduled the reset.
-      }
-    }).catch(() => {});
-
-    // The new engine sees the deploy, and the run still completes.
-    vars.CF_VERSION_METADATA = { id: "ver-new", tag: "", timestamp: "" };
-    let done: RunSnapshot | undefined;
-    for (let i = 0; i < 20; i++) {
-      try {
-        await run.stub().advanceClock(HOUR + 1_000);
-        done = await run.stub().getState();
-        break;
-      } catch {
-        // The first call after the reset may land on the dropped instance.
-      }
-    }
-    expect(done?.status).toBe("completed");
-    expect(superjson.parse(done!.output!)).toBe("v1");
-    // Passes before the upgrade are recorded as unknown from pass 1, so the
-    // first known version is not mistaken for the one the run started on.
-    expect(done?.version?.started).toBeUndefined();
-    expect(done?.version?.latest?.id).toBe("ver-new");
-    expect(done?.version?.history.map((h) => [h.pass, h.version?.id])).toEqual([
-      [1, undefined],
-      [2, "ver-new"],
-    ]);
-    expect(done?.drift).toBeUndefined();
-
-    const format = await runInDurableObject(
-      run.stub() as unknown as DurableObjectStub,
-      async (_instance, state) =>
-        state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
-    );
-    expect(format).toBe(String(ENGINE_FORMAT_VERSION));
-  });
-
+describe("the v23 rung", () => {
   it("the v23 rung builds what it promises on a v22 object holding a started run", async () => {
     const ns = env.RUNMILL;
     const stub = ns.get(ns.idFromName(`vd-ladder-${++seq}`));

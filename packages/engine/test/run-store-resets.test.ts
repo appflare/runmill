@@ -26,6 +26,7 @@ import {
   type RunTrace,
 } from "../src/index";
 import { deployedShape, resetHold } from "./fixtures/worker";
+import { editRun, readRun, readSteps } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -280,7 +281,10 @@ describe("a reset at a run store write", () => {
     // Ten passes already found cut off, and an eleventh the reset ends.
     const cut = Array.from({ length: 10 }, (_, i) => ({ pass: i + 1, attempt: 1, at: 1_000 + i, found: 1_001 + i }));
     await runInDurableObject(object(name), async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET pass = 11, pass_log = ?`, JSON.stringify({ pass: 11, at: 2_000, cut }));
+      editRun(state, (run) => {
+        run.pass = 11;
+        run.passLog = { pass: 11, at: 2_000, cut };
+      });
     });
     await reset(name);
     const trace = await settled(() => runStub(runId).getTrace());
@@ -289,7 +293,7 @@ describe("a reset at a run store write", () => {
     expect(trace.truncated).toBe(true);
   });
 
-  it("fails a read once a write went around the run object's SQL handle", async () => {
+  it("fails a read once a write went around the run object's own record writes", async () => {
     const { runId } = await stubEnqueue("reset-points");
     await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
     // The settle's duties write the row once more as they land, and that write
@@ -298,17 +302,19 @@ describe("a reset at a run store write", () => {
     await until(
       () =>
         runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) =>
-          String(state.storage.sql.exec(`SELECT duties FROM run`).one().duties)
+          readRun(state)!.duties as { p: string[] }
         ),
-      (duties) => (JSON.parse(duties) as { p: string[] }).p.length === 0,
+      (duties) => duties.p.length === 0,
       "the duties never drained"
     );
     await runStub(runId).getState();
-    // The instance holds the run row now; this write does not tell it so.
+    // The instance holds the run record now; this write does not tell it so.
     await runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET tags = '["raw"]'`);
+      editRun(state, (run) => {
+        run.tags = ["raw"];
+      });
     });
-    await expect(runStub(runId).getState()).rejects.toThrow(/run row cache is stale/);
+    await expect(runStub(runId).getState()).rejects.toThrow(/run record cache is stale/);
     await reset(runDOName(testEnv, runId));
     expect((await settled(() => runStub(runId).getState())).tags).toEqual(["raw"]);
   });
@@ -320,9 +326,9 @@ describe("a reset at a run store write", () => {
     expect(cutPasses(await runStub(runId).getTrace())).toEqual([]);
     // The settle records the pass it closes as the integer it is.
     const end = await runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) =>
-      state.storage.sql.exec(`SELECT json_extract(pass_log, '$.end') AS n, typeof(json_extract(pass_log, '$.end')) AS t FROM run`).one()
+      readRun(state)!.passLog.end
     );
-    expect(end).toEqual({ n: 1, t: "integer" });
+    expect(end).toBe(1);
   });
 
   it("after a step ended, keeps its result and its span, and never runs it again", async () => {
@@ -357,10 +363,10 @@ describe("a reset at a run store write", () => {
     }
     const rowOf = (runId: RunId) =>
       runInDurableObject(object(runDOName(testEnv, runId)), async (_i, state) => {
-        const row = state.storage.sql.exec(`SELECT duties, prune_at FROM run`).one();
+        const row = readRun(state)!;
         return {
-          duties: JSON.parse(String(row.duties)) as { p: string[]; a: number },
-          pruneAt: row.prune_at === null ? undefined : Number(row.prune_at),
+          duties: row.duties as { p: string[]; a: number },
+          pruneAt: row.pruneAt as number | undefined,
           alarm: await state.storage.getAlarm(),
         };
       });
@@ -401,15 +407,14 @@ describe("a reset at a run store write", () => {
     await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the completion was never made");
     const memo = () =>
       runInDurableObject(object(name), async (_i, state) =>
-        state.storage.sql.exec(`SELECT key, status, took, token_reg, span FROM memo WHERE kind = 'token'`).one()
+        readSteps(state).find((m) => m.kind === "token")!
       );
-    // The result, the delivery taken, the registration's end and the end of
-    // the wait's span: one write.
+    // The result, the delivery taken and the end of the wait's span: one
+    // write.
     const written = await memo();
     expect(written.status).toBe("completed");
-    expect(written.took).not.toBeNull();
-    expect(written.token_reg).toBeNull();
-    expect(JSON.parse(String(written.span))).toMatchObject({ status: "completed", ended_at: expect.any(Number) });
+    expect(written.took).toBeDefined();
+    expect(written.span).toMatchObject({ status: "completed", ended_at: expect.any(Number) });
     await reset(name);
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
     expect(superjson.parse(done.output!)).toBe("approved by reset");
@@ -418,7 +423,7 @@ describe("a reset at a run store write", () => {
     expect(await settled(memo)).toEqual(written);
     const trace = await settled(() => runStub(runId).getTrace());
     const wait = trace.spans.filter((sp) => sp.kind === "wait");
-    expect(wait.map((sp) => [sp.status, sp.endedAt])).toEqual([["completed", JSON.parse(String(written.span)).ended_at]]);
+    expect(wait.map((sp) => [sp.status, sp.endedAt])).toEqual([["completed", written.span!.ended_at]]);
     // A retry of the same delivery is answered as taken, by the wait that took it.
     expect(
       await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: false }), { delivery: String(written.took) }))

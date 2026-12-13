@@ -7,9 +7,12 @@
  * lower each one to the new measurement as cuts land, so a change that adds
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setRunRowCheck } from "../src/index";
 import {
+  tokenWaitEnds,
+  appResidentTokenWait,
   appSteps,
   formatMeasurement,
   IDENTITY_KEYS,
@@ -19,28 +22,35 @@ import {
   total,
   wakeOfSteps,
 } from "./meter-scenarios";
-import type { MeterRow } from "./meter";
+import { meter, type MeterRow } from "./meter";
+
+const groupBy = (rows: MeterRow[]) => {
+  const m = new Map<string, number>();
+  for (const r of rows) if (r.written > 0) m.set(`${r.table}:${r.kind}`, (m.get(`${r.table}:${r.kind}`) ?? 0) + r.written);
+  return m;
+};
 import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 24, or 25 when the run's dispatch opens a new queue depth bucket
+ * Measured 17, or 18 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 25;
+const WARM_BUDGET = 18;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 63, or 64 when the clock opens a second queue depth bucket while it runs.
+ * Measured 56, or 57 when the clock opens a second queue depth bucket while it runs.
  */
-const COLD_BUDGET = 64;
+const COLD_BUDGET = 57;
 
 /**
- * Rows the run object itself writes, schema and alarms included. Lower as
- * cuts land. A 5-step run: its schema and identity (5), the `memo` table its
- * first step creates (2), the start with its first pass open (1), one row per
- * step (5), the settle (1), the duty list's last write (1) and two alarms.
+ * Rows the run object itself writes, alarms included. Lower as cuts land. A
+ * 5-step run: the start with its first pass open (1), which is also the
+ * object's format and name, one key per step (5), the settle (1), the duty
+ * list's last write (1) and two alarms. The record and steps are key-value
+ * entries, a row each, in no table of their own (see `run-store.ts`).
  */
-const RUN_OBJECT_BUDGET = { fiveSteps: 17, perStep: 1, trivial: 10 };
+const RUN_OBJECT_BUDGET = { fiveSteps: 10, perStep: 1, trivial: 5 };
 
 /**
  * Rows the run object writes for a run that parks once and resumes, schema and
@@ -48,7 +58,8 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 17, perStep: 1, trivial: 10 };
  * token object holds it on the wait's own memo row, so it costs no more than
  * a sleep.
  */
-const PARKED_RUN_BUDGET = { sleep: 19, token: 17 };
+const PARKED_RUN_BUDGET = { sleep: 12, token: 10 };
+
 
 /**
  * Memo rows a parent writes for each further child it awaits in turn: the
@@ -59,7 +70,10 @@ const PARKED_RUN_BUDGET = { sleep: 19, token: 17 };
  */
 const MEMO_ROWS_PER_SEQUENTIAL_CHILD = 4;
 
-/** Reads of the run row a wake may make: one per call into the object, and one after each write to it. */
+/**
+ * Reads of the run record a wake may make: one per call into the object, as
+ * the object keeps its copy in step with what it writes.
+ */
 const WAKE_RUN_ROW_READS = 12;
 
 /**
@@ -120,7 +134,8 @@ const PARK_RESUME_BUDGET: Record<string, number> = {
  * not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
-  run: 5,
+  // A run object creates nothing: its first write is its run (see
+  // `RUN_KEY`), and it is checked to write no row of creation below.
   queue: 23,
   index: 6,
   queuedir: 5,
@@ -135,7 +150,7 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   schedshard: 9,
 };
 
-// The run row check (see `setup-checks.ts`) reads the row again on every use,
+// The run record check (see `setup-checks.ts`) reads the record again on every use,
 // and this file counts reads as a deployment makes them.
 beforeAll(() => setRunRowCheck(false));
 afterAll(() => setRunRowCheck(true));
@@ -188,7 +203,7 @@ describe("row-write budget", () => {
     const n = 200;
     const rows = await wakeOfSteps(n);
     const memoRead = total(rows, (r) => r.table === "memo").read;
-    const runSelects = rows.filter((r) => r.kind === "SELECT" && r.table === "run").length;
+    const runSelects = rows.filter((r) => (r.kind === "SELECT" || r.kind === "get") && r.table === "run").length;
     expect(memoRead, `a wake of ${n} steps read ${memoRead} memo rows`).toBeLessThanOrEqual(4 * (n + 1) + 10);
     expect(runSelects, `a wake read the run row ${runSelects} times`).toBeLessThanOrEqual(WAKE_RUN_ROW_READS);
   });
@@ -207,6 +222,36 @@ describe("row-write budget", () => {
     const fifteen = await memoRows(15);
     const perStep = (fifteen - five) / 10;
     expect(perStep, `5 steps wrote ${five} memo rows, 15 wrote ${fifteen}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
+  });
+
+  it("an app pass resident in a token wait writes its record once for the wait", { timeout: 60_000 }, async () => {
+    const rows = await appResidentTokenWait();
+    const records = rows.filter((r) => r.table === "run" && r.kind === "put");
+    const changes = records.map((r) => {
+      const keys = new Set([...Object.keys(r.before ?? {}), ...Object.keys(r.after ?? {})]);
+      return [...keys].filter((k) => JSON.stringify(r.before?.[k]) !== JSON.stringify(r.after?.[k])).sort();
+    });
+    const report = changes.map((c, i) => `${records[i]!.before?.status} -> ${records[i]!.after?.status}: ${c.join(",")}`).join("\n");
+    // The wait goes on the record with the status that says the run waits.
+    const waits = changes.findIndex((c) => c.includes("regs"));
+    expect(records[waits]?.after?.status, report).toBe("waiting");
+    expect(records[waits]?.before?.status, report).toBe("running");
+    // No record write is the wait's alone. Measured: 8 record writes in all
+    // (the start; the pass's opening and its version; the waiting status
+    // with the wait; the park; the next pass's opening; the settle; the duty
+    // list's last write), and 9 when the wait had a write of its own.
+    expect(changes.filter((c) => c.length === 1 && c[0] === "regs"), report).toEqual([]);
+  });
+
+  it("a token wait that ends without its token writes its step once", { timeout: 60_000 }, async () => {
+    // The wait is written when it is made, and once more when it times out;
+    // a cancel leaves it as it was. Its end on the token object is the token
+    // object's write, not the step's.
+    for (const [how, steps] of [["timeout", 2], ["cancel", 1]] as const) {
+      const rows = await tokenWaitEnds(how);
+      const report = JSON.stringify(Object.fromEntries(groupBy(rows)));
+      expect(total(rows, (r) => r.table === "memo").written, `${how}: ${report}`).toBe(steps);
+    }
   });
 
   it("a warm run writes to each shared object within budget", async () => {
@@ -260,6 +305,7 @@ describe("row-write budget", () => {
       }
       for (const { role, rows } of byObject.values()) worst.set(role, Math.max(worst.get(role) ?? 0, rows));
     }
+    expect(worst.get("run"), "a new run object wrote rows of schema or identity").toBeUndefined();
     for (const [role, budget] of Object.entries(NEW_OBJECT_BUDGET)) {
       const rows = worst.get(role);
       expect(rows, `no new ${role} object was measured`).toBeDefined();
@@ -267,5 +313,29 @@ describe("row-write budget", () => {
     }
     // Printed so a cut can lower the budgets to what it measures.
     console.log(`new object schema + identity rows: ${JSON.stringify(Object.fromEntries(worst))}`);
+  });
+});
+
+describe("the meter", () => {
+  // The engine keeps a few counters with the asynchronous `put` and
+  // `delete` (the alarm's refusal backoff, see `FORMAT_RETRY_KEY`), and a
+  // budget that missed them would pass a change that adds such writes.
+  it("counts an asynchronous key-value write as a row a key", async () => {
+    const id = env.RUNMILL_METER.idFromName("meter-async-kv");
+    await runInDurableObject(env.RUNMILL_METER.get(id), async (_i, state) => {
+      await state.storage.put("one", 1);
+      await state.storage.put({ two: 2, three: 3 });
+      await state.storage.delete(["one", "two"]);
+      await state.storage.delete("three");
+    });
+    const rows = meter.events.filter((e) => e.obj === id.toString() && e.sql.startsWith("async "));
+    expect(rows.map((e) => [e.sql, e.kv?.written])).toEqual([
+      ["async put one", 1],
+      ["async put two", 1],
+      ["async put three", 1],
+      ["async delete one", 1],
+      ["async delete two", 1],
+      ["async delete three", 1],
+    ]);
   });
 });

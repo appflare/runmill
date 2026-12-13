@@ -240,7 +240,8 @@ describe("a connected runner's pass on a queue", () => {
     });
   const passLeaseOf = (runId: string) =>
     runInDurableObject(doStub(runDOName(DO_ENV, runId as RunId)), async (_i, state) => {
-      const v = state.storage.sql.exec(`SELECT pass_lease FROM run`).toArray()[0]?.pass_lease;
+      // The run record, in the run object's key-value storage.
+      const v = state.storage.kv.get<{ passLease?: string }>("run")?.passLease;
       return v === undefined || v === null ? undefined : Number(String(v).split(":")[1]);
     });
 

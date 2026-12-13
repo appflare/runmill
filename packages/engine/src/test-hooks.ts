@@ -37,6 +37,9 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  * record written by an engine that had neither the transaction nor the recount,
  * which is the only way to reach the heal-on-read paths now that a live drift
  * is repaired the moment it appears.
+ *
+ * `run-status` is a run's status write: its record, in key-value storage,
+ * and the SQL rows the same change removes (see `#update`).
  */
 export type CoupledWriteSite =
   | "bulk-outcome"
@@ -45,7 +48,8 @@ export type CoupledWriteSite =
   | "batch-outcome"
   | "batch-create"
   | "batch-repair"
-  | "queue-admit";
+  | "queue-admit"
+  | "run-status";
 
 export interface CoupledWriteArgs {
   env: string;
@@ -103,11 +107,11 @@ export function formatRefusalEnv(): string | undefined {
 let runRowCheck = false;
 
 /**
- * Make every run object compare the run row it holds in memory with a fresh
- * read each time it uses it, and throw when they differ. The object reads the
- * row once and drops its copy on any write through its own SQL handle; a
- * write that goes around that handle (a raw statement, a new code path) would
- * leave the copy stale without a sign. The engine's test suite runs with this
+ * Make every run object compare the run record it holds in memory with a
+ * fresh read each time it uses it, and throw when they differ. The object
+ * reads the record once and keeps its copy in step with every write it makes
+ * through `#putRun`; a write that goes around it (a raw `kv.put`, a new code
+ * path) would leave the copy stale without a sign. The engine's test suite runs with this
  * on. Production never sets it, so the cost there is one boolean read.
  */
 export function setRunRowCheck(on: boolean): void {
@@ -543,8 +547,9 @@ export function alarmDropped(id: string): boolean {
 // through this seam: an environment named here (or every environment, with
 // `"*"`) creates its new objects by running the ladder, exactly as an engine
 // before format 32 did, and then the rungs since. The engine suite runs once
-// with every object full this way. Production never sets it, so the check
-// is one map lookup per object created.
+// with every object full this way. A run object is the exception: it is
+// created one way, whatever is set here (see `RUN_KEY`). Production never
+// sets it, so the check is one map lookup per object created.
 
 let legacyLayout: Map<string, boolean> | undefined;
 

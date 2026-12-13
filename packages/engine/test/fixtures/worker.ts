@@ -398,6 +398,15 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /** Run `n` steps, then wait on the token `token`. */
+  "steps-then-gate": {
+    id: "steps-then-gate",
+    run: async (payload: { n: number; token: string }, { step, wait }: TaskContext) => {
+      for (let i = 0; i < payload.n; i++) await step.do(`s${i}`, async () => i);
+      return wait.forToken<{ note: string }>({ id: payload.token });
+    },
+  },
+
   /** Wait on the same token id twice and return both results, in order. */
   "gate-twice": {
     id: "gate-twice",
@@ -802,6 +811,68 @@ export const registry: TaskRegistry = {
   "payload-size": {
     id: "payload-size",
     run: async (payload: { blob: string }) => payload.blob.length,
+  },
+
+  /** Fail with an error whose message is not text. */
+  "odd-error": {
+    id: "odd-error",
+    retry: { maxAttempts: 1 },
+    run: async () => {
+      const err = new Error("odd");
+      Object.defineProperty(err, "message", { value: () => "a function" });
+      throw err;
+    },
+  },
+
+  /**
+   * Throw an error whose message is 400,000 characters with one outside
+   * Latin-1, from the body or (`inStep`) from a step: stored whole, it would
+   * be about 800 KB, twice that with its stack.
+   */
+  "huge-error": {
+    id: "huge-error",
+    retry: { maxAttempts: 1 },
+    run: async (payload: { inStep?: boolean }, { step }: TaskContext) => {
+      const fail = () => {
+        throw new Error(`${"x".repeat(399_999)}€`);
+      };
+      if (payload.inStep) await step.do("fails", { retry: { maxAttempts: 1 } }, fail);
+      fail();
+    },
+  },
+
+  /**
+   * Throw a value that cannot be read the usual way: an object with no
+   * prototype, which `String` refuses, or an Error whose `stack` getter
+   * throws. From the body, or from a step when `inStep`.
+   */
+  "odd-throw": {
+    id: "odd-throw",
+    retry: { maxAttempts: 1 },
+    run: async (payload: { kind: "null-proto" | "stack-getter"; inStep?: boolean }, { step }: TaskContext) => {
+      const fail = () => {
+        if (payload.kind === "null-proto") {
+          const value = Object.create(null) as Record<string, unknown>;
+          value.note = "no prototype";
+          throw value;
+        }
+        const err = new Error("a stack that throws");
+        Object.defineProperty(err, "stack", {
+          get() {
+            throw new Error("stack getter");
+          },
+        });
+        throw err;
+      };
+      if (payload.inStep) await step.do("fails", { retry: { maxAttempts: 1 } }, fail);
+      fail();
+    },
+  },
+
+  /** Return the payload's blob: an output as large as the payload. */
+  "echo-blob": {
+    id: "echo-blob",
+    run: async (payload: { blob: string }) => payload.blob,
   },
 
   /** Return a value of the requested size. */
@@ -1525,6 +1596,11 @@ export const appControl: {
   deploymentId?: string;
   /** Leave the clock off step frames, as an app on an SDK before it does. */
   stepsWithoutAt?: boolean;
+  /**
+   * Replace the name and message of every error the app sends with text of
+   * these lengths, as an app on an SDK that does not cut them would send.
+   */
+  inflateErrors?: { name: number; message: number };
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
@@ -1677,6 +1753,24 @@ export const appRegistry: TaskRegistry = {
       throw new Error("app task failed");
     },
   },
+  "app-step-fails": {
+    id: "app-step-fails",
+    retry: { maxAttempts: 1 },
+    run: async (_payload: unknown, { step }: TaskContext) => {
+      await step.do("fails", { retry: { maxAttempts: 1 } }, async () => {
+        throw new Error("app step failed");
+      });
+    },
+  },
+  /** Throw from the body on its first attempt, and finish on its second. */
+  "app-retries-once": {
+    id: "app-retries-once",
+    retry: { maxAttempts: 2, backoff: "fixed", minDelay: 10, maxDelay: 10 },
+    run: async (payload: { key: string }) => {
+      if (appBump(`retry:${payload.key}`) === 1) throw new Error("first attempt");
+      return "second";
+    },
+  },
 };
 
 interface PassRunStub {
@@ -1757,8 +1851,41 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
         }),
     },
   });
-  const sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  let sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  if (appControl.inflateErrors) sent = sent.pipeThrough(withInflatedErrors(appControl.inflateErrors));
   return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+}
+
+/** Frames whose errors carry a name and a message of the given lengths. */
+function withInflatedErrors(size: { name: number; message: number }): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  const inflate = (v: unknown): void => {
+    if (v === null || typeof v !== "object") return;
+    for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
+      if (k === "error" && child !== null && typeof child === "object" && "message" in child) {
+        Object.assign(child, { name: "N".repeat(size.name), message: "m".repeat(size.message) });
+      } else {
+        inflate(child);
+      }
+    }
+  };
+  return new TransformStream({
+    transform(chunk, c) {
+      buffered += decoder.decode(chunk, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop()!;
+      for (const line of lines) {
+        const frame = line ? (JSON.parse(line) as unknown) : undefined;
+        inflate(frame);
+        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
+      }
+    },
+    flush(c) {
+      if (buffered) c.enqueue(encoder.encode(buffered));
+    },
+  });
 }
 
 /** Frames as an older SDK sends them: a step frame without its clock. */

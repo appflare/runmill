@@ -37,6 +37,7 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { counters } from "./fixtures/worker";
+import { editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -187,14 +188,17 @@ describe("parked queue items", () => {
     await waitFor(() => q.stats(), (s) => s.parked === 1);
     const passOf = () =>
       runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
-        Number(state.storage.sql.exec(`SELECT pass FROM run`).toArray()[0]!.pass)
+        Number(readRun(state)!.pass)
       );
     const parkedAt = await passOf();
 
     await strand(runId, 61_000);
     // The wake that was due opened a pass and its object reset under it.
     await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET pass = pass + 1, pass_log = json_set(pass_log, '$.pass', pass + 1)`);
+      editRun(state, (run) => {
+        run.pass += 1;
+        run.passLog = { ...run.passLog, pass: run.pass };
+      });
     });
     // The reset itself, in a call of its own so the write above is kept.
     await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {

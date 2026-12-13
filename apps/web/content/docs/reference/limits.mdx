@@ -27,11 +27,14 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 
 | Limit | Value | What happens at the limit |
 | --- | --- | --- |
-| Inline payload, output, or step result (no `payloads.spillTo`) | 1 MiB serialized | Trigger rejected, or the run fails with an `EngineError` naming the option |
-| Spill threshold (with `payloads.spillTo`) | 128 KiB default, configurable | Larger values move to R2; see [Large payloads](/docs/guides/large-payloads) |
+| Inline payload, output, or step result (no `payloads.spillTo`) | 1 MiB serialized | Trigger rejected, or the run fails with an `EngineError` naming the option. A run keeps its payload and output in one stored value; if storage refuses that value when the run completes, the run fails with an `EngineError` saying so, and the output is dropped. A step storage refuses fails the same way |
+| Error name, message and stack a run keeps | 256, 8,192 and 16,384 characters | Longer text is cut and ends with `… [N more characters cut]`. This holds for a run's error, a step's and an attempt's, whether the engine or an app recorded it, so an error is never too large to store |
+| Spill threshold (with `payloads.spillTo`) | 128 KiB default, configurable from 1 byte to 1 MiB | Larger values move to R2; see [Large payloads](/docs/guides/large-payloads). A threshold above 1 MiB is refused when the Worker starts, as a value under it would stay in the run's record, which holds at most 1 MiB of one |
 | Queue shards | 1 to 64 | `createRunmill` rejects the config |
 | Queue concurrency | default 100, no upper cap | Applies per `concurrencyKey` lane, so it is a per-tenant limit, not a global one |
 | `concurrencyKey` length | 1 to 128 characters | Trigger rejected |
+| `idempotencyKey` length | at most 512 characters | Trigger rejected with an `EngineError` |
+| Waitpoint token id length | at most 512 characters | `wait.forToken` fails the run with an `EngineError`; `wait.createToken` and `wait.complete` throw one; `POST /api/waitpoints/:id/complete` answers `400` |
 | Log lines per run | newest 2,000 kept, configurable via `logs.keep` | Older lines drop silently |
 | Stream chunks per stream | first 10,000 kept, configurable via `streams.keep` | Later chunks drop silently |
 | Retention | 14 days completed, 60 days failed, configurable | Run data deleted, optionally archived first; see [Retention](/docs/guides/retention) |
@@ -59,6 +62,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Dynamic schedule interval | `every`, and the gap between two runs of a `cron`, at least 1 minute by default, configurable via `schedules.minInterval` down to 1 second | `schedules.create`, `schedules.update` and the schedule object itself reject a shorter one. A cron's gaps are measured on its own wall clock, so a daylight-saving change does not shorten them. Schedules defined in code are not held to it |
 | Dynamic schedules | none | There is no cap on how many schedules an environment, task, or owner holds. Each schedule is its own object, and the directories that list them hold one small row per schedule. Every active schedule also holds a lease on the environment's alert hub; see [the alert hub](#the-alert-hub-and-schedules) for what that costs |
 | Schedules per listing | 100 by default, 500 maximum | `schedules.list` and `GET /api/schedules` page with a cursor. A listing by `externalId` reads one owner directory; a listing without one reads all sixteen directory shards |
+| Dynamic schedule `id` length | at most 256 characters | `schedules.create` and `schedules.update` reject the schedule with an `EngineError` |
 | Dynamic schedule tags and `concurrencyKey` | the trigger's limits: 10 tags of 1 to 128 characters, a key of 1 to 128 characters | `schedules.create` rejects the schedule |
 
 A run keeps one span row per step execution, wait, and child run, up to
