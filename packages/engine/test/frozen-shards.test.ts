@@ -120,7 +120,7 @@ for (const [v, frozen] of Object.entries(FROZEN_SHARDS)) {
       await expectQueueLanesInStep(name);
     });
 
-    it("an index shard and a tag object: the same rows, newest created first", async () => {
+    it("an index shard and a tag object: the same rows, newest listed first", async () => {
       const e = `frozeni${version}x${++seq}`;
       const index = frozen.index!;
       const [bucket, shardNo] = index.key.split(":").map(Number) as [number, number];
@@ -130,9 +130,9 @@ for (const [v, frozen] of Object.entries(FROZEN_SHARDS)) {
       const tagName = tagDOName(e, tag.key);
       await rebuild(version, "tag", tagName, e, tag);
       const expected = [...index.rows.index_run!]
-        .sort((a, b) => Number(b.created_at) - Number(a.created_at) || String(b.run_id).localeCompare(String(a.run_id)))
+        .sort((a, b) => Number(b.listed_at) - Number(a.listed_at) || String(b.run_id).localeCompare(String(a.run_id)))
         .map((r) => r.run_id);
-      const times = index.rows.index_run!.map((r) => Number(r.created_at));
+      const times = index.rows.index_run!.map((r) => Number(r.listed_at));
       type I = { indexQuery(a: unknown): Promise<IndexRow[]>; tagQuery(a: unknown): Promise<IndexRow[]> };
       const listed = await stubOf<I>(indexName).indexQuery({
         env: e,

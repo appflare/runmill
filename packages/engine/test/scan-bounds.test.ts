@@ -98,8 +98,9 @@ async function count(stub: DurableObjectStub, statement: string, ...params: unkn
   });
 }
 
-const INDEX_ROW = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at, attempts)
-  VALUES (?, 'simple', ?, 'q', ?, ?, ?, ?, 1)`;
+/** A row listed when it was created: the third value is both. */
+const INDEX_ROW = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, started_at, finished_at, attempts)
+  VALUES (?1, 'simple', ?2, 'q', ?3, ?3, ?4, ?5, ?6, 1)`;
 
 const row = (status: IndexRow["status"], at = Date.now()): IndexRow => ({
   runId: newRunId(),
@@ -107,6 +108,7 @@ const row = (status: IndexRow["status"], at = Date.now()): IndexRow => ({
   status,
   queue: "q",
   createdAt: at,
+  listedAt: at,
   updatedAt: at,
   startedAt: at,
   finishedAt: status === "running" ? undefined : at,
@@ -175,8 +177,8 @@ describe("index and tag objects", () => {
       // walks the time index newest first passes every other row first.
       await fill(
         stub,
-        `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, attempts, schedule_key)
-           VALUES (?, 'simple', 'completed', 'q', ?, ?, 1, ?)`,
+        `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, attempts, schedule_key)
+           VALUES (?1, 'simple', 'completed', 'q', ?2, ?2, ?3, 1, ?4)`,
         5_003,
         (i) => {
           const at = now - i;
@@ -266,7 +268,7 @@ describe("index and tag objects", () => {
     expect((await reads(stub)).read).toBeLessThanOrEqual(10);
   });
 
-  it("a lean object refuses to delete a row without the run's creation time, rather than read every row", async () => {
+  it("a lean object refuses to delete a row without the run's listing time, rather than read every row", async () => {
     for (const role of ["index", "tag"] as const) {
       const envName = `bounds-delete-${role}-${++seq}`;
       const key = role === "index" ? "1:0" : "t";
@@ -275,20 +277,20 @@ describe("index and tag objects", () => {
       if (role === "index") await stub.upsertIndexRun({ env: envName, key, row: r });
       else await stub.upsertTagRun({ env: envName, key, row: r });
       const lean = (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
-      const del = (createdAt?: number) =>
-        role === "index" ? stub.deleteIndexRun(r.runId, createdAt) : stub.deleteTagRun(r.runId, createdAt);
+      const del = (listedAt?: number) =>
+        role === "index" ? stub.deleteIndexRun(r.runId, listedAt) : stub.deleteTagRun(r.runId, listedAt);
       const held = () => count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id = ?`, r.runId);
       if (lean) {
-        await expect(del()).rejects.toThrow(/creation time/);
+        await expect(del()).rejects.toThrow(/listing time/);
         expect(await held()).toBe(1);
       }
-      await del(r.createdAt);
+      await del(r.listedAt);
       expect(await held()).toBe(0);
     }
   });
 
-  it("a page of a shard walk or a listing deep inside a shard reads what it returns, in creation order", async () => {
-    // 5,000 rows, created a millisecond apart, whose run ids sort the other
+  it("a page of a shard walk or a listing deep inside a shard reads what it returns, in listing order", async () => {
+    // 5,000 rows, listed a millisecond apart, whose run ids sort the other
     // way round: a walk that followed run ids would page out of order.
     const envName = `bounds-deep-${++seq}`;
     const stub = stubOf(env.RUNMILL, indexDOName(envName, 1, 0));
@@ -305,7 +307,7 @@ describe("index and tag objects", () => {
 
     // A walk to the end, a page of 100 at a time: every row once, oldest first.
     const walked: string[] = [];
-    let after: { createdAt: number; runId: RunId } | undefined;
+    let after: { listedAt: number; runId: RunId } | undefined;
     for (let page = 0; page < 60; page++) {
       const rows: IndexRow[] = await stub.indexScan({ ...window, after, limit: 100 });
       const r = await reads(stub);
@@ -314,7 +316,7 @@ describe("index and tag objects", () => {
       walked.push(...rows.map((x) => x.runId));
       if (rows.length < 100) break;
       const last = rows[rows.length - 1]!;
-      after = { createdAt: last.createdAt, runId: last.runId };
+      after = { listedAt: last.listedAt, runId: last.runId };
     }
     expect(walked).toEqual(Array.from({ length: N }, (_, i) => id(i)));
 
@@ -346,7 +348,7 @@ describe("index and tag objects", () => {
     await sleep(700);
     await watch(stub);
     // The walk's statement, as `watch` records it (its first 70 characters).
-    const WALK = "SELECT created_at, run_id, status, updated_at FROM index_run";
+    const WALK = "SELECT listed_at, run_id, status, updated_at FROM index_run";
     const walkedBy = (by: Record<string, number>) =>
       Object.entries(by)
         .filter(([text]) => text.includes(WALK))

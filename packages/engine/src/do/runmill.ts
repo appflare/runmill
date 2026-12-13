@@ -1390,7 +1390,7 @@ interface RunnerGoneStubApi {
 
 interface IndexStubApi {
   upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-  deleteIndexRun(runId: RunId, createdAt: number): Promise<void>;
+  deleteIndexRun(runId: RunId, listedAt: number): Promise<void>;
 }
 
 interface TokenStubApi {
@@ -1426,7 +1426,7 @@ interface TokenDirectoryStubApi {
 
 interface TagStubApi {
   upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-  deleteTagRun(runId: RunId, createdAt: number): Promise<void>;
+  deleteTagRun(runId: RunId, listedAt: number): Promise<void>;
 }
 
 interface AlertStubApi {
@@ -1987,7 +1987,7 @@ const READ_ROW_PRUNE_INTERVAL_MS = 60_000;
  * backstop, since a run deletes its own rows when it expires.
  */
 const PRUNE_LAPS_PER_RETENTION = 24;
-/** A point in `(created_at, run_id)` order: a lean index row's primary key. */
+/** A point in `(listed_at, run_id)` order: a lean index row's primary key. */
 type PrunePoint = [number, string];
 /** Where every lap starts: before any row. */
 const LAP_START: PrunePoint = [Number.MIN_SAFE_INTEGER, ""];
@@ -2006,16 +2006,16 @@ interface PruneCursor {
 }
 /**
  * A shard walk's place (see `indexScan`) as its row stores it: the last row
- * read, as JSON `[createdAt, runId]`.
+ * read, as JSON `[listedAt, runId]`.
  */
 function scanCursorText(cursor: IndexScanCursor | undefined): string | null {
-  return cursor === undefined ? null : JSON.stringify([cursor.createdAt, cursor.runId]);
+  return cursor === undefined ? null : JSON.stringify([cursor.listedAt, cursor.runId]);
 }
 
 function scanCursorOf(raw: unknown): IndexScanCursor | undefined {
   if (typeof raw !== "string") return undefined;
-  const [createdAt, runId] = JSON.parse(raw) as [number, RunId];
-  return { createdAt, runId };
+  const [listedAt, runId] = JSON.parse(raw) as [number, RunId];
+  return { listedAt, runId };
 }
 
 /**
@@ -3648,9 +3648,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // committed with the row that makes it terminal, exactly as `#update`
       // commits one with a status flip.
       //
-      // The row names the index bucket its first index write goes to, so
-      // that write has nothing of its own to record (see `#indexWrite`).
-      const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, createdAt).name };
+      // The run is listed from this write on, under this time: its first
+      // index write follows, and every index write and delete after it,
+      // across resets and retries, carries the same time and goes to the
+      // same index object, both recorded here (see `#indexWrite`).
+      const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, now).name, listedAt: now };
       // A run whose task this Worker serves opens its first pass in the
       // write that stores it (see `#passOpening`). One that is born canceled
       // runs nothing, and one whose task lives elsewhere opens its pass
@@ -5387,8 +5389,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Write the run status to its index row. Await and retry the write so a
      * Durable Object reset cannot lose a final status. The row lives in one
      * index object for the run's whole life, the one `index_state.at` names,
-     * so every write replaces the row the last one left: the bucket the run
-     * was created in, recorded at start. A run deleted while its write was
+     * keyed by `index_state.listedAt`, so every write replaces the row the
+     * last one left: both are recorded by the start that stores the run, the
+     * write before its first index write, and the bucket is that of
+     * `listedAt`. A retried or repeated write, or one after a reset, carries
+     * the same key and lands on the same row. A run deleted while its write was
      * out (`#indexGone`) removes the row that write put there, which no one
      * else knows about.
      *
@@ -5410,11 +5415,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // list as live for good, because live rows never expire.
       const updatedAt = run.updatedAt;
       const env = this.#who().env;
-      const state = run.indexState;
-      // Recorded before the write goes out, so a write that lands while its
-      // caller sees a failure is still a row the run knows about.
-      const name = state.at ?? this.#indexTarget(run.id, run.createdAt).name;
-      if (state.at === undefined) this.#setIndexState({ ...state, at: name });
+      const { name, listedAt } = this.#indexPlace(run);
       // The object's key, `<bucket>:<shard>`, ends its name.
       const key = name.split(":").slice(-2).join(":");
       const latestVersion = this.#versionAt(Number.MAX_SAFE_INTEGER);
@@ -5425,6 +5426,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         queue: this.#baseQueue(),
         errorName: run.error?.name,
         createdAt: run.createdAt,
+        listedAt,
         updatedAt,
         // Carried on the row so the metrics plane can take per-task durations
         // without opening one run object per row.
@@ -5463,7 +5465,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#indexGone()) {
         // Deleted while the write was out: the row it put there is no one's.
         try {
-          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
         } catch (err) {
           console.error(`[runmill] index cleanup for ${run.id} failed`, err);
           landed = false;
@@ -5482,7 +5484,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
           if (this.#indexGone()) {
             await retryDOCall(() =>
-              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, run.createdAt)
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
             );
           }
         } catch (err) {
@@ -5493,17 +5495,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return landed;
     }
 
-    /** The index object the row of a run created at `createdAt` is written to, from its start. */
-    #indexTarget(runId: RunId, createdAt: number): { name: string; bucket: number; shard: number } {
+    /** The index object the row of a run listed at `listedAt` is written to. */
+    #indexTarget(runId: RunId, listedAt: number): { name: string; bucket: number; shard: number } {
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
       const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
-      const bucket = Math.floor(createdAt / bucketMs);
+      const bucket = Math.floor(listedAt / bucketMs);
       const shard = shardOf(runId, shards);
       return { name: indexDOName(this.#who().env, bucket, shard), bucket, shard };
     }
 
-    #setIndexState(state: IndexState): void {
-      this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: state.at } satisfies IndexState));
+    /**
+     * Where the run's index row is, and the time that keys it there, as its
+     * start recorded them. A run row without them, which only rung 32 of the
+     * ladder leaves, lists under its creation time.
+     */
+    #indexPlace(run: RunRow): { name: string; listedAt: number } {
+      const listedAt = run.indexState.listedAt ?? run.createdAt;
+      return { name: run.indexState.at ?? this.#indexTarget(run.id, listedAt).name, listedAt };
     }
 
     /**
@@ -5865,18 +5873,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
         }
         // Delete index rows first because `deleteAll` removes the run identity.
-        const { at } = this.#loadRun()?.indexState ?? run.indexState;
-        if (at !== undefined) {
-          try {
-            await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
-          } catch (err) {
-            console.error(`[runmill] index cleanup for ${run.id} failed`, err);
-          }
+        const { name, listedAt } = this.#indexPlace(run);
+        try {
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
+        } catch (err) {
+          console.error(`[runmill] index cleanup for ${run.id} failed`, err);
         }
         for (const tag of run.tags) {
           try {
             await retryDOCall(() =>
-              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, run.createdAt)
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
             );
           } catch (err) {
             console.error(`[runmill] tag cleanup "${tag}" for ${run.id} failed`, err);
@@ -10869,18 +10875,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the write was kept.
      */
     #writeIndexRow(r: IndexRow): boolean {
-      // A lean row is keyed by when the run was created, which every write
-      // carries and which never changes (see `index_run` in `layout.ts`).
+      // A lean row is keyed by when the run was first listed, which every
+      // write carries and which never changes (see `index_run` in `layout.ts`).
       // A run's schedule never changes either, and is not written again: an
       // update that names a column of `index_run_schedule` rewrites the
       // row's entry there, a second row for every write of a scheduled run.
-      const key = this.#object!.layout === "lean" ? "created_at, run_id" : "run_id";
+      const key = this.#object!.layout === "lean" ? "listed_at, run_id" : "run_id";
       const cursor = this.#sql.exec(
         `INSERT INTO index_run
-           (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
-            parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version,
-            code_tag)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (run_id, task_id, status, queue, error_name, created_at, listed_at, updated_at, started_at,
+            finished_at, parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted,
+            code_version, code_tag)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(${key}) DO UPDATE SET
            status = excluded.status,
            queue = excluded.queue,
@@ -10905,6 +10911,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.queue ?? null,
         r.errorName ?? null,
         r.createdAt,
+        r.listedAt,
         r.updatedAt,
         r.startedAt ?? null,
         r.finishedAt ?? null,
@@ -10923,8 +10930,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The walk's place, from `_rm_meta` once per wake: JSON `[createdAt,
-     * runId]`, and at the end of a lap `[createdAt, runId, lapAt]`.
+     * The walk's place, from `_rm_meta` once per wake: JSON `[listedAt,
+     * runId]`, and at the end of a lap `[listedAt, runId, lapAt]`.
      */
     #pruneCursor(): PruneCursor {
       if (this.#pruneFrom === undefined) {
@@ -10951,6 +10958,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         queue: r.queue === null ? undefined : String(r.queue),
         errorName: r.error_name === null ? undefined : String(r.error_name),
         createdAt: Number(r.created_at),
+        listedAt: Number(r.listed_at),
         updatedAt: Number(r.updated_at),
         // Null for a live run, and for any row an engine before v10 wrote.
         startedAt: r.started_at === null || r.started_at === undefined ? undefined : Number(r.started_at),
@@ -10979,25 +10987,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Delete a run's row. `createdAt` is the run's, which finds a lean row by
+     * Delete a run's row. `listedAt` is the run's, which finds a lean row by
      * its key. A lean object refuses a call without it rather than look
      * through every row for the id.
      */
-    async deleteIndexRun(runId: RunId, createdAt: number): Promise<void> {
+    async deleteIndexRun(runId: RunId, listedAt: number): Promise<void> {
       // A shard that never stored a row has none to delete, and stays empty.
       if (!this.#hasStorage()) return;
-      this.#deleteRow(runId, createdAt);
+      this.#deleteRow(runId, listedAt);
     }
 
     /** Delete one index or tag row, by its key where the layout has one. */
-    #deleteRow(runId: RunId, createdAt: number): void {
+    #deleteRow(runId: RunId, listedAt: number): void {
       if (this.#object!.layout === "lean") {
-        if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) {
+        if (typeof listedAt !== "number" || !Number.isFinite(listedAt)) {
           throw new EngineError(
-            `deleting index row ${runId} needs the run's creation time, which keys a row here; without it the delete would read every row`
+            `deleting index row ${runId} needs the run's listing time, which keys a row here; without it the delete would read every row`
           );
         }
-        this.#sql.exec(`DELETE FROM index_run WHERE created_at = ? AND run_id = ?`, createdAt, runId);
+        this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, listedAt, runId);
       } else {
         this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
       }
@@ -11093,11 +11101,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * The retention cleanup of a lean index or tag object, which has no index
-     * of finished rows. It walks the rows in primary key order, by creation
+     * of finished rows. It walks the rows in primary key order, by listing
      * and then run id, deleting each finished row whose retention has run out
      * since it finished (its last write, `updated_at`) and passing the rest.
-     * No run finishes before it was created, so the walk goes no further than
-     * rows created before the later of the two cutoffs (`end`): none after it
+     * No run finishes before it was listed, so the walk goes no further than
+     * rows listed before the later of the two cutoffs (`end`): none after it
      * can have expired. A pass reads at most `READ_ROW_PRUNE_BATCH` rows.
      *
      * A row the walk passed, or one written behind it, may expire later, so
@@ -11116,7 +11124,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * stored a place (one pass, or nothing kept) stores no wait either, and a
      * wake after a reset reads that one pass again.
      *
-     * The bound, for any pattern of resets: with at most `L` rows created
+     * The bound, for any pattern of resets: with at most `L` rows listed
      * before `end`, a row is gone within `2 * (floor(L / READ_ROW_PRUNE_BATCH)
      * + 1)` passes after it expires: the rest of the lap under way, and the
      * next lap up to it. A pass runs on a write, at once while a lap is under
@@ -11134,9 +11142,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const [at, id] = cursor.at;
       const rows = this.#sql
         .exec(
-          `SELECT created_at, run_id, status, updated_at FROM index_run
-             WHERE (created_at, run_id) > (?, ?) AND created_at < ?
-             ORDER BY created_at, run_id LIMIT ?`,
+          `SELECT listed_at, run_id, status, updated_at FROM index_run
+             WHERE (listed_at, run_id) > (?, ?) AND listed_at < ?
+             ORDER BY listed_at, run_id LIMIT ?`,
           at,
           id,
           end,
@@ -11147,13 +11155,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const status = row.status as RunStatus;
         const before = status === "failed" ? failedBefore : status === "completed" || status === "canceled" ? doneBefore : undefined;
         if (before !== undefined && Number(row.updated_at) < before) {
-          this.#sql.exec(`DELETE FROM index_run WHERE created_at = ? AND run_id = ?`, row.created_at, row.run_id);
+          this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, row.listed_at, row.run_id);
         } else {
           cursor.kept++;
         }
       }
       const last = rows[rows.length - 1];
-      if (last !== undefined) cursor.at = [Number(last.created_at), String(last.run_id)];
+      if (last !== undefined) cursor.at = [Number(last.listed_at), String(last.run_id)];
       if (rows.length === READ_ROW_PRUNE_BATCH) {
         // More to read: the next write goes on from here, and so does a new
         // instance if the walk kept rows a reset would read again.
@@ -11187,7 +11195,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       drifted?: boolean;
       codeVersion?: string;
       /**
-       * Only rows below this point: created before `at`, or at `at` with a run
+       * Only rows below this point: listed before `at`, or at `at` with a run
        * id below `runId` ("" takes none at `at`). A listing's next page.
        */
       before?: { at: number; runId: string };
@@ -11203,7 +11211,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("index", "indexQuery");
       // Below a row, the window ends at that row's time (see `#newestRows`).
       const until = args.before === undefined ? args.until : Math.min(args.until, args.before.at);
-      const where: string[] = [`created_at >= ?`, `created_at <= ?`];
+      const where: string[] = [`listed_at >= ?`, `listed_at <= ?`];
       const params: (string | number)[] = [args.since, until];
       if (args.status) {
         where.push(`status = ?`);
@@ -11218,11 +11226,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The newest created `limit` index rows matching `where`, newest first,
-     * and rows created in the same millisecond by run id, highest first, so a
+     * The newest listed `limit` index rows matching `where`, newest first,
+     * and rows listed in the same millisecond by run id, highest first, so a
      * page boundary inside one millisecond is a position the next page
      * resumes from (`before`). That is the order of the lean primary key and
-     * of a full object's `index_run_created`, read backwards, so the rows
+     * of a full object's `index_run_listed`, read backwards, so the rows
      * come off it as they are, and a page reads the rows it returns and the
      * ones its filters pass over, never the whole window.
      */
@@ -11239,24 +11247,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // to it rather than reading down from the end (see `indexScan`). A
         // caller with a window of its own ends it there as well
         // (`indexQuery`): of two upper bounds, the plan may seek by either.
-        where.push(`created_at <= ?`, `(created_at, run_id) < (?, ?)`);
+        where.push(`listed_at <= ?`, `(listed_at, run_id) < (?, ?)`);
         params.push(before.at, before.at, before.runId);
       }
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
       return this.#sql
-        .exec(`SELECT * FROM index_run ${clause} ORDER BY created_at DESC, run_id DESC LIMIT ?`, ...params, limit)
+        .exec(`SELECT * FROM index_run ${clause} ORDER BY listed_at DESC, run_id DESC LIMIT ?`, ...params, limit)
         .toArray()
         .map((raw) => this.#readIndexRow(raw));
     }
 
     /**
-     * One page of this shard's rows in creation order, oldest first, for a
+     * One page of this shard's rows in listing order, oldest first, for a
      * caller that walks a shard to its end rather than taking the newest few.
      *
      * `indexQuery` answers a listing: newest first, capped, one call per shard.
      * A bulk action resolving a filter, or a destroy, reads every row of a
      * shard instead, a page at a time. A row never moves in this order (its
-     * creation time and id never change), so `after`, the last row of the
+     * listing time and id never change), so `after`, the last row of the
      * previous page, is a stable cursor: the same page read twice returns the
      * same rows, and a walk resumed after a reset continues where it stopped,
      * whatever rows it deleted meanwhile.
@@ -11288,8 +11296,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // window's start: with a plain range and a row value both, SQLite
       // seeks by the range and filters by the row value, so every page would
       // read the shard again from the window's start.
-      const from = args.after === undefined ? args.since : Math.max(args.since, args.after.createdAt);
-      const where: string[] = [`created_at >= ?`, `created_at <= ?`];
+      const from = args.after === undefined ? args.since : Math.max(args.since, args.after.listedAt);
+      const where: string[] = [`listed_at >= ?`, `listed_at <= ?`];
       const params: (string | number)[] = [from, args.until];
       if (args.status) {
         where.push(`status = ?`);
@@ -11301,14 +11309,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#rowFilters(args, where, params);
       if (args.after !== undefined) {
-        where.push(`(created_at, run_id) > (?, ?)`);
-        params.push(args.after.createdAt, args.after.runId);
+        where.push(`(listed_at, run_id) > (?, ?)`);
+        params.push(args.after.listedAt, args.after.runId);
       }
       params.push(args.limit);
       return this.#sql
         .exec(
           `SELECT * FROM index_run WHERE ${where.join(" AND ")}
-           ORDER BY created_at ASC, run_id ASC LIMIT ?`,
+           ORDER BY listed_at ASC, run_id ASC LIMIT ?`,
           ...params
         )
         .toArray()
@@ -11341,7 +11349,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // through a temporary B-tree, and every row it puts there is read again
       // and billed as a read, so a grouped query costs two reads per row and
       // the two it took (series, then tasks) cost four. The range itself is
-      // one read per row in creation order, and the groups are
+      // one read per row in listing order, and the groups are
       // few (series buckets × statuses × tasks), so counting them here costs
       // little.
       const width = Math.max(1, args.bucketMs);
@@ -11350,8 +11358,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const byTask = new Map<string, number>();
       for (const row of this.#sql
         .exec(
-          `SELECT created_at, status, task_id FROM index_run
-           WHERE created_at >= ? AND created_at <= ?`,
+          `SELECT listed_at, status, task_id FROM index_run
+           WHERE listed_at >= ? AND listed_at <= ?`,
           args.since,
           args.until
         )
@@ -11372,17 +11380,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const tasks = [...byTask].map(([taskId, runs]) => ({ taskId, runs }));
 
-      // Newest created finished rows first, so the sample is a recency slice
+      // Newest listed finished rows first, so the sample is a recency slice
       // when the shard holds more finished runs than the caps allow.
       const samples: Array<{ taskId: string; at: number; durationMs: number }> = [];
       const perTask = new Map<string, number>();
       let capped = false;
       for (const raw of this.#sql
         .exec(
-          `SELECT task_id, created_at, started_at, finished_at FROM index_run
-           WHERE created_at >= ? AND created_at <= ?
+          `SELECT task_id, listed_at, started_at, finished_at FROM index_run
+           WHERE listed_at >= ? AND listed_at <= ?
              AND started_at IS NOT NULL AND finished_at IS NOT NULL
-           ORDER BY created_at DESC, run_id DESC LIMIT ?`,
+           ORDER BY listed_at DESC, run_id DESC LIMIT ?`,
           args.since,
           args.until,
           // One extra row tells the caller a cap was reached.
@@ -11405,7 +11413,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // backwards. Drop it rather than let it drag a percentile negative.
         if (durationMs < 0) continue;
         perTask.set(taskId, taken + 1);
-        samples.push({ taskId, at: Number(r.created_at), durationMs });
+        samples.push({ taskId, at: Number(r.listed_at), durationMs });
       }
       return { buckets, tasks, samples, capped };
     }
@@ -16067,7 +16075,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Scan the next slice of index objects into the member snapshot.
      *
      * The walk goes oldest bucket to newest, shard by shard inside each bucket,
-     * and in creation order, `(created_at, run_id)`, inside each shard
+     * and in listing order, `(listed_at, run_id)`, inside each shard
      * (`indexScan`). A row's place in that order never changes, which is what
      * gives the walk a cursor that survives a reset: the last row read. Like a run listing
      * (`queryRunsPage`), it takes an arbitrary time range by reading a bounded
@@ -16128,7 +16136,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // A full page means the shard may hold more, so the next slice
           // resumes on the same target from the last id read.
           const last = rows[rows.length - 1]!;
-          cursor = { createdAt: last.createdAt, runId: last.runId };
+          cursor = { listedAt: last.listedAt, runId: last.runId };
         } else {
           cursor = undefined;
           shard += 1;
@@ -16692,18 +16700,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Remove a deleted run from stored tag results and live views. `createdAt`
+     * Remove a deleted run from stored tag results and live views. `listedAt`
      * as `deleteIndexRun` takes it.
      */
-    async deleteTagRun(runId: RunId, createdAt: number): Promise<void> {
+    async deleteTagRun(runId: RunId, listedAt: number): Promise<void> {
       // A tag no run ever carried holds nothing to remove, and is not created
       // by being asked to.
       if (!this.#hasStorage()) return;
-      this.#deleteRow(runId, createdAt);
+      this.#deleteRow(runId, listedAt);
       this.#broadcast({ type: "remove", runId });
     }
 
-    /** List this tag's runs, newest created first. */
+    /** List this tag's runs, newest listed first. */
     async tagQuery(args: {
       env: string;
       key: string;
@@ -17007,7 +17015,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * name, resuming exactly where the last tick stopped.
      *
      * The cursor is a bucket, a shard, and the last row read, as
-     * `(created_at, run_id)`, which is what lets a reset land mid-bucket
+     * `(listed_at, run_id)`, which is what lets a reset land mid-bucket
      * without re-reading the bucket from the top. Paging after that row
      * rather than re-querying the same window is also what makes the walk
      * independent of its own deletions: a page does not shift under it when
@@ -17041,7 +17049,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           budget.calls -= wave.length;
           consumed += wave.length;
           const last = wave[wave.length - 1]!;
-          cursor = { createdAt: last.createdAt, runId: last.runId };
+          cursor = { listedAt: last.listedAt, runId: last.runId };
           const results = await Promise.all(
             wave.map((row) =>
               retryDOCall(() =>

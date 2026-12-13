@@ -8,9 +8,10 @@ import type { RunStatus } from "../do/model";
 /**
  * Run status queries use sharded index Durable Objects. Each object is keyed
  * by environment, time bucket, and a shard derived from the run id; a run's
- * row lives in the bucket of its creation time, and stays there as the run
- * changes. Run objects write the rows, and queries merge results from every
- * matching bucket and shard. This path does not use D1.
+ * row lives in the bucket of its listing time (`IndexRow.listedAt`), and
+ * stays there as the run changes. Run objects write the rows, and queries
+ * merge results from every matching bucket and shard. This path does not use
+ * D1.
  */
 
 export const DEFAULT_INDEX_SHARDS = 4;
@@ -92,7 +93,18 @@ export interface IndexRow {
   status: RunStatus;
   queue?: string;
   errorName?: string;
+  /** When the run was triggered (enqueued, or started directly). */
   createdAt: number;
+  /**
+   * When the run first entered the listing, fixed from then on: the time
+   * its run object stored it, just before its first index write. A run
+   * that starts at once is listed within milliseconds of `createdAt`; one
+   * that was delayed, or waited in a backlogged or paused queue, is listed
+   * when it starts. A canceled run that never started is listed when the
+   * cancel was applied. Listings are ordered by it, newest first, and
+   * `since`/`until` bound it.
+   */
+  listedAt: number;
   updatedAt: number;
   /**
    * First replay pass. Absent for a run that never executed and for rows an
@@ -164,7 +176,7 @@ export interface IndexConfig {
 
 export interface RunsQuery {
   env: string;
-  /** Inclusive window of creation times (`createdAt`) in epoch milliseconds. */
+  /** Inclusive window of listing times (`listedAt`) in epoch milliseconds. */
   since: number;
   until: number;
   status?: RunStatus;
@@ -197,31 +209,33 @@ export interface RunsQuery {
   /**
    * Where the previous page ended (its `next`): this page holds the rows after
    * it in listing order. A run keeps its place in that order as it changes,
-   * so paging neither skips a run nor shows one twice.
+   * so paging neither skips a run nor shows one twice, and a run listed
+   * after the first page is newer than every cursor: it comes first in a
+   * new listing, never behind a page already read.
    */
   after?: RunsCursor;
 }
 
 /**
- * A position in a run listing. The listing is ordered newest `createdAt`
+ * A position in a run listing. The listing is ordered newest `listedAt`
  * first; rows that share one are ordered by index shard, then run id from
  * highest. With `runId`, the position is that row, and the rows after it in
- * that order follow. Without it, the position is a time, and the rows created
- * before `createdAt` follow: where a page that spent its read budget before
+ * that order follow. Without it, the position is a time, and the rows listed
+ * before `listedAt` follow: where a page that spent its read budget before
  * it filled stopped, at a bucket boundary.
  */
 export interface RunsCursor {
-  createdAt: number;
+  listedAt: number;
   runId?: RunId;
 }
 
 /**
- * A place in one index shard's rows, oldest created first, for a walk that
+ * A place in one index shard's rows, oldest listed first, for a walk that
  * reads a shard to its end (see `indexScan` on the index object): the last
  * row read.
  */
 export interface IndexScanCursor {
-  createdAt: number;
+  listedAt: number;
   runId: RunId;
 }
 
@@ -264,8 +278,8 @@ const WAVE_ROW_BUDGET = 20_000;
 const MAX_WAVE_TARGETS = 128;
 
 /** Whether `row` comes after `cursor` in listing order (see `RunsCursor`). */
-export function afterCursor(row: { createdAt: number; runId: RunId }, cursor: RunsCursor, shards: number): boolean {
-  if (cursor.runId === undefined || row.createdAt !== cursor.createdAt) return row.createdAt < cursor.createdAt;
+export function afterCursor(row: { listedAt: number; runId: RunId }, cursor: RunsCursor, shards: number): boolean {
+  if (cursor.runId === undefined || row.listedAt !== cursor.listedAt) return row.listedAt < cursor.listedAt;
   const rowShard = shardOf(row.runId, shards);
   const cursorShard = shardOf(cursor.runId, shards);
   if (rowShard !== cursorShard) return rowShard > cursorShard;
@@ -334,7 +348,7 @@ interface IndexQueryStub {
 }
 
 /**
- * One page of a run listing. Rows are sorted by `createdAt`, newest first,
+ * One page of a run listing. Rows are sorted by `listedAt`, newest first,
  * deduplicated by run id, and trimmed to the requested limit. The runs API and
  * dashboard list views call this function from the Worker.
  *
@@ -347,16 +361,16 @@ interface IndexQueryStub {
  * can still use, so what it holds is bounded by the wave, not by the window.
  *
  * It stops once those rows fill the page: a run's row sits in the bucket of
- * its own `createdAt` (see the run's index write), so every row in an older
- * bucket sorts after every row already kept and cannot reach the page. `next` is then the last row. It also stops
- * when the budget is spent first, with the rows found so far (possibly none)
+ * its own `listedAt` (see the run's index write), so every row in an older
+ * bucket sorts after every row already kept and cannot reach the page.
+ * `next` is then the last row. It also stops when the budget is spent first, with the rows found so far (possibly none)
  * and `next` at the boundary of the oldest bucket it read: every row before
  * that boundary is still to come, and every row at or after it is on this
  * page. Paged to the end, the rows are the ones reading every object at once
  * gave, in the same order; the differential test in `listing-waves.test.ts`
  * holds the two side by side.
  *
- * Rows that share a `createdAt` share a bucket, and keep the order reading
+ * Rows that share a `listedAt` share a bucket, and keep the order reading
  * every object in (bucket, shard) order gave them: by shard, then as each
  * object returns them (by run id, highest first). `after` resumes from a row
  * in that order, or from a bucket boundary.
@@ -378,7 +392,7 @@ export async function queryRunsPage(
   const until =
     cursor === undefined
       ? query.until
-      : Math.min(query.until, cursor.runId === undefined ? cursor.createdAt - 1 : cursor.createdAt);
+      : Math.min(query.until, cursor.runId === undefined ? cursor.listedAt - 1 : cursor.listedAt);
   if (until < since) return { runs: [] };
   const firstBucket = Math.floor(since / bucketMs);
   const lastBucket = Math.floor(until / bucketMs);
@@ -408,10 +422,10 @@ export async function queryRunsPage(
           cursorShard === undefined
             ? undefined
             : shard < cursorShard
-              ? { at: cursor!.createdAt, runId: "" }
+              ? { at: cursor!.listedAt, runId: "" }
               : shard === cursorShard
-                ? { at: cursor!.createdAt, runId: cursor!.runId! }
-                : { at: cursor!.createdAt + 1, runId: "" },
+                ? { at: cursor!.listedAt, runId: cursor!.runId! }
+                : { at: cursor!.listedAt + 1, runId: "" },
         limit,
       });
     });
@@ -423,7 +437,7 @@ export async function queryRunsPage(
   for (let hi = lastBucket; hi >= firstBucket; ) {
     const room = Math.floor((budget - spent) / shards);
     // Out of budget: everything from bucket `hi + 1` up is on this page.
-    if (room === 0) return { runs: kept.map((r) => r.row), next: { createdAt: (hi + 1) * bucketMs } };
+    if (room === 0) return { runs: kept.map((r) => r.row), next: { listedAt: (hi + 1) * bucketMs } };
     const lo = Math.max(firstBucket, hi - Math.min(buckets, waveCap, room) + 1);
     const wave: IndexTarget[] = [];
     for (let bucket = lo; bucket <= hi; bucket++) {
@@ -445,7 +459,7 @@ export async function queryRunsPage(
     kept = topRows(kept.concat(ranked), limit);
     if (kept.length >= limit) {
       const last = kept[kept.length - 1]!.row;
-      return { runs: kept.map((r) => r.row), next: { createdAt: last.createdAt, runId: last.runId } };
+      return { runs: kept.map((r) => r.row), next: { listedAt: last.listedAt, runId: last.runId } };
     }
     hi = lo - 1;
     buckets *= 2;
@@ -484,7 +498,7 @@ interface Ranked {
 
 /** Newest first, ties as the all-at-once read left them; one row per run, at most `limit`. */
 function topRows(rows: Ranked[], limit: number): Ranked[] {
-  rows.sort((a, b) => b.row.createdAt - a.row.createdAt || a.t - b.t || a.p - b.p);
+  rows.sort((a, b) => b.row.listedAt - a.row.listedAt || a.t - b.t || a.p - b.p);
   const seen = new Set<string>();
   const out: Ranked[] = [];
   for (const r of rows) {

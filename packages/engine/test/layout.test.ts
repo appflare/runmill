@@ -173,7 +173,7 @@ const catalogueShape = () =>
 const LEAN_ONLY = {
   columns: { queue_item: ["seq", "idem_key"], _rm_meta: ["object"] } as Record<string, string[]>,
   /** Tables keyed otherwise than the ladder's, by these columns in order. */
-  keys: { index_run: ["created_at", "run_id"] } as Record<string, string[]>,
+  keys: { index_run: ["listed_at", "run_id"] } as Record<string, string[]>,
   /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
   reshaped: ["queue_item", "idem", "index_run", "token_directory"],
 };
@@ -229,7 +229,7 @@ describe("the lean layout's shapes", () => {
     expect(indexesOf("idem")).toEqual({ idem_expiry: "(expires_at)" });
     expect(indexesOf("token_directory")).toEqual({});
     expect(indexesOf("index_run")).toEqual({
-      index_run_schedule: "(schedule_key, created_at, run_id) WHERE schedule_key IS NOT NULL",
+      index_run_schedule: "(schedule_key, listed_at, run_id) WHERE schedule_key IS NOT NULL",
     });
     const indexes = indexesOf("queue_item");
     expect(indexes).toEqual({
@@ -364,6 +364,7 @@ describe("a new object of each role", () => {
       taskId: "simple",
       status: "completed",
       createdAt: Date.now(),
+      listedAt: Date.now(),
       updatedAt: Date.now(),
     });
     const dirEntry = {
@@ -469,12 +470,12 @@ describe("a new object of each role", () => {
         limit: 10,
       })
     ).toEqual([]);
-    await stubOf<{ deleteIndexRun(id: RunId, createdAt: number): Promise<void> }>(index).deleteIndexRun("run_x" as RunId, 1);
+    await stubOf<{ deleteIndexRun(id: RunId, listedAt: number): Promise<void> }>(index).deleteIndexRun("run_x" as RunId, 1);
     const tag = tagDOName(e, "red");
     expect(await stubOf<{ tagQuery(a: unknown): Promise<IndexRow[]> }>(tag).tagQuery({ env: e, key: "red" })).toEqual(
       []
     );
-    await stubOf<{ deleteTagRun(id: RunId, createdAt: number): Promise<void> }>(tag).deleteTagRun("run_x" as RunId, 1);
+    await stubOf<{ deleteTagRun(id: RunId, listedAt: number): Promise<void> }>(tag).deleteTagRun("run_x" as RunId, 1);
     const queue = queueDOName(e, "idle");
     const stats = await stubOf<{ stats(): Promise<QueueStats>; resumeQueue(): Promise<QueueStats> }>(queue).stats();
     expect(stats.pending).toBe(0);
@@ -807,15 +808,15 @@ describe("objects written at format 25", () => {
       // Nothing was rebuilt: the old object still holds every table.
       expect((await namesIn(name)).tables.length, name).toBe(Object.keys(LEAN_TABLES).length);
     }
-    // The index shard lists by creation from rung 32 on: its update-order
-    // index gave way to one in creation order, and its schedule index
+    // The index shard lists by listing time from rung 32 on: its update-order
+    // index gave way to one in that order, and its schedule index
     // follows. Its index of finished rows stays, for its retention cleanup.
     // A run object's empty `index_run` keeps what the ladder gave it.
     const indexes = async (name: string) =>
       (await namesIn(name)).indexes.filter((n) => n.startsWith("index_run_")).sort();
     expect(await indexes(indexDOName(e, bucket, listedShard))).toEqual([
-      "index_run_created",
       "index_run_expiry",
+      "index_run_listed",
       "index_run_schedule",
     ]);
     expect(await indexes(runDOName(e, fresh))).toEqual(["index_run_expiry", "index_run_schedule", "index_run_updated"]);

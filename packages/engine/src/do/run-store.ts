@@ -100,9 +100,14 @@ export interface VersionRow {
   at: number;
 }
 
-/** Where a run's index row is: `at` names the index object that holds it, for good (see `#indexWrite`). */
+/**
+ * Where a run's index row is, both set by the run's start for good (see
+ * `#indexWrite`): `at` names the index object that holds it, and `listedAt`
+ * is when the run was first listed, which keys the row there and orders it.
+ */
 export interface IndexState {
   at?: string;
+  listedAt?: number;
 }
 
 export function attemptRecord(r: AttemptRow): RunAttemptRecord {

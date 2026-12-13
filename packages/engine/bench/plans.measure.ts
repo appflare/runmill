@@ -104,8 +104,8 @@ describe("query plans and rows read, lean against full", () => {
 
   it(`index shard and tag with ${K} rows`, async () => {
     const out: string[] = [];
-    const INSERT = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at, attempts)
-      VALUES (?, 'noop', ?, 'noop', ?, ?, ?, ?, 1)`;
+    const INSERT = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, started_at, finished_at, attempts)
+      VALUES (?1, 'noop', ?2, 'noop', ?3, ?3, ?4, ?5, ?6, 1)`;
     for (const layout of ["full", "lean"] as const) {
       for (const role of ["index", "tag"] as const) {
         const e = `plan-${role}-${layout}-${Date.now()}`;
@@ -114,7 +114,7 @@ describe("query plans and rows read, lean against full", () => {
         const name = role === "index" ? indexDOName(e, 1, 0) : tagDOName(e, key);
         const now = Date.now();
         const row = (status: IndexRow["status"]): IndexRow => ({
-          runId: newRunId(), taskId: "noop", status, queue: "noop", createdAt: Date.now(), updatedAt: Date.now(),
+          runId: newRunId(), taskId: "noop", status, queue: "noop", createdAt: Date.now(), listedAt: Date.now(), updatedAt: Date.now(),
           startedAt: Date.now(), finishedAt: status === "running" ? undefined : Date.now(), attempts: 1,
         });
         const upsert = (r: IndexRow) =>
@@ -171,9 +171,9 @@ describe("query plans and rows read, lean against full", () => {
         }
         out.push(
           ...(await explain(name, [
-            ["listing", `SELECT * FROM index_run WHERE created_at >= ? AND created_at <= ? ORDER BY created_at DESC, run_id DESC LIMIT 100`, [now - 3_600_000, now + 1000]],
+            ["listing", `SELECT * FROM index_run WHERE listed_at >= ? AND listed_at <= ? ORDER BY listed_at DESC, run_id DESC LIMIT 100`, [now - 3_600_000, now + 1000]],
             ...(layout === "lean"
-              ? ([["retention walk", `SELECT created_at, run_id, status, updated_at FROM index_run WHERE (created_at, run_id) > (?, ?) AND created_at < ? ORDER BY created_at, run_id LIMIT 200`, [Number.MIN_SAFE_INTEGER, "", now - 30 * 86_400_000]]] as Array<[string, string, unknown[]]>)
+              ? ([["retention walk", `SELECT listed_at, run_id, status, updated_at FROM index_run WHERE (listed_at, run_id) > (?, ?) AND listed_at < ? ORDER BY listed_at, run_id LIMIT 200`, [Number.MIN_SAFE_INTEGER, "", now - 30 * 86_400_000]]] as Array<[string, string, unknown[]]>)
               : ([["retention (expiry index)", `SELECT run_id FROM index_run INDEXED BY index_run_expiry WHERE status IN ('completed', 'canceled', 'failed') AND status = ? AND updated_at < ? ORDER BY updated_at LIMIT 200`, ["completed", now - 30 * 86_400_000]]] as Array<[string, string, unknown[]]>)),
           ]))
         );

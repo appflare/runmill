@@ -463,8 +463,8 @@ describe("Durable Object migration ladder", () => {
     expect(ensureFormat(meta, sql, DO_MIGRATIONS)).toBe(ENGINE_FORMAT_VERSION);
     // v9 builds the span tables, v10 stamps the index rows, v11 adds the
     // parentage and origin columns, v12 the tags and attempt count, v14 the
-    // batch key, v23 the drift flag and code version, v24 the version tag.
-    // Order matters: each alters a table v1 created and an earlier step
+    // batch key, v23 the drift flag and code version, v24 the version tag,
+    // v32 the time each run was first listed. Order matters: each alters a table v1 created and an earlier step
     // extended.
     const alters = statements.filter((s) => s.startsWith("ALTER TABLE index_run ADD COLUMN"));
     expect(alters).toEqual([
@@ -479,6 +479,7 @@ describe("Durable Object migration ladder", () => {
       "ALTER TABLE index_run ADD COLUMN drifted INTEGER",
       "ALTER TABLE index_run ADD COLUMN code_version TEXT",
       "ALTER TABLE index_run ADD COLUMN code_tag TEXT",
+      "ALTER TABLE index_run ADD COLUMN listed_at INTEGER",
     ]);
     expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(true);
   });
@@ -521,7 +522,7 @@ describe("the v26 rung on a store that holds rows", () => {
       const after = [count("index_run"), count("idem"), count("queue_item")];
       const indexes = sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
-                 ('index_run_updated', 'index_run_created', 'index_run_expiry', 'index_run_schedule', 'idem_run', 'idem_expiry',
+                 ('index_run_updated', 'index_run_listed', 'index_run_expiry', 'index_run_schedule', 'idem_run', 'idem_expiry',
                   'queue_item_lane', 'queue_item_resumable', 'queue_item_due') ORDER BY name`)
         .toArray()
         .map((r) => r.name);
@@ -536,11 +537,11 @@ describe("the v26 rung on a store that holds rows", () => {
         after,
         indexes,
         listing: plan(
-          `SELECT * FROM index_run WHERE created_at >= 1 AND created_at <= 9 ORDER BY created_at DESC, run_id DESC LIMIT 5`
+          `SELECT * FROM index_run WHERE listed_at >= 1 AND listed_at <= 9 ORDER BY listed_at DESC, run_id DESC LIMIT 5`
         ),
         scheduleListing: plan(
-          `SELECT * FROM index_run WHERE created_at >= 1 AND created_at <= 900 AND schedule_key = 't::s1'
-             ORDER BY created_at DESC, run_id DESC LIMIT 5`
+          `SELECT * FROM index_run WHERE listed_at >= 1 AND listed_at <= 900 AND schedule_key = 't::s1'
+             ORDER BY listed_at DESC, run_id DESC LIMIT 5`
         ),
         keyOfRun: plan(`SELECT key FROM idem WHERE run_id = 'run_q1'`),
         freeKey: plan(`DELETE FROM idem WHERE run_id = 'run_q1'`),
@@ -550,18 +551,18 @@ describe("the v26 rung on a store that holds rows", () => {
     expect(result.indexes).toEqual([
       "idem_expiry",
       "idem_run",
-      "index_run_created",
       "index_run_expiry",
+      "index_run_listed",
       "index_run_schedule",
       "queue_item_due",
       "queue_item_lane",
       "queue_item_resumable",
     ]);
     // The statements that read whole tables before v26, as they read from
-    // v32: the update-order index is gone for one in creation order (an
+    // v32: the update-order index is gone for one in listing order (an
     // object not named yet may become an index shard), and the schedule's
     // follows.
-    expect(result.listing).toContain("USING INDEX index_run_created");
+    expect(result.listing).toContain("USING INDEX index_run_listed");
     expect(result.listing).not.toContain("TEMP B-TREE");
     expect(result.scheduleListing).toContain("USING INDEX index_run_schedule");
     expect(result.scheduleListing).not.toContain("TEMP B-TREE");

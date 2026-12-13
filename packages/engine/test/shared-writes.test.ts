@@ -497,14 +497,16 @@ describe("a run's idempotency key", () => {
 });
 
 
-const INDEX_ROW = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at, attempts)
-  VALUES (?, 'simple', ?, 'q', ?, ?, ?, ?, 1)`;
+/** A row listed when it was created: the third value is both. */
+const INDEX_ROW = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, started_at, finished_at, attempts)
+  VALUES (?1, 'simple', ?2, 'q', ?3, ?3, ?4, ?5, ?6, 1)`;
 const indexRow = (runId: string, status: IndexRow["status"], at: number): IndexRow => ({
   runId: runId as RunId,
   taskId: "simple",
   status,
   queue: "q",
   createdAt: at,
+  listedAt: at,
   updatedAt: at,
   startedAt: at,
   finishedAt: status === "running" ? undefined : at,
@@ -704,7 +706,7 @@ describe("a lean index shard's wait between retention laps", () => {
         sql.__walk = [];
         sql.exec = function (...args: unknown[]) {
           const cursor = sql.__orig.apply(sql, args);
-          if (String(args[0]).includes("SELECT created_at, run_id, status, updated_at FROM index_run")) sql.__walk.push(cursor);
+          if (String(args[0]).includes("SELECT listed_at, run_id, status, updated_at FROM index_run")) sql.__walk.push(cursor);
           return cursor;
         };
       });

@@ -415,13 +415,14 @@ export const LEAN_TABLES = {
 
   // Index shards and tag objects.
   index_run: {
-    // Keyed by creation time, then run id: a listing reads newest created
-    // first, and so does the metrics sample and the retention walk (see
+    // Keyed by when the run was first listed (`listed_at`, see the run's
+    // `index_state`), then run id: a listing reads newest listed first, and
+    // so does the metrics sample and the retention walk (see
     // `#pruneByWalk`), all straight off the primary key. A run's row is
     // written where it was first put and only its other columns change, so
     // a write costs the row and nothing else. A run id alone does not give
     // that order: the id of a child run is a hash (see `deriveChildRunId`).
-    // A run's creation time never changes, and every write carries it, so
+    // A run's listing time never changes, and every write carries it, so
     // the run finds its row by the pair. The ladder's `index_run_updated`
     // and `index_run_expiry` are not here: each cost a row on every write,
     // or on every finish.
@@ -444,12 +445,13 @@ export const LEAN_TABLES = {
       drifted INTEGER,
       code_version TEXT,
       code_tag TEXT,
-      PRIMARY KEY (created_at, run_id)
+      listed_at INTEGER NOT NULL,
+      PRIMARY KEY (listed_at, run_id)
     ) WITHOUT ROWID`,
     indexes: [
-      // The runs of one schedule, newest created first; only rows a schedule
+      // The runs of one schedule, newest listed first; only rows a schedule
       // started. Written once, with the row: neither column ever changes.
-      `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, created_at, run_id)
+      `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, listed_at, run_id)
          WHERE schedule_key IS NOT NULL`,
     ],
   },
