@@ -2733,6 +2733,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #unreadable = new Map<string, { streak: number; retryAt: number }>();
     /** Real time of this shard's next lane record check; see `#checkLanes`. */
     #laneCheckAt?: number;
+    /** Real time until which this shard is taken to hold nothing the lane check reads; see `#laneCheckEmpty`. */
+    #laneEmptyUntil = 0;
     /**
      * Set while a dispatch pass too deep to start runs has left admissible
      * items to the alarm, until a pass that can start them takes its turn at
@@ -6029,6 +6031,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#depthSample = undefined;
       this.#depthStored = undefined;
       this.#laneCheckAt = undefined;
+      this.#laneEmptyUntil = 0;
     }
 
     /**
@@ -8919,6 +8922,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // run now, and the item keeps every key it holds, so its release
         // frees them all (see `itemKeys`).
         existed = inserted.rowsWritten === 0;
+        // A keyed item is something the lane check reads (see `#laneCheckEmpty`).
+        if (item.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
         if (existed && keys.length > 0) this.#addItemKeys(runId, keys);
         if (direct && inserted.rowsWritten > 0) {
           if (rate && admitNow?.spendLater !== true) this.#rateSpend(now, 1, rate);
@@ -9108,6 +9113,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const row = this.#loadItem(runId);
       if (!row) return true; // An untracked run does not need a queue lease.
+      // A keyed run back from a park is in its lane again (see `#laneCheckEmpty`).
+      if (row.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
       // The slot is held already: by a pass whose release never landed (its
       // instance reset, or every attempt failed), by this run's pass in
       // flight, or by a grant whose reply was lost and is asked for again.
@@ -10513,7 +10520,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // real time, and this list is on the queue's clock.
       const stuck = waiting.anyDue && due.length === 0 && !paused;
       const laneCheck =
-        stuck && this.#laneCheckAt !== undefined && this.#laneCheckHolds()
+        stuck && this.#laneCheckAt !== undefined && !this.#laneCheckEmpty()
           ? this.#laneCheckAt + this.#clockOffset
           : undefined;
       const defaultRecount =
@@ -10681,14 +10688,35 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * holding no record and no keyed item waiting or executing has nothing a
      * share could read or correct (parked items belong to no lane), and its
      * share waits, and writes nothing, until it holds something: three
-     * seeks. A shard whose work is all on the default lane never runs one. A probe that
-     * throws reads as due, so the share runs and its own failure path (see
+     * seeks, at most once an interval (see `#laneCheckEmpty`). A shard whose
+     * work is all on the default lane never runs one. A probe that throws
+     * reads as due, so the share runs and its own failure path (see
      * `#checkLanes`) puts it off an interval.
      */
     #laneCheckDue(): boolean {
       this.#laneCheckAt ??= Number(this.#meta("lane_check_at") ?? 0);
       if (Date.now() < this.#laneCheckAt) return false;
-      return this.#laneCheckHolds();
+      return !this.#laneCheckEmpty();
+    }
+
+    /**
+     * Whether the shard holds nothing the lane check reads, by the probe of
+     * `#laneCheckHolds`. A probe that finds nothing stands, in this
+     * instance's memory, for `LANE_CHECK_MS` or until the instance stores a
+     * keyed item or grants a keyed run its slot back, whichever is first. So
+     * a shard whose work is all on the default lane pays its three seeks
+     * once an interval rather than on every dispatch, and keyed work it
+     * takes is checked as soon as it would have been. Keyed work that
+     * reaches a lane another way, a parked run requeued for its task coming
+     * back, waits up to the interval for its first share, as it would
+     * behind a share just run.
+     */
+    #laneCheckEmpty(): boolean {
+      const real = Date.now();
+      if (real < this.#laneEmptyUntil) return true;
+      if (this.#laneCheckHolds()) return false;
+      this.#laneEmptyUntil = real + LANE_CHECK_MS;
+      return true;
     }
 
     /** Whether the shard holds anything the lane check reads: see `#laneCheckDue`. */

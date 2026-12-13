@@ -255,3 +255,22 @@ describe("queue shard reads on the default lane's indexes", () => {
     expect(cost[1]).toBe(cost[0]);
   });
 });
+
+describe("the lane check on a shard whose work is all on the default lane", () => {
+  it("probes for keyed work once, not on every dispatch", async () => {
+    const e = `qr${prefix}${++uniq}`;
+    const queue = "reads-solo";
+    const id = ns().idFromName(queueDOName(e, queue));
+    const q = ns().get(id) as unknown as QueueStub;
+    await q.configureQueue({ env: e, queue, config: { concurrency: 10 } });
+    const from = meter.events.length;
+    for (let i = 0; i < 10; i++) {
+      await q.enqueue({ env: e, queue, taskId: "simple", payload: superjson.stringify({ n: i }), delay: 86_400_000 });
+    }
+    // The probe finds nothing keyed, and that stands until keyed work comes.
+    const probes = meter.events
+      .slice(from)
+      .filter((ev) => ev.obj === id.toString() && /FROM queue_lane WHERE lane > ''/.test(ev.sql));
+    expect(probes.length).toBe(1);
+  });
+});
