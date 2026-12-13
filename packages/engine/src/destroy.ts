@@ -100,13 +100,17 @@ export const DESTROY_DEFAULT_WINDOW = "90d";
  *
  * - `pausing` stops dispatch everywhere before anything is deleted.
  * - `runs` walks the index window and destroys every run it names, collecting
- *   the tags and waitpoint tokens only the runs themselves know about.
- * - `tokens` and `tags` wipe what that walk collected.
+ *   the tags its index rows carry and the waitpoint tokens only the runs
+ *   themselves know about. A run's rows stay until the phases below, so a
+ *   walk cut off partway still finds every run it did not finish.
+ * - `tokens` wipes the token objects that walk collected; `tags` deletes the
+ *   window's rows from the tag objects, and wipes a tag object left empty.
  * - `schedules` deactivates each schedule before wiping it, so a tick that is
  *   already due cannot enqueue work into the queues wiped next.
  * - `queues` wipes the queue shards, after the runs, so nothing re-dispatched a
  *   run mid-deletion.
- * - `index` wipes the bucket-shard objects the run walk read.
+ * - `index` wipes the bucket-shard objects whose hour the window covers, and
+ *   deletes the window's rows from the one or two the window's edges fall in.
  * - `objects` wipes the alert hub last, because it holds the only enumeration
  *   of the environment's schedules, together with the waitpoint, batch, and
  *   bulk directories and the objects they list.
@@ -135,10 +139,14 @@ export interface DestroyCounts {
   /** Queue shards that held state. Every known shard is paused and wiped. */
   queues: number;
   schedules: number;
+  /** Tag objects wiped: those left with no row once the window's rows went. */
   tags: number;
   /** Waitpoint token objects reached through the runs parked on them. */
   tokens: number;
-  /** Index objects wiped, which is every bucket and shard in the window. */
+  /**
+   * Index objects wiped: every bucket and shard whose hour the window covers,
+   * and one at the window's edge that is left with no row.
+   */
   indexBuckets: number;
   batches: number;
   bulks: number;

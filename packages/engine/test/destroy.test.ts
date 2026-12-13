@@ -1,7 +1,8 @@
 /**
  * Unconditional deletion: `destroySelf` empties any object whatever its role,
- * and the run role's `destroy` takes the retention vacuum path without waiting
- * for a retention period.
+ * and the run role's `destroy` deletes the run and what it spilled without
+ * waiting for a retention period. Its listing rows are the environment
+ * destroyer's to remove (see `listing-rows.test.ts`).
  */
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
@@ -101,7 +102,7 @@ describe("destroy", () => {
     expect(await queue.destroySelf()).toEqual({ destroyed: false });
   });
 
-  it("destroys a run with its spilled objects, index rows, and tag rows", async () => {
+  it("destroys a run with its spilled objects, and names the tags whose rows it leaves", async () => {
     const envName = "destroy-spill";
     const ns = env.RUNMILL_SPILL;
     const { runId } = await queueStub(ns, envName, "sq").enqueue({
@@ -124,8 +125,9 @@ describe("destroy", () => {
     await expect(runStub(ns, envName, runId).getState()).rejects.toThrow(
       /not initialized|run not started/
     );
+    // The rows stay for the environment destroyer, which finds the run by them.
     const tag = ns.get(ns.idFromName(tagDOName(envName, "destroy-me"))) as unknown as TagStub;
-    expect(await tag.tagQuery({ env: envName, key: "destroy-me" })).toEqual([]);
+    expect((await tag.tagQuery({ env: envName, key: "destroy-me" })).map((r) => r.runId)).toEqual([runId]);
 
     // Destroying an unknown run is not an error.
     expect(await runStub(ns, envName, runId).destroy()).toEqual({

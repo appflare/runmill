@@ -274,6 +274,7 @@ import {
   spillRef,
   spillRefString,
   type PayloadSpillOptions,
+  type SpillRef,
   type SpillKind,
 } from "../storage/spill";
 import {
@@ -341,10 +342,9 @@ export interface RunmillOptions {
    * Retention periods for terminal runs. Completed runs default to 14 days;
    * failed runs default to 60 days. `archiveTo` names an R2 binding that
    * receives a run summary before deletion. Without it, the engine deletes
-   * the run without archiving. A run removes its own index and tag rows
-   * when it is deleted, and nothing else removes them, so a run is listed
-   * for exactly as long as it is kept. A run keeps the deletion time it was
-   * given when it finished.
+   * the run without archiving. A run stays listed until it is deleted, and
+   * keeps the deletion time it was given when it finished; see the
+   * retention guide.
    */
   retention?: {
     completedRuns?: DurationInput;
@@ -947,6 +947,12 @@ interface RunRow {
   duties?: DutyRecord;
   /** When retention deletes the settled run. */
   pruneAt?: number;
+  /**
+   * The run's summary is in the archive bucket (see `#archiveRun`), so a
+   * prune or destroy tried again does not write it again. Absent when no
+   * archive is configured.
+   */
+  archived?: true;
   indexState: IndexState;
   /** The run's passes: which settled and which were cut off (see `#openPass`). */
   passLog?: PassLog;
@@ -1612,6 +1618,11 @@ interface DestroySelfStubApi {
   destroySelf(): Promise<{ destroyed: boolean }>;
 }
 
+/** An index or tag object, as an environment destroy with a window reaches it. */
+interface DestroyRowsStubApi {
+  deleteListedRows(args: { since: number; until: number }): Promise<{ destroyed: boolean }>;
+}
+
 interface QueueDirStubApi {
   queueDirAdd(args: { env: string; shardKey: string }): Promise<void>;
 }
@@ -2002,9 +2013,16 @@ const QUEUE_DEPTH_EXACT_BELOW = 1_000;
 /**
  * How long a run whose prune could not finish waits before trying again: its
  * archive refused the summary, or one of its index or tag rows could not be
- * deleted (see `#maybePrune`).
+ * deleted (see `#maybePrune`). It waits as long as it has already waited past
+ * its prune time, at least an hour and at most a day, so the wait about
+ * doubles each time; and up to a quarter more at random, so runs that
+ * finished together do not retry together. Nothing is stored for it: the
+ * run's `pruneAt` is the start of the wait.
  */
-const PRUNE_RETRY_MS = 3_600_000;
+const PRUNE_RETRY_MIN_MS = 3_600_000;
+const PRUNE_RETRY_MAX_MS = 86_400_000;
+const pruneRetryDelay = (waited: number): number =>
+  Math.min(PRUNE_RETRY_MAX_MS, Math.max(PRUNE_RETRY_MIN_MS, waited)) * (1 + Math.random() / 4);
 /**
  * A shard walk's place (see `indexScan`) as its row stores it: the last row
  * read, as JSON `[listedAt, runId]`.
@@ -2357,8 +2375,8 @@ const batchCreateBackoff = (attempts: number): number =>
  * while it still owes somebody something. Indexed by attempts spent, clamped to
  * the last entry, so a target that stays down is retried forever at five
  * minutes rather than being given up on. Giving up is what stranded the run in
- * the first place; retention is what eventually stops the retries, because it
- * deletes the object.
+ * the first place. Retention does not cut them short either: a run is pruned
+ * only once it owes nothing (see `alarm`).
  *
  * These are REAL milliseconds. Durable Object alarms are real time, and both of
  * these are engine recovery rather than anything a task asked for: they have to
@@ -2773,7 +2791,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * completion hands its result to them instead of starting a pass.
      */
     #waiters = new Map<string, Array<(result: WaitPollResult) => void>>();
-    /** Set once `#wipeRun` starts; see there. */
+    /**
+     * Set while `#wipeRun` deletes the run's rows; see there. Cleared when
+     * the wipe stops short, and with the storage (`#clearStorage`), after
+     * which the run counts as gone because it has no identity.
+     */
     #wiping = false;
     /** The duty pass in flight on this run, see `#driveDuties`. */
     #dutyPass?: Promise<boolean>;
@@ -3187,9 +3209,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * reference to the stored object.
      */
     async #spill(kind: SpillKind, runId: RunId, value: string): Promise<string> {
-      // A replayed trigger already carries the source run's reference. Passing
-      // it through reuses that object instead of copying it.
-      if (spillRef(value) !== undefined) return value;
+      const ref = spillRef(value);
+      if (ref !== undefined) return this.#ownSpill(kind, runId, ref, value);
       const bytes = byteLength(value);
       if (!spill) {
         if (bytes > MAX_INLINE_BYTES) {
@@ -3206,19 +3227,60 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return spillRefString({ key, bytes });
     }
 
-    /** Read back a stored value, following a reference when there is one. */
-    async #resolve(stored: string): Promise<string> {
+    /**
+     * Make a reference this run is given its own. A replayed trigger carries
+     * the source run's reference in place of its payload, and the source
+     * deletes that object when it is pruned, which may be while the replay
+     * still needs it. So the replay gets a copy under its own prefix: each run
+     * reads only objects it owns, and deletes only those. A reference already
+     * under the run's own prefix is returned as it is.
+     */
+    async #ownSpill(kind: SpillKind, runId: RunId, ref: SpillRef, value: string): Promise<string> {
+      const env = this.#who().env;
+      if (ref.key.startsWith(spillPrefix(env, runId))) return value;
+      if (!spill) {
+        throw new EngineError(
+          `run ${runId} was given spilled value "${ref.key}" but this deployment has no payloads option`
+        );
+      }
+      const bucket = spillBucket(this.env, spill.binding);
+      const object = await bucket.get(ref.key);
+      if (!object) {
+        throw new EngineError(
+          `spilled value "${ref.key}" that run ${runId} was given is missing from R2 binding "${spill.binding}"`
+        );
+      }
+      const key = spillObjectKey(env, runId, kind);
+      await bucket.put(key, await object.text());
+      return spillRefString({ key, bytes: ref.bytes });
+    }
+
+    /**
+     * Read back a stored value, following a reference when there is one. A
+     * value that cannot be read because it is gone (or this deployment has no
+     * `payloads` option) throws, unless `missing` is given: its key is added
+     * there and the reference comes back as it is stored.
+     */
+    async #resolve(stored: string, missing?: string[]): Promise<string> {
       const ref = spillRef(stored);
       if (ref === undefined) return stored;
       const cached = this.#spilled.get(ref.key);
       if (cached !== undefined) return cached;
       if (!spill) {
+        if (missing) {
+          missing.push(ref.key);
+          return stored;
+        }
         throw new EngineError(
           `run holds a spilled value at "${ref.key}" but this deployment has no payloads option`
         );
       }
       const object = await spillBucket(this.env, spill.binding).get(ref.key);
       if (!object) {
+        if (missing) {
+          missing.push(ref.key);
+          return stored;
+        }
         throw new EngineError(
           `spilled value "${ref.key}" is missing from R2 binding "${spill.binding}"`
         );
@@ -3800,8 +3862,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Task, payload, and queue of this run, for starting the work again. A
-     * spilled payload stays a reference here: enqueueing it again reuses the
-     * stored object rather than writing a second copy.
+     * spilled payload stays a reference here; the queue that enqueues the
+     * replay copies it for the new run (`#ownSpill`).
      */
     async replaySource(): Promise<ReplaySource> {
       this.#assertRole("run", "replaySource");
@@ -4109,6 +4171,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#noteCutOff();
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
+      return this.#snapshot(run);
+    }
+
+    /**
+     * The run as `getState` reports it. With `missing`, a spilled value that
+     * is gone is left as its reference and its key added there (see
+     * `#resolve`), which is what the archive takes.
+     */
+    async #snapshot(run: RunRow, missing?: string[]): Promise<RunSnapshot> {
       const metadata: Record<string, string> = {};
       for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
@@ -4118,15 +4189,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // to know that a value was stored outside the run.
       const steps = this.#memo().all();
       for (const step of steps) {
-        if (step.result !== undefined) step.result = await this.#resolve(step.result);
+        if (step.result !== undefined) step.result = await this.#resolve(step.result, missing);
       }
       const task = registry[run.taskId];
       return {
         id: run.id,
         taskId: run.taskId,
         status: run.status,
-        payloadJson: await this.#resolve(run.payload),
-        output: run.output === undefined ? undefined : await this.#resolve(run.output),
+        payloadJson: await this.#resolve(run.payload, missing),
+        output: run.output === undefined ? undefined : await this.#resolve(run.output, missing),
         error: run.error,
         runAttempts: run.runAttempts,
         steps,
@@ -5419,7 +5490,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * write before its first index write, and the bucket is that of
      * `listedAt`. A retried or repeated write, or one after a reset, carries
      * the same key and lands on the same row. A run deleted while its write was
-     * out (`#indexGone`) removes the row that write put there, which no one
+     * out (`#runGone`) removes the row that write put there, which no one
      * else knows about.
      *
      * Returns whether every row landed. An index failure still never changes
@@ -5437,7 +5508,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // objects keep a row only against a write stamped at or after it, so a
       // write stamped earlier (a clock that stepped back) would be dropped
       // there, the duty would count it as landed, and a finished run would
-      // list as live for good, because live rows never expire.
+      // list as live for as long as it is kept.
       const updatedAt = run.updatedAt;
       const env = this.#who().env;
       const { name, listedAt } = this.#indexPlace(run);
@@ -5487,7 +5558,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
       }
-      if (this.#indexGone()) {
+      if (this.#runGone()) {
         // Deleted while the write was out: the row it put there is no one's.
         try {
           await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
@@ -5507,7 +5578,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             const stub = this.#stubFor(tagDOName(env, tag)) as TagStubApi;
             return stub.upsertTagRun({ env, key: tag, row });
           });
-          if (this.#indexGone()) {
+          if (this.#runGone()) {
             await retryDOCall(() =>
               (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
             );
@@ -5542,7 +5613,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * happen while one of its index writes is out. Its storage is then gone,
      * and a read of it either finds no identity or throws.
      */
-    #indexGone(): boolean {
+    #runGone(): boolean {
       if (this.#wiping) return true;
       try {
         return !this.#named();
@@ -5663,7 +5734,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (!done) remaining.push(duty);
       }
       // A run deleted while a duty was out (`destroy`) has nothing to write to.
-      if (this.#wiping) return false;
+      if (this.#runGone()) return false;
       if (remaining.length === 0) {
         // One write: the list is empty, and retention has its time.
         this.#patchRun({ duties: { p: [], a: 0 }, pruneAt: this.#loadRun()?.pruneAt ?? pruneAt });
@@ -5810,53 +5881,67 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and delete its Durable Object storage. Later requests then see an
      * uninitialized run.
      *
-     * A run's listing rows live exactly as long as its object, and only the
-     * run removes them: nothing else decides that a row has expired. So a
-     * run whose archive is refused, or whose rows cannot all be deleted, is
-     * kept, rows and all, and the prune is tried again `PRUNE_RETRY_MS`
-     * later. Every step is safe to repeat: the archive key is the run's own,
-     * and a delete of a row already gone deletes nothing.
+     * A run stays listed until it is deleted. Its rows go only with it: here,
+     * or after it in an environment destroy (see `destroy`), and nothing
+     * decides that a row has expired. So a run whose archive is refused, or
+     * whose rows cannot all be deleted, is
+     * kept with its rows, and the prune is tried again later (see
+     * `pruneRetryDelay`). A step tried again does no harm: the archive is
+     * written once (`archived`), a delete of a row already gone deletes
+     * nothing, and a row written back is the run's own.
      */
     async #maybePrune(): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
       const at = run.pruneAt;
       if (at === undefined) return false;
-      if (Date.now() < at) {
-        // Restore the retention alarm after an earlier alarm fired, without
-        // pushing out a duty retry that is due sooner.
-        await this.#armAlarmAt(at);
-        return true;
-      }
-      const env = this.#who().env;
-      if (!(await this.#archiveRun(env, run)) || !(await this.#wipeRun(env, run, { rows: "required" }))) {
+      if (Date.now() >= at) {
+        const env = this.#who().env;
+        if ((await this.#archiveRun(env, run)) && (await this.#wipeRun(env, run))) return true;
         // Keep the run until its archive and its row deletes succeed.
-        await this.#armAlarmAt(Date.now() + PRUNE_RETRY_MS);
+        await this.#armAlarmAt(Date.now() + pruneRetryDelay(Date.now() - at));
         return true;
       }
+      // Restore the retention alarm after an earlier alarm fired, without
+      // pushing out a duty retry that is due sooner.
+      await this.#armAlarmAt(at);
       return true;
     }
 
     /**
-     * Write the run's summary to the configured archive bucket. Returns false
-     * only when a configured archive refused the write, which means the run
-     * must stay where it is.
+     * Write the run's summary to the configured archive bucket, once: the run
+     * records that it did (`archived`) in the same step, and a later attempt
+     * skips it. Returns false only when a configured archive refused the
+     * write, which means the run must stay where it is.
+     *
+     * A spilled value that is gone from R2 (a bucket lifecycle rule, a
+     * `payloads` option since removed) does not refuse the archive: the
+     * summary keeps its reference in place and names it under `unreadable`.
+     * Refusing would keep the run, and its rows, for good.
      */
     async #archiveRun(env: string, run: RunRow): Promise<boolean> {
-      if (retention.archiveTo === undefined) return true;
+      if (retention.archiveTo === undefined || run.archived) return true;
       const bucket = (this.env as Record<string, unknown>)[retention.archiveTo] as
         | { put(key: string, value: string): Promise<unknown> }
         | undefined;
       if (!bucket) return true;
       try {
+        const unreadable: string[] = [];
         const summary = {
           env,
           archivedAt: Date.now(),
-          run: await this.getState(),
+          run: await this.#snapshot(run, unreadable),
           logs: await this.logs({ limit: logCap }),
+          ...(unreadable.length > 0 ? { unreadable } : {}),
         };
+        if (unreadable.length > 0) {
+          console.error(
+            `[runmill] archive of ${run.id}: spilled values ${unreadable.join(", ")} are missing; archiving their references`
+          );
+        }
         const month = new Date(run.createdAt).toISOString().slice(0, 7);
         await bucket.put(`runmill/${env}/runs/${month}/${run.id}.json`, JSON.stringify(summary));
+        this.#patchRun({ archived: true });
         return true;
       } catch (err) {
         console.error(`[runmill] archive of ${run.id} failed`, err);
@@ -5865,51 +5950,50 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Delete the run's index and tag rows, then what it spilled to R2, then
-     * its storage. Returns whether the storage was deleted.
+     * Delete the run's tag rows, then its index row, then what it spilled to
+     * R2, then its storage, for retention. Returns whether the storage was
+     * deleted.
      *
-     * The rows go first, because `deleteAll` removes what finds them, and
-     * each is deleted with retries. With `rows: "required"` (retention), a
-     * delete that still fails keeps the run: nothing is deleted after it, and
-     * the caller tries again later. The run is the rows' only owner, so
-     * deleting it with a row left would leave the row for good. With
-     * `rows: "best-effort"` (`destroy`, whose caller is an environment
-     * destroy that wipes every index and tag object the run wrote to after
-     * the runs), a failure is logged and the storage goes anyway.
+     * Each row is deleted with retries, and the first that still fails stops
+     * the wipe: the run is kept, and the rows already deleted are written back
+     * (`#indexWrite`), so a kept run stays listed. A delete whose answer was
+     * lost counts as failed, and its row is written back the same way. The
+     * index row goes last because it is what a listing and an environment
+     * destroy find the run by. Writing back is best-effort: a row it misses
+     * is deleted and written back again by the next attempt, or deleted for
+     * good by the one that succeeds. A tag subscriber sees the row removed
+     * and then the run again.
      *
+     * Spilled values go after the rows, so a kept run still reads its output.
      * A reset partway leaves the storage and the alarm that started the prune
-     * in place, so the prune runs again and repeats the deletes, which delete
-     * nothing the second time. Spilled values go after the rows: a run kept
-     * because a row delete failed can still read its output.
+     * in place, so the prune runs again and repeats the deletes.
      */
-    async #wipeRun(env: string, run: RunRow, opts: { rows: "required" | "best-effort" }): Promise<boolean> {
+    async #wipeRun(env: string, run: RunRow): Promise<boolean> {
       // From here the run counts as gone to its own index writes. A write
       // that returned between the deletes below and `deleteAll` would find
       // the run's identity still in storage, take its row for the current
       // one, and leave it behind for good; it deletes what it wrote instead.
-      // In memory, for this instance's life, and only while the wipe goes on.
       this.#wiping = true;
       const { name, listedAt } = this.#indexPlace(run);
-      let deleted = true;
-      try {
-        await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
-      } catch (err) {
-        console.error(`[runmill] index row delete for ${run.id} failed`, err);
-        deleted = false;
-      }
-      for (const tag of run.tags) {
+      const deletes: Array<{ what: string; send: () => Promise<void> }> = [
+        ...run.tags.map((tag) => ({
+          what: `tag row "${tag}"`,
+          send: () => (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt),
+        })),
+        {
+          what: "index row",
+          send: () => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt),
+        },
+      ];
+      for (const { what, send } of deletes) {
         try {
-          await retryDOCall(() =>
-            (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
-          );
+          await retryDOCall(send);
         } catch (err) {
-          console.error(`[runmill] tag row delete "${tag}" for ${run.id} failed`, err);
-          deleted = false;
+          console.error(`[runmill] ${what} delete for ${run.id} failed; keeping the run`, err);
+          this.#wiping = false;
+          await this.#indexWrite();
+          return false;
         }
-      }
-      if (!deleted && opts.rows === "required") {
-        this.#wiping = false;
-        return false;
       }
       // Spilled objects outlive Durable Object storage unless they are
       // deleted here. An archive already holds the resolved values.
@@ -5935,6 +6019,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#tables = undefined;
       this.#name = undefined;
       this.#clockOffset = 0;
+      this.#wiping = false;
       this.#spilled.clear();
       this.#spans?.reset();
       this.#eventSeq = undefined;
@@ -5942,15 +6027,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Delete this run now, whatever its status and retention period, taking
-     * the same path retention takes. The returned tags and token ids name
-     * objects the run wrote to but cannot reach once it is gone.
+     * Delete this run now, whatever its status and retention period, for an
+     * environment destroy. The returned tags and token ids name objects the
+     * run wrote to but cannot reach once it is gone.
      *
-     * A configured `retention.archiveTo` still receives the run summary. An
-     * archive failure, or an index or tag row that cannot be deleted, is
-     * logged and does not stop the deletion, because the caller asked for the
-     * run to go. The caller is an environment destroy, which wipes every index
-     * and tag object the run wrote to after its runs.
+     * A configured `retention.archiveTo` still receives the run summary; a
+     * refused archive is logged and does not stop the deletion, because the
+     * caller asked for the run to go. The run's index and tag rows are not
+     * touched: the destroyer removes them after the runs, from the index rows
+     * it found the runs by. So a destroy cut off partway leaves every run it
+     * did not reach listed, and a run whose deletion it is not sure of still
+     * findable.
      */
     async destroy(): Promise<RunDestroyResult> {
       this.#ensure();
@@ -5973,7 +6060,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             : []
         );
       await this.#archiveRun(env, run);
-      await this.#wipeRun(env, run, { rows: "best-effort" });
+      try {
+        await this.#deleteSpilled(env, run.id);
+      } catch (err) {
+        console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
+      }
+      await this.#clearStorage();
       return { destroyed: true, tags: run.tags, tokenIds };
     }
 
@@ -5983,8 +6075,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * index, tag, queue, token, or schedule object wiped on its own leaves the
      * runs that write to it pointing at rows that no longer exist.
      *
-     * The run role has `destroy()`, which also removes the R2 objects and read
-     * rows a run owns elsewhere.
+     * The run role has `destroy()`, which also removes the R2 objects a run
+     * owns elsewhere; its index and tag rows are the destroyer's to remove.
      */
     async destroySelf(): Promise<{ destroyed: boolean }> {
       this.#ensure();
@@ -8670,7 +8762,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Whether a value has to leave SQLite, checked without touching R2. */
     #needsSpill(value: string): boolean {
-      if (spillRef(value) !== undefined) return false;
+      // A reference is a replay's, which the new run copies (`#ownSpill`).
+      if (spillRef(value) !== undefined) return true;
       return byteLength(value) > (spill?.threshold ?? MAX_INLINE_BYTES);
     }
 
@@ -10940,6 +11033,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
       this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, listedAt, runId);
+    }
+
+    /**
+     * For an environment destroy: delete this index or tag object's rows
+     * listed between `since` and `until`, both inclusive, which are the rows
+     * of the runs the destroy deleted, and the whole object when no row is
+     * left. A row listed outside the window is a run the destroy did not
+     * reach, which is kept and keeps its row.
+     */
+    async deleteListedRows(args: { since: number; until: number }): Promise<{ destroyed: boolean }> {
+      if (!this.#hasStorage()) return { destroyed: false };
+      const role = this.#who().role;
+      if (role !== "index" && role !== "tag") {
+        throw new EngineError(`deleteListedRows() called on a ${role} DO`);
+      }
+      this.#sql.exec(`DELETE FROM index_run WHERE listed_at >= ? AND listed_at <= ?`, args.since, args.until);
+      if (this.#sql.exec(`SELECT 1 FROM index_run LIMIT 1`).toArray().length > 0) return { destroyed: false };
+      await this.#clearStorage();
+      return { destroyed: true };
     }
 
     /** Append the optional row filters, shared by the index and tag reads. */
@@ -16658,7 +16770,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             return false;
           });
         // 2. Walk the index window and destroy every run it names, collecting
-        //    the tags and waitpoint tokens only the run itself knows about.
+        //    the tag objects its index row names and the waitpoint tokens only
+        //    the run itself knows about.
         case "runs":
           return await this.#destroyRunsSlice(budget);
         // 3. Waitpoint token objects, which the runs above named.
@@ -16666,11 +16779,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return this.#drainDestroyTargets("token", budget, (key) =>
             this.#wipeObject(tokenDOName(env, key), "tokens")
           );
-        // 4. Tag objects, which hold their own copy of the run rows.
+        // 4. Tag objects, which hold their own copy of the run rows: those
+        //    of the runs destroyed above, by the window they were listed in.
+        //    A tag can be carried by runs listed at any time.
         case "tags":
-          return this.#drainDestroyTargets("tag", budget, (key) =>
-            this.#wipeObject(tagDOName(env, key), "tags")
-          );
+          return this.#drainDestroyTargets("tag", budget, async (key) => {
+            const meta = this.#destroyRow()!;
+            const { destroyed } = await retryDOCall(() =>
+              (this.#stubFor(tagDOName(env, key)) as DestroyRowsStubApi).deleteListedRows({
+                since: meta.since,
+                until: meta.until,
+              })
+            );
+            if (destroyed) this.#sql.exec(`UPDATE destroy_meta SET tags = tags + 1 WHERE id = 1`);
+            return destroyed;
+          });
         // 5. Deactivate schedules before wiping them, so a tick that is already
         //    due cannot enqueue work into the queues wiped next.
         case "schedules":
@@ -16681,7 +16804,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return this.#drainDestroyTargets("queue", budget, (key) =>
             this.#wipeObject(queueDOName(env, key), "queues")
           );
-        // 7. The index objects the run walk read.
+        // 7. The index rows of the window the run walk read.
         case "index":
           return this.#destroyIndexSlice(budget);
         // 8. The hub and the directories last: every one of them was read above.
@@ -16744,15 +16867,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // a tick that dies mid-wave leaves the cursor where the last
           // committed wave ended: the runs it destroyed are destroyed again on
           // the retry, which is a no-op that reports nothing destroyed.
-          for (const result of results) {
+          results.forEach((result, i) => {
             this.#sql.exec(
               `UPDATE destroy_meta SET matched = matched + 1, runs = runs + ? WHERE id = 1`,
               result.destroyed ? 1 : 0
             );
+            // The tag objects holding the run's rows, from the index row the
+            // run was found by: a run destroyed once already, whose reply was
+            // lost, names none the second time.
+            for (const tag of [...(wave[i]!.tags ?? []), ...result.tags]) this.#addDestroyTarget("tag", tag);
             // Only the run knew about these, and it does not know any more.
-            for (const tag of result.tags) this.#addDestroyTarget("tag", tag);
             for (const tokenId of result.tokenIds) this.#addDestroyTarget("token", tokenId);
-          }
+          });
         }
         // The budget ran out inside this page. Stop on this target with the
         // cursor at the last run actually destroyed, so the next tick reads
@@ -16789,21 +16915,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return false;
     }
 
-    /** Wipe the index objects covering the window the run walk read. */
+    /**
+     * Remove the index rows of the window the run walk read. An index object
+     * whose whole hour lies in the window is wiped; one the window's edge
+     * falls in also holds runs the walk did not reach, and loses only the
+     * rows in the window.
+     */
     async #destroyIndexSlice(budget: DestroyBudget): Promise<boolean> {
       const meta = this.#destroyRow()!;
       const env = this.#who().env;
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
       let bucket = meta.cursorBucket;
       let shard = meta.cursorShard;
       while (bucket <= meta.lastBucket && destroyBudgetLeft(budget)) {
         // A wave of index objects, for the same reason the run walk uses one:
         // a wide window is thousands of these and they do not order against
         // each other.
-        const wave: string[] = [];
+        const wave: Array<{ name: string; whole: boolean }> = [];
         while (bucket <= meta.lastBucket && wave.length < DESTROY_FANOUT && budget.calls > 0) {
           budget.calls -= 1;
-          wave.push(indexDOName(env, bucket, shard));
+          const whole = meta.since <= bucket * bucketMs && meta.until >= (bucket + 1) * bucketMs - 1;
+          wave.push({ name: indexDOName(env, bucket, shard), whole });
           shard += 1;
           if (shard >= shards) {
             shard = 0;
@@ -16811,9 +16944,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
         }
         const wiped = await Promise.all(
-          wave.map((name) =>
+          wave.map(({ name, whole }) =>
             retryDOCall(() =>
-              (this.#stubFor(name) as DestroySelfStubApi).destroySelf()
+              whole
+                ? (this.#stubFor(name) as DestroySelfStubApi).destroySelf()
+                : (this.#stubFor(name) as DestroyRowsStubApi).deleteListedRows({
+                    since: meta.since,
+                    until: meta.until,
+                  })
             )
           )
         );

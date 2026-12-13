@@ -1,8 +1,8 @@
 /**
  * Retention tests use a separate engine class with 300 ms and 600 ms expiry
  * periods. Each terminal run schedules its own deletion, optionally archives
- * a summary to R2, and removes its read index rows; nothing else removes them
- * (see `listing-rows.test.ts`).
+ * a summary to R2, and removes its index and tag rows before it is deleted
+ * (see `listing-rows.test.ts` and `prune.test.ts`).
  */
 import {  env } from "cloudflare:test";
 import superjson from "superjson";

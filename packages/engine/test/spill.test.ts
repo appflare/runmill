@@ -198,7 +198,7 @@ describe("payload spill", () => {
     expect(superjson.parse(body.run.output!)).toBe("y".repeat(2_000));
   });
 
-  it("reuses the stored object when a replayed payload is enqueued again", async () => {
+  it("gives a replayed payload a copy of its own when it is enqueued again", async () => {
     const envName = "spill-replay";
     const ns = env.RUNMILL_SPILL;
     const { runId } = await queueStub(ns, envName, "sq").enqueue({
@@ -220,8 +220,8 @@ describe("payload spill", () => {
     });
     const replayed = await waitForRun(ns, envName, replayId, (s) => s.status === "completed");
     expect(superjson.parse(replayed.output!)).toBe(5_000);
-    // The replay reads the source run's object instead of writing its own.
-    expect(await spilledKinds(envName, replayId)).toEqual([]);
+    // Each run reads, and deletes, only the objects under its own prefix.
+    expect(await spilledKinds(envName, replayId)).toEqual(["payload"]);
     expect(await spilledKinds(envName, runId)).toEqual(["payload"]);
   });
 
