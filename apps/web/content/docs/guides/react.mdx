@@ -101,7 +101,7 @@ Use a tag subscription for a live list of related runs:
 
 ```tsx
 const { runs, error } = useRunsWithTag(`org:${orgId}`, { accessToken: orgToken });
-// runs is IndexRow[], newest created first
+// runs is IndexRow[], newest listed first
 ```
 
 Mint the tag token on the backend with `publicToken({ tag })`. Runs enter the

@@ -59,7 +59,7 @@ sub.close();
 `subscribe` accepts a listener and returns an unsubscribe function.
 `getSnapshot` returns the current immutable state, so both classes work with
 `useSyncExternalStore`. `RunSubscription` returns `{ run?, streams, error? }`.
-`TagSubscription` returns `{ runs, error? }` with runs ordered newest created first.
+`TagSubscription` returns `{ runs, error? }` with runs ordered newest listed first (`listedAt`).
 
 ## Public tokens
 

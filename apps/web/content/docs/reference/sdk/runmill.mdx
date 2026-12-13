@@ -966,20 +966,19 @@ and throws if neither exists.
 runs.list(opts?: RunsListOptions): Promise<{ runs: IndexRow[]; next?: RunsCursor }>
 ```
 
-One page of runs, newest created first. Pass `next` back as `after` for the
+One page of runs, newest listed first (`IndexRow.listedAt`, see
+[the order of a listing](/docs/reference/http-api#the-order-of-a-listing)).
+Pass `next` back as `after` for the
 rest; its absence means the end. Any window is accepted, up to 366 days back
 from its end, and one call reads at most the read budget of index objects
 (`index.maxQueryTargets`, 800 by default). A call that spends it before the
 page is full returns the rows it found, possibly none, and a `next` at the
 time it stopped, so a sparse filter over a long window takes several calls.
-A run keeps its place as it changes, so paging returns each run once. A run
-parked for weeks lists under the time it was created, so look for it with a
-window that reaches back that far and `status: "waiting"`, following `next` to
-the end, or by a tag. A run an engine before storage format 32 indexed lists
-under the hour of its last change before the upgrade, after the runs created
-in that hour, with `bucketAt` set; a window finds it only when it covers both
-its creation and that hour (see
-[Paging](/docs/reference/http-api#paging-and-what-one-request-costs)).
+A run keeps its place as it changes, so paging returns each run once, and a
+run that appears while you page comes first in a new listing, not on a later
+page. A run parked for weeks lists under the time it first appeared, so look
+for it with a window that reaches back that far and `status: "waiting"`,
+following `next` to the end, or by a tag.
 
 For a tag filter, Runmill ignores `since` and returns the retained rows for that
 tag, one object read per call. A tag with no runs returns an empty page.
@@ -990,8 +989,8 @@ tag, one object read per call. A tag with no runs returns an empty page.
 | --- | --- | --- | --- |
 | `task` | `string` | none | Filter by task id. |
 | `status` | `RunStatus` | none | Filter by status. |
-| `since` | `SinceInput` | `"24h"` | Window over creation time, or an absolute start as a `Date` or datetime string. A start more than 366 days before the end is read as 366 days. Ignored for tag queries. |
-| `until` | `SinceInput` | an hour past now | Where the window of creation times ends: a duration back from now, or an absolute end. Ignored for tag queries. |
+| `since` | `SinceInput` | `"24h"` | Window over listing time (`listedAt`), or an absolute start as a `Date` or datetime string. A start more than 366 days before the end is read as 366 days. Ignored for tag queries. |
+| `until` | `SinceInput` | an hour past now | Where the window of listing times ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List runs with this tag. |
 | `rootOnly` | `boolean` | none | Keep only runs that no other run triggered. |
 | `concurrencyKey` | `string` | none | Exact fairness lane the run dispatched through. |
@@ -1001,7 +1000,7 @@ tag, one object read per call. A tag with no runs returns an empty page.
 | `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
 | `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. |
 | `limit` | `number` | `100` | Max rows, at most 1,000. A larger value throws `EngineError`. |
-| `after` | `RunsCursor` | none | The previous page's `next`; the listing returns the rows after it. `{ createdAt, runId }` names a row, with the row's `bucketAt` when it has one; `{ createdAt }` alone is a time, and the rows created before it follow. |
+| `after` | `RunsCursor` | none | The previous page's `next`; the listing returns the rows after it. `{ listedAt, runId }` names a row; `{ listedAt }` alone is a time, and the rows listed before it follow. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 
 A schedule filter that cannot match any run throws `EngineError` rather than
@@ -1340,7 +1339,7 @@ for (const task of m.tasks) console.log(task.taskId, task.p50, task.p95);
 | `series` | `RunsSeriesPoint[]` | 24 buckets, oldest first, zero-filled. |
 | `totals` | `Record<RunStatus, number>` | Status counts over the whole window. |
 | `tasks` | `TaskDurationStats[]` | Per-task counts and percentiles, busiest first. |
-| `sampleCap` | `number` | Newest created finished runs per task that percentiles may use. |
+| `sampleCap` | `number` | Newest listed finished runs per task that percentiles may use. |
 | `truncated` | `boolean` | `true` when a cap dropped duration samples, so percentiles cover a subset. Counts stay exact. |
 
 ### RunsSeriesPoint
@@ -1348,11 +1347,11 @@ for (const task of m.tasks) console.log(task.taskId, task.p50, task.p95);
 | Name | Type | Description |
 | --- | --- | --- |
 | `at` | `number` | Bucket start in epoch ms. The bucket covers `[at, at + bucketMs)`. |
-| `counts` | `Record<RunStatus, number>` | Runs created in the bucket, by their status now. |
+| `counts` | `Record<RunStatus, number>` | Runs listed in the bucket, by their status now. |
 | `total` | `number` | Sum of `counts`. |
 
-A run is counted once, in the bucket it was created in and under its status
-now.
+A run is counted once, in the bucket it was listed in (`listedAt`) and under
+its status now.
 
 ### TaskDurationStats
 
@@ -1365,8 +1364,8 @@ now.
 | `p95` | `number \| undefined` | 95th percentile execution duration in ms. |
 
 Durations measure execution: the first replay pass to the first terminal
-status, with queue time excluded. They sample finished runs created in the
-range, so a run still running, or created before the range, is not in them.
+status, with queue time excluded. They sample finished runs listed in the
+range, so a run still running, or listed before the range, is not in them.
 Runs that finished before the deployment reached storage format v10 have no
 stamps, so they count in `runs` and stay out of `sampled`.
 
@@ -1520,7 +1519,7 @@ if (detail?.source === "object") {
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `runs` | `number` | `100` | Member index rows to return with the headline, newest created first, at most 1,000; a larger value throws `EngineError`. Page every member with `runs.list({ batchKey })`. |
+| `runs` | `number` | `100` | Member index rows to return with the headline, newest listed first, at most 1,000; a larger value throws `EngineError`. Page every member with `runs.list({ batchKey })`. |
 | `since` | `SinceInput` | `"24h"` | How far back to look for member runs, read only when `source` is `index`. Every other batch carries its own stamps and the member window comes from those. |
 | `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
 
@@ -1529,7 +1528,7 @@ if (detail?.source === "object") {
 ```ts
 interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows in the window, newest created first. */
+  /** Member index rows in the window, newest listed first. */
   runs: IndexRow[];
   /** Live state from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;
@@ -1674,7 +1673,7 @@ has started, so this only affects a hand-built selection.
 type BulkTarget = RunId[] | { filter: BulkFilter };
 
 interface BulkFilter {
-  /** Inclusive createdAt bounds in epoch ms. Defaults to the last 24 hours. */
+  /** Inclusive listedAt bounds in epoch ms. Defaults to the last 24 hours. */
   since?: number;
   until?: number;
   status?: RunStatus;
@@ -1747,7 +1746,7 @@ interface BulkRecord {
   failed: number;
   /** matched - done - skipped - failed. */
   pending: number;
-  /** Inclusive createdAt bounds this action swept. Absent for a selection. */
+  /** Inclusive listedAt bounds this action swept. Absent for a selection. */
   resolvedSince?: number;
   resolvedUntil?: number;
   createdAt: number;
@@ -2160,7 +2159,7 @@ A second call while a walk is running returns that walk's handle with
 walk finished starts a fresh one, which is safe: every step is idempotent, so a
 walk over an environment that is already mostly empty costs only what is left.
 
-Two limits are worth stating plainly. Runs created before `since`, and the
+Two limits are worth stating plainly. Runs listed before `since`, and the
 token objects of runs that retention already removed, are not found; they age out on their own retention periods. And "destroy" means
 emptying stored state: Cloudflare has no API for deleting an object identity, so
 the objects survive as empty ones that never bill until something addresses them
@@ -2370,7 +2369,7 @@ function queryRuns(
 ```
 
 `queryRunsPage` reads one page of the sharded run index: newest bucket first,
-duplicate rows removed, sorted by `createdAt` descending, at most `limit` rows
+duplicate rows removed, sorted by `listedAt` descending, at most `limit` rows
 (100 by default). It reads at most 800 index objects (or
 `config.maxQueryTargets`), which keeps one request inside the 1,000 Durable
 Object calls it can count on (see
@@ -2387,7 +2386,7 @@ pages without requiring a namespace and index configuration.
 ```ts
 interface RunsQuery {
   env: string;
-  /** Window over created_at, epoch ms (virtual time). */
+  /** Window over listedAt, epoch ms (virtual time). */
   since: number;
   until: number;
   status?: RunStatus;
@@ -2407,7 +2406,13 @@ interface IndexRow {
   status: RunStatus;
   queue?: string;
   errorName?: string;
+  /** When the run was triggered. */
   createdAt: number;
+  /**
+   * When the run first entered the listing, fixed from then on. Listings
+   * are ordered by it and `since`/`until` bound it.
+   */
+  listedAt: number;
   updatedAt: number;
   /** First replay pass. Absent for a run that never executed. */
   startedAt?: number;
@@ -2421,11 +2426,6 @@ interface IndexRow {
   codeVersion?: string;
   /** Tag of that version, when the Worker deploy set one with `--tag`. */
   codeTag?: string;
-  /**
-   * Start of the index bucket that holds the row, on a row a listing returns
-   * that an engine before format 32 indexed under the hour of its last change.
-   */
-  bucketAt?: number;
 }
 ```
 

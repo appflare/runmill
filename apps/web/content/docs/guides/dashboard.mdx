@@ -49,7 +49,7 @@ environment you are pointed at, and what you can press.
 
 ## Runs
 
-A dense table over one page of the run index, newest created first, with the
+A dense table over one page of the run index, newest listed first, with the
 number of rows loaded in the header, a live marker, and a refresh button.
 Foreground polling refreshes every 12 seconds, and a running or waiting row
 pulses its status dot. Scrolling to the foot reads 300 more rows from where the
@@ -57,7 +57,7 @@ list stopped, to a ceiling of 10,000. A run keeps its place as it changes. A
 poll reads the newest page again, where new runs appear, and reads by itself
 each running or waiting row on screen below that page; it does not read the
 rest of what is loaded again, so a list scrolled thousands of rows deep costs a
-poll what its first page costs. When more runs were created between two polls
+poll what its first page costs. When more runs were listed between two polls
 than that page holds, the poll reads on, up to two pages of 300, until it meets
 the rows it had; past that it keeps only what it read, the header says how many
 older rows it let go, and scrolling reads the rest again. A loaded row further
@@ -67,8 +67,8 @@ until then. A run below the newest page that has since entered the filter (a
 run that failed, under a Failed filter) shows when the list is refreshed or
 scrolled to it.
 
-The filter bar carries status (multi-select), task, queue, tag, and a time
-range of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
+The filter bar carries status (multi-select), task, queue, tag, and a range
+of when runs were listed of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
 another run triggered and a **Drifted** toggle that keeps only runs with
 [replay drift](/docs/concepts/steps-and-waits#replay-drift). A drifted run
 also carries a **Drift** badge next to its task name, so a deploy that changed
@@ -231,24 +231,25 @@ cannot be resumed afterwards, only replayed.
 ## Metrics
 
 A range control of 6h, 12h, or 24h governs the page. Every run count on it is
-of runs created in a window, by their status now: the run index files a run
-under its creation time, so a run created before the window is in none of
-them, however recently it changed. Under the header, a live strip carries the
-runs created in the last 24 hours that are running and waiting now (a run
-created earlier is not counted, however long it has been running), the runs
-created in the range that failed, the p95 of the busiest task, the runs
-created in the range, the queue count, a sparkline of runs per bucket, and
+of runs listed in a window, by their status now: the run index files a run
+under the time it was listed, which for a delayed or queued run is when it
+started (see [The order of a listing](/docs/reference/http-api#the-order-of-a-listing)),
+so a run listed before the window is in none of them, however
+recently it changed. Under the header, a live strip carries the runs listed in
+the last 24 hours that are running and waiting now (a run listed earlier is
+not counted, however long it has been running), the runs listed in the range
+that failed, the p95 of the busiest task, the runs listed in the range, the queue count, a sparkline of runs per bucket, and
 whether the polls are streaming or paused with a hidden tab.
 
 Below it:
 
 - **Runs by status.** A stacked area over the range. Each run counts once, in
-  the bucket it was created in, by its status now.
+  the bucket it was listed in, by its status now.
 - **Stat tiles.** Completed, failed, canceled, success rate, busiest task, and
-  the peak bucket, over the runs created in the range.
+  the peak bucket, over the runs listed in the range.
 - **Duration per task.** p50 and p95 bars for the busiest tasks, with run and
-  sample counts. The percentiles sample finished runs created in the range, so
-  a run created before it, or still running, is not in them: a task whose runs
+  sample counts. The percentiles sample finished runs listed in the range, so
+  a run listed before it, or still running, is not in them: a task whose runs
   last longer than the range shows no samples. A task sampled past the cap says
   so.
 - **Queue depth.** Pending and executing sparklines per queue, on one scale
@@ -377,7 +378,7 @@ the remainder pending. Skipped is not failure, and the caption says so: a cancel
 of a run that had already finished did what was asked of it. Under it sit the
 kind, whether the targets came from a selection or a filter, the created and
 finished times, and, for a filter action, the filter in words plus the exact
-`createdAt` window it actually swept.
+`listedAt` window it actually swept.
 
 The targets table lists one row per run in resolve order: the target run id, its
 task, an outcome chip, and a detail column that carries either the skip reason
