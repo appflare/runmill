@@ -133,6 +133,22 @@ export function laneCheckFaultEnvName(): string | undefined {
   return laneCheckFaultEnv;
 }
 
+const defaultLaneRecount = new Set<string>();
+
+/**
+ * Make one environment's queue shards recount the default lane's executing
+ * items each time they ask for it, rather than every `LANE_CHECK_MS`, so a
+ * test sees at once a count the shard let drift. Production never sets this.
+ */
+export function setDefaultLaneRecount(env: string, on: boolean): void {
+  if (on) defaultLaneRecount.add(env);
+  else defaultLaneRecount.delete(env);
+}
+
+export function defaultLaneRecountOn(env: string): boolean {
+  return defaultLaneRecount.size > 0 && defaultLaneRecount.has(env);
+}
+
 const directStartOff = new Set<string>();
 
 /**

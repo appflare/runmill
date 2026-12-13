@@ -5,9 +5,10 @@
  * An item with no concurrency key is in one index per state: waiting in
  * `queue_item_lane`, executing in `queue_item_lease`. The questions that
  * `queue_item_due` and `queue_item_executing` answered for it before (is
- * anything due, when to wake, where a new arrival goes among ties, how many
- * of the lane execute) are seeks on those two now, and each test here holds
- * one of them to the same rows behind 100 items as behind 3,000. The
+ * anything due, when to wake, where a new arrival goes among ties) are seeks
+ * on those two now, and how many of the lane execute is counted once by the
+ * shard's instance and kept; each test here holds one of them to the same
+ * rows behind 100 items as behind 3,000, or at a limit of 5,000. The
  * shard's depth count reads every waiting and executing item on purpose, at
  * its own pace (see `QUEUE_DEPTH_EXACT_BELOW`), so its two statements are
  * left out.
@@ -117,9 +118,9 @@ describe("queue shard reads on the default lane's indexes", () => {
     expect(cost[1]).toBe(cost[0]);
   });
 
-  it("an enqueue behind a full default lane reads the limit's worth of executing items, not the backlog", async () => {
-    // Admission counts the lane's executing items through `queue_item_lease`
-    // and stops at the limit.
+  it("an enqueue behind a full default lane reads the same rows behind 100 waiting as behind 3,000", async () => {
+    // Admission takes the lane's executing count from the instance, counted
+    // once through `queue_item_lease`.
     const limit = 5;
     const cost: number[] = [];
     for (const size of sizes) {
@@ -182,6 +183,40 @@ describe("queue shard reads on the default lane's indexes", () => {
       expect(read).toBeLessThanOrEqual(80);
     }
     expect(cost[1]).toBe(cost[0]);
+  });
+
+  it("an enqueue and a finish at a limit of 5,000 with 5,000 executing read a few dozen rows after the first count", { timeout: 60_000 }, async () => {
+    // The instance counts the default lane's executing items once and keeps
+    // the count from then on (see `#defaultExecuting`), so a dispatch with a
+    // due head reads no executing item at all, however many the limit lets
+    // run.
+    const limit = 5_000;
+    const now = Date.now();
+    const s = await shard("reads-wide", limit, {
+      rows: [
+        ...Array.from({ length: limit }, (_, i): Fill["rows"][number] => [`run_x${i}`, now, "executing", 1, null, 1, now + 86_400_000]),
+        ...Array.from({ length: 20 }, (_, i): Fill["rows"][number] => [`run_w${i}`, now - 20 + i, "pending", 0, null, 0, null]),
+      ],
+    });
+    // The first enqueue takes the count: a row per executing item.
+    const first = await perEnqueue(s, "reads-wide", {}, 1);
+    expect(first.read).toBeGreaterThanOrEqual(limit);
+    const later = await perEnqueue(s, "reads-wide", {});
+    expect(later.read, JSON.stringify(later.by)).toBeLessThanOrEqual(60);
+    const admittedBy = (from: number) =>
+      meter.events.slice(from).filter((ev) => ev.obj === s.obj && ev.kind === "UPDATE" && /SET state = 'executing'/.test(ev.sql)).length;
+    const from = meter.events.length;
+    await s.q.finish("run_x0" as RunId, "completed");
+    const finishEntry = meter.events.slice(from).find((ev) => ev.obj === s.obj && ev.entry === "finish")?.entryId;
+    const events = meter.events.slice(from).filter((ev) => ev.entryId === finishEntry);
+    const read = events.reduce((n, ev) => n + (ev.cursor && !DEPTH_COUNT.test(ev.sql.replace(/\s+/g, " ").trim()) ? ev.cursor.rowsRead : 0), 0);
+    // The freed slot goes to the head of the line, and only it.
+    expect(admittedBy(from)).toBe(1);
+    expect(read).toBeLessThanOrEqual(80);
+    // The lane is full again: the next enqueue admits nothing.
+    const again = meter.events.length;
+    await perEnqueue(s, "reads-wide", {}, 1);
+    expect(admittedBy(again)).toBe(0);
   });
 
   it("an arrival among 3,000 waiting items at its score reads one entry to find its place", async () => {

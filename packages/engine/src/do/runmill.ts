@@ -29,6 +29,7 @@ import {
   admitDue,
   anyDue,
   checkLaneRange,
+  countDefaultExecuting,
   countWaiting,
   LANE_CHECK_MS,
   LANE_CHECK_MS_PER_ROW,
@@ -95,6 +96,7 @@ import {
   deadAlarmAt,
   directStartIsOff,
   formatRefusalEnv,
+  defaultLaneRecountOn,
   laneCheckFaultEnvName,
   noteAlarmDropped,
   noteAlarmLive,
@@ -2788,6 +2790,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** The last `seq` this instance gave an item on a queue shard. */
     #seqLast = 0;
     /**
+     * Executing items on this queue shard's default lane (no concurrency
+     * key), as this instance counts them; undefined until admission first
+     * asks. The lane has no record (see `LANE_TRIGGERS`), and counting it
+     * through the index would read a row per executing run on every
+     * dispatch, which at a high concurrency limit is the shard's largest
+     * read. So it is counted once, from storage, and from then on moved by
+     * the writes that move an item into or out of `executing`, every one of
+     * them this instance's own and synchronous (see `#moving`). Storage
+     * stays the truth: a new instance counts again, a rolled-back
+     * transaction forgets the count (see `#tx`), and every `LANE_CHECK_MS`
+     * the instance recounts and reports a count that drifted (see
+     * `#checkDefaultExecuting`).
+     */
+    #defaultExecuting: number | undefined;
+    /** Real time this instance next recounts the default lane; see `#checkDefaultExecuting`. */
+    #defaultCheckAt = 0;
+    /**
      * When this shard next tries to join the queue directory after a failed
      * attempt, on the queue's clock. Kept in memory: an evicted instance
      * simply tries again on its first dispatch. See `#joinQueueDir`.
@@ -3171,6 +3190,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch (err) {
         this.#tables = undefined;
         this.#runRecord = undefined;
+        this.#defaultExecuting = undefined;
         throw err;
       }
     }
@@ -5962,6 +5982,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#spans?.reset();
       this.#eventSeq = undefined;
       this.#runRecord = undefined;
+      this.#defaultExecuting = undefined;
     }
 
     /**
@@ -8818,7 +8839,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // leaves one: executing, started, leased now under a lease that is
         // now (a new item has no lease to stay above), not yet acknowledged,
         // and holding the rate token it spends.
-        const inserted = this.#sql.exec(
+        const inserted = this.#moving(runId, () => this.#sql.exec(
           `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack, seq, idem_key)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
           runId,
@@ -8841,7 +8862,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           direct && rate ? now : null,
           seq,
           itemKey
-        );
+        ));
         inserted.toArray();
         this.#seqLast = seq;
         // The run id's item was already here: the keys above are bound to its
@@ -8910,7 +8931,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const limit = this.#concurrency();
       for (const { lane, n } of wanted.values()) {
-        if (laneExecuting(this.#sql, lane, limit) + n > limit) return false;
+        if (this.#laneExecuting(lane, limit) + n > limit) return false;
       }
       const rate = this.#rateLimit();
       return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
@@ -9059,7 +9080,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // A resuming run competes only inside its own lane.
       const limit = this.#concurrency();
-      if (laneExecuting(this.#sql, row.concurrencyKey, limit) < limit) {
+      if (this.#laneExecuting(row.concurrencyKey, limit) < limit) {
         // The lease starts now. The stamp left from the item's last admission
         // can be hours old, and the next dispatch would read it as an expired
         // lease and send this run a start and a resume it does not need. The
@@ -9068,12 +9089,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // indexes once (see `#setState` for what the move clears).
         const now = this.#now();
         const lease = this.#nextLease(runId, now);
-        this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', resume_at = NULL, pending_version = NULL, dispatch_ack = 1,
-               leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
-          now,
-          lease,
-          runId
+        this.#moving(runId, () =>
+          this.#sql.exec(
+            `UPDATE queue_item SET state = 'executing', resume_at = NULL, pending_version = NULL, dispatch_ack = 1,
+                 leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+            now,
+            lease,
+            runId
+          )
         );
         return lease;
       }
@@ -9448,7 +9471,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // trigger that derived it must read this run, whatever became of it,
       // rather than queue a second item for a run that will never run again.
       if (status !== "completed") this.#releaseCallerKeys(runId);
-      this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
+      this.#moving(runId, () => this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId));
       await this.#dispatch(chain);
     }
 
@@ -9815,12 +9838,84 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the resume admission sends is a dispatch of its own.
      */
     #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
-      this.#sql.exec(
-        `UPDATE queue_item SET state = ?, resume_at = NULL, pending_version = NULL, dispatch_ack = 1
-           WHERE run_id = ?`,
-        state,
-        runId
+      this.#moving(runId, () =>
+        this.#sql.exec(
+          `UPDATE queue_item SET state = ?, resume_at = NULL, pending_version = NULL, dispatch_ack = 1
+             WHERE run_id = ?`,
+          state,
+          runId
+        )
       );
+    }
+
+    /**
+     * Run `write`, a statement that may move the item of `runId` into or out
+     * of `executing`, and move this instance's count of the default lane's
+     * executing items by what it did: the item is read before and after, by
+     * its key, two rows. Before the count is first taken there is nothing to
+     * move, and nothing is read.
+     *
+     * Every write that can change an item's state or remove it goes through
+     * here: the enqueue's insert, a grant of a slot in `acquire`,
+     * `#setState`, `#park`, admission's start in `#dispatch`, and the delete in
+     * `finish`. The one other write of `state`, the requeue of runs parked
+     * for a missing task (`#requeuePendingVersion`), moves `parked` items to
+     * `pending` and never touches an executing one.
+     */
+    #moving<T>(runId: RunId, write: () => T): T {
+      if (this.#defaultExecuting === undefined) return write();
+      const before = this.#defaultLaneHolds(runId);
+      const out = write();
+      this.#defaultExecuting += Number(this.#defaultLaneHolds(runId)) - Number(before);
+      return out;
+    }
+
+    /** Whether `runId`'s item is executing on the default lane. One row, by key. */
+    #defaultLaneHolds(runId: RunId): boolean {
+      return (
+        this.#sql
+          .exec(`SELECT 1 FROM queue_item WHERE run_id = ? AND state = 'executing' AND concurrency_key IS NULL`, runId)
+          .toArray().length > 0
+      );
+    }
+
+    /**
+     * The default lane's executing items, counted from storage on this
+     * instance's first ask, and checked against storage when a recount is
+     * due (see `#checkDefaultExecuting`).
+     */
+    #defaultLaneExecuting(): number {
+      if (this.#defaultExecuting === undefined) {
+        this.#defaultExecuting = countDefaultExecuting(this.#sql);
+        this.#defaultCheckAt = Date.now() + LANE_CHECK_MS;
+      } else this.#checkDefaultExecuting();
+      return this.#defaultExecuting;
+    }
+
+    /** A lane's executing items, up to `limit`: see `laneExecuting`. */
+    #laneExecuting(lane: Lane, limit: number): number {
+      return lane === undefined
+        ? Math.min(this.#defaultLaneExecuting(), limit)
+        : laneExecuting(this.#sql, lane, limit);
+    }
+
+    /**
+     * Recount the default lane's executing items from storage, at the first
+     * ask `LANE_CHECK_MS` after the last count, and put a count that
+     * disagrees right. The count is meant never to drift (see
+     * `#defaultExecuting`), so one that did is a bug in the engine, raised
+     * as the lane check raises a record it corrects. Nothing is written: the
+     * count and the time of the next recount are this instance's alone.
+     */
+    #checkDefaultExecuting(): void {
+      if (this.#defaultExecuting === undefined) return;
+      if (Date.now() < this.#defaultCheckAt && !defaultLaneRecountOn(this.#who().env)) return;
+      this.#defaultCheckAt = Date.now() + LANE_CHECK_MS;
+      const counted = countDefaultExecuting(this.#sql);
+      if (counted === this.#defaultExecuting) return;
+      const was = this.#defaultExecuting;
+      this.#defaultExecuting = counted;
+      this.#raiseLaneFault(`the default lane's executing count disagreed with the queue and was corrected: ${was} -> ${counted}`);
     }
 
     /**
@@ -9861,18 +9956,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // when it comes back, and any other park proves a pass ran. What the
       // run reports about its pass goes in the same statement, so a park is
       // one write of the item.
-      this.#sql.exec(
-        `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
-             parked_at = ?, token_at = NULL, metered = ?, code_version = ?, code_tag = ?, drifted = ?
-           WHERE run_id = ?`,
-        resumeAt ?? null,
-        pendingVersion ? 1 : null,
-        this.#now(),
-        pendingVersion ? 1 : null,
-        pass.codeVersion ?? null,
-        pass.codeTag ?? null,
-        pass.drifted ? 1 : null,
-        runId
+      this.#moving(runId, () =>
+        this.#sql.exec(
+          `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
+               parked_at = ?, token_at = NULL, metered = ?, code_version = ?, code_tag = ?, drifted = ?
+             WHERE run_id = ?`,
+          resumeAt ?? null,
+          pendingVersion ? 1 : null,
+          this.#now(),
+          pendingVersion ? 1 : null,
+          pass.codeVersion ?? null,
+          pass.codeTag ?? null,
+          pass.drifted ? 1 : null,
+          runId
+        )
       );
     }
 
@@ -9905,7 +10002,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const budget = rate
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
-      return admitDue(this.#sql, now, { limit, budget });
+      return admitDue(this.#sql, now, { limit, budget, defaultExecuting: () => this.#defaultLaneExecuting() });
     }
 
     /**
@@ -10239,13 +10336,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // acknowledged its earlier dispatch, and that acknowledgement says
         // nothing about this one.
         const lease = this.#nextLease(runId, now);
-        this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
-               resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
-          now,
-          lease,
-          rate && spent ? now : null,
-          runId
+        this.#moving(runId, () =>
+          this.#sql.exec(
+            `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
+                 resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
+            now,
+            lease,
+            rate && spent ? now : null,
+            runId
+          )
         );
         this.#kickAdmitted(runId, row, lease, now, chain, row.started);
       }
@@ -10515,12 +10614,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           : Date.now() + Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW);
       this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       if (fixed.length === 0) return;
-      const detail =
+      this.#raiseLaneFault(
         `${fixed.length} lane record(s) disagreed with the queue and were corrected: ` +
-        fixed
-          .slice(0, 5)
-          .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
-          .join("; ");
+          fixed
+            .slice(0, 5)
+            .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
+            .join("; ")
+      );
+    }
+
+    /** Log a lane count the queue corrected, and raise it as an `engine.fault` alert. */
+    #raiseLaneFault(detail: string): void {
       console.error(`[runmill] queue ${this.#who().key}: ${detail}`);
       if (!alertRules.some((r) => r.on === "engine.fault")) return;
       const env = this.#who().env;
