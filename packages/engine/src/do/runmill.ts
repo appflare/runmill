@@ -341,7 +341,10 @@ export interface RunmillOptions {
    * Retention periods for terminal runs. Completed runs default to 14 days;
    * failed runs default to 60 days. `archiveTo` names an R2 binding that
    * receives a run summary before deletion. Without it, the engine deletes
-   * the run without archiving.
+   * the run without archiving. A run removes its own index and tag rows
+   * when it is deleted, and nothing else removes them, so a run is listed
+   * for exactly as long as it is kept. A run keeps the deletion time it was
+   * given when it finished.
    */
   retention?: {
     completedRuns?: DurationInput;
@@ -1997,39 +2000,11 @@ const QUEUE_DEPTH_SAMPLES = 288;
  */
 const QUEUE_DEPTH_EXACT_BELOW = 1_000;
 /**
- * Expired index or tag rows one retention cleanup deletes. A cleanup that
- * fills the batch runs again on the next write; one that does not waits for
- * the interval below. Either way a write pays for at most this many rows.
+ * How long a run whose prune could not finish waits before trying again: its
+ * archive refused the summary, or one of its index or tag rows could not be
+ * deleted (see `#maybePrune`).
  */
-const READ_ROW_PRUNE_BATCH = 200;
-/** Real time between two retention cleanups of one index or tag object. */
-const READ_ROW_PRUNE_INTERVAL_MS = 60_000;
-
-/**
- * An index or tag object's retention walk starts a new lap over its old
- * rows at most once per this share of the shorter retention period (and no
- * sooner than the cleanup interval, or that period if shorter). A lap reads
- * again every row it kept last time, so laps are spaced out: the walk is a
- * backstop, since a run deletes its own rows when it expires.
- */
-const PRUNE_LAPS_PER_RETENTION = 24;
-/** A point in `(listed_at, run_id)` order: an index row's primary key. */
-type PrunePoint = [number, string];
-/** Where every lap starts: before any row. */
-const LAP_START: PrunePoint = [Number.MIN_SAFE_INTEGER, ""];
-const samePoint = (a: PrunePoint, b: PrunePoint) => a[0] === b[0] && a[1] === b[1];
-/**
- * A retention walk's place: where it has got (`at`), the place stored in
- * `_rm_meta` (`saved`), how many rows it kept between the two, and, after a
- * lap, the real time before which the next does not start (`lapAt`, 0 when
- * none is set).
- */
-interface PruneCursor {
-  at: PrunePoint;
-  saved: PrunePoint;
-  kept: number;
-  lapAt: number;
-}
+const PRUNE_RETRY_MS = 3_600_000;
 /**
  * A shard walk's place (see `indexScan`) as its row stores it: the last row
  * read, as JSON `[listedAt, runId]`.
@@ -2707,13 +2682,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #handedOff = false;
     /**
-     * Real time before which this index or tag object skips its retention
-     * cleanup, and this queue shard its expired-key purge. Held in memory: an
-     * evicted object cleans on its first write after waking, which is what it
-     * did on every write before.
-     */
-    #pruneAfter = 0;
-    /**
      * Real time this instance was made. A dispatch leased before it was sent
      * by an earlier instance, which a reset may have cut off before the call
      * went out (see `#restartLostStart`).
@@ -2736,12 +2704,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * added only when a repeat finds its start lost, which is rare.
      */
     readonly #restarted = new Set<RunId>();
-    /**
-     * How far an index or tag object's retention walk has got, as
-     * `(listed_at, run_id)`; read from `_rm_meta` once per wake. See
-     * `#pruneByWalk`.
-     */
-    #pruneFrom: PruneCursor | undefined;
     #idemPurgeAfter = 0;
     /**
      * Expiry the current run of full purge batches has reached, so the next
@@ -5844,9 +5806,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Archive a summary when configured, remove the run's index rows, and
-     * delete its Durable Object storage. Later requests then see an
+     * Archive a summary when configured, remove the run's index and tag rows,
+     * and delete its Durable Object storage. Later requests then see an
      * uninitialized run.
+     *
+     * A run's listing rows live exactly as long as its object, and only the
+     * run removes them: nothing else decides that a row has expired. So a
+     * run whose archive is refused, or whose rows cannot all be deleted, is
+     * kept, rows and all, and the prune is tried again `PRUNE_RETRY_MS`
+     * later. Every step is safe to repeat: the archive key is the run's own,
+     * and a delete of a row already gone deletes nothing.
      */
     async #maybePrune(): Promise<boolean> {
       const run = this.#loadRun();
@@ -5860,12 +5829,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return true;
       }
       const env = this.#who().env;
-      if (!(await this.#archiveRun(env, run))) {
-        // Keep the run until its archive succeeds.
-        await this.#armAlarmAt(Date.now() + 3_600_000);
+      if (!(await this.#archiveRun(env, run)) || !(await this.#wipeRun(env, run, { rows: "required" }))) {
+        // Keep the run until its archive and its row deletes succeed.
+        await this.#armAlarmAt(Date.now() + PRUNE_RETRY_MS);
         return true;
       }
-      await this.#wipeRun(env, run);
       return true;
     }
 
@@ -5897,44 +5865,61 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Release everything the run owns elsewhere, then delete its storage. A
-     * failure in any external cleanup is logged and skipped: leaving the run
-     * behind would only strand it.
+     * Delete the run's index and tag rows, then what it spilled to R2, then
+     * its storage. Returns whether the storage was deleted.
+     *
+     * The rows go first, because `deleteAll` removes what finds them, and
+     * each is deleted with retries. With `rows: "required"` (retention), a
+     * delete that still fails keeps the run: nothing is deleted after it, and
+     * the caller tries again later. The run is the rows' only owner, so
+     * deleting it with a row left would leave the row for good. With
+     * `rows: "best-effort"` (`destroy`, whose caller is an environment
+     * destroy that wipes every index and tag object the run wrote to after
+     * the runs), a failure is logged and the storage goes anyway.
+     *
+     * A reset partway leaves the storage and the alarm that started the prune
+     * in place, so the prune runs again and repeats the deletes, which delete
+     * nothing the second time. Spilled values go after the rows: a run kept
+     * because a row delete failed can still read its output.
      */
-    async #wipeRun(env: string, run: RunRow | undefined): Promise<void> {
-      // From here the run counts as gone to its own index writes, before the
-      // rows below are deleted. A write that returned between those deletes
-      // and `deleteAll` used to find the run's identity still in storage,
-      // take its row for the current one, and leave it behind for good. It
-      // now deletes what it wrote instead. In memory, for this instance's
-      // life: the storage it would be kept in is about to go.
+    async #wipeRun(env: string, run: RunRow, opts: { rows: "required" | "best-effort" }): Promise<boolean> {
+      // From here the run counts as gone to its own index writes. A write
+      // that returned between the deletes below and `deleteAll` would find
+      // the run's identity still in storage, take its row for the current
+      // one, and leave it behind for good; it deletes what it wrote instead.
+      // In memory, for this instance's life, and only while the wipe goes on.
       this.#wiping = true;
-      if (run) {
-        // Spilled objects outlive Durable Object storage unless they are
-        // deleted here. An archive already holds the resolved values.
+      const { name, listedAt } = this.#indexPlace(run);
+      let deleted = true;
+      try {
+        await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
+      } catch (err) {
+        console.error(`[runmill] index row delete for ${run.id} failed`, err);
+        deleted = false;
+      }
+      for (const tag of run.tags) {
         try {
-          await this.#deleteSpilled(env, run.id);
+          await retryDOCall(() =>
+            (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
+          );
         } catch (err) {
-          console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
-        }
-        // Delete index rows first because `deleteAll` removes the run identity.
-        const { name, listedAt } = this.#indexPlace(run);
-        try {
-          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
-        } catch (err) {
-          console.error(`[runmill] index cleanup for ${run.id} failed`, err);
-        }
-        for (const tag of run.tags) {
-          try {
-            await retryDOCall(() =>
-              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
-            );
-          } catch (err) {
-            console.error(`[runmill] tag cleanup "${tag}" for ${run.id} failed`, err);
-          }
+          console.error(`[runmill] tag row delete "${tag}" for ${run.id} failed`, err);
+          deleted = false;
         }
       }
+      if (!deleted && opts.rows === "required") {
+        this.#wiping = false;
+        return false;
+      }
+      // Spilled objects outlive Durable Object storage unless they are
+      // deleted here. An archive already holds the resolved values.
+      try {
+        await this.#deleteSpilled(env, run.id);
+      } catch (err) {
+        console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
+      }
       await this.#clearStorage();
+      return true;
     }
 
     /**
@@ -5962,8 +5947,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * objects the run wrote to but cannot reach once it is gone.
      *
      * A configured `retention.archiveTo` still receives the run summary. An
-     * archive failure is logged and does not stop the deletion, because the
-     * caller asked for the run to go.
+     * archive failure, or an index or tag row that cannot be deleted, is
+     * logged and does not stop the deletion, because the caller asked for the
+     * run to go. The caller is an environment destroy, which wipes every index
+     * and tag object the run wrote to after its runs.
      */
     async destroy(): Promise<RunDestroyResult> {
       this.#ensure();
@@ -5986,7 +5973,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             : []
         );
       await this.#archiveRun(env, run);
-      await this.#wipeRun(env, run);
+      await this.#wipeRun(env, run, { rows: "best-effort" });
       return { destroyed: true, tags: run.tags, tokenIds };
     }
 
@@ -10834,7 +10821,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#writeIndexRow(args.row);
-      this.#pruneReadRows();
     }
 
     /**
@@ -10899,25 +10885,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
       cursor.toArray();
       return cursor.rowsWritten > 0;
-    }
-
-    /**
-     * The walk's place, from `_rm_meta` once per wake: JSON `[listedAt,
-     * runId]`, and at the end of a lap `[listedAt, runId, lapAt]`.
-     */
-    #pruneCursor(): PruneCursor {
-      if (this.#pruneFrom === undefined) {
-        const raw = this.#meta("prune_from");
-        const stored = raw === undefined ? undefined : (JSON.parse(raw) as [number, string, number?]);
-        const saved: PrunePoint = stored === undefined ? LAP_START : [stored[0], stored[1]];
-        this.#pruneFrom = { at: saved, saved, kept: 0, lapAt: stored?.[2] ?? 0 };
-      }
-      return this.#pruneFrom;
-    }
-
-    #savePruneCursor(at: PrunePoint, lapAt = 0): void {
-      this.#setMeta("prune_from", JSON.stringify(lapAt > 0 ? [...at, lapAt] : at));
-      this.#pruneFrom = { at, saved: at, kept: 0, lapAt };
     }
 
     /** Read one stored index or tag row back into its wire shape. */
@@ -11006,99 +10973,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         where.push(`code_version = ?`);
         params.push(args.codeVersion);
       }
-    }
-
-    /**
-     * Index and tag writes remove terminal rows past their retention period.
-     * Run objects normally delete these rows themselves; this cleanup handles
-     * missed deletes. Non-terminal rows do not expire. See `#pruneByWalk`.
-     */
-    #pruneReadRows(): void {
-      const now = Date.now();
-      if (now < this.#pruneAfter) return;
-      this.#pruneByWalk(now);
-    }
-
-    /**
-     * The retention cleanup of an index or tag object, which has no index
-     * of finished rows. It walks the rows in primary key order, by listing
-     * and then run id, deleting each finished row whose retention has run out
-     * since it finished (its last write, `updated_at`) and passing the rest.
-     * No run finishes before it was listed, so the walk goes no further than
-     * rows listed before the later of the two cutoffs (`end`): none after it
-     * can have expired. A pass reads at most `READ_ROW_PRUNE_BATCH` rows.
-     *
-     * A row the walk passed, or one written behind it, may expire later, so
-     * once a lap reaches `end` the next one starts again from the front. A
-     * lap reads again every row it kept, so the next lap waits for a share of
-     * the shorter retention period (`PRUNE_LAPS_PER_RETENTION`); while a lap
-     * is under way, every write runs a pass.
-     *
-     * The place is stored in `_rm_meta` at the end of a pass that leaves rows
-     * still to read, if the walk kept a row since it was last stored (rows it
-     * deleted need no second read), and at the end of a lap, as the front,
-     * if it was stored anywhere else. So no pass is undone by a reset, and a
-     * shard whose rows all expire in their turn stores nothing. The front
-     * stored at a lap's end carries when the next lap may start, so a wake
-     * after a reset waits it out too, at no row of its own; a lap that never
-     * stored a place (one pass, or nothing kept) stores no wait either, and a
-     * wake after a reset reads that one pass again.
-     *
-     * The bound, for any pattern of resets: with at most `L` rows listed
-     * before `end`, a row is gone within `2 * (floor(L / READ_ROW_PRUNE_BATCH)
-     * + 1)` passes after it expires: the rest of the lap under way, and the
-     * next lap up to it. A pass runs on a write, at once while a lap is under
-     * way, and once the wait after a lap is over.
-     */
-    #pruneByWalk(now: number): void {
-      const doneBefore = now - retention.completedMs;
-      const failedBefore = now - retention.failedMs;
-      const end = Math.max(doneBefore, failedBefore);
-      const cursor = this.#pruneCursor();
-      if (now < cursor.lapAt) {
-        this.#pruneAfter = cursor.lapAt;
-        return;
-      }
-      const [at, id] = cursor.at;
-      const rows = this.#sql
-        .exec(
-          `SELECT listed_at, run_id, status, updated_at FROM index_run
-             WHERE (listed_at, run_id) > (?, ?) AND listed_at < ?
-             ORDER BY listed_at, run_id LIMIT ?`,
-          at,
-          id,
-          end,
-          READ_ROW_PRUNE_BATCH
-        )
-        .toArray();
-      for (const row of rows) {
-        const status = row.status as RunStatus;
-        const before = status === "failed" ? failedBefore : status === "completed" || status === "canceled" ? doneBefore : undefined;
-        if (before !== undefined && Number(row.updated_at) < before) {
-          this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, row.listed_at, row.run_id);
-        } else {
-          cursor.kept++;
-        }
-      }
-      const last = rows[rows.length - 1];
-      if (last !== undefined) cursor.at = [Number(last.listed_at), String(last.run_id)];
-      if (rows.length === READ_ROW_PRUNE_BATCH) {
-        // More to read: the next write goes on from here, and so does a new
-        // instance if the walk kept rows a reset would read again.
-        if (cursor.kept > 0) this.#savePruneCursor(cursor.at);
-        this.#pruneAfter = 0;
-        return;
-      }
-      // The lap is over. The next starts at the front, after a reset too, and
-      // not before the wait between laps.
-      const shorter = Math.min(retention.completedMs, retention.failedMs);
-      const lapAt = now + Math.max(Math.min(READ_ROW_PRUNE_INTERVAL_MS, shorter), shorter / PRUNE_LAPS_PER_RETENTION);
-      if (samePoint(cursor.saved, LAP_START)) {
-        this.#pruneFrom = { at: LAP_START, saved: LAP_START, kept: 0, lapAt };
-      } else {
-        this.#savePruneCursor(LAP_START, lapAt);
-      }
-      this.#pruneAfter = lapAt;
     }
 
     async indexQuery(args: {
@@ -16503,7 +16377,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "tag", key: args.key });
       this.#assertRole("tag", "upsertTagRun");
       const kept = this.#writeIndexRow(args.row);
-      this.#pruneReadRows();
       // Live views see only what the listing would: a dropped write is stale.
       if (kept) this.#broadcast({ type: "run", run: args.row });
     }

@@ -220,48 +220,6 @@ describe("index and tag objects", () => {
     });
   }
 
-  it("the retention cleanup deletes expired rows a bounded batch per write until none are left", async () => {
-    // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
-    const envName = `bounds-prune-${++seq}`;
-    const tag = "sweep";
-    const stub = stubOf(env.RUNMILL_PRUNE, tagDOName(envName, tag));
-    const upsert = () => stub.upsertTagRun({ env: envName, key: tag, row: row("running") });
-    await upsert();
-    const old = Date.now() - 3_600_000;
-    const statuses = ["completed", "canceled", "failed"] as const;
-    await fill(stub, INDEX_ROW, 450, (i) => [`run_gone${i}`, statuses[i % 3], old, old, old, old]);
-    // Live runs never expire, however old their last update.
-    await fill(stub, INDEX_ROW, 300, (i) => [`run_live${i}`, "running", old, old, old, null]);
-    // Wait out the interval the first write started, so the next write cleans.
-    await sleep(700);
-    await watch(stub);
-    const expired = () =>
-      count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_gone%'`);
-    // A tag object has no index of finished rows: its cleanup walks the
-    // rows in listing order, so the live rows it passes share its batches.
-    const left: number[] = [];
-    // Each class walks at least half a batch a pass, and the longest walk
-    // passes or deletes all 750 rows, so the walks are done after
-    // ceil(750 / 100) passes and one that finds nothing.
-    const passes = Math.ceil(750 / 100) + 1;
-    for (let i = 0; i < passes; i++) {
-      await upsert();
-      const r = await reads(stub);
-      // A batch is at most 200 rows, each read once to find and an expired
-      // one once more to delete, whatever the table holds.
-      expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 30);
-      left.push(await expired());
-    }
-    // Fewer left after every write while a full batch says more is
-    // waiting, and none after the passes the rows take.
-    expect(left.every((n, i) => i === 0 || n <= left[i - 1]!), JSON.stringify(left)).toBe(true);
-    expect(left.at(-1)).toBe(0);
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_live%'`)).toBe(300);
-    // With nothing left the next write does not clean again straight away.
-    await upsert();
-    expect((await reads(stub)).read).toBeLessThanOrEqual(10);
-  });
-
   it("an index or tag object refuses to delete a row without the run's listing time, rather than read every row", async () => {
     for (const role of ["index", "tag"] as const) {
       const envName = `bounds-delete-${role}-${++seq}`;
@@ -348,51 +306,6 @@ describe("index and tag objects", () => {
     expect(walked).toEqual(Array.from({ length: N }, (_, i) => id(i)));
   });
 
-  it("a cleanup reads each old live row once a lap, a batch per write at most", async () => {
-    // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
-    const envName = `bounds-walk-${++seq}`;
-    const tag = "walk";
-    const stub = stubOf(env.RUNMILL_PRUNE, tagDOName(envName, tag));
-    const upsert = () => stub.upsertTagRun({ env: envName, key: tag, row: row("running") });
-    await upsert();
-    const old = Date.now() - 3_600_000;
-    // 2,000 runs created an hour ago and still live, and 100 expired rows
-    // created after them.
-    const LIVE = 2_000;
-    await fill(stub, INDEX_ROW, LIVE, (i) => [`run_live${i}`, "running", old, old, old, null]);
-    await fill(stub, INDEX_ROW, 100, (i) => [`run_old${i}`, "completed", old + 1, old + 1, old + 1, old + 1]);
-    await sleep(700);
-    await watch(stub);
-    // The walk's statement, as `watch` records it (its first 70 characters).
-    const WALK = "SELECT listed_at, run_id, status, updated_at FROM index_run";
-    const walkedBy = (by: Record<string, number>) =>
-      Object.entries(by)
-        .filter(([text]) => text.includes(WALK))
-        .reduce((sum, [, n]) => sum + n, 0);
-    let walked = 0;
-    let writes = 0;
-    while ((await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_old%'`)) > 0 && writes < 40) {
-      await upsert();
-      writes++;
-      const r = await reads(stub);
-      expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(200 + 30);
-      walked += walkedBy(r.by);
-    }
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_old%'`)).toBe(0);
-    // One lap: every live row once, then the expired ones behind them (and
-    // the rows these writes added, once they are old enough to be in range).
-    expect(walked).toBeGreaterThanOrEqual(LIVE + 100);
-    expect(walked).toBeLessThanOrEqual(LIVE + 100 + 200 + 40);
-    expect(writes).toBeLessThanOrEqual(Math.floor((LIVE + 100 + 40) / 200) + 1);
-    // A later lap reads them again, a batch per write.
-    for (let i = 0; i < 3; i++) {
-      await sleep(700);
-      await upsert();
-      // A batch, and the row past it that ends the range read.
-      expect(walkedBy((await reads(stub)).by)).toBeLessThanOrEqual(200 + 1);
-    }
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_live%'`)).toBe(LIVE);
-  });
 });
 
 async function settled(envName: string, runId: RunId): Promise<boolean> {
