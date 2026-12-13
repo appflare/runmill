@@ -206,8 +206,42 @@ export class BenchApi {
     return this.get(`/runs/${runId}`, { label: "run-get" });
   }
 
-  runs(query: string, label = "runs-list"): Promise<Result<{ runs: IndexRow[] }>> {
+  /** One page of the runs list: at most 1,000 rows, and `next` when there are more. */
+  runs(query: string, label = "runs-list"): Promise<Result<{ runs: IndexRow[]; next?: string }>> {
     return this.get(`/runs?${query}`, { label, timeoutMs: 60_000 });
+  }
+
+  /**
+   * Every row a runs query matches, read a page at a time: the list answers at
+   * most 1,000 rows a request and hands back `next` to pass as `after`. Stops
+   * after `maxRows` rows or at the first failed page, which it returns with
+   * the rows read so far, so a caller can tell a short read from a short list.
+   */
+  async runsAll(
+    query: string,
+    label = "runs-list",
+    maxRows = 250_000
+  ): Promise<Result<{ runs: IndexRow[]; pages: number }>> {
+    const rows: IndexRow[] = [];
+    let after: string | undefined;
+    let pages = 0;
+    let ms = 0;
+    for (;;) {
+      const page = await this.runs(
+        `${query}&limit=1000${after === undefined ? "" : `&after=${encodeURIComponent(after)}`}`,
+        label
+      );
+      ms += page.ms;
+      pages += 1;
+      if (!page.ok || page.body === undefined) {
+        return { ...page, ms, body: { runs: rows, pages } } as Result<{ runs: IndexRow[]; pages: number }>;
+      }
+      rows.push(...page.body.runs);
+      after = page.body.next;
+      if (after === undefined || rows.length >= maxRows) {
+        return { ok: true, status: page.status, ms, body: { runs: rows, pages } };
+      }
+    }
   }
 
   batch(batchId: string, limit = 1): Promise<Result<BatchDetail>> {
@@ -313,6 +347,8 @@ export interface TriggerResponse {
 
 export interface IndexRow {
   runId: string;
+  /** When the run first entered the listing; the list's order and its since/until bound. */
+  listedAt?: number;
   taskId: string;
   status: string;
   queue?: string;

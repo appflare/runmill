@@ -56,8 +56,12 @@ destroy.ts          empty the environment and prove it is empty
 ```
 
 Artifacts land in `/tmp/runmill-bench/<scenario>/`, never in the repository.
-The API key is read from `/tmp/runmill-bench-key.txt`, is never printed, and is
-never written into an artifact.
+Each driver log's first line names the checkout and commit it was run from,
+which the harness finds from its own location, so a run from any clone or
+worktree records the code it measured. The API key is read from
+`/tmp/runmill-bench-key.txt`, is never printed, and is never written into an
+artifact. The origin is printed with its workers.dev subdomain masked, because
+the subdomain identifies the account.
 
 ## The fixture
 
@@ -77,10 +81,12 @@ measured against the locked configuration rather than open mode.
 
 ## Running
 
-The Worker must be deployed and the key file must exist.
+The Worker must be deployed, the key file must exist, and `RUNMILL_BENCH_URL`
+must name the deployed Worker's origin. There is no default origin.
 
 ```bash
-cd /home/mendy/runmill
+cd "$(git rev-parse --show-toplevel)"
+export RUNMILL_BENCH_URL=https://runmill-bench.<your-subdomain>.workers.dev
 
 # Deploy (one time). The secret is generated locally and never leaves /tmp.
 bunx wrangler deploy --config packages/runmill/bench/app/wrangler.jsonc
@@ -135,8 +141,9 @@ removes the Worker, its Durable Object namespace, and every object in it at
 once, which is still the fastest way to empty it and the only way to stop paying
 for the name.
 
-`RUNMILL_BENCH_URL` overrides the origin and `RUNMILL_BENCH_KEY_FILE`
-overrides the key path, so the same drivers work against any deployment.
+`RUNMILL_BENCH_URL` sets the origin, `RUNMILL_BENCH_KEY_FILE` overrides the key
+path and `RUNMILL_BENCH_OUT` the artifact directory, so the same drivers work
+against any deployment, including `wrangler dev` on `http://127.0.0.1:<port>`.
 
 ## Reading the drivers
 
@@ -145,6 +152,9 @@ level's backlog. Drain is watched on `GET /api/queues` once a second, which is
 cheap enough not to become part of the load, and the drain clock stops at the
 **first** empty reading rather than the confirming one: the confirmation costs
 another second of wall clock and belongs to the method, not the system.
+
+Every read of the runs list pages through it: one request answers at most
+1,000 rows and hands back `next` to pass as `after` (`BenchApi.runsAll`).
 
 Latency percentiles come from index rows, not from the driver's clock. `e2e`
 is `finishedAt - createdAt` as the Worker recorded them, so it excludes the
