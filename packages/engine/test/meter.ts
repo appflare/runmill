@@ -408,19 +408,11 @@ function identityOf(storage: DurableObjectStorage): { env?: string; role?: strin
     // A run object is named by its run record (see `RUN_KEY`).
     const run = storage.kv.get<{ id?: string; env?: string }>("run");
     if (run !== undefined) return run.id === undefined ? {} : { env: run.env, role: "run", key: run.id };
-    const rows = storage.sql
-      .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_env', 'do_role', 'do_key')`)
-      .toArray();
-    const get = (k: string) => rows.find((r) => r.key === k)?.value as string | undefined;
-    // From format 32 the identity is JSON on the format row; before, three rows.
-    const format = rows.find((r) => r.key === "format_version")?.object;
-    const object = format === undefined || format === null ? undefined : String(format);
-    if (object !== undefined) {
-      const o = JSON.parse(object) as { env?: string; role?: string; key?: string };
-      if (o.env !== undefined) return { env: o.env, role: o.role, key: o.key };
-      return {};
-    }
-    return { env: get("do_env"), role: get("do_role"), key: get("do_key") };
+    // Every other object's identity is JSON on its format row.
+    const format = storage.sql.exec(`SELECT * FROM _rm_meta WHERE key = 'format_version'`).toArray()[0]?.object;
+    if (format === undefined || format === null) return {};
+    const o = JSON.parse(String(format)) as { env?: string; role?: string; key?: string };
+    return o.env === undefined ? {} : { env: o.env, role: o.role, key: o.key };
   } catch {
     return {};
   }
@@ -453,11 +445,11 @@ function instrument(ctx: DurableObjectState): void {
       if (meter.paused) return exec(query, ...bindings);
       const c = classifySql(query);
       if (c.kind === "DDL" && meter.ddlRewrite) query = meter.ddlRewrite(query);
-      // Creating an object starts with `_rm_meta` (a lean layout, and the
-      // ladder's bootstrap) and ends with the version write; everything
+      // Creating an object starts with `_rm_meta` and ends with the version
+      // write; everything
       // between is schema creation. A lazy table created later is DDL, which
       // counts as schema on its own.
-      if (c.kind === "DDL" && c.ddl === "table" && (c.table === "_rm_meta" || c.table === "run")) {
+      if (c.kind === "DDL" && c.ddl === "table" && c.table === "_rm_meta") {
         meter.schemaOpen.add(obj);
       }
       // `metaSet` and `DELETE ... WHERE key = ?` bind the key first; a key

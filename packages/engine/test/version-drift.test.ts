@@ -13,9 +13,6 @@ import superjson from "superjson";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
-  bootstrapMeta,
-  DO_MIGRATIONS,
-  ensureFormat,
   parseDuration,
   queryRuns,
   queueDOName,
@@ -482,26 +479,6 @@ describe("concurrent waits in an app pass", () => {
     const done = await waitFor((s) => s.status === "completed", "completion");
     expect(appControl.calls.filter((c) => c.runId === runId).length).toBeGreaterThan(1);
     expect(done.drift).toBeUndefined();
-  });
-});
-
-describe("the v23 rung", () => {
-  it("the v23 rung builds what it promises on a v22 object holding a started run", async () => {
-    const ns = env.RUNMILL;
-    const stub = ns.get(ns.idFromName(`vd-ladder-${++seq}`));
-    const rows = await runInDurableObject(stub, async (_instance, state) => {
-      const sql = state.storage.sql;
-      const meta = bootstrapMeta(sql);
-      ensureFormat(meta, sql, DO_MIGRATIONS, 22);
-      sql.exec(
-        `INSERT INTO run (id, task_id, status, payload, run_attempts, run_format, created_at, updated_at, started_at)
-           VALUES ('run_x', 't', 'waiting', 'null', 0, 1, 100, 100, 150)`
-      );
-      sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('pass_count', '4')`);
-      ensureFormat(meta, sql, DO_MIGRATIONS, 23);
-      return sql.exec(`SELECT * FROM run_version`).toArray();
-    });
-    expect(rows).toEqual([{ pass: 1, version: null, tag: null, source: null, app: null, at: 150 }]);
   });
 });
 

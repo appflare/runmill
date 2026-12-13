@@ -24,7 +24,6 @@ import {
   queueDOName,
   runDOName,
   scheduleDOName,
-  setLegacyLayout,
   shardOf,
   tokenDOName,
   type AppManifest,
@@ -65,18 +64,11 @@ export interface Measurement {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let envSeq = 0;
-/**
- * A scenario's environment. It prices what a new object costs, so its
- * objects are lean in either test project (see `setup-full-layout.ts`).
- */
-// Storage outlives a test file, and each file loads this module afresh, so
-// the names carry a prefix of their own: two files never share an object.
+// A scenario's environment. Storage outlives a test file, and each file
+// loads this module afresh, so the names carry a prefix of their own: two
+// files never share an object.
 const envPrefix = Math.random().toString(36).slice(2, 7);
-const freshEnv = (tag: string) => {
-  const e = `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
-  setLegacyLayout(e, false);
-  return e;
-};
+const freshEnv = (tag: string) => `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
 
 /** Wait until `done` holds over the environment's events and it has been quiet for `quietMs`. */
 async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300) {
@@ -292,7 +284,7 @@ export const scenarios: Record<string, () => Promise<Measurement[]>> = {
         resumeQueue(): Promise<unknown>;
       }>(ns, queueDOName(e, "meter-trivial"));
       // A pause names no environment, so the shard is made by a call that
-      // does, as a lean one like the scenario's other objects.
+      // does, like the scenario's other objects.
       if (round === 0) await q.configureQueue({ env: e, queue: "meter-trivial", config: {} });
       await q.pauseQueue();
       await trigger(ns, e, "meter-trivial", null, { runId: runIdFor(e, round) });
@@ -413,7 +405,6 @@ export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Prom
   const e = freshEnv(`app${n}`);
   appControl.mode = "normal";
   appControl.ns = ns;
-  appControl.stepsWithoutAt = false;
   const manifest: AppManifest = {
     version: 1,
     app: "meter",
@@ -470,7 +461,6 @@ export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Pro
   const e = freshEnv("apptoken");
   appControl.mode = "normal";
   appControl.ns = ns;
-  appControl.stepsWithoutAt = false;
   appControl.residentMs = 10_000;
   const manifest: AppManifest = {
     version: 1,
@@ -535,9 +525,10 @@ export async function pruneScenario(): Promise<Measurement[]> {
 // Phases
 
 /**
- * The phase a write belongs to. Schema and identity come first because they
- * are one-time per object. The rest follows the entry point, the label from
- * its arguments, and for the run object the mark its task body set:
+ * The phase a write belongs to. Schema (with the format row, which carries
+ * the object's identity) comes first because it is one-time per object. The
+ * rest follows the entry point, the label from its arguments, and for the
+ * run object the mark its task body set:
  *
  * - queue: `enqueue`/`enqueueMany` writes of the item, its idempotency key and
  *   the queue-directory join are "enqueue"; everything after them in that call
@@ -548,12 +539,8 @@ export async function pruneScenario(): Promise<Measurement[]> {
  *   everything after that commit in the same call is "duties". A pass that
  *   resumes a parked run is "resume" until its body sets a mark.
  */
-/** `_rm_meta` keys that hold an object's identity before format 32. From 32 it rides on the format row, counted with the schema. */
-export const IDENTITY_KEYS = new Set(["do_env", "do_role", "do_key"]);
-
 export function phaseOf(r: MeterRow, dutyEntered: Set<number>): string {
   if (r.schema) return "schema";
-  if (r.table === "_rm_meta" && r.metaKey !== undefined && IDENTITY_KEYS.has(r.metaKey)) return "identity";
   if (r.kind === "deleteAll" || r.entry === "deleteIndexRun" || r.entry === "deleteTagRun") return "retention";
   switch (r.role) {
     case "queue": {
@@ -728,7 +715,7 @@ export function formatSummary(ms: Measurement[]): string {
     const t = total(m.rows);
     const ph = phases(m.rows);
     const sorted = [...m.rows].sort((a, b) => a.seq - b.seq);
-    const once = total(sorted.filter((_, i) => ph[i] === "schema" || ph[i] === "identity")).written;
+    const once = total(sorted.filter((_, i) => ph[i] === "schema")).written;
     const byRole = new Map<string, number>();
     for (const r of m.rows) {
       const k = roles.get(r.obj) ?? r.role;

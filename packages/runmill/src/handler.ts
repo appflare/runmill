@@ -626,13 +626,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const authorized =
         isAdmin || (tagParam !== undefined && allow(`tag:${tagParam}`));
       if (!authorized) return json({ error: "unauthorized" }, 401);
-      // `root=1` is a flag: any other value leaves parentage unfiltered. The
-      // three index columns behind these filters arrived in storage v11, so
-      // runs recorded before it match none of them.
+      // `root=1` is a flag: any other value leaves parentage unfiltered.
       const rootOnly = url.searchParams.get("root") === "1" ? true : undefined;
       // `drifted` is a flag the same way. It reads `1` from the dashboard and
-      // `true` from the typed client, which sends booleans as text. The drift
-      // and version columns arrived in storage v23.
+      // `true` from the typed client, which sends booleans as text.
       const driftedParam = url.searchParams.get("drifted");
       const drifted = driftedParam === "1" || driftedParam === "true" ? true : undefined;
       // A malformed batch id is rejected rather than passed down as a key
@@ -741,7 +738,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch (err) {
         // A run object that refuses its own storage is not a missing run. It is
         // there, an older deployment just cannot read it, and reporting 404
-        // here is how that skew used to present: as data loss.
+        // here would present that skew as data loss.
         if (isFormatRefusal(err)) throw err;
         return json({ error: "run not found" }, 404);
       }
@@ -936,8 +933,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     //   holds the final counters; the member outcomes are gone, so
     //   `/outcomes` answers an empty page. The member runs still list while
     //   their own retention keeps them.
-    // - `index`: a batch from before storage v15, which registered nothing.
-    //   Its headline is counted from the member index rows inside `since`,
+    // - `index`: a batch with neither: its object was pruned and none of its
+    //   directory writes landed. Its headline is counted from the member
+    //   index rows inside `since`,
     //   which defaults to 24 hours and is ignored for the other two.
     if ((m = /^\/api\/batches\/([^/]+)$/.exec(rest)) && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
@@ -1512,7 +1510,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // first, in id order, and then the dynamic ones in task and id order. An
     // `externalId` filter returns dynamic schedules only, because a schedule
     // defined in code has no owner. `nextTick` and `nextRunAt` are the same
-    // instant; `nextTick` is the field this route always had.
+    // instant: the dashboard reads the first, the typed client the second.
     if (rest === "/api/schedules" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const limitParam = url.searchParams.get("limit");
@@ -1712,9 +1710,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // A schedule this environment never configured reports no task, which is
       // the only way an unknown id differs from a deactivated one.
       if (state.taskId === undefined) return json({ error: `unknown schedule "${id}"` }, 404);
-      // The fields this route has always answered with. The object's state
-      // now also carries a dynamic schedule's own id and stored payload,
-      // which must not replace the key the caller named or leak out here.
+      // These fields only: the object's state also carries a dynamic
+      // schedule's own id and stored payload, which must not replace the key
+      // the caller named or leak out here.
       const { taskId, active, cron, everyMs, timezone, nextTick } = state;
       return json({ schedule: { id, taskId, active, cron, everyMs, timezone, nextTick } });
     }
@@ -1741,9 +1739,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
    * storage a newer one wrote and declining to touch it. Nothing is damaged,
    * the same request succeeds against the newer deployment, and the engine's
    * own message names the two versions and the fix, so it is passed through
-   * whole. A 500 would send an operator looking for a bug, and a 404, which is
-   * what the run read used to answer, would send them looking for a run that is
-   * sitting right there.
+   * whole. A 500 would send an operator looking for a bug, and a 404 would
+   * send them looking for a run that is sitting right there.
    *
    * Everything else is a 500 with its message, which is the convention the
    * routes above already follow for the failures they catch by hand.

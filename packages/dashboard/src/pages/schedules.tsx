@@ -1311,8 +1311,7 @@ export function SchedulesPage() {
               schedule reads as inactive until this environment reconciles it. Dynamic schedules
               are created, updated and removed by your app through{" "}
               <code className="font-mono">schedules.create</code>; this page can pause, resume and
-              delete them. Runs recorded before engine storage v11 carry no schedule origin, so
-              their schedule shows no last run.
+              delete them.
             </p>
           </>
         )}

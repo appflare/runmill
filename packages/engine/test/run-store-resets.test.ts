@@ -1,7 +1,7 @@
 /**
  * A reset at each point where the run store dropped or merged a write.
  *
- * From format 32 a run object writes less: nothing when a step starts, one
+ * A run object writes little: nothing when a step starts, one
  * row when it ends (its result and its span together), one write to open a
  * pass (count, leases, attempt and code), one to settle (status, attempt end,
  * duty list), one when its duties are done (the empty list and retention),

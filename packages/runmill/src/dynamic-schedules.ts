@@ -210,26 +210,13 @@ type AnyTask = TaskHandle<never, unknown> | TaskHandle<any, any> | string;
 
 const taskIdOf = (task: AnyTask): string => (typeof task === "string" ? task : task.id);
 
-/**
- * Object key of a dynamic schedule. It is the same string the schedule had
- * when `id` was called `externalId`, so schedules created before the rename
- * keep their objects.
- */
+/** Object key of a dynamic schedule. */
 const keyOf = (taskId: string, id: string) => `${taskId}::${id}`;
 
-/**
- * Refuse a call shaped for the API before `externalId` became an owner label.
- * The old shape would otherwise change meaning silently: the old `externalId`
- * is now a non-unique label, and the schedule's own key is `id`.
- */
-function requireId(method: string, taskId: string, opts: { id?: unknown; externalId?: unknown }): string {
+/** The schedule's `id`, refused when a caller without types left it out. */
+function requireId(method: string, taskId: string, opts: { id?: unknown }): string {
   if (typeof opts.id === "string" && opts.id.length > 0) return opts.id;
-  const renamed =
-    opts.externalId !== undefined && opts.id === undefined
-      ? " `externalId` was renamed to `id`: the schedule's unique key is now `id`, and " +
-        "`externalId` is an optional owner label that many schedules can share."
-      : "";
-  throw new EngineError(`schedules.${method}("${taskId}"): pass the schedule's \`id\`.${renamed}`);
+  throw new EngineError(`schedules.${method}("${taskId}"): pass the schedule's \`id\`.`);
 }
 
 function stubFor(ns: DurableObjectNamespace, envName: string, taskId: string, id: string) {
@@ -277,9 +264,8 @@ function toRow(row: Omit<ScheduleDirRow, "anchor">, nextRunAt: number | undefine
 
 /** Whether a stored state is a dynamic schedule that exists. */
 function isLive(state: ScheduleState, taskId: string): boolean {
-  // Deleted and unconfigured schedules have no task ID. A schedule created
-  // before the rename has no id until it first wakes; this read is that wake,
-  // so it reports one.
+  // Deleted and unconfigured schedules have no task ID, and code-defined ones
+  // have no id.
   return state.taskId === taskId && state.id !== undefined;
 }
 
@@ -299,7 +285,7 @@ export const schedules = {
     handle: TaskHandle<P, unknown>,
     opts: DynamicScheduleOptions<P>
   ): Promise<DynamicScheduleDetail<P>> {
-    const id = requireId("create", handle.id, opts as { id?: unknown; externalId?: unknown });
+    const id = requireId("create", handle.id, opts as { id?: unknown });
     const everyMs = opts.every === undefined ? undefined : parseDuration(opts.every);
     // The same check the schedule object makes before it stores anything,
     // made here first so its error is an `EngineError` in the caller's hands
@@ -348,7 +334,7 @@ export const schedules = {
     changes: DynamicScheduleChanges<P>
   ): Promise<DynamicScheduleDetail<P>> {
     const what = `schedules.update("${handle.id}")`;
-    const id = requireId("update", handle.id, changes as { id?: unknown; externalId?: unknown });
+    const id = requireId("update", handle.id, changes as { id?: unknown });
     const everyMs = changes.every === undefined ? undefined : parseDuration(changes.every);
     validateRecurrence(
       { cron: changes.cron, everyMs, timezone: changes.timezone ?? undefined },
@@ -389,7 +375,7 @@ export const schedules = {
     opts: ScheduleRef
   ): Promise<DynamicScheduleDetail<P> | undefined> {
     const taskId = taskIdOf(handle);
-    const id = requireId("get", taskId, opts as { id?: unknown; externalId?: unknown });
+    const id = requireId("get", taskId, opts as { id?: unknown });
     const { envName, ns } = resolveTarget(opts.env, "schedules");
     try {
       const state = await retryDOCall(() => stubFor(ns, envName, taskId, id).scheduleState());
@@ -426,7 +412,7 @@ export const schedules = {
   /** Delete a schedule. True when one existed. */
   async delete(handle: AnyTask, opts: ScheduleRef): Promise<boolean> {
     const taskId = taskIdOf(handle);
-    const id = requireId("delete", taskId, opts as { id?: unknown; externalId?: unknown });
+    const id = requireId("delete", taskId, opts as { id?: unknown });
     const { envName, ns } = resolveTarget(opts.env, "schedules");
     try {
       return await retryDOCall(() => stubFor(ns, envName, taskId, id).deleteSchedule());
@@ -523,7 +509,7 @@ async function setActive<P>(
   active: boolean
 ): Promise<DynamicScheduleDetail<P> | undefined> {
   const taskId = taskIdOf(handle);
-  const id = requireId(method, taskId, opts as { id?: unknown; externalId?: unknown });
+  const id = requireId(method, taskId, opts as { id?: unknown });
   const { envName, ns } = resolveTarget(opts.env, "schedules");
   try {
     const state = await retryDOCall(() => stubFor(ns, envName, taskId, id).setScheduleActive({ active }));

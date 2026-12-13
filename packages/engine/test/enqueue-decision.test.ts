@@ -166,13 +166,12 @@ async function play(c: Case, e: string, off: boolean) {
     await q.configureQueue!({ env: e, queue, config: { concurrency: c.concurrency, ...(c.rate ? { rateLimit: c.rate } : {}) } });
     await runInDurableObject(stub, async (_i, state) => {
       const sql = state.storage.sql;
-      const lean = sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`).toArray().length > 0;
       const now = Date.now();
       let seq = 0;
       for (const [runId, lane, st, offset] of c.rows) {
         sql.exec(
-          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at, dispatch_lease${lean ? ", seq" : ""})
-             VALUES (?, 'simple', 'null', ?, ?, ?, ?, ?, ?, ?, ?${lean ? ", ?" : ""})`,
+          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at, dispatch_lease, seq)
+             VALUES (?, 'simple', 'null', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           runId,
           now + offset,
           st,
@@ -182,7 +181,7 @@ async function play(c: Case, e: string, off: boolean) {
           st === "executing" ? 1 : 0,
           st === "executing" ? now : null,
           st === "executing" ? now : null,
-          ...(lean ? [++seq * 1024] : [])
+          ++seq * 1024
         );
       }
     });
@@ -195,7 +194,6 @@ async function play(c: Case, e: string, off: boolean) {
       const set = (key: string, value: string) =>
         sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value);
       if (c.rate) set("rate_admits", JSON.stringify(Array.from({ length: c.spent }, (_, i) => now - 1_000 - i)));
-      const lean = sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`).toArray().length > 0;
       if (c.pvDue) {
         // Runs parked until their task is served, which it is now: the check
         // puts them back in line, due, ahead of anything enqueued after.
@@ -203,25 +201,25 @@ async function play(c: Case, e: string, off: boolean) {
           .slice(0, 1 + (c.items.length % 2))
           .forEach((runId, i) =>
             sql.exec(
-              `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, pending_version, dispatch_ack${lean ? ", seq" : ""})
-                 VALUES (?, 'simple', 'null', ?, 'parked', 1, ?, NULL, 1, 1${lean ? ", ?" : ""})`,
+              `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, pending_version, dispatch_ack, seq)
+                 VALUES (?, 'simple', 'null', ?, 'parked', 1, ?, NULL, 1, 1, ?)`,
               runId,
               now - 60_000,
               now - 60_000,
-              ...(lean ? [1e9 + i * 1024] : [])
+              1e9 + i * 1024
             )
           );
         set("pv_check_at", String(now - 1));
       }
       c.late.forEach(([runId, lane], i) =>
         sql.exec(
-          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack${lean ? ", seq" : ""})
-             VALUES (?, 'simple', 'null', ?, 'pending', 0, ?, ?, 0${lean ? ", ?" : ""})`,
+          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, seq)
+             VALUES (?, 'simple', 'null', ?, 'pending', 0, ?, ?, 0, ?)`,
           runId,
           now - 2_000,
           now - 62_000,
           lane,
-          ...(lean ? [2e9 + i * 1024] : [])
+          2e9 + i * 1024
         )
       );
       if (c.drift !== undefined) {

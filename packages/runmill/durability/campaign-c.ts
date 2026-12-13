@@ -28,7 +28,7 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { Api, isTerminal } from "./lib/api";
 import { killAndWait, startDev, type DevServer } from "./lib/proc";
-import { snapshotState, type ObjectState } from "./lib/state";
+import { readObject, snapshotState, type ObjectState } from "./lib/state";
 
 const REPO = "/home/mendy/runmill";
 const APP = `${REPO}/packages/runmill/durability/app`;
@@ -73,13 +73,30 @@ function start(logPath: string, notBootId?: string): Promise<DevServer> {
   );
 }
 
-/** Run objects on disk, keyed by the run id in their `_rm_meta`. */
+/**
+ * Run objects on disk, keyed by the run id on their record. Finding none
+ * means this reader no longer understands the files, which would make every
+ * later finding vacuous, so it stops the campaign.
+ */
 function runObjects(): Map<string, ObjectState> {
   const snap = snapshotState(STATE, { counts: true });
   const out = new Map<string, ObjectState>();
   for (const o of snap.objects) {
     if (o.role === "run" && o.key !== undefined) out.set(o.key, o);
   }
+  if (out.size === 0) {
+    throw new Error(`no run object found under ${STATE} (${snap.objects.length} objects): the state reader is out of date`);
+  }
+  return out;
+}
+
+/**
+ * The same files read again. A pruned run takes its record, and with it its
+ * run id, so its file is found by where it was before the prune.
+ */
+function reread(before: Map<string, ObjectState>): Map<string, ObjectState> {
+  const out = new Map<string, ObjectState>();
+  for (const [runId, o] of before) out.set(runId, readObject(o.file, { counts: true }));
   return out;
 }
 
@@ -156,15 +173,15 @@ async function main(): Promise<void> {
   for (let i = 0; i < 5; i++) {
     await sleep(15_000);
     for (const s of early) await api.run(s.runId); // Keep re-driving.
-    const objs = runObjects();
-    const remaining = early.filter((s) => objs.has(s.runId)).length;
+    const objs = reread(objectsBefore);
+    const remaining = early.filter((s) => objs.get(s.runId)?.role === "run").length;
     log(`  t+${(i + 1) * 15}s: ${remaining}/${early.length} early run objects still on disk`);
   }
 
   // ------------------------------------------------------------------
   // Verification.
   // ------------------------------------------------------------------
-  const objectsAfter = runObjects();
+  const objectsAfter = reread(objectsBefore);
 
   // Index rows, as the API reports them.
   const indexed = await api.runs("limit=5000&since=24h");

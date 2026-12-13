@@ -109,32 +109,6 @@ describe("a cron with a year field", () => {
       code.configureSchedule({ env: testEnv, key: "code-once", taskId: TASK, queue: TASK, cron, active: true })
     ).rejects.toThrow(/year field/);
   });
-
-  it("one stored before that fires its last due tick and stops, without throwing", async () => {
-    await create("stored", { everyMs: undefined, cron: "0 0 1 1 *", timezone: "UTC" });
-    const s = scheduleStub("stored");
-    // As stored by an engine that took the year: due in two hours, then never.
-    const at = Math.ceil((Date.now() + parseDuration("2h")) / 60_000) * 60_000;
-    await runInDurableObject(s as unknown as DurableObjectStub, async (_i, state) => {
-      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'schedule_spec'`).one();
-      const spec = JSON.parse(String(row.value));
-      spec.cron = oneOff(at);
-      state.storage.sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'schedule_spec'`, JSON.stringify(spec));
-      // A full schedule keeps its next tick in its own row, a lean one with
-      // its last tick in `sched_ticks`.
-      state.storage.sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'next_tick'`, String(at));
-      state.storage.sql.exec(`UPDATE _rm_meta SET value = json_set(value, '$.n', ?) WHERE key = 'sched_ticks'`, at);
-    });
-    await s.advanceClock(parseDuration("3h"));
-    await until(runs, (r) => r.length === 1, "the last run");
-    const state = await s.scheduleState();
-    expect(state).toMatchObject({ active: false, nextTick: undefined, lastTick: at });
-    // Nothing armed for a tick, no lease, and another wake changes nothing.
-    await until(registry, (keys) => keys.length === 0, "the lease's removal");
-    await s.advanceClock(parseDuration("1d"));
-    await s.kickSchedule({ fromHub: true });
-    expect((await runs()).length).toBe(1);
-  });
 });
 
 describe("a tick whose enqueue keeps failing", () => {

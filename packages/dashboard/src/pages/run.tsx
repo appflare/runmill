@@ -445,8 +445,8 @@ export function RunPage() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
-      // The snapshot and the trace answer independently: an older deployment
-      // serves the snapshot and 404s the trace, and that still renders.
+      // The snapshot and the trace answer independently: a trace that fails
+      // still leaves the snapshot to render.
       const [snapshot, trace] = await Promise.allSettled([
         api.runs.get(runId, true),
         api.runs.trace(runId, { logs: LOG_LIMIT }),
@@ -1727,8 +1727,8 @@ function VersionText({ version }: { version: CodeVersion | undefined }) {
  */
 function CodeVersionSummary({ versions }: { versions: RunCodeVersions | undefined }) {
   if (versions === undefined) {
-    // Nothing reported: the Worker has no version metadata binding, the app
-    // set no deployment id, or the run predates engine storage v23.
+    // Nothing reported: the Worker has no version metadata binding, or the
+    // app set no deployment id.
     return <Absent label="not reported" />;
   }
   const changed = versions.history.length > 1;
@@ -2022,8 +2022,7 @@ function InspectorDetail({
       </InfoRow>
       <InfoRow label="Root run">
         {detail?.rootRunId === undefined ? (
-          // Only a child whose parent never stamped a root, which means a run
-          // started before engine storage v11.
+          // Only a child whose parent never stamped a root.
           <Absent label="not recorded for this run" />
         ) : detail.rootRunId === trace.run.id ? (
           <Absent label="this run" />

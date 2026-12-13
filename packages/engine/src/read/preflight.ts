@@ -50,9 +50,8 @@ export interface PreflightGroup {
 export interface PreflightVersion {
   /**
    * Version id of the runs' latest pass. Absent when the runs have not
-   * reported one: a run still in its first pass, a pass on code with no
-   * version metadata, or an item queued before storage v24 that has not
-   * parked since.
+   * reported one: a run still in its first pass, or a pass on code with no
+   * version metadata.
    */
   codeVersion?: string;
   /** The tag a Worker deploy set with `--tag`, when it set one. */

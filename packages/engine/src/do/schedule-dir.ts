@@ -34,9 +34,8 @@ export interface ScheduleTick {
   /**
    * The schedule's key, which a runs listing's schedule filter matches: a
    * code-defined schedule's id, or `<task id>::<id>` for a dynamic one.
-   * Absent on a tick a schedule enqueued before ticks carried it.
    */
-  key?: string;
+  key: string;
   /** Owner label of a dynamic schedule, when it has one. */
   externalId?: string;
   /** The tick this run is for. */
@@ -116,7 +115,8 @@ export function nextScheduleTick(
     let probe = from;
     for (const step of [1_000, 60_000, 3_600_000]) {
       const next = cron.nextRun(new Date(probe));
-      if (!next) throw new ScheduleEndedError(`cron "${spec.cron}" has no future run`);
+      // Validation refuses every expression that can end (see `validateRecurrence`).
+      if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
       if (next.getTime() > from) return next.getTime();
       probe = Math.max(probe, next.getTime()) + step;
     }
@@ -127,15 +127,6 @@ export function nextScheduleTick(
   const every = spec.everyMs!;
   const elapsed = Math.max(0, from - spec.anchor);
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
-}
-
-/**
- * A cron with no run after the time asked about. Validation refuses every
- * expression that can end (see `validateRecurrence`), so only a schedule
- * stored before it did can meet this; its tick fires what is due and stops.
- */
-export class ScheduleEndedError extends EngineError {
-  override readonly name = "ScheduleEndedError";
 }
 
 /** Half a UTF-16 surrogate pair: a string with one has no UTF-8 form. */
@@ -606,7 +597,7 @@ function versionOf(
 
 /**
  * Removals past their keep, oldest first, a few per write. Picked by key
- * rather than rowid: a lean directory keeps this table without one.
+ * rather than rowid: the table is kept without one.
  */
 function pruneGone(sql: SqlStorage, now: number): void {
   sql.exec(

@@ -1,13 +1,13 @@
 /**
- * Storage v14 gives a batch trigger an identity. `batchTriggerAndWait` mints
+ * A batch trigger has an identity. `batchTriggerAndWait` mints
  * one `batch_` id, every member run is stamped with it through its queue item,
  * and the index row carries it as `batchKey`. These tests follow one id from
  * the parent's own output down to the member rows and filter the runs list by
  * it.
  *
  * The stamp is what the runs list and a bulk action's `batchKey` filter read,
- * and it is all the index knows about a batch: since storage v17 the listing
- * itself comes from the batch directory, covered in `batch-directory.test.ts`.
+ * and it is all the index knows about a batch: the listing itself comes from
+ * the batch directory, covered in `batch-directory.test.ts`.
  *
  * Every poll here fans out to one Durable Object per bucket and shard, so the
  * assertions are gathered into as few batches as they fit into, the windows stay

@@ -1,11 +1,11 @@
 /**
- * Reads on the shared objects stay bounded as their tables grow (storage v26).
+ * Reads on the shared objects stay bounded as their tables grow.
  *
  * Each test fills a table with thousands of rows directly, then counts the
  * SQLite rows one operation reads by wrapping the object's `sql.exec` and
  * summing each cursor's `rowsRead`. The bounds are tens of rows; a statement
  * that scanned the table again would read thousands and fail. Larger tables
- * and the before/after numbers live in `bench/` (not part of this suite).
+ * live in `bench/` (not part of this suite).
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -20,7 +20,8 @@ import {
   type RunId,
 } from "../src/index";
 import { alertDeliveries } from "./fixtures/worker";
-import { createLeanTable } from "../src/do/layout";
+import { createTable } from "../src/do/layout";
+import { taskIdemKey } from "../src/keys";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -83,8 +84,8 @@ async function fill(
     const sql = state.storage.sql as any;
     const exec = sql.__orig ?? sql.exec;
     state.storage.transactionSync(() => {
-      // A lean shard creates its key table with its first key.
-      if (statement === IDEM) createLeanTable({ exec: (q: string) => exec.call(sql, q) } as SqlStorage, "idem");
+      // A shard creates its key table with its first key.
+      if (statement === IDEM) createTable({ exec: (q: string) => exec.call(sql, q) } as SqlStorage, "idem");
       for (let i = 0; i < count; i++) exec.call(sql, statement, ...values(i));
     });
   });
@@ -152,7 +153,7 @@ describe("index and tag objects", () => {
         const listedRunning = await reads(stub);
         cost.push({ upsert: up.read / 2, list: listed.read, listRunning: listedRunning.read });
         expect(up.read / 2, JSON.stringify(up.by)).toBeLessThanOrEqual(10);
-        // Newest first through `index_run_updated`: about one row per row returned.
+        // Newest first down the primary key: about one row per row returned.
         expect(listed.read, JSON.stringify(listed.by)).toBeLessThanOrEqual(60);
         // One row in ten is running, so five take about fifty.
         expect(listedRunning.read, JSON.stringify(listedRunning.by)).toBeLessThanOrEqual(80);
@@ -236,15 +237,13 @@ describe("index and tag objects", () => {
     await watch(stub);
     const expired = () =>
       count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_gone%'`);
-    // A lean tag object has no index of finished rows: its cleanup walks the
-    // rows in stamp order, so the live rows it passes share its batches.
-    const lean =
-      (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
+    // A tag object has no index of finished rows: its cleanup walks the
+    // rows in listing order, so the live rows it passes share its batches.
     const left: number[] = [];
-    // Full: 450 expired rows. Lean: each class walks at least half a batch
-    // a pass, and the longest walk passes or deletes all 750 rows, so the
-    // walks are done after ceil(750 / 100) passes and one that finds nothing.
-    const passes = lean ? Math.ceil(750 / 100) + 1 : 3;
+    // Each class walks at least half a batch a pass, and the longest walk
+    // passes or deletes all 750 rows, so the walks are done after
+    // ceil(750 / 100) passes and one that finds nothing.
+    const passes = Math.ceil(750 / 100) + 1;
     for (let i = 0; i < passes; i++) {
       await upsert();
       const r = await reads(stub);
@@ -253,22 +252,17 @@ describe("index and tag objects", () => {
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 30);
       left.push(await expired());
     }
-    if (lean) {
-      // Fewer left after every write while a full batch says more is
-      // waiting, and none after the passes the rows take.
-      expect(left.every((n, i) => i === 0 || n <= left[i - 1]!), JSON.stringify(left)).toBe(true);
-      expect(left.at(-1)).toBe(0);
-    } else {
-      // 200 per write while a full batch says more is waiting.
-      expect(left).toEqual([250, 50, 0]);
-    }
+    // Fewer left after every write while a full batch says more is
+    // waiting, and none after the passes the rows take.
+    expect(left.every((n, i) => i === 0 || n <= left[i - 1]!), JSON.stringify(left)).toBe(true);
+    expect(left.at(-1)).toBe(0);
     expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_live%'`)).toBe(300);
     // With nothing left the next write does not clean again straight away.
     await upsert();
     expect((await reads(stub)).read).toBeLessThanOrEqual(10);
   });
 
-  it("a lean object refuses to delete a row without the run's listing time, rather than read every row", async () => {
+  it("an index or tag object refuses to delete a row without the run's listing time, rather than read every row", async () => {
     for (const role of ["index", "tag"] as const) {
       const envName = `bounds-delete-${role}-${++seq}`;
       const key = role === "index" ? "1:0" : "t";
@@ -276,14 +270,11 @@ describe("index and tag objects", () => {
       const r = row("completed");
       if (role === "index") await stub.upsertIndexRun({ env: envName, key, row: r });
       else await stub.upsertTagRun({ env: envName, key, row: r });
-      const lean = (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
       const del = (listedAt?: number) =>
         role === "index" ? stub.deleteIndexRun(r.runId, listedAt) : stub.deleteTagRun(r.runId, listedAt);
       const held = () => count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id = ?`, r.runId);
-      if (lean) {
-        await expect(del()).rejects.toThrow(/listing time/);
-        expect(await held()).toBe(1);
-      }
+      await expect(del()).rejects.toThrow(/listing time/);
+      expect(await held()).toBe(1);
       await del(r.listedAt);
       expect(await held()).toBe(0);
     }
@@ -357,16 +348,13 @@ describe("index and tag objects", () => {
     expect(walked).toEqual(Array.from({ length: N }, (_, i) => id(i)));
   });
 
-  it("a lean cleanup reads each old live row once a lap, a batch per write at most", async () => {
+  it("a cleanup reads each old live row once a lap, a batch per write at most", async () => {
     // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
     const envName = `bounds-walk-${++seq}`;
     const tag = "walk";
     const stub = stubOf(env.RUNMILL_PRUNE, tagDOName(envName, tag));
     const upsert = () => stub.upsertTagRun({ env: envName, key: tag, row: row("running") });
     await upsert();
-    const lean =
-      (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
-    if (!lean) return;
     const old = Date.now() - 3_600_000;
     // 2,000 runs created an hour ago and still live, and 100 expired rows
     // created after them.
@@ -462,8 +450,8 @@ describe("queue shards", () => {
     await stub.pauseQueue();
     await stub.resumeQueue();
     const now = Date.now();
-    await fill(stub, IDEM, 450, (i) => [`expired-${i}`, `run_e${i}`, now - 1_000 - i]);
-    await fill(stub, IDEM, 10, (i) => [`live-${i}`, `run_l${i}`, now + 86_400_000]);
+    await fill(stub, IDEM, 450, (i) => [taskIdemKey("simple", `expired-${i}`), `run_e${i}`, now - 1_000 - i]);
+    await fill(stub, IDEM, 10, (i) => [taskIdemKey("simple", `live-${i}`), `run_l${i}`, now + 86_400_000]);
     // An expired key whose run is still waiting in the queue: dispatch reads
     // it back to stamp the run, so it stays until the item is gone.
     await fill(stub, IDEM, 1, () => [`sched:nightly:1`, `run_waiting`, now - 1_000]);
@@ -477,8 +465,8 @@ describe("queue shards", () => {
       // At most one batch of 200 expired keys, read to find and to delete.
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 60);
     }
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'expired-%'`)).toBe(0);
-    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'live-%'`)).toBe(10);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE '%:expired-%'`)).toBe(0);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE '%:live-%'`)).toBe(10);
     expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key = 'sched:nightly:1'`)).toBe(1);
 
     // A live key still deduplicates; a purged one admits new work, as an

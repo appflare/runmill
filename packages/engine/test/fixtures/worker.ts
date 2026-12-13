@@ -499,32 +499,6 @@ export const registry: TaskRegistry = {
     },
   },
 
-  /**
-   * Leaves a run parked holding a bit of everything a run object stores:
-   * completed steps, a failed body attempt, logs, metadata and a finished
-   * child, then sleeps an hour. For the tests that move a run stored at an
-   * earlier format to this one.
-   */
-  "upgrade-mix": {
-    id: "upgrade-mix",
-    retry: { maxAttempts: 3, minDelay: "1s" },
-    run: async (_payload: { key: string }, ctx: TaskContext) => {
-      const { step, logger, metadata, wait } = ctx;
-      const a = await step.do("a", () => "a");
-      logger.info("past a", { a });
-      metadata.set("stage", "a");
-      // By the attempt number the run stores, so a frozen run replays the
-      // same way in a runtime that never saw its first attempt.
-      if (ctx.run.attempt === 1) throw new Error("first attempt fails");
-      const child = await ctx.triggerAndWait("simple", { n: 4 });
-      metadata.append("events", "child");
-      await wait.for("1h");
-      const b = await step.do("b", () => "b");
-      logger.warn("past b");
-      return child.ok ? `${a}${b}${child.output}` : "child failed";
-    },
-  },
-
   /** Two steps, with places to stop the pass between them (see `resetHold`). */
   "reset-points": {
     id: "reset-points",
@@ -1594,11 +1568,9 @@ export const appControl: {
   calls: PassBegin[];
   /** Deployment id the fake app reports in its first frame. */
   deploymentId?: string;
-  /** Leave the clock off step frames, as an app on an SDK before it does. */
-  stepsWithoutAt?: boolean;
   /**
    * Replace the name and message of every error the app sends with text of
-   * these lengths, as an app on an SDK that does not cut them would send.
+   * these lengths, as an app that does not cut them would send.
    */
   inflateErrors?: { name: number; message: number };
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
@@ -1851,7 +1823,7 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
         }),
     },
   });
-  let sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  let sent = frames;
   if (appControl.inflateErrors) sent = sent.pipeThrough(withInflatedErrors(appControl.inflateErrors));
   return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
 }
@@ -1879,28 +1851,6 @@ function withInflatedErrors(size: { name: number; message: number }): TransformS
       for (const line of lines) {
         const frame = line ? (JSON.parse(line) as unknown) : undefined;
         inflate(frame);
-        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
-      }
-    },
-    flush(c) {
-      if (buffered) c.enqueue(encoder.encode(buffered));
-    },
-  });
-}
-
-/** Frames as an older SDK sends them: a step frame without its clock. */
-function withoutStepAt(): TransformStream<Uint8Array, Uint8Array> {
-  const decoder = new TextDecoder();
-  const encoder = new TextEncoder();
-  let buffered = "";
-  return new TransformStream({
-    transform(chunk, c) {
-      buffered += decoder.decode(chunk, { stream: true });
-      const lines = buffered.split("\n");
-      buffered = lines.pop()!;
-      for (const line of lines) {
-        const frame = line ? (JSON.parse(line) as { t: string; at?: number }) : undefined;
-        if (frame?.t === "step") delete frame.at;
         c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
       }
     },

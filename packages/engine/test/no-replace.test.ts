@@ -1,7 +1,7 @@
 /**
  * Nothing in the engine writes `queue_item` with REPLACE conflict resolution.
  *
- * The lane records (`queue_lane`, storage v30) are kept in step with
+ * The lane records (`queue_lane`) are kept in step with
  * `queue_item` by triggers. When REPLACE resolves a conflict SQLite deletes
  * the row it replaces without firing the delete trigger (recursive triggers
  * are off), so the replaced item's lane would keep counting an item that is

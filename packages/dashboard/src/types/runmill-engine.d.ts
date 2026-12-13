@@ -11,7 +11,8 @@
  *  *   packages/engine/src/batch.ts          (batch object shapes)
  *   packages/engine/src/bulk.ts           (bulk action shapes)
  *   packages/engine/src/serialize.ts      (SerializedError)
- *   packages/engine/src/do/runmill.ts     (RunStatus, RunSnapshot, LogLine, WaitpointRow)
+ *   packages/engine/src/do/model.ts       (RunStatus)
+ *   packages/engine/src/do/runmill.ts     (RunSnapshot, LogLine, WaitpointRow)
  *   packages/engine/src/do/trace.ts       (RunTrace and its parts, RunAttemptRecord)
  *   packages/engine/src/version.ts        (CodeVersion, RunCodeVersions, RunVersionChange)
  */
@@ -188,23 +189,23 @@ export interface IndexRow {
   updatedAt: number;
   startedAt?: number;
   finishedAt?: number;
-  /** Run that triggered this one. Absent for a root run and pre-v11 rows. */
+  /** Run that triggered this one. Absent for a root run. */
   parentRunId?: RunId;
   /** Fairness lane the run dispatched through. */
   concurrencyKey?: string;
   /** Schedule that produced the run, by schedule id. */
   scheduleKey?: string;
-  /** Batch that started the run. Absent for a run no batch started and pre-v14 rows. */
+  /** Batch that started the run. Absent for a run no batch started. */
   batchKey?: BatchId;
-  /** Tags the run carries. Absent for an untagged run and pre-v12 rows. */
+  /** Tags the run carries. Absent for an untagged run. */
   tags?: string[];
-  /** Task body attempts opened, counting one in flight. Absent pre-v12. */
+  /** Task body attempts opened, counting one in flight. */
   attempts?: number;
-  /** True once a pass recorded replay drift. Absent otherwise and pre-v23. */
+  /** True once a pass recorded replay drift. Absent otherwise. */
   drifted?: boolean;
-  /** Code version of the most recent pass. Absent when none was reported and pre-v23. */
+  /** Code version of the most recent pass. Absent when none was reported. */
   codeVersion?: string;
-  /** Tag of that version. Absent when the deploy set none and pre-v24. */
+  /** Tag of that version. Absent when the deploy set none. */
   codeTag?: string;
 }
 

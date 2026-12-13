@@ -73,53 +73,6 @@ const seenFor = (userId: string) =>
 
 const ids = (rows: DynamicSchedule[]) => rows.map((r) => `${r.taskId}/${r.id}`);
 
-describe("the id and externalId rename", () => {
-  it("refuses the old call shapes loudly", async () => {
-    const { vars } = freshVars();
-    // `externalId` used to be the key. Without `id` the call fails and says so.
-    await expect(
-      schedules.create(sendDigest, {
-        externalId: "u1",
-        every: "1h",
-        payload: { userId: "u1" },
-        env: vars,
-      } as never)
-    ).rejects.toThrow(/`externalId` was renamed to `id`/);
-    for (const call of [
-      () => schedules.get(sendDigest, { externalId: "u1", env: vars } as never),
-      () => schedules.delete(sendDigest, { externalId: "u1", env: vars } as never),
-      () => schedules.pause(sendDigest, { externalId: "u1", env: vars } as never),
-      () => schedules.resume(sendDigest, { externalId: "u1", env: vars } as never),
-    ]) {
-      await expect(call()).rejects.toThrow(/`externalId` was renamed to `id`/);
-    }
-  });
-
-  it("keeps a schedule created under the old name under the same object", async () => {
-    const { name, vars } = freshVars();
-    // Before the rename this was `create(sendDigest, { externalId: "legacy", ... })`,
-    // which stored the payload on `send-digest::legacy` with no id field.
-    await scheduleObj(name, "send-digest::legacy").configureSchedule({
-      env: name,
-      key: "send-digest::legacy",
-      taskId: "send-digest",
-      queue: "send-digest",
-      everyMs: 3_600_000,
-      active: true,
-      payloadJson: JSON.stringify({ json: { userId: "legacy" } }),
-    });
-    const got = await schedules.get(sendDigest, { id: "legacy", env: vars });
-    expect(got).toMatchObject({ id: "legacy", taskId: "send-digest", active: true, externalId: undefined });
-    expect(got?.payload).toEqual({ userId: "legacy" });
-    // The read woke it, and it registered itself in the directory.
-    await until(
-      () => schedules.list({ task: sendDigest, env: vars }),
-      (p) => p.schedules.length === 1,
-      "the old schedule registering itself"
-    );
-  });
-});
-
 describe("create, update and the owner directories", () => {
   it("creates with upsert semantics and returns what get returns", async () => {
     const { vars } = freshVars();
@@ -998,7 +951,7 @@ describe("HTTP routes and the client", () => {
     }
   });
 
-  it("kicks a dynamic schedule by the key its row carries, answering in the route's old shape", async () => {
+  it("kicks a dynamic schedule by the key its row carries, answering with the route's own fields only", async () => {
     const vars = env as unknown as Record<string, unknown>;
     const id = `kick-${crypto.randomUUID().slice(0, 6)}`;
     await schedules.create(schedEcho, { id, externalId: id, every: "2h", payload: { userId: id }, env: vars });

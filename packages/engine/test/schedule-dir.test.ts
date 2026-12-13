@@ -5,9 +5,8 @@
  * The schedule owes those rows every change of its state and retries on its
  * alarm until each lands, so a write that fails is not lost. Writes carry the
  * schedule's version, so one that arrives late or twice cannot replace a newer
- * row or bring a deleted one back. A schedule stored before the directories
- * existed registers itself the first time it wakes. And no list query reads
- * past the rows it returns.
+ * row or bring a deleted one back. And no list query reads past the rows it
+ * returns.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -462,38 +461,6 @@ describe("a schedule that does not exist, and one deleted long ago", () => {
   });
 });
 
-describe("a schedule stored before the directories", () => {
-  /**
-   * The shape an older engine stored: a payload and a `${taskId}::${id}` key,
-   * but no id field. Configuring without `id` writes exactly that.
-   */
-  const legacy = (id: string) =>
-    scheduleStub(id).configureSchedule({
-      env: testEnv,
-      key: `${TASK}::${id}`,
-      taskId: TASK,
-      queue: TASK,
-      everyMs: parseDuration("1h"),
-      active: true,
-      payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
-    });
-
-  it("registers itself the first time its alarm fires", async () => {
-    await legacy("old");
-    expect(await shardRows("old")).toEqual([]);
-    await scheduleStub("old").advanceClock(parseDuration("61m"));
-    const [row] = await until(() => shardRows("old"), (r) => r.length === 1, "registration");
-    expect(row).toMatchObject({ id: "old", taskId: TASK, active: true });
-  });
-
-  it("registers itself after a read, through its alarm", async () => {
-    await legacy("read");
-    const state = await scheduleStub("read").scheduleState();
-    expect(state.id).toBe("read");
-    await until(() => shardRows("read"), (r) => r.length === 1, "registration");
-  });
-});
-
 describe("list queries", () => {
   it("are ranges of the primary key with a limit", async () => {
     await create("a");
@@ -515,16 +482,15 @@ describe("list queries", () => {
         )
     );
     for (const plan of plans) {
-      // A seek or an ordered walk of the primary key, never a sort. An object
-      // the ladder built keys the table by an index beside its rowid; a lean
-      // one is keyed by the primary key itself (WITHOUT ROWID).
-      expect(plan).toMatch(/sqlite_autoindex_sched_dir_1|USING PRIMARY KEY|^SCAN sched_dir$/);
+      // A seek or an ordered walk of the primary key (the table is WITHOUT
+      // ROWID), never a sort.
+      expect(plan).toMatch(/USING PRIMARY KEY|^SCAN sched_dir$/);
       expect(plan).not.toMatch(/TEMP B-TREE/);
     }
     // The cursor and the task are seeks, not a walk from the top.
-    expect(plans[1]).toMatch(/SEARCH sched_dir USING (?:INDEX sqlite_autoindex_sched_dir_1|PRIMARY KEY) \(\(task_id,schedule_id\)>\(\?,\?\)\)/);
-    expect(plans[2]).toMatch(/SEARCH sched_dir USING (?:INDEX sqlite_autoindex_sched_dir_1|PRIMARY KEY) \(task_id=\? AND schedule_id>\?\)/);
-    expect(plans[3]).toMatch(/SEARCH sched_dir USING (?:INDEX sqlite_autoindex_sched_dir_1|PRIMARY KEY) \(task_id=\? AND schedule_id>\?\)/);
+    expect(plans[1]).toMatch(/SEARCH sched_dir USING PRIMARY KEY \(\(task_id,schedule_id\)>\(\?,\?\)\)/);
+    expect(plans[2]).toMatch(/SEARCH sched_dir USING PRIMARY KEY \(task_id=\? AND schedule_id>\?\)/);
+    expect(plans[3]).toMatch(/SEARCH sched_dir USING PRIMARY KEY \(task_id=\? AND schedule_id>\?\)/);
   });
 });
 
@@ -747,12 +713,12 @@ describe("a change while a tick is enqueuing", () => {
     alertDeliveries.filter(
       (d) => d.delivery.env === testEnv && (d.delivery as AlertDelivery).event.type === "schedule.missed"
     );
-  /** The tick rows and the lease, as a full schedule keeps them (a lean one's `sched_ticks` read as those). */
+  /** The tick times (`sched_ticks`, read as `next_tick` and `last_tick`) and the lease. */
   const meta = (id: string) =>
     runInDurableObject(s(id) as unknown as DurableObjectStub, async (_i, state) => {
       const out: Record<string, string> = {};
       for (const r of state.storage.sql
-        .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('next_tick', 'last_tick', 'sched_ticks', 'hub_lease')`)
+        .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('sched_ticks', 'hub_lease')`)
         .toArray()) {
         if (r.key !== "sched_ticks") {
           out[String(r.key)] = String(r.value);

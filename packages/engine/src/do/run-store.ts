@@ -1,4 +1,4 @@
-import type { LeanTable } from "./layout";
+import type { TableName } from "./layout";
 import type { MemoEntry, MemoStore, SpanEvent } from "../replay/types";
 import type { SerializedError } from "../serialize";
 import type { RunId } from "../id";
@@ -127,13 +127,13 @@ export function isDirectoryToken(tokenId: string): boolean {
   );
 }
 
-/** Tables a lean object may not have yet. */
+/** Lazy tables an object may not have yet. */
 export interface TableAccess {
-  has(table: LeanTable): boolean;
-  need(table: LeanTable): void;
+  has(table: TableName): boolean;
+  need(table: TableName): void;
 }
 
-/** `_rm_meta` keys of a run's start facts, kept in the run row's `info` column. */
+/** Names of a run's start facts, kept as text in the run record's `info`. */
 export const RUN_INFO_KEYS = [
   "queue_name",
   "parent",
@@ -145,7 +145,6 @@ export const RUN_INFO_KEYS = [
   "parent_run_id",
   "root_run_id",
   "batch_id",
-  "batch_settle",
 ] as const;
 export type RunInfoKey = (typeof RUN_INFO_KEYS)[number];
 /** The run row's `info`: its start facts. */
@@ -194,9 +193,7 @@ export function attemptRows(sql: SqlStorage, tables: TableAccess, current: Attem
   const rows = tables.has("run_attempt")
     ? (sql.exec(`SELECT * FROM run_attempt ORDER BY attempt`).toArray() as unknown as AttemptRow[])
     : [];
-  const out = rows.filter((r) => current === undefined || Number(r.attempt) !== current.attempt);
-  if (current !== undefined) out.push(current);
-  return out.sort((a, b) => Number(a.attempt) - Number(b.attempt));
+  return current === undefined ? rows : [...rows, current];
 }
 
 /** Keep an attempt the run row no longer holds. */
@@ -216,9 +213,7 @@ export function versionRows(sql: SqlStorage, tables: TableAccess, current: Versi
   const rows = tables.has("run_version")
     ? (sql.exec(`SELECT * FROM run_version ORDER BY pass`).toArray() as unknown as VersionRow[])
     : [];
-  const out = rows.filter((r) => current === undefined || Number(r.pass) !== current.pass);
-  if (current !== undefined) out.push(current);
-  return out.sort((a, b) => Number(a.pass) - Number(b.pass));
+  return current === undefined ? rows : [...rows, current];
 }
 
 /**
@@ -365,13 +360,6 @@ export interface PassSpans {
   attempt: number;
   now(): number;
   /**
-   * Whether the write that settles an execution also closes its span, at
-   * `now()`. True for a pass run here and for an app that stamps its step
-   * frames; false for an app on an SDK that does not, whose spans close with
-   * the span frame that reports their end.
-   */
-  closeOnPut: boolean;
-  /**
    * Whether a step's start is written when it opens, in `run_span`, rather
    * than held by the live pass. True only in a pass
    * that follows one that was cut off, so a step that cuts this pass off too
@@ -505,7 +493,7 @@ export class SpanLog {
       // span is the one the live pass holds.
       const k = liveKey(e.key, e.attempts);
       const live = this.live.get(k);
-      if (live === undefined || !ctx.closeOnPut) return {};
+      if (live === undefined) return {};
       this.live.delete(k);
       const span: StoredSpan = {
         seq: live.seq,
@@ -530,10 +518,10 @@ export class SpanLog {
         status: "waiting",
       };
       if (e.resumeAt !== undefined) span.resume_at = e.resumeAt;
-      if (e.status !== "pending" && ctx.closeOnPut) this.#close(span, e, ctx.now());
+      if (e.status !== "pending") this.#close(span, e, ctx.now());
       return { span };
     }
-    if (stored.ended_at === undefined && e.status !== "pending" && ctx.closeOnPut) {
+    if (stored.ended_at === undefined && e.status !== "pending") {
       return { span: this.#close({ ...stored }, e, ctx.now()) };
     }
     return {};

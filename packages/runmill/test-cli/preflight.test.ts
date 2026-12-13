@@ -101,11 +101,11 @@ describe("formatPreflight", () => {
   });
 
   it("names the storage format the deployed engine is at, when the server reports it", () => {
-    expect(formatPreflight({ ...empty, storageFormat: 31 })).toContain(
-      "deployed engine storage format: v31"
+    expect(formatPreflight({ ...empty, storageFormat: 1 })).toContain(
+      "deployed engine storage format: v1"
     );
     expect(formatPreflight(empty)).not.toContain("storage format");
-    expect(mergePreflightPages([{ ...empty, storageFormat: 31 }]).storageFormat).toBe(31);
+    expect(mergePreflightPages([{ ...empty, storageFormat: 1 }]).storageFormat).toBe(1);
   });
 
   it("says when a report is only one page", () => {

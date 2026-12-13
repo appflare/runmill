@@ -12,7 +12,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { KV_KINDS } from "./meter";
 import { setRunRowCheck } from "../src/index";
 import {
-  IDENTITY_KEYS,
   dropIndexes,
   formatMeasurement,
   formatSummary,
@@ -52,12 +51,10 @@ describe("write costs", () => {
     for (const role of ["run", "queue", "index"]) {
       const obj = warm.rows.find((r) => r.role === role)!.obj;
       const coldObj = cold.rows.find((r) => r.role === role)!.obj;
-      const ladder = total(cold.rows, (r) => r.obj === coldObj && r.schema).written;
-      const isIdentity = (r: (typeof warm.rows)[number]) => !!r.metaKey && IDENTITY_KEYS.has(r.metaKey);
+      const created = total(cold.rows, (r) => r.obj === coldObj && r.schema).written;
       // Only SQL replays; key-value writes are counted beside it.
       const sqlOnly = (r: (typeof warm.rows)[number]) => r.obj === obj && !r.schema && !KV_KINDS.has(r.kind);
-      const measured = total(warm.rows, (r) => sqlOnly(r) && r.kind !== "setAlarm" && !isIdentity(r)).written;
-      const identity = total(warm.rows, (r) => sqlOnly(r) && isIdentity(r)).written;
+      const measured = total(warm.rows, (r) => sqlOnly(r) && r.kind !== "setAlarm").written;
       const kv = total(warm.rows, (r) => r.obj === obj && KV_KINDS.has(r.kind)).written;
       const full = await schemaOf(obj);
       const lean = onlyTables(full, tables.get(role)!);
@@ -67,12 +64,11 @@ describe("write costs", () => {
       const price = (schema: typeof full) => replay(schema, obj, warm.rows, before);
       const base = await price(full);
       lines.push(
-        `${role}: ladder today ${ladder} rows of schema (new object), identity ${identity}, ` +
-          `writes ${measured + identity} in this run (cursor), key-value ${kv} (not replayed)`
+        `${role}: ${created} rows of schema (new object), ` +
+          `writes ${measured} in this run (cursor), key-value ${kv} (not replayed)`
       );
       expect(base.errors, `${role} replay`).toEqual([]);
-      // Identity writes are part of the replayed stream; the replay adds them back.
-      expect(base.dml, `${role} replay reproduces the cursor count`).toBe(measured + identity);
+      expect(base.dml, `${role} replay reproduces the cursor count`).toBe(measured);
       const variants: Array<[string, typeof full]> = [
         ["current schema, created directly", full],
         ["only the tables the role uses", lean],

@@ -242,7 +242,7 @@ describe("runs metrics", () => {
     for (let i = 0; i < 3; i++) {
       await seed({ taskId: "pct", status: "running", createdAt: at, updatedAt: at });
     }
-    // A row written by an older engine has no stamps at all.
+    // A row with no stamps is counted and never sampled.
     await seed({ taskId: "pct", status: "completed", createdAt: at, updatedAt: at });
 
     const m = await queryRunsMetrics(env.RUNMILL, { env: testEnv, range: "6h", until }, WIDE);

@@ -84,13 +84,12 @@ export interface RunsListOptions {
   batchKey?: BatchId;
   /**
    * Keep only runs a replay pass recorded drift on: the task's code changed
-   * shape while the run was in flight. Runs recorded before storage v23 never
-   * match.
+   * shape while the run was in flight.
    */
   drifted?: boolean;
   /**
    * Exact code version of the run's most recent pass: a Worker version id, or
-   * an app's deployment id. Runs recorded before storage v23 never match.
+   * an app's deployment id.
    */
   codeVersion?: string;
   /** Rows to return, 100 by default and at most 1,000 (`MAX_LIST_LIMIT`). */
@@ -224,7 +223,7 @@ export const runs = {
       try {
         // One tag object holds the whole listing, so rows listed in the same
         // millisecond are ordered by run id alone.
-        const rows = await retryDOCall(() => {
+        const page = await retryDOCall(() => {
           const stub = ns.get(ns.idFromName(tagDOName(envName, tag))) as unknown as TagQueryStub;
           return stub.tagQuery({
             env: envName,
@@ -242,15 +241,6 @@ export const runs = {
             limit,
           });
         });
-        // A tag object on older code ignores `before`.
-        const page =
-          after === undefined
-            ? rows
-            : rows.filter(
-                (r) =>
-                  r.listedAt < after.listedAt ||
-                  (r.listedAt === after.listedAt && after.runId !== undefined && r.runId < after.runId)
-              );
         const last = page[page.length - 1];
         return page.length >= limit && last !== undefined
           ? { runs: page, next: { listedAt: last.listedAt, runId: last.runId } }

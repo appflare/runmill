@@ -8,28 +8,7 @@ export default defineWorkersConfig({
     // assertion: a full sequential workerd run slows tests well past the 5s
     // default on a loaded machine. Real hangs still fail, just later.
     testTimeout: 60_000,
-    // The suite runs twice. "lean" is how new objects are created (see
-    // `src/do/layout.ts`). "full" creates every object the way an engine
-    // before storage format 32 did, by running the whole migration ladder,
-    // so everything also holds on the objects that already exist, which
-    // keep that layout and only climb the rungs since. A run object is
-    // created one way in both (see `RUN_KEY`). The two run one
-    // after the other: side by side they double the load on one workerd
-    // and the slowest tests time out.
-    projects: [
-      {
-        extends: true,
-        test: { name: "lean", setupFiles: ["./test/setup-checks.ts"], sequence: { groupOrder: 0 } },
-      },
-      {
-        extends: true,
-        test: {
-          name: "full",
-          setupFiles: ["./test/setup-checks.ts", "./test/setup-full-layout.ts"],
-          sequence: { groupOrder: 1 },
-        },
-      },
-    ],
+    setupFiles: ["./test/setup-checks.ts"],
     poolOptions: {
       workers: {
         main: "./test/fixtures/worker.ts",

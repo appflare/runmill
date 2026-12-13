@@ -20,7 +20,6 @@ import {
   queueDOName,
   runDOName,
   tokenDOName,
-  setLegacyLayout,
   type RunId,
   type RunSnapshot,
 } from "../src/index";
@@ -326,9 +325,9 @@ describe("a run object's format", () => {
     expect((await settled(() => earlyStub().destroy())).error).toContain(refused);
     expect({ parked: await contents(parked), early: await contents(early) }).toEqual(before);
 
-    // An older format than this engine's was never written, and is not opened either.
+    // A format below this engine's is not opened either.
     await setFormat(parked, ENGINE_FORMAT_VERSION - 1);
-    expect((await settled(() => parkedStub().getState())).error).toMatch(/migration sequence is incomplete/);
+    expect((await settled(() => parkedStub().getState())).error).toMatch(/which no engine wrote/);
 
     // Put back, the run carries on.
     await setFormat(parked, ENGINE_FORMAT_VERSION);
@@ -691,7 +690,6 @@ describe("a runtime without key-value storage", () => {
 describe("deleting a run", () => {
   it("leaves nothing in either store, by destroy", async () => {
     const envName = `kv-destroy-${++seq}`;
-    setLegacyLayout(envName, false);
     const runId = `run_kvdestroy${seq}` as RunId;
     const name = runDOName(envName, runId);
     const stub = raw(env.RUNMILL, name) as unknown as RunStub;

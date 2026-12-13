@@ -1,7 +1,7 @@
 /**
- * The lane records of storage v30 (and of the lean queue layout), recomputed from `queue_item` in plain
+ * The lane records of a queue shard, recomputed from `queue_item` in plain
  * JavaScript, for tests that hold the triggers to them. Deliberately shares
- * nothing with the engine's own check (`repairLanes`) or the rung's backfill.
+ * nothing with the engine's own check (`repairLanes`).
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { expect } from "vitest";
@@ -16,16 +16,12 @@ export interface LaneRow {
 /**
  * What `queue_lane` should hold for the items in `queue_item`, by lane key.
  *
- * A lean shard (its items carry `seq`) keeps a record only for a lane with an
- * item waiting or with at least two executing (`LEAN_RECORD_FLOOR`); a lane
- * with one executing item and nothing waiting is counted from the items.
+ * A shard keeps a record only for a lane with an item waiting or with at
+ * least two executing (`LANE_RECORD_FLOOR`); a lane with one executing item
+ * and nothing waiting is counted from the items.
  */
 export function recomputeLanes(sql: SqlStorage): LaneRow[] {
-  const lean = sql
-    .exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`)
-    .toArray().length > 0;
-  const all = recomputeAllLanes(sql);
-  return lean ? all.filter((r) => r.head !== null || r.executing >= 2) : all;
+  return recomputeAllLanes(sql).filter((r) => r.head !== null || r.executing >= 2);
 }
 
 export function recomputeAllLanes(sql: SqlStorage): LaneRow[] {

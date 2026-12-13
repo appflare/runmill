@@ -5,17 +5,14 @@
  * reproduces the view. Filters the run index can answer are pushed into the
  * request; the rest run over the fetched page and say so, because a filter
  * that quietly means something narrower than it looks is worse than one that
- * admits its scope. Parentage, the concurrency key, and the schedule origin
- * are index columns as of engine storage v11, so those three filters are
- * server side and only runs recorded since then can match them. The
- * idempotency key is still not indexed and stays disabled.
+ * admits its scope. Parentage, the concurrency key, the schedule origin and
+ * the batch key are index columns, so those filters are server side, and the
+ * batches page links here with the batch filter set. The idempotency key is
+ * not indexed and stays disabled.
  *
- * Storage v12 puts the run's tags and attempt count on the row, so those two
- * columns read straight off the listing. A tag chip sets the single-tag
- * filter, which is answered by the tag object rather than by the index.
- *
- * Storage v14 adds the batch key to the row, so the batch filter is server
- * side like the other three, and the batches page links here with it set.
+ * The run's tags and attempt count are on the row too, so those two columns
+ * read straight off the listing. A tag chip sets the single-tag filter, which
+ * is answered by the tag object rather than by the index.
  *
  * Cancel and Replay over a selection, and over everything the current filter
  * matches, both post one `POST /api/bulk` and confirm in the side sheet. The
@@ -111,11 +108,10 @@ const LIVE_STATUSES: readonly RunStatus[] = ["running", "waiting"];
 /**
  * Optional columns, in table order. The three identity columns are locked on.
  *
- * `DEFAULT_HIDDEN_COLUMNS` names `concurrencyKey` and `batch`. The lane is on
- * the index row as of engine storage v11 and has a column here; tags and the
- * attempt count arrived with v12; the batch key with v14, hidden because most
- * runs carry none; the code version of the latest pass with v23 and its tag
- * with v24.
+ * `DEFAULT_HIDDEN_COLUMNS` names `concurrencyKey` and `batch`: the lane and the
+ * batch key are on the index row, and hidden because most runs carry none.
+ * Tags, the attempt count, and the code version of the latest pass and its tag
+ * are on the row as well.
  */
 const COLUMNS: { id: string; label: string; locked?: boolean }[] = [
   { id: "id", label: "Run", locked: true },
@@ -692,8 +688,7 @@ export function RunsPage() {
             </TooltipTrigger>
             <TooltipContent>
               <span className="text-xs">
-                Hides runs another run triggered. Parentage reached the index row in engine
-                storage v11, so runs recorded before it never match.
+                Hides runs another run triggered.
               </span>
             </TooltipContent>
           </Tooltip>
@@ -716,7 +711,7 @@ export function RunsPage() {
             <TooltipContent>
               <span className="text-xs">
                 Runs whose code took a different path through its recorded steps on a later
-                pass, usually after a deploy. Drift is tracked from engine storage v23.
+                pass, usually after a deploy.
               </span>
             </TooltipContent>
           </Tooltip>
@@ -1074,7 +1069,7 @@ export function RunsPage() {
                             <Badge
                               variant="outline"
                               className="h-4 px-1 text-[9px] uppercase"
-                              title="No run triggered this one. A run recorded before engine storage v11 carries no parentage and reads as a root."
+                              title="No run triggered this one."
                             >
                               Root
                             </Badge>
@@ -1549,8 +1544,7 @@ function MoreFilters({
           </SelectContent>
         </Select>
         <span className="mt-1 block text-[10px] text-muted-foreground">
-          Matches the schedule that produced the run. Runs from before engine storage v11 carry
-          no origin and never match.
+          Matches the schedule that produced the run.
         </span>
       </label>
 
@@ -1560,14 +1554,14 @@ function MoreFilters({
         label="Concurrency key"
         value={concurrencyKey}
         placeholder="acct_8812"
-        caption="Exact lane, matched on the index row. Runs from before engine storage v11 carry no lane there."
+        caption="Exact lane, matched on the index row."
         onChange={onConcurrencyKeyChange}
       />
       <KeyFilter
         label="Code version"
         value={version}
         placeholder="Worker version or deployment id"
-        caption="Exact id the run's latest pass ran on. Runs from before engine storage v23, or without version metadata, carry none."
+        caption="Exact id the run's latest pass ran on. Runs without version metadata carry none."
         onChange={onVersionChange}
       />
       <UnavailableFilter
@@ -1613,8 +1607,7 @@ function BatchFilter({ value, onChange }: { value: string; onChange: (next: stri
         <span className="mt-1 block text-[10px] text-destructive">Not a batch id</span>
       ) : (
         <span className="mt-1 block text-[10px] text-muted-foreground">
-          Exact batch, matched on the index row. Runs from before engine storage v14 carry no
-          batch there.
+          Exact batch, matched on the index row.
         </span>
       )}
     </label>

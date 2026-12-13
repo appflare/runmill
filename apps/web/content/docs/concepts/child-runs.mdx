@@ -114,10 +114,6 @@ returns before the helper gets to the call, the call is made after the run
 finished, is never recorded, and can be lost with the invocation. Await the
 helper, or make the call before the body returns.
 
-A run that was already in flight when you upgraded to an engine that records
-triggers has no record of its earlier triggers, so each one it replays starts
-once more and is recorded from then on.
-
 Outside a task, in a request handler or cron code, every `trigger` starts a
 new run.
 
@@ -399,15 +395,6 @@ time, so some bodies that do lose it:
 - **Engine work left running counts as running beside what follows.** An
   un-awaited `handle.publicToken()` in an app, or a Runmill call that never
   settles, turns rule 3 off for the rest of that pass.
-
-Runs in flight when you upgrade to the version of Runmill with this check
-recorded their calls without the version it reads. With a version binding,
-those calls are not held against the code running now, so the first pass
-that differs starts a new child as before, and a later pass that differs from
-it fails with this error. Without one, a call recorded while its pass did one
-thing at a time counts as soon as you upgrade, and the first pass after the
-upgrade that differs from it fails; a call recorded after an await outside
-Runmill does not count, and behaves as with a binding.
 
 ## Batches
 

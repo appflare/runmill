@@ -653,8 +653,8 @@ describe("the release that parks a run must be confirmed", () => {
     // The retry is armed: the only timer a parked run keeps.
     expect(pending.alarm).not.toBeNull();
 
-    // What a queue still on older code leaves behind: the item parked with
-    // no mark and no check. Nothing on the queue side would ever wake it.
+    // Take the mark and the check off the item, as if no release had reached
+    // the queue: nothing on the queue side would ever wake it.
     const q = queue() as unknown as DurableObjectStub;
     const stranded = await runInDurableObject(q, async (_instance, state) => {
       state.storage.sql.exec(`UPDATE queue_item SET pending_version = NULL WHERE run_id = ?`, runId);
@@ -663,7 +663,7 @@ describe("the release that parks a run must be confirmed", () => {
     });
     expect(stranded).toEqual({ state: "parked", pending_version: null });
 
-    // The queue is current again; the run's retry fires and releases again.
+    // The queue answers again; the run's retry fires and releases again.
     setChaosInjector(testEnv, undefined);
     await run(runId).advanceClock(1);
     const confirmed = await until(

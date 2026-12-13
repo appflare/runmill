@@ -5,8 +5,8 @@
  * whose reply was lost, or whose parent reset before the memo was written,
  * asks the queue for the run that already exists.
  *
- * The app path is in `apps.test.ts`; the executor's side, including a run an
- * older engine started, is in the engine's `memoized-trigger.test.ts`.
+ * The app path is in `apps.test.ts`; the executor's side is in the engine's
+ * `memoized-trigger.test.ts`.
  */
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import superjson from "superjson";

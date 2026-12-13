@@ -52,8 +52,7 @@ export interface MemoEntry {
    * The run's body attempt count when the entry was created: how many times
    * the body had thrown outside a step by then. A body retry may take a
    * different path than the attempt before it, so drift is judged only
-   * between entries of the attempt that is running. Absent reads as 0, which
-   * is what every entry an older engine or app wrote was.
+   * between entries of the attempt that is running. Absent reads as 0.
    */
   bodyAttempt?: number;
 }
@@ -253,8 +252,7 @@ export interface RunInfo {
   concurrencyKey?: string;
   /**
    * Top of this run's parent chain. A run with no parent is its own root.
-   * Unset for a run whose parent recorded no root, which is any run started
-   * before storage v11.
+   * Unset for a run whose parent recorded no root.
    */
   rootId?: string;
 }
@@ -295,7 +293,7 @@ export type StreamSource =
 /** A schedule tick as it travels to a pass: `ScheduleInfo` with epoch ms times. */
 export interface ScheduleTickInfo {
   id: string;
-  key?: string;
+  key: string;
   externalId?: string;
   scheduledAt: number;
   lastScheduledAt?: number;
@@ -312,8 +310,7 @@ export interface TaskContext<Env = unknown> {
   environment: EnvironmentInfo;
   /**
    * The schedule tick this run is for. Undefined on a run that no schedule
-   * created, and on any run when the engine dispatching it is older than the
-   * code running it (or the other way round).
+   * created.
    */
   schedule?: ScheduleInfo;
   /** Writes to the stored run log, Workers Logs, and `wrangler tail`. */
@@ -403,11 +400,7 @@ export const MAX_DRIFT_STEP_IDS = 20;
  * Offset added to `MemoEntry.seq` for an entry created while the body ran
  * operations concurrently. The position is kept under the offset so entries
  * still sort in the order they were created. No run reaches this many
- * operations. The marker needs no storage format step of its own: it shipped
- * together with v24, so an engine that predates it refuses the object before
- * it reads a row. An app host built on an SDK older than the marker would
- * read it as a position that does not match and report order drift, which is
- * why the marker and drift reporting were released together.
+ * operations.
  */
 export const UNORDERED_SEQ = 2 ** 30;
 
@@ -443,7 +436,7 @@ interface OutcomeReport {
   /**
    * Drift this pass observed, at most one finding per kind. Absent on a pass
    * that replayed the memo the way it was recorded. An app pass carries it in
-   * its outcome frame, so an engine that predates the field ignores it.
+   * its outcome frame.
    */
   drift?: ReplayDrift[];
 }

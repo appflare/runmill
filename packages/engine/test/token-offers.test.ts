@@ -56,7 +56,7 @@ interface TokenStub {
     env: string;
     key: string;
     runId: RunId;
-    waitKey?: string;
+    waitKey: string;
     createdAt?: number;
   }): Promise<{ buffered?: string }>;
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
@@ -360,7 +360,7 @@ describe("an owed offer's retry", () => {
         s.exec(
           `INSERT INTO _rm_meta (key, value) VALUES (?, ?)`,
           `token_waiter:run_owed-order-${String(i).padStart(3, "0")}`,
-          JSON.stringify({ w: "k", owe: "d1", since: rows - i })
+          JSON.stringify({ w: "k", owe: "d1", since: rows - i, due: 0 })
         );
       }
     });
@@ -416,21 +416,4 @@ describe("a held completion on an id that has been used", () => {
     expect(taken).toEqual({ buffered: superjson.stringify({ note: "two" }) });
   });
 
-  it("counts an object written by the published code as used", async () => {
-    const key = "legacy-used";
-    const ghost = "run_legacy-ghost" as RunId;
-    // What the published code left: one `token_run`, nothing else.
-    await tokenObj(key).registerToken({ env: testEnv, key, runId: ghost, waitKey: "k" });
-    await sql(key, (s) => {
-      s.exec(`DELETE FROM _rm_meta WHERE key LIKE 'token_%'`);
-      s.exec(`INSERT INTO _rm_meta (key, value) VALUES ('token_run', ?)`, ghost);
-    });
-    expect(await complete(key, { note: "one" })).toBe(true);
-    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
-    await new Promise((r) => setTimeout(r, 150));
-    const next = "run_legacy-next" as RunId;
-    expect((await start(next, key)).status).toBe("waiting");
-    await waitFor(() => delivering(key), (d) => !d, 3_000);
-    expect((await runStub(next).getState()).status).toBe("waiting");
-  });
 });

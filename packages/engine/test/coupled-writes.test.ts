@@ -15,14 +15,12 @@
  * `transactionSync`, so a throw rolls both statements back and leaves the work
  * retryable. Transient SQLite memory pressure is classified as retryable, so
  * `retryDOCall` absorbs it rather than turning it into an outcome. And the
- * counters are recounted from the members before anything is finalized and
- * again when a record is read, so they can never be the only copy of what
- * happened.
+ * counters are recounted from the members before anything is finalized, so
+ * they can never be the only copy of what happened.
  *
  * The injector fires between the two halves of each pair. It can throw, which
- * is the transient fault, or it can drop the dependent write, which is the
- * damage older builds left behind and the only way to reach the heal-on-read
- * paths now that a live drift is repaired the moment it appears.
+ * is the transient fault, or it can drop the dependent write, which the
+ * settle-time recount repairs.
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
@@ -305,45 +303,6 @@ describe("bulk coupled writes", () => {
     }
   });
 
-  it("heals counters on read for a record damaged by an older build", { timeout: 60_000 }, async () => {
-    // Reproduce the record the field left behind: the last member's bump is
-    // dropped rather than thrown, and the settle-time recount is suppressed, so
-    // the action finishes with every member done and one of them uncounted.
-    const runIds = [await parked("a"), await parked("b"), await parked("c")];
-    inject(({ site, ordinal }) => {
-      if (site === "bulk-repair") return "skip";
-      if (site === "bulk-outcome" && ordinal === 2) return "skip";
-      return undefined;
-    });
-    const bulkId = await startBulk("cancel", runIds);
-    const damaged = await finished(bulkId);
-    const counts = histogram(await membersOf(bulkId));
-    expect(counts.done).toBe(3);
-    expect(counts.pending).toBe(0);
-    // Exactly the shape the operator saw: matched ahead of the outcomes, a
-    // phantom pending, and no member to account for it.
-    expect(damaged.matched).toBe(3);
-    expect(damaged.done).toBe(2);
-    expect(damaged.failed).toBe(0);
-    expect(damaged.pending).toBe(1);
-
-    // Opening the record is the repair. Nothing else can be: the action is
-    // finished, so no alarm is armed and no drain will ever run again.
-    setCoupledWriteInjector(undefined);
-    const healed = (await recordOf(bulkId))!;
-    expect(healed.done).toBe(3);
-    expect(healed.pending).toBe(0);
-    expect(healed.done + healed.skipped + healed.failed).toBe(healed.matched);
-    expect(healed.status).toBe("completed");
-
-    // A finished action republishes, so the listing agrees with the detail view.
-    const listed = await waitFor(
-      () =>
-        stub<BulkDirectoryStub>(bulkDirDOName(testEnv)).listBulk({ env: testEnv, limit: 50 }),
-      (rows) => rows.some((row) => row.bulkId === bulkId && row.done === 3)
-    );
-    expect(listed.find((row) => row.bulkId === bulkId)!.done).toBe(3);
-  });
 });
 
 describe("batch coupled writes", () => {
@@ -417,50 +376,4 @@ describe("batch coupled writes", () => {
     expect(output.succeeded).toBe(rows.length);
   });
 
-  it("wakes a parent parked by an older build, on the progress read", { timeout: 60_000 }, async () => {
-    // A batch stranded in the wild: the last bump was lost and the build that
-    // lost it had no recount. Every member is terminal, `settled` is one short
-    // of `total`, no alarm is armed, and no settle call is ever coming. The
-    // progress read is the one reachable touch left.
-    const rows = [1, 2, 3];
-    let calls = 0;
-    inject(({ site }) => {
-      if (site === "batch-repair") return "skip";
-      if (site === "batch-outcome" && ++calls === rows.length) return "skip";
-      return undefined;
-    });
-    const parentId = await start("batch-echo", { rows }, "batch-echo");
-    const batchId = await batchOf(parentId);
-    const batch = () => stub<BatchStub>(batchDOName(testEnv, batchId));
-
-    // Every member reported back.
-    await waitFor(
-      () => batch().batchOutcomes({ env: testEnv, batchId, limit: 50 }),
-      (page) => page.outcomes.length === rows.length
-    );
-    const stranded = (await batch().batchProgress({ env: testEnv, batchId }))!;
-    expect(stranded.total).toBe(rows.length);
-    expect(stranded.settled).toBe(rows.length - 1);
-    expect(stranded.done).toBe(false);
-    expect(stranded.settledAt).toBeUndefined();
-    // Parked, with nothing left that would have woken it.
-    expect((await snapshotOf(parentId)).status).toBe("waiting");
-
-    setCoupledWriteInjector(undefined);
-    const healed = (await batch().batchProgress({ env: testEnv, batchId }))!;
-    expect(healed.settled).toBe(rows.length);
-    expect(healed.succeeded).toBe(rows.length);
-    expect(healed.done).toBe(true);
-
-    // The read did not just correct a number, it drove the settle the lost bump
-    // never triggered, which is what finally completes the parent.
-    const snapshot = await waitFor(
-      () => snapshotOf(parentId),
-      (s) => s.status === "completed" || s.status === "failed" || s.status === "canceled"
-    );
-    expect(snapshot.status).toBe("completed");
-    const output = superjson.parse(snapshot.output!) as { total: number; succeeded: number };
-    expect(output.total).toBe(rows.length);
-    expect(output.succeeded).toBe(rows.length);
-  });
 });

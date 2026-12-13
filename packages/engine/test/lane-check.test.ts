@@ -13,18 +13,14 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { checkLaneRange, LANE_CHECK_ROWS, type LaneFix } from "../src/do/admission";
+import { createLayout } from "../src/do/layout";
 import {
-  bootstrapMeta,
-  DO_MIGRATIONS,
-  ENGINE_FORMAT_VERSION,
-  ensureFormat,
   queueDOName,
   runDOName,
   type RunId,
   type RunSnapshot,
 } from "../src/index";
 import { setLaneCheckFault } from "../src/test-hooks";
-import { FULL_QUEUE } from "../src/do/queue-shape";
 import { alertDeliveries } from "./fixtures/worker";
 import { expectLanesInStep, expectQueueLanesInStep, recomputeLanes, storedLanes } from "./lanes";
 
@@ -104,7 +100,7 @@ function sweep(sql: SqlStorage, budget: number): { shares: number[]; fixed: Lane
   const fixed: LaneFix[] = [];
   let after: string | undefined;
   do {
-    const r = checkLaneRange(sql, after, budget, FULL_QUEUE);
+    const r = checkLaneRange(sql, after, budget);
     shares.push(r.rowsRead);
     fixed.push(...r.fixed);
     after = r.next;
@@ -121,7 +117,7 @@ describe("the lane record check, a share at a time", () => {
   it("finds nothing on records the triggers kept, across many steps and odd keys", async () => {
     const outcome = await runInDurableObject(fresh(`lane-check-${++uniq}`), async (_i, state) => {
       const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
+      createLayout(sql, "queue");
       // A step reads 64 lanes from each source. 63 plain keys put the step's
       // end on U+FFFF, which SQLite sorts before U+1F600 and JavaScript after.
       const keys: Array<string | null> = [null, ""];
@@ -142,7 +138,7 @@ describe("the lane record check, a share at a time", () => {
   it("ends a step where SQLite does when a key past U+FFFF is involved", async () => {
     const outcome = await runInDurableObject(fresh(`lane-check-${++uniq}`), async (_i, state) => {
       const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
+      createLayout(sql, "queue");
       // The first step reads 64 records, ending at U+FFFF, and 64 lanes with
       // executing items, ending at U+1F600 because a000 has none. SQLite puts
       // U+FFFF first, so the step ends there; JavaScript's `<` puts U+1F600
@@ -163,7 +159,7 @@ describe("the lane record check, a share at a time", () => {
     for (const seed of [2, 3, 4, 5]) {
       const outcome = await runInDurableObject(fresh(`lane-check-${++uniq}`), async (_i, state) => {
         const sql = state.storage.sql;
-        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
+        createLayout(sql, "queue");
         const rand = rng(seed);
         const keys: Array<string | null> = [null];
         for (let i = 0; i < 300; i++) keys.push(rand() < 0.1 ? `\u{1F600}${i}` : `t${Math.floor(rand() * 1e6)}`);
@@ -202,7 +198,7 @@ describe("the lane record check, a share at a time", () => {
   it("reads a bounded share per call, however many lanes the shard holds", async () => {
     const outcome = await runInDurableObject(fresh(`lane-check-${++uniq}`), async (_i, state) => {
       const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
+      createLayout(sql, "queue");
       const keys: string[] = [];
       for (let i = 0; i < 5_000; i++) keys.push(`lane${String(i).padStart(5, "0")}`);
       state.storage.transactionSync(() => fill(sql, keys, 9));
@@ -213,29 +209,6 @@ describe("the lane record check, a share at a time", () => {
     expect(Math.max(...outcome.shares)).toBeLessThan(LANE_CHECK_ROWS + 64 * 12);
     expect(outcome.shares.length).toBeGreaterThan(10);
     expect(outcome.fixed).toEqual([]);
-  });
-});
-
-describe("the first check after storage v30 builds the records", () => {
-  it("is a full interval out on a shard that holds items, and unset on one that holds none", async () => {
-    const outcome = await runInDurableObject(fresh(`lane-check-${++uniq}`), async (_i, state) => {
-      const sql = state.storage.sql;
-      const meta = bootstrapMeta(sql);
-      ensureFormat(meta, sql, DO_MIGRATIONS, 29);
-      sql.exec(`INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at)
-                VALUES ('run_a', 't', 'null', 0, 'pending', 0, 0)`);
-      const before = Date.now();
-      ensureFormat(meta, sql, DO_MIGRATIONS, 30);
-      const at = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'lane_check_at'`).toArray()[0]?.value;
-      return { before, at: at === undefined ? undefined : Number(at) };
-    });
-    expect(outcome.at).toBeGreaterThanOrEqual(outcome.before + 5 * 60_000);
-    const empty = await runInDurableObject(fresh(`lane-check-${++uniq}`), async (_i, state) => {
-      const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION);
-      return sql.exec(`SELECT value FROM _rm_meta WHERE key = 'lane_check_at'`).toArray().length;
-    });
-    expect(empty).toBe(0);
   });
 });
 

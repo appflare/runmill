@@ -8,15 +8,13 @@
  * dispatch which vanishes is invisible to the queue: the lease records that
  * this queue tried, never that the run began.
  *
- * Until storage v20 the only thing that noticed was the lease timeout, a full
- * minute later, which is the shape the deployed round measured: no completions
- * between ten and fifty-five seconds, then a spike, with every lost dispatch
- * holding its concurrency slot for the whole minute. The fast rescue closes
- * that gap, and these tests hold it to both halves of its contract: it recovers
- * a lost dispatch quickly, and it costs a healthy queue nothing.
+ * Left to the lease timeout alone, a lost dispatch would hold its concurrency
+ * slot for a full minute. The fast rescue closes that gap, and these tests
+ * hold it to both halves of its contract: it recovers a lost dispatch
+ * quickly, and it costs a healthy queue nothing.
  *
  * This namespace runs a twelve second lease, which puts the rescue at one
- * second and the old sweep at twelve. The gap is what makes the first test
+ * second and the lease sweep at twelve. The gap is what makes the first test
  * meaningful: a run recovered in a couple of seconds cannot have been recovered
  * by the sweep, because the sweep could not have run yet.
  */
