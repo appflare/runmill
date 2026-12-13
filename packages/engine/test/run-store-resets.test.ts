@@ -17,7 +17,12 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   chaosFaults,
+  DEFAULT_INDEX_BUCKET_MS,
+  DEFAULT_INDEX_SHARDS,
+  indexDOName,
   queueDOName,
+  shardOf,
+  type IndexRow,
   runDOName,
   setChaosInjector,
   tokenDOName,
@@ -388,19 +393,11 @@ describe("a reset at a run store write", () => {
     });
   });
 
-  it("while it removes the row a run left in an older index bucket, finishes the removal after", async () => {
-    // Park in one hour's bucket, then finish two hours on, in another. The
-    // write to the new bucket lands and records so (`landed`) before it
-    // deletes the old row; the delete is held, and the object reset under it.
-    setChaosInjector(testEnv, {
-      seed: 1,
-      rate: 1,
-      roles: ["index"],
-      methods: ["deleteIndexRun"],
-      modes: ["delay"],
-      delayMs: 1_500,
-      maxFaults: 1,
-    });
+  it("while it removes the row an older engine left in another index bucket, finishes the removal after", async () => {
+    // An engine before format 32 kept a run's row in the bucket of its last
+    // update. This one writes to the bucket the run was created in, records
+    // that the write landed (`landed`), then deletes the row in the other
+    // bucket; the delete is held, and the object reset under it.
     const runId: RunId = `run_bucket-${uniq}`;
     const key = `${testEnv}:${runId}`;
     deployedShape.set(key, "v1");
@@ -415,26 +412,58 @@ describe("a reset at a run store write", () => {
           landed?: string;
         }
       );
-    const first = (await indexState()).at;
+    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
+    const bucket = Math.floor(parked.createdAt / DEFAULT_INDEX_BUCKET_MS);
+    const home = indexDOName(testEnv, bucket, shard);
+    expect((await indexState()).at).toBe(home);
+    type IndexStub = {
+      upsertIndexRun(a: { env: string; key: string; row: IndexRow }): Promise<void>;
+      indexQuery(a: { env: string; key: string; since: number; until: number; limit: number }): Promise<IndexRow[]>;
+    };
+    const window = { since: bucket * DEFAULT_INDEX_BUCKET_MS, until: (bucket + 1) * DEFAULT_INDEX_BUCKET_MS, limit: 10 };
+    const [row] = await (object(home) as unknown as IndexStub).indexQuery({ env: testEnv, key: `${bucket}:${shard}`, ...window });
+    expect(row?.runId).toBe(runId);
+    // As the older engine left it: the row in a later bucket only, and that
+    // bucket on the run.
+    const legacy = indexDOName(testEnv, bucket + 1, shard);
+    await (object(legacy) as unknown as IndexStub).upsertIndexRun({ env: testEnv, key: `${bucket + 1}:${shard}`, row: row! });
+    await runInDurableObject(object(home), async (_i, state) => {
+      state.storage.sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+    });
+    await runInDurableObject(object(name), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: legacy }));
+    });
+    // A new instance reads the run from storage, as after an upgrade.
+    await reset(name);
+
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      roles: ["index"],
+      methods: ["deleteIndexRun"],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
     void runStub(runId).advanceClock(2 * 3_600_000).catch(() => {});
     await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the old row's delete was never held");
     const moving = await settled(indexState);
-    expect(moving.at).not.toBe(first);
-    expect(moving.old).toEqual([first]);
-    expect(moving.landed).toBe(moving.at);
+    expect(moving.at).toBe(home);
+    expect(moving.old).toEqual([legacy]);
+    expect(moving.landed).toBe(home);
     await reset(name);
 
     // The duty pass comes back on its retry alarm, writes the current row
     // again, and deletes the old one.
     const after = await until(indexState, (s) => (s.old ?? []).length === 0, "the old bucket was never cleared");
-    expect(after.at).toBe(moving.at);
+    expect(after.at).toBe(home);
     expect((await settled(() => runStub(runId).getState())).status).toBe("completed");
     const rowIn = (index: string) =>
       runInDurableObject(object(index), async (_i, state) =>
         state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
       );
-    expect(await rowIn(first)).toEqual([]);
-    expect(await rowIn(after.at)).toEqual([{ status: "completed" }]);
+    expect(await rowIn(legacy)).toEqual([]);
+    expect(await rowIn(home)).toEqual([{ status: "completed" }]);
   });
 
   it("after a token completed a wait, keeps the delivery it took and asks the token for nothing more", async () => {
