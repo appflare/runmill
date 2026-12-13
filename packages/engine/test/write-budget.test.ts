@@ -15,6 +15,7 @@ import {
   appResidentTokenWait,
   appSteps,
   busyScenarios,
+  depthRows,
   formatMeasurement,
   phaseOf,
   pricePerRun,
@@ -132,19 +133,27 @@ const PARK_RESUME_BUDGET: Record<string, number> = {
  * Rows a run writes to each object, by role, on a busy queue: it waits
  * behind runs that execute on its lane, or executes beside them (see
  * `busyScenarios`). Its own rows, and its share of the rows that name no
- * run, the depth sample among them; setting an alarm is not counted (see
- * `pricePerRun`). Lower as cuts land.
+ * run, the depth sample among them. Unlike the budgets above, setting an
+ * alarm is not counted (see `pricePerRun`): Cloudflare bills none for it.
+ * Lower as cuts land.
  *
  * On the default lane a run that waits writes 5 rows of its own to the
  * queue: stored in the line (2), admitted into the lease index (2), deleted
  * (1). A keyed lane's run also moves its lane's record, which counts the
  * lane's executing runs and indexes them, on admission and on finish.
- * Measured: 5.5, 11.3 and 7.67 queue rows.
+ * Measured: 5.5, 11.3, 10.53, 9.77 and 7.5 queue rows.
+ *
+ * `depth` bounds the depth sample's rows in the whole scenario on their
+ * own: a few per minute however many runs pass, where writing on every
+ * reading that raised the peak wrote about one per run. Measured 6, 6, 17,
+ * 9 and 3, one or two more when a minute turns during the scenario.
  */
 const BUSY_BUDGET: Record<string, Record<string, number>> = {
-  "busy: behind a backlog": { queue: 6, run: 3, index: 2 },
-  "busy: keyed, behind a backlog": { queue: 12, run: 3, index: 2 },
-  "busy: sleeping, overlapped": { queue: 8, run: 9, index: 3 },
+  "busy: behind a backlog": { queue: 6, run: 3, index: 2, depth: 8 },
+  "busy: keyed, behind a backlog": { queue: 12, run: 3, index: 2, depth: 8 },
+  "busy: many keyed lanes": { queue: 11, run: 3, index: 2, depth: 24 },
+  "busy: mixed lanes": { queue: 10.5, run: 3, index: 2, depth: 12 },
+  "busy: sleeping, overlapped": { queue: 8, run: 9, index: 3, depth: 6 },
 };
 
 /**
@@ -287,7 +296,7 @@ describe("row-write budget", () => {
       }
     }
     // Printed so a cut can lower the budgets to what it measures.
-    console.log(`warm rows on shared objects: ${JSON.stringify(seen)}`);
+    console.log(`warm rows on shared objects, each alarm set counted as a row: ${JSON.stringify(seen)}`);
   });
 
   it("a park and resume write to the queue within budget", async () => {
@@ -302,19 +311,20 @@ describe("row-write budget", () => {
     }
   });
 
-  it("a run on a busy queue writes to each object within budget", { timeout: 180_000 }, async () => {
+  it("a run on a busy queue writes to each object within budget", { timeout: 300_000 }, async () => {
     const seen: Record<string, Record<string, number>> = {};
-    for (const [name, budgets] of Object.entries(BUSY_BUDGET)) {
+    for (const [name, { depth, ...budgets }] of Object.entries(BUSY_BUDGET)) {
       const m = await busyScenarios[name]!();
       const price = pricePerRun(m);
-      seen[name] = Object.fromEntries(price);
+      seen[name] = { ...Object.fromEntries(price), depth: depthRows(m) };
       for (const [role, budget] of Object.entries(budgets)) {
         const rows = price.get(role) ?? 0;
         expect(rows, `${name}: a run wrote ${rows} rows to its ${role} object\n${formatMeasurement(m)}`).toBeLessThanOrEqual(budget);
       }
+      expect(depthRows(m), `${name}: the depth sample wrote ${depthRows(m)} rows\n${formatMeasurement(m)}`).toBeLessThanOrEqual(depth!);
     }
     // Printed so a cut can lower the budgets to what it measures.
-    console.log(`rows per run on a busy queue: ${JSON.stringify(seen)}`);
+    console.log(`rows per run on a busy queue, alarms not counted: ${JSON.stringify(seen)}`);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

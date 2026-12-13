@@ -76,8 +76,8 @@ const envPrefix = Math.random().toString(36).slice(2, 7);
 const freshEnv = (tag: string) => `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
 
 /** Wait until `done` holds over the environment's events and it has been quiet for `quietMs`. */
-async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300) {
-  const deadline = Date.now() + 30_000;
+async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300, waitMs = 30_000) {
+  const deadline = Date.now() + waitMs;
   for (;;) {
     const rows = meter.rows(e);
     if (done(rows) && Date.now() - meter.lastAt(e) >= quietMs) return;
@@ -336,15 +336,39 @@ export const scenarios: Record<string, () => Promise<Measurement[]>> = {
  *   behind them, then the holders let go and the backlog drains through the
  *   two slots.
  * - the same on a keyed lane, every run with one concurrency key.
+ * - many keyed lanes, as tenants make them: 200 keys on a queue with one
+ *   slot a lane, each held, and two trivial runs waiting in each.
+ * - mixed lanes: the default lane and four keyed ones on one shard, each
+ *   with its two slots held and four trivial runs waiting.
  * - sleeping, overlapped: a run holds a slot on the default lane while five
  *   runs that sleep for a second are triggered together, so each executes
  *   alongside others when it starts, wakes and finishes.
  */
 export const busyScenarios: Record<string, () => Promise<Measurement>> = {
-  "busy: behind a backlog": () => behindBacklog("busy backlog", {}),
-  "busy: keyed, behind a backlog": () => behindBacklog("busy keyed", { concurrencyKey: "tenant-1" }),
+  "busy: behind a backlog": () => behindBacklog("busy backlog", { lanes: [{}], concurrency: 2, priced: 10 }),
+  "busy: keyed, behind a backlog": () =>
+    behindBacklog("busy keyed", { lanes: [{ concurrencyKey: "tenant-1" }], concurrency: 2, priced: 10 }),
+  "busy: many keyed lanes": () =>
+    behindBacklog("busy lanes", {
+      lanes: Array.from({ length: 200 }, (_, i) => ({ concurrencyKey: `tenant-${i}` })),
+      concurrency: 1,
+      priced: 2,
+    }),
+  "busy: mixed lanes": () =>
+    behindBacklog("busy mixed", {
+      lanes: [{}, ...Array.from({ length: 4 }, (_, i) => ({ concurrencyKey: `tenant-${i}` }))],
+      concurrency: 2,
+      priced: 4,
+    }),
   "busy: sleeping, overlapped": () => sleepingOverlapped(),
 };
+
+/** Run `f` over `xs`, `n` at a time. */
+async function batched<T, R>(xs: T[], n: number, f: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < xs.length; i += n) out.push(...(await Promise.all(xs.slice(i, i + n).map(f))));
+  return out;
+}
 
 /** Make the queue shard of `task` and every index shard, uncounted. */
 async function warmBusy(e: string, ns: Ns, extra: Record<string, unknown>): Promise<void> {
@@ -371,22 +395,41 @@ function letGo(gate: string): void {
   meterHolds.delete(gate);
 }
 
-async function behindBacklog(tag: string, extra: Record<string, unknown>): Promise<Measurement> {
+/**
+ * Each of `lanes` (the trigger options that put a run in it) filled to the
+ * queue's `concurrency` by runs that hold their slots, then `priced` trivial
+ * runs triggered into each, a lane at a time round after round, which wait
+ * behind the holders; then the holders let go and the backlog drains.
+ */
+async function behindBacklog(
+  tag: string,
+  opts: { lanes: Array<Record<string, unknown>>; concurrency: number; priced: number }
+): Promise<Measurement> {
   const ns = env.RUNMILL_METER;
   const e = freshEnv(tag);
   await stub<{ configureQueue(a: unknown): Promise<void> }>(ns, queueDOName(e, "meter-busy")).configureQueue({
     env: e,
     queue: "meter-busy",
-    config: { concurrency: 2 },
+    config: { concurrency: opts.concurrency },
   });
-  await warmBusy(e, ns, extra);
+  await warmBusy(e, ns, opts.lanes[0]!);
   const gate = `${e}-holders`;
   meter.reset();
-  await hold(e, ns, gate, 2, extra);
-  const priced: RunId[] = [];
-  for (let i = 0; i < 10; i++) priced.push(await trigger(ns, e, "meter-busy", null, extra));
+  const holders = opts.lanes.flatMap((lane) => Array.from({ length: opts.concurrency }, () => lane));
+  await batched(holders, 25, (lane) => trigger(ns, e, "meter-busy", { hold: gate }, lane));
+  const deadline = Date.now() + 60_000;
+  while ((meterHolds.get(gate)?.length ?? 0) < holders.length) {
+    if (Date.now() > deadline) throw new Error(`meter: the holders of ${gate} did not start`);
+    await sleep(10);
+  }
+  const rounds = Array.from({ length: opts.priced }, () => opts.lanes).flat();
+  const priced =
+    opts.lanes.length === 1
+      ? await batched(rounds, 1, (lane) => trigger(ns, e, "meter-busy", null, lane))
+      : await batched(rounds, 25, (lane) => trigger(ns, e, "meter-busy", null, lane));
   letGo(gate);
-  await settle(e, (rows) => retained(rows) >= priced.length + 2, `${tag} drain`);
+  const total = priced.length + holders.length;
+  await settle(e, (rows) => retained(rows) >= total, `${tag} drain`, 300, 30_000 + total * 100);
   await fireQueueAlarms(e, ns);
   const rows = meter.rows(e);
   return { scenario: tag, temp: "busy", rows, priced, probes: await probeAll(ns, rows) };
@@ -415,10 +458,11 @@ async function sleepingOverlapped(): Promise<Measurement> {
  * statements that name one of them (its item, its index row, its own run
  * object), plus their share of the rows that name no run in the window (the
  * depth sample, the shard's own bookkeeping), shared out by run. Setting an
- * alarm is left out: Cloudflare billed no row for one on 13 December 2026,
- * and when a shard re-arms depends on timing the price should not.
+ * alarm is left out unless `alarms` says to count each as a row, as the
+ * meter's other totals do: Cloudflare billed no row for one on 13 December
+ * 2026, and when a shard re-arms depends on timing the price should not.
  */
-export function pricePerRun(m: Measurement): Map<string, number> {
+export function pricePerRun(m: Measurement, alarms = false): Map<string, number> {
   const priced = new Set<string>(m.priced ?? []);
   const all = new Set<string>();
   const ownerOf = (r: MeterRow): string | undefined => {
@@ -433,7 +477,7 @@ export function pricePerRun(m: Measurement): Map<string, number> {
   const own = new Map<string, number>();
   const shared = new Map<string, number>();
   for (const r of m.rows) {
-    if (r.written === 0 || r.kind === "setAlarm") continue;
+    if (r.written === 0 || (!alarms && r.kind === "setAlarm")) continue;
     const o = ownerOf(r);
     const into = o === undefined ? shared : priced.has(o) ? own : undefined;
     if (into) into.set(r.role, (into.get(r.role) ?? 0) + r.written);
@@ -446,6 +490,9 @@ export function pricePerRun(m: Measurement): Map<string, number> {
   }
   return out;
 }
+
+/** Rows a measurement wrote to `queue_depth`, the depth sample. */
+export const depthRows = (m: Measurement): number => total(m.rows, (r) => r.table === "queue_depth").written;
 
 /** The run the bulk replay scenario replays, made in its cold round. */
 const bulkSource = new Map<string, RunId>();
