@@ -10,15 +10,21 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  assertCallerKey,
   ENGINE_FORMAT_VERSION,
+  EngineError,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_INLINE_BYTES,
+  queueDOName,
   runDOName,
+  tokenDOName,
   setLegacyLayout,
   type RunId,
   type RunSnapshot,
 } from "../src/index";
 import { MAX_ERROR_MESSAGE, MAX_ERROR_STACK } from "../src/serialize";
-import { readRun } from "./fixtures/run-record";
+import { MemoRows } from "../src/do/run-store";
+import { editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -290,6 +296,86 @@ describe("an error too large to store whole", () => {
       }
     });
   }
+});
+
+describe("a record too large to store at its settle", () => {
+  it("settles the run failed with an error that says so, without the output", async () => {
+    const envName = `kv-toobig-${++seq}`;
+    const runId = `run_kvtoobig${seq}` as RunId;
+    const name = runDOName(envName, runId);
+    const token = `tok-toobig-${seq}`;
+    const stub = () => raw(env.RUNMILL, name) as unknown as RunStub;
+    const parked = await stub().start({ env: envName, runId, taskId: "gate-echo", payload: superjson.stringify({ token }) });
+    expect(parked.status).toBe("waiting");
+    // Every input a run is triggered with is bounded, and an output at the
+    // inline limit fits next to a payload at it. A record that is too large
+    // anyway (a bound this engine has missed, or storage's own limit lower
+    // than here) is made here by hand: 1.4 MB more, on a fresh instance.
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) =>
+      editRun(state, (run) => {
+        run.info = { ...run.info, pad: "z".repeat(1_400_000) };
+      })
+    );
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
+      try {
+        state.abort("reopen");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    // The token's result is the output: about 1 MB more.
+    const tokenStub = raw(env.RUNMILL, tokenDOName(envName, token)) as unknown as {
+      completeTokenById(a: { env: string; key: string; resultJson: string }): Promise<boolean>;
+    };
+    await tokenStub.completeTokenById({ env: envName, key: token, resultJson: superjson.stringify({ note: "n".repeat(1_000_000) }) });
+    const done = await until(
+      async () => {
+        try {
+          return await stub().getState();
+        } catch {
+          return undefined;
+        }
+      },
+      (s) => s !== undefined && s.status !== "waiting" && s.status !== "running",
+      "the run's settle"
+    );
+    expect(done!.status).toBe("failed");
+    expect(done!.output).toBeUndefined();
+    expect(done!.error).toMatchObject({ name: "EngineError", message: expect.stringMatching(/does not fit in its record.*spillTo/) });
+  });
+
+  it("refuses a step too large to store with an error that says so", async () => {
+    const message = await runInDurableObject(raw(env.RUNMILL, `kv-bigstep-${++seq}`), async (_i, state) => {
+      try {
+        new MemoRows(state.storage.kv).put("big#0", {
+          id: "big",
+          kind: "step",
+          seq: 0,
+          status: "completed",
+          attempts: 1,
+          createdAt: 0,
+          result: new Uint8Array(3_000_000),
+        });
+        return "stored";
+      } catch (err) {
+        return `${(err as Error).name}: ${(err as Error).message}`;
+      }
+    });
+    expect(message).toMatch(/^EngineError: step "big" is too large to store \(.*SQLITE_TOOBIG.*\)/);
+  });
+
+  it("is not reached through an idempotency key: one longer than the limit is refused at trigger", async () => {
+    const envName = `kv-key-${++seq}`;
+    const queue = raw(env.RUNMILL, queueDOName(envName, "keys")) as unknown as {
+      enqueue(a: Record<string, unknown>): Promise<{ runId: RunId }>;
+    };
+    const item = { env: envName, queue: "keys", taskId: "simple", payload: superjson.stringify({ n: 1 }) };
+    await expect(queue.enqueue({ ...item, idempotencyKey: "k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1) })).rejects.toThrow(
+      /idempotency key of 513 characters; expected at most 512/
+    );
+    expect(() => assertCallerKey("k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1))).toThrow(EngineError);
+    expect((await queue.enqueue({ ...item, idempotencyKey: "k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH) })).runId).toBeTruthy();
+  });
 });
 
 describe("a runtime without key-value storage", () => {

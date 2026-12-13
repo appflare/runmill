@@ -47,6 +47,7 @@ export {
   SCHEDULE_KEY_PREFIX,
   ENGINE_KEY_PREFIXES,
   ReservedIdempotencyKeyError,
+  MAX_IDEMPOTENCY_KEY_LENGTH,
   assertCallerKey,
   childIdemKey,
   reservedKeyPrefix,

@@ -3,6 +3,8 @@ import type { MemoEntry, MemoStore, SpanEvent } from "../replay/types";
 import type { SerializedError } from "../serialize";
 import type { RunId } from "../id";
 import type { RunAttemptRecord, SpanRow } from "./trace";
+import { EngineError } from "../errors";
+import { MAX_INLINE_BYTES } from "../storage/spill";
 
 /**
  * A run object's own storage: its record and its steps in the object's
@@ -68,6 +70,15 @@ export const RUN_KEY = "run";
 export const MEMO_PREFIX = "memo:";
 /** Key prefix of a run object's `_rm_meta` keys. */
 export const META_PREFIX = "meta:";
+
+/**
+ * Whether `err` is storage refusing a value as too large (SQLite's
+ * SQLITE_TOOBIG). A run's record and each step are one value each, so this
+ * is the one way either can outgrow storage.
+ */
+export function tooLargeToStore(err: unknown): boolean {
+  return /SQLITE_TOOBIG|too big/i.test(err instanceof Error ? err.message : String(err));
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -293,8 +304,18 @@ export class MemoRows {
     for (const [k, v] of this.kv.list<StoredMemo>({ prefix: MEMO_PREFIX })) yield [k.slice(MEMO_PREFIX.length), v];
   }
 
+  /** Store a step; one too large to store fails with an error that says so. */
   put(key: string, row: StoredMemo): void {
-    this.kv.put(MEMO_PREFIX + key, row);
+    try {
+      this.kv.put(MEMO_PREFIX + key, row);
+    } catch (err) {
+      if (!tooLargeToStore(err)) throw err;
+      throw new EngineError(
+        `step "${row.id}" is too large to store (${err instanceof Error ? err.message : String(err)}). ` +
+          `A step's result is kept inline up to ${MAX_INLINE_BYTES} bytes; set payloads: { spillTo } with a ` +
+          `threshold no higher than that to keep larger results in R2`
+      );
+    }
   }
 
   /** Replace a step's span; a step not stored stays so. */

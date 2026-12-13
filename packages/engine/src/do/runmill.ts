@@ -253,6 +253,7 @@ import {
   META_PREFIX,
   RUN_KEY,
   packRun,
+  tooLargeToStore,
   unpackRun,
   versionRows,
   type PackedRun,
@@ -7044,15 +7045,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
           // Parents and live subscribers receive the output itself; only the
           // stored column may hold a reference.
-          this.#update({
-            status: "completed",
-            output: stored,
-            liveOutput: outcome.output,
-            runAttempts: outcome.runAttempts,
-            duties: DUTIES_COMPLETED,
-            closeAttempt: { attempt },
-            closesPass: pass,
-          });
+          try {
+            this.#update({
+              status: "completed",
+              output: stored,
+              liveOutput: outcome.output,
+              runAttempts: outcome.runAttempts,
+              duties: DUTIES_COMPLETED,
+              closeAttempt: { attempt },
+              closesPass: pass,
+            });
+          } catch (err) {
+            // The run record is one stored value, which holds the payload and
+            // the output together. One that storage refuses would leave the
+            // run running, to be run again by every start; it fails instead,
+            // without the output, as an output too large to spill does above.
+            if (!tooLargeToStore(err)) throw err;
+            const error: SerializedError = {
+              name: "EngineError",
+              message:
+                `the run's output of ${byteLength(stored)} bytes does not fit in its record next to its payload ` +
+                `(storage refused the record: ${err instanceof Error ? err.message : String(err)}), so it was dropped. ` +
+                `Set payloads: { spillTo } to keep large values in R2`,
+            };
+            await this.#settleFailed(run, error, outcome.runAttempts, attempt, pass);
+            return false;
+          }
           // The index write, the queue finish, the parent notify, and retention
           // are a duty list, not a chain. This is the ordinary success path of
           // every `triggerAndWait`, so a fault on the finish used to skip the
@@ -8695,7 +8713,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             : undefined;
       // A label the SDK would refuse can still come through the raw queue
       // API; refuse the whole call before any item is stored.
-      for (const item of args.items) validateRunLabels(item.tags, item.concurrencyKey);
+      for (const item of args.items) validateRunLabels(item.tags, item.concurrencyKey, item.idempotencyKey);
       const admitOne = (item: (typeof args.items)[number], admit: (typeof args.items)[number]) => {
         const admitted = this.#admit(admit, admitNow);
         if (admitted.lease !== undefined) {
@@ -8888,7 +8906,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       /** The rate token the item holds, left for the caller to spend (`spendLater`). */
       tokenAt?: number;
     } {
-      validateRunLabels(item.tags, item.concurrencyKey);
+      validateRunLabels(item.tags, item.concurrencyKey, item.idempotencyKey);
       const now = this.#now();
       // A derived run this shard admitted before is the run a repeat of the
       // call that derived it asks for, before any caller's key is read.

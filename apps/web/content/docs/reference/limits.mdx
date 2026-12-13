@@ -27,12 +27,13 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 
 | Limit | Value | What happens at the limit |
 | --- | --- | --- |
-| Inline payload, output, or step result (no `payloads.spillTo`) | 1 MiB serialized | Trigger rejected, or the run fails with an `EngineError` naming the option |
+| Inline payload, output, or step result (no `payloads.spillTo`) | 1 MiB serialized | Trigger rejected, or the run fails with an `EngineError` naming the option. A run keeps its payload and output in one stored value; if storage refuses that value when the run completes, the run fails with an `EngineError` saying so, and the output is dropped. A step storage refuses fails the same way |
 | Error name, message and stack a run keeps | 256, 8,192 and 16,384 characters | Longer text is cut and ends with `… [N more characters cut]`. This holds for a run's error, a step's and an attempt's, whether the engine or an app recorded it, so an error is never too large to store |
 | Spill threshold (with `payloads.spillTo`) | 128 KiB default, configurable | Larger values move to R2; see [Large payloads](/docs/guides/large-payloads) |
 | Queue shards | 1 to 64 | `createRunmill` rejects the config |
 | Queue concurrency | default 100, no upper cap | Applies per `concurrencyKey` lane, so it is a per-tenant limit, not a global one |
 | `concurrencyKey` length | 1 to 128 characters | Trigger rejected |
+| `idempotencyKey` length | at most 512 characters | Trigger rejected with an `EngineError` |
 | Log lines per run | newest 2,000 kept, configurable via `logs.keep` | Older lines drop silently |
 | Stream chunks per stream | first 10,000 kept, configurable via `streams.keep` | Later chunks drop silently |
 | Retention | 14 days completed, 60 days failed, configurable | Run data deleted, optionally archived first; see [Retention](/docs/guides/retention) |
