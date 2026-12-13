@@ -172,7 +172,7 @@ export async function waitForConvergence(
       queues: [],
     };
 
-    const index = await api.runs("limit=5000&since=24h");
+    const index = await api.allRuns("since=24h");
     const byId = new Map<string, IndexRowLike>();
     if (index.ok) for (const row of index.body.runs) byId.set(row.runId, row);
 
@@ -269,7 +269,7 @@ async function readRun(api: Api, runId: string): Promise<RunSnapshotLike | undef
 export async function sweep(api: Api, model: DriverModel): Promise<SweepReport> {
   const checks = new Checks();
 
-  const index = await api.runs("limit=5000&since=24h");
+  const index = await api.allRuns("since=24h");
   const indexed = new Map<string, IndexRowLike>();
   if (index.ok) {
     for (const row of index.body.runs) indexed.set(row.runId, row);

@@ -25,6 +25,7 @@
  *   bun packages/runmill/durability/triage.ts /tmp/runmill-dur/campaign-a/results.json
  */
 import { readFileSync } from "node:fs";
+import { SCRATCH } from "./lib/paths";
 
 interface Violation {
   invariant: string;
@@ -38,7 +39,7 @@ interface Violation {
   };
 }
 
-const path = process.argv[2] ?? "/tmp/runmill-dur/campaign-a/results.json";
+const path = process.argv[2] ?? `${SCRATCH}/campaign-a/results.json`;
 const data = JSON.parse(readFileSync(path, "utf8")) as {
   results?: Array<{
     cycle: number;

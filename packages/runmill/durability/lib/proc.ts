@@ -34,7 +34,7 @@ export interface StartOptions {
   wrangler: string;
   port: number;
   inspectorPort: number;
-  /** `--persist-to`. Always under /tmp, never inside the repo. */
+  /** `--persist-to`. Always under the scratch directory (see `paths.ts`), never inside the repo. */
   persistTo: string;
   /** `--config`, when the entry point is not the default wrangler.jsonc. */
   config?: string;

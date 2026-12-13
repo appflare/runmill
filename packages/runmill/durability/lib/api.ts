@@ -212,8 +212,26 @@ export class Api {
     return this.get(`/runs/${runId}`);
   }
 
-  runs(query = "limit=1000&since=24h"): Promise<Result<{ runs: IndexRowLike[] }>> {
+  runs(query = "limit=1000&since=24h"): Promise<Result<{ runs: IndexRowLike[]; next?: string }>> {
     return this.get(`/runs?${query}`, 40_000);
+  }
+
+  /**
+   * Every run the listing holds for `query` (filters only, no `limit`),
+   * paged at the handler's ceiling of 1,000 a page. A page that fails fails
+   * the whole listing: a partial one would read as runs that are missing.
+   */
+  async allRuns(query = "since=24h"): Promise<Result<{ runs: IndexRowLike[] }>> {
+    const runs: IndexRowLike[] = [];
+    let after: string | undefined;
+    for (;;) {
+      const cursor = after === undefined ? "" : `&after=${encodeURIComponent(after)}`;
+      const page = await this.runs(`${query}&limit=1000${cursor}`);
+      if (!page.ok) return page;
+      runs.push(...page.body.runs);
+      if (page.body.next === undefined) return { ok: true, status: page.status, body: { runs } };
+      after = page.body.next;
+    }
   }
 
   cancel(runId: string): Promise<Result<{ canceled: boolean }>> {
