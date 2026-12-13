@@ -202,7 +202,7 @@ Returns every known queue in name order. The route requires the admin API key.
 | `pending` | `number` | Items admitted to the queue but not started, including delayed ones. |
 | `executing` | `number` | Runs holding a concurrency slot. |
 | `parked` | `number` | Runs waiting on a sleep, waitpoint, retry delay, or child runs. |
-| `lanes` | `number` | Distinct lanes holding items. |
+| `lanes` | `number` | Distinct lanes holding a waiting or executing item. Counted up to 1,000 per shard. |
 | `paused` | `boolean` | Whether the queue admits work. |
 | `concurrency` | `number` | Configured concurrency limit, `100` by default. |
 | `rateLimit` | `{ max: number; per: number } \| undefined` | Configured rate limit, with `per` in milliseconds. |
@@ -213,8 +213,9 @@ Returns every known queue in name order. The route requires the admin API key.
 queues.pause(name: string): Promise<ClientQueue>
 ```
 
-Stops admissions on the queue and returns its fresh stats. Triggers still
-enqueue while a queue is paused. The route requires the admin API key and
+Stops admissions on the queue and returns its stats, as fresh as
+[`GET /api/queues`](/docs/reference/http-api#get-apiqueues) reads them.
+Triggers still enqueue while a queue is paused. The route requires the admin API key and
 throws `RunmillClientError` with status `404` for an unknown queue.
 
 ## client.queues.resume

@@ -459,7 +459,7 @@ describe("queue shards", () => {
 
   /**
    * One enqueue against a backlog it cannot admit. The depth count reads the
-   * backlog on purpose, at its own pace (see `QUEUE_DEPTH_EXACT_BELOW`), so it
+   * backlog on purpose, at its own pace (see `#paced` in `runmill.ts`), so it
    * is counted apart from the dispatch.
    */
   async function enqueueCost(

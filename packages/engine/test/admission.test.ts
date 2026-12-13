@@ -13,7 +13,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { admitDue, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "../src/do/admission";
+import { admitDue, countDefaultExecuting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "../src/do/admission";
 import { createLayout } from "../src/do/layout";
 import type { RunId } from "../src/index";
 import { expectLanesInStep, recomputeAllLanes, recomputeLanes, storedLanes } from "./lanes";
@@ -188,7 +188,7 @@ describe("admission against the reference implementation", () => {
         const due = Number(
           sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'pending' AND score <= ?`, c.now).toArray()[0]!.n
         );
-        const after = admitDue(sql, c.now, { limit: c.limit, budget: c.budget });
+        const after = admitDue(sql, c.now, { limit: c.limit, budget: c.budget, defaultExecuting: () => countDefaultExecuting(sql) });
         if (JSON.stringify(after) !== JSON.stringify(before)) {
           return { label, before, after, c: { ...c, executing: [...c.executing] } };
         }
@@ -264,7 +264,7 @@ describe("lane records kept by the triggers", () => {
           const executing = new Map<Lane, number>();
           for (const r of recomputeAllLanes(sql)) executing.set(r.lane === "" ? undefined : r.lane.slice(1), r.executing);
           const before = referenceAdmit(sql, now, limit, budget, executing);
-          const after = admitDue(sql, now, { limit, budget });
+          const after = admitDue(sql, now, { limit, budget, defaultExecuting: () => countDefaultExecuting(sql) });
           if (JSON.stringify(after) !== JSON.stringify(before)) {
             return { label, before, after, limit, budget, records };
           }
@@ -301,8 +301,10 @@ describe("lane records kept by the triggers", () => {
                 // `acquire` asks the lane's record, then moves the item.
                 const lane = laneOf(item.k);
                 const counted = recomputeAllLanes(sql).find((r) => r.lane === (lane === undefined ? "" : `.${lane}`));
-                expect(laneExecuting(sql, lane), label).toBe(counted?.executing ?? 0);
-                sql.exec(MOVES.setState, laneExecuting(sql, lane) < limit ? "executing" : "pending", item.run_id);
+                const running = () =>
+                  lane === undefined ? Math.min(countDefaultExecuting(sql), limit) : laneExecuting(sql, lane, limit);
+                expect(running(), label).toBe(Math.min(counted?.executing ?? 0, limit));
+                sql.exec(MOVES.setState, running() < limit ? "executing" : "pending", item.run_id);
                 break;
               }
               case "requeue":
@@ -397,5 +399,28 @@ describe("lane records kept by the triggers", () => {
     expect(outcome.fixed).toBe(4);
     expect(outcome.rowsRead).toBeGreaterThan(0);
     expect(outcome.stored).toEqual(outcome.expected);
+  });
+
+  it("offers the default lane once, whatever a record for it says", async () => {
+    // Nothing writes a record for the default lane; one left in storage
+    // must not make admission take its items twice.
+    const ns = env.RUNMILL;
+    const stub = ns.get(ns.idFromName(`admission-default-record-${++seq}`));
+    const admitted = await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      for (const [runId, score] of [["run_p1", 10], ["run_p2", 20]] as const) {
+        sql.exec(
+          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, dispatch_ack, seq)
+             VALUES (?, 'simple', 'null', ?, 'pending', 0, 0, 0, ?)`,
+          runId,
+          score,
+          score
+        );
+      }
+      sql.exec(`INSERT INTO queue_lane (lane, executing, head, rhead) VALUES ('', 0, 10, NULL)`);
+      return admitDue(sql, 100, { limit: 5, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0 });
+    });
+    expect(admitted.map((a) => a.runId)).toEqual(["run_p1", "run_p2"]);
   });
 });

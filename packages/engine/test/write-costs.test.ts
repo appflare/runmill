@@ -12,11 +12,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { KV_KINDS } from "./meter";
 import { setRunRowCheck } from "../src/index";
 import {
+  busyScenarios,
+  depthRows,
   dropIndexes,
   formatMeasurement,
   formatSummary,
   indexNames,
   onlyTables,
+  pricePerRun,
   pruneScenario,
   replay,
   scenarios,
@@ -94,5 +97,25 @@ describe("write costs", () => {
       lines.push("");
     }
     console.log(lines.join("\n"));
+  });
+
+  it("prints what a run costs on a busy queue, by role", { timeout: 300_000 }, async () => {
+    const lines = [
+      "",
+      "## Busy queues: rows written per priced run, by role",
+      "",
+      "Alarms not counted (Cloudflare bills none); in brackets, each alarm set counted as a row.",
+      "",
+    ];
+    const breakdowns: string[] = [];
+    for (const run of Object.values(busyScenarios)) {
+      const m = await run();
+      expect(m.priced?.length, m.scenario).toBeGreaterThan(0);
+      const counted = pricePerRun(m, true);
+      const roles = [...pricePerRun(m)].map(([role, n]) => `${role} ${n} (${counted.get(role) ?? n})`).join(", ");
+      lines.push(`${m.scenario.padEnd(14)} ${roles}; ${m.priced!.length} runs priced, ${depthRows(m)} depth rows`);
+      breakdowns.push(formatMeasurement(m), "");
+    }
+    console.log([...lines, "", ...breakdowns].join("\n"));
   });
 });

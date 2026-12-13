@@ -35,17 +35,27 @@ const SEQ_PER_MS = 1024;
 /**
  * Arrival order for a new item. Above every `seq` this
  * instance handed out, above the clock, and above every waiting item with
- * the same score: the last is the only order admission can see between
- * two items (equal scores, never dispatched), so it holds across instances
- * whatever their clocks say. One seek on `queue_item_due`.
+ * the same score that was never dispatched: `seq` is the only order
+ * admission can see between such an item and the new one (an item
+ * dispatched before sorts after both on its lease, see `ADMISSION_ORDER`),
+ * so it holds across instances whatever their clocks say. A seek on
+ * `queue_item_due` for the keyed lanes and one on the default lane's part
+ * of `queue_item_lane`, where those items sit together at the end of the
+ * score's entries.
  */
 export function nextSeq(sql: SqlStorage, last: number, score: number, now: number): number {
-  const tied = sql
+  const row = sql
     .exec(
-      `SELECT MAX(seq) AS s FROM queue_item INDEXED BY queue_item_due WHERE state = 'pending' AND score = ?`,
+      `SELECT
+         (SELECT MAX(seq) FROM queue_item INDEXED BY queue_item_due
+            WHERE state = 'pending' AND concurrency_key IS NOT NULL AND score = ?1) AS keyed,
+         (SELECT MAX(seq) FROM queue_item INDEXED BY queue_item_lane
+            WHERE state = 'pending' AND concurrency_key IS NULL AND score = ?1
+              AND dispatch_ack = 0 AND leased_at IS NULL) AS plain`,
       score
     )
-    .toArray()[0]?.s;
-  const after = tied === null || tied === undefined ? 0 : Number(tied) + 1;
+    .toArray()[0];
+  const tied = [row?.keyed, row?.plain].filter((v) => v !== null && v !== undefined).map(Number);
+  const after = tied.length === 0 ? 0 : Math.max(...tied) + 1;
   return Math.max(last + 1, now * SEQ_PER_MS, after);
 }

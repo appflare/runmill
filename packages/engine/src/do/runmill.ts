@@ -36,13 +36,22 @@ import {
   admitDue,
   anyDue,
   checkLaneRange,
+  countDefaultExecuting,
+  countDue,
+  countExecuting,
+  countLanes,
+  countParked,
   countWaiting,
+  leaseRun,
+  minLease,
   LANE_CHECK_MS,
   LANE_CHECK_MS_PER_ROW,
+  defaultRecountMs,
   LANE_CHECK_ROWS,
   LANE_CHECK_STEP_MS,
   laneExecuting,
   laneKey,
+  LEASES,
   laneOf,
   waitingWake,
   type Lane,
@@ -101,9 +110,12 @@ import {
   deadAlarmAt,
   directStartIsOff,
   formatRefusalEnv,
+  defaultLaneRecountOn,
   laneCheckFaultEnvName,
   noteAlarmDropped,
   noteAlarmLive,
+  noteDefaultLaneDrift,
+  noteQueueEvent,
   runRowCheckOn,
   stepFailureInjector,
   testEnvName,
@@ -326,6 +338,25 @@ export interface QueueConfig {
    * enforces its own share of them.
    */
   shards?: number;
+}
+
+/**
+ * Refuse a queue configuration whose concurrency is not a whole number of at
+ * least 1. A shard divides the limit by its shard count and admits while a
+ * lane holds fewer than its share, so zero, a negative number or NaN would
+ * hold every lane shut for good, and a fraction would round up to a limit
+ * nobody set. The SDK checks the same where a queue is declared; this is
+ * the check for every other way a configuration reaches storage, such as an
+ * app's manifest or a direct call.
+ */
+export function checkQueueConfig(queue: string, config: QueueConfig | undefined): void {
+  const concurrency = config?.concurrency;
+  if (concurrency === undefined) return;
+  if (typeof concurrency !== "number" || !Number.isInteger(concurrency) || concurrency < 1) {
+    throw new EngineError(
+      `queue "${queue}": concurrency must be a whole number of at least 1 (got ${typeof concurrency === "number" ? String(concurrency) : JSON.stringify(concurrency)})`
+    );
+  }
 }
 
 export interface RunmillOptions {
@@ -705,10 +736,28 @@ export interface QueueStats {
   parked: number;
   /** Pending items whose score is already due at the queue's virtual now. */
   duePending: number;
-  /** Distinct lanes holding items. Runs without a concurrency key form one lane. */
+  /**
+   * Distinct lanes holding a waiting or executing item. Runs without a
+   * concurrency key form one lane; a parked item belongs to none.
+   */
   lanes: number;
   /** A paused queue accepts enqueues but admits nothing. */
   paused: boolean;
+}
+
+/**
+ * A queue shard's last count of something, and when it was taken. A count of
+ * `n` is taken again once it is `n` milliseconds old, and a count of zero
+ * every time it is asked for. See `#paced`.
+ */
+interface PacedCount {
+  /** Real time of the count, or undefined before the first. */
+  at?: number;
+  n: number;
+}
+
+function freshCounts(): Record<"pending" | "executing" | "parked" | "due" | "lanes", PacedCount> {
+  return { pending: { n: 0 }, executing: { n: 0 }, parked: { n: 0 }, due: { n: 0 }, lanes: { n: 0 } };
 }
 
 /** One depth reading from a single queue shard's ring buffer. */
@@ -2018,18 +2067,6 @@ const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
  */
 const QUEUE_DEPTH_SAMPLES = 288;
 /**
- * A depth count reads every waiting item, and another every executing item.
- * A queue shard that held fewer than `QUEUE_DEPTH_EXACT_BELOW` at its last
- * count counts on every dispatch, as it always did. A deeper one counts on the
- * first dispatch of each sample bucket and otherwise waits one millisecond of
- * real time per item it last counted, so counting costs it about one item
- * read per millisecond however deep it gets, and at least one reading per
- * bucket. Each count is paced on its own size. The stored reading is the
- * bucket's peak of the counts taken, so on a deep queue a swing that rises
- * and falls between two counts inside one bucket shows lower than it peaked.
- */
-const QUEUE_DEPTH_EXACT_BELOW = 1_000;
-/**
  * How long a run whose prune could not finish waits before trying again: its
  * archive refused the summary, or one of its index or tag rows could not be
  * deleted (see `#maybePrune`). It waits as long as it has already waited past
@@ -2698,17 +2735,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Schedule payload copies being written to R2, not yet committed or dropped. */
     #spillInFlight = new Set<string>();
     /**
-     * Newest depth reading this queue shard stored, so a dispatch that cannot
-     * change the row skips the write. Eviction clears it, which costs one
-     * redundant upsert.
+     * The peak of this instance's depth readings in the newest sample bucket,
+     * and what it last wrote to that bucket's row (see `#sampleDepth`).
      */
     #depthSample?: QueueDepthSample;
-    /** Real time and result of this shard's last depth count. See `QUEUE_DEPTH_EXACT_BELOW`. */
-    #depthCountedAt?: number;
-    #depthCountedPending = 0;
-    /** The same for the executing count, paced on its own. */
-    #depthExecutingAt?: number;
-    #depthCountedExecuting = 0;
+    #depthStored?: QueueDepthSample;
+    /**
+     * Real time and result of this shard's last count of its waiting,
+     * executing, parked and due items and its lanes, each paced on its own
+     * size (see `#paced`). The depth sample and `stats` share them.
+     */
+    #counted = freshCounts();
     /**
      * Dispatches whose run could not be read, by run and lease, with when to
      * ask again; see `#sweepLostDispatch`. In memory: an evicted instance
@@ -2717,6 +2754,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #unreadable = new Map<string, { streak: number; retryAt: number }>();
     /** Real time of this shard's next lane record check; see `#checkLanes`. */
     #laneCheckAt?: number;
+    /** Real time until which this shard is taken to hold nothing the lane check reads; see `#laneCheckEmpty`. */
+    #laneEmptyUntil = 0;
     /**
      * Set while a dispatch pass too deep to start runs has left admissible
      * items to the alarm, until a pass that can start them takes its turn at
@@ -2792,6 +2831,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #pendingVersionStartChecked = false;
     /** The last `seq` this instance gave an item on a queue shard. */
     #seqLast = 0;
+    /**
+     * Executing items on this queue shard's default lane (no concurrency
+     * key), as this instance counts them; undefined until admission first
+     * asks. The lane has no record (see `LANE_TRIGGERS`), and counting it
+     * through the index would read a row per executing run on every
+     * dispatch, which at a high concurrency limit is the shard's largest
+     * read. So it is counted once, from storage, and from then on moved by
+     * the writes that move an item into or out of `executing`, every one of
+     * them this instance's own and synchronous (see `#moving`). Storage
+     * stays the truth: a new instance counts again, a rolled-back
+     * transaction or cleared storage forgets the count (see `#tx` and
+     * `#clearStorage`), and the instance recounts on a pace set by the
+     * count's size, sooner when the lane reads full, and reports a count
+     * that drifted (see `#defaultLaneExecuting`).
+     */
+    #defaultExecuting: number | undefined;
+    /** Real time this instance last counted the default lane from storage. */
+    #defaultCountedAt = 0;
+    /**
+     * Whether the last admission read the default lane full with a due item
+     * on it. A pass reads it right after its admission, so the wake it arms
+     * for the recount is for a lane its own admission found shut.
+     */
+    #defaultReadFull = false;
     /**
      * When this shard next tries to join the queue directory after a failed
      * attempt, on the queue's clock. Kept in memory: an evicted instance
@@ -3180,6 +3243,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch (err) {
         this.#tables = undefined;
         this.#runRecord = undefined;
+        this.#defaultExecuting = undefined;
         throw err;
       }
     }
@@ -6076,6 +6140,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#spans?.reset();
       this.#eventSeq = undefined;
       this.#runRecord = undefined;
+      this.#defaultExecuting = undefined;
+      // A queue shard's counts and depth peak in memory are of the storage
+      // just deleted: kept, a stats call would report the old figures, and
+      // the next bucket's close would write the old peak into the new store.
+      this.#counted = freshCounts();
+      this.#depthSample = undefined;
+      this.#depthStored = undefined;
+      this.#laneCheckAt = undefined;
+      this.#laneEmptyUntil = 0;
     }
 
     /**
@@ -8212,6 +8285,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("apps", "registerApp");
       const manifest = args.manifest;
       if (!manifest.app || !manifest.url) throw new EngineError("app manifest needs a name and a url");
+      // Refused before anything is stored, so the queues are not configured
+      // with a limit their shards would then refuse one by one.
+      for (const [queue, config] of Object.entries(manifest.queues ?? {})) checkQueueConfig(queue, config);
       for (const row of this.#appRows()) {
         if (row.app === manifest.app) continue;
         for (const task of row.tasks) {
@@ -8387,6 +8463,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "configureQueue");
+      checkQueueConfig(args.queue, args.config);
       this.#setMeta("queue_config", JSON.stringify(args.config));
     }
 
@@ -8942,7 +9019,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // leaves one: executing, started, leased now under a lease that is
         // now (a new item has no lease to stay above), not yet acknowledged,
         // and holding the rate token it spends.
-        const inserted = this.#sql.exec(
+        const inserted = this.#moving(runId, () => this.#sql.exec(
           `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack, seq, idem_key)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
           runId,
@@ -8965,13 +9042,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           direct && rate ? now : null,
           seq,
           itemKey
-        );
+        ));
         inserted.toArray();
         this.#seqLast = seq;
         // The run id's item was already here: the keys above are bound to its
         // run now, and the item keeps every key it holds, so its release
         // frees them all (see `itemKeys`).
         existed = inserted.rowsWritten === 0;
+        // A keyed item is something the lane check reads (see `#laneCheckEmpty`).
+        if (item.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
         if (existed && keys.length > 0) this.#addItemKeys(runId, keys);
         if (direct && inserted.rowsWritten > 0) {
           if (rate && admitNow?.spendLater !== true) this.#rateSpend(now, 1, rate);
@@ -9034,7 +9113,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const limit = this.#concurrency();
       for (const { lane, n } of wanted.values()) {
-        if (laneExecuting(this.#sql, lane) + n > limit) return false;
+        if (this.#laneExecuting(lane, limit) + n > limit) return false;
       }
       const rate = this.#rateLimit();
       return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
@@ -9161,6 +9240,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const row = this.#loadItem(runId);
       if (!row) return true; // An untracked run does not need a queue lease.
+      // A keyed run back from a park is in its lane again (see `#laneCheckEmpty`).
+      if (row.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
       // The slot is held already: by a pass whose release never landed (its
       // instance reset, or every attempt failed), by this run's pass in
       // flight, or by a grant whose reply was lost and is asked for again.
@@ -9182,26 +9263,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return lease;
       }
       // A resuming run competes only inside its own lane.
-      if (laneExecuting(this.#sql, row.concurrencyKey) < this.#concurrency()) {
+      const limit = this.#concurrency();
+      if (this.#laneExecuting(row.concurrencyKey, limit) < limit) {
         // The lease starts now. The stamp left from the item's last admission
         // can be hours old, and the next dispatch would read it as an expired
         // lease and send this run a start and a resume it does not need. The
         // run's pass carries the number back on its release (see `release`).
         // The move and the lease are one statement, so the item enters the executing
-        // indexes once (see `#setState` for what the move clears).
+        // indexes once (see `#setPending` for what the move clears).
         const now = this.#now();
         const lease = this.#nextLease(runId, now);
-        this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', resume_at = NULL, pending_version = NULL, dispatch_ack = 1,
-               leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
-          now,
-          lease,
-          runId
+        this.#moving(runId, () =>
+          this.#sql.exec(
+            `UPDATE queue_item SET state = 'executing', resume_at = NULL, pending_version = NULL, dispatch_ack = 1,
+                 leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+            now,
+            lease,
+            runId
+          )
         );
         return lease;
       }
       // Keep the original score so a resumed run retains its queue position.
-      this.#setState(runId, "pending");
+      this.#setPending(runId);
       return false;
     }
 
@@ -9571,7 +9655,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // trigger that derived it must read this run, whatever became of it,
       // rather than queue a second item for a run that will never run again.
       if (status !== "completed") this.#releaseCallerKeys(runId);
-      this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
+      this.#moving(runId, () => this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId));
       await this.#dispatch(chain);
     }
 
@@ -9709,30 +9793,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         };
       }
       this.#assertRole("queue", "stats");
-      // Each state is named in the statement rather than bound, so the count
-      // goes through that state's index on either shape (a partial index is
-      // only used for a predicate that names its state).
-      const count = (state: "pending" | "executing" | "parked") =>
-        Number(
-          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = '${state}'`).toArray()[0]!.n
-        );
-      const duePending = Number(
-        this.#sql
-          .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'pending' AND score <= ?`, this.#now())
-          .toArray()[0]!.n
-      );
-      // A NULL concurrency key groups as one value, so the default lane counts once.
-      const lanes = Number(
-        this.#sql
-          .exec(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT concurrency_key FROM queue_item)`)
-          .toArray()[0]!.n
-      );
+      // A dashboard polls this on every shard, so no figure reads the
+      // backlog on every call. Each figure is paced on its own size, as the
+      // depth sample's counts are, and shares their last results: a figure
+      // of n is at most n milliseconds old, and zero is always counted. So
+      // the figures of one call can come from different moments, and need
+      // not add up (`duePending` above `pending`, say). `lanes` is counted a
+      // seek or two per lane, up to `LANES_COUNTED` (see `countLanes`).
+      const now = this.#now();
       return {
-        pending: count("pending"),
-        executing: count("executing"),
-        parked: count("parked"),
-        duePending,
-        lanes,
+        pending: this.#paced(this.#counted.pending, () => countWaiting(this.#sql)),
+        executing: this.#paced(this.#counted.executing, () => countExecuting(this.#sql)),
+        parked: this.#paced(this.#counted.parked, () => countParked(this.#sql)),
+        duePending: this.#paced(this.#counted.due, () => countDue(this.#sql, now)),
+        lanes: this.#paced(this.#counted.lanes, () => countLanes(this.#sql)),
         paused: this.#paused(),
       };
     }
@@ -9921,29 +9995,96 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Move an item to a state that is not `parked`. The recorded resume time
-     * belongs to the park it is leaving, so it clears here rather than at each
-     * caller: an item that is executing or waiting for admission is watched by
-     * the lease and admission paths, and a stale resume time would put it in
-     * the parked sweep as well.
-     */
-    /**
-     * Move an item between `pending` and `executing`.
+     * Put back in line an item that is waiting or parked, when its run asks
+     * for a slot and its lane is full. The recorded resume time belongs to
+     * the park it is leaving, so it clears here: an item waiting for
+     * admission is watched by the admission path, and a stale resume time
+     * would put it in the parked sweep as well. The item is not executing
+     * before or after (`acquire` takes an executing item's path first), so
+     * no lane's executing count moves and this is not a `#moving` write.
      *
-     * Either transition is proof that the run object exists, because only the
-     * run itself asks for its slot back, so both acknowledge the dispatch. A
-     * run that parks and resumes therefore never costs the lost-dispatch scan
-     * a single read, however long it lives. A run that is denied and waits in
-     * line is acknowledged here too, and its admission clears that again:
-     * the resume admission sends is a dispatch of its own.
+     * The request is proof that the run object exists, so it acknowledges
+     * the dispatch. A run that parks and resumes therefore never costs the
+     * lost-dispatch scan a single read, however long it lives. A run that is
+     * denied and waits in line is acknowledged here, and its admission
+     * clears that again: the resume admission sends is a dispatch of its own.
      */
-    #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
+    #setPending(runId: RunId): void {
       this.#sql.exec(
-        `UPDATE queue_item SET state = ?, resume_at = NULL, pending_version = NULL, dispatch_ack = 1
-           WHERE run_id = ?`,
-        state,
+        `UPDATE queue_item SET state = 'pending', resume_at = NULL, pending_version = NULL, dispatch_ack = 1
+           WHERE run_id = ? AND state <> 'executing'`,
         runId
       );
+    }
+
+    /**
+     * Run `write`, a statement that may move the item of `runId` into or out
+     * of `executing`, and move this instance's count of the default lane's
+     * executing items by what it did: the item is read before and after, by
+     * its key, two rows. Before the count is first taken there is nothing to
+     * move, and nothing is read.
+     *
+     * Every write that can move an item into or out of `executing`, or add
+     * or remove one, goes through here: the enqueue's insert, a grant of a
+     * slot in `acquire`, `#park`, admission's start in `#dispatch`, and the
+     * delete in `finish`. The writes of `state` that cannot are listed with
+     * their reasons in `test/default-lane-writes.test.ts`, which holds every
+     * other write of `queue_item` in this file to this rule.
+     */
+    #moving<T>(runId: RunId, write: () => T): T {
+      if (this.#defaultExecuting === undefined) return write();
+      const before = this.#defaultLaneHolds(runId);
+      const out = write();
+      this.#defaultExecuting += Number(this.#defaultLaneHolds(runId)) - Number(before);
+      return out;
+    }
+
+    /** Whether `runId`'s item is executing on the default lane. One row, by key. */
+    #defaultLaneHolds(runId: RunId): boolean {
+      return (
+        this.#sql
+          .exec(`SELECT 1 FROM queue_item WHERE run_id = ? AND state = 'executing' AND concurrency_key IS NULL`, runId)
+          .toArray().length > 0
+      );
+    }
+
+    /**
+     * The default lane's executing items, up to `limit`: counted from
+     * storage on this instance's first ask, and from then on the count
+     * `#moving` keeps, counted again once it has stood for
+     * `defaultRecountMs`. That is longer the more items it holds, so a
+     * recount reads at most a row every 10 ms, and much shorter when the
+     * lane reads full, the one case a count too high does harm: it holds
+     * the lane shut with work waiting. The count is meant never to drift, so
+     * one that did is a bug in the engine, put right and raised as the lane
+     * check raises a record it corrects. Nothing is written: the count and
+     * the time it was taken are this instance's alone.
+     */
+    #defaultLaneExecuting(limit: number): number {
+      const now = Date.now();
+      const held = this.#defaultExecuting;
+      if (held === undefined) {
+        this.#defaultExecuting = countDefaultExecuting(this.#sql);
+        this.#defaultCountedAt = now;
+      } else if (
+        now >= this.#defaultCountedAt + defaultRecountMs(held, held >= limit) ||
+        defaultLaneRecountOn(this.#who().env)
+      ) {
+        const counted = countDefaultExecuting(this.#sql);
+        this.#defaultExecuting = counted;
+        this.#defaultCountedAt = now;
+        if (counted !== held) {
+          const detail = `the default lane's executing count disagreed with the queue and was corrected: ${held} -> ${counted}`;
+          noteDefaultLaneDrift(this.#who().env, `${this.#who().key}: ${detail}`);
+          this.#raiseLaneFault(detail);
+        }
+      }
+      return Math.min(this.#defaultExecuting!, limit);
+    }
+
+    /** A lane's executing items, up to `limit`: see `laneExecuting` and `#defaultLaneExecuting`. */
+    #laneExecuting(lane: Lane, limit: number): number {
+      return lane === undefined ? this.#defaultLaneExecuting(limit) : laneExecuting(this.#sql, lane, limit);
     }
 
     /**
@@ -9952,7 +10093,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * run takes its offset from this queue when it starts.
      *
      * Parking is a run telling this queue it is alive, so it acknowledges the
-     * dispatch for the same reason `#setState` does.
+     * dispatch for the same reason `#setPending` does.
      */
     #park(
       runId: RunId,
@@ -9984,18 +10125,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // when it comes back, and any other park proves a pass ran. What the
       // run reports about its pass goes in the same statement, so a park is
       // one write of the item.
-      this.#sql.exec(
-        `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
-             parked_at = ?, token_at = NULL, metered = ?, code_version = ?, code_tag = ?, drifted = ?
-           WHERE run_id = ?`,
-        resumeAt ?? null,
-        pendingVersion ? 1 : null,
-        this.#now(),
-        pendingVersion ? 1 : null,
-        pass.codeVersion ?? null,
-        pass.codeTag ?? null,
-        pass.drifted ? 1 : null,
-        runId
+      this.#moving(runId, () =>
+        this.#sql.exec(
+          `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
+               parked_at = ?, token_at = NULL, metered = ?, code_version = ?, code_tag = ?, drifted = ?
+             WHERE run_id = ?`,
+          resumeAt ?? null,
+          pendingVersion ? 1 : null,
+          this.#now(),
+          pendingVersion ? 1 : null,
+          pass.codeVersion ?? null,
+          pass.codeTag ?? null,
+          pass.drifted ? 1 : null,
+          runId
+        )
       );
     }
 
@@ -10028,7 +10171,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const budget = rate
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
-      return admitDue(this.#sql, now, { limit, budget });
+      this.#defaultReadFull = false;
+      return admitDue(this.#sql, now, {
+        limit,
+        budget,
+        defaultExecuting: () => {
+          const running = this.#defaultLaneExecuting(limit);
+          this.#defaultReadFull = running >= limit;
+          return running;
+        },
+      });
     }
 
     /**
@@ -10131,12 +10283,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const overdue = this.#sql
         .exec(
           // A range on the lease time rather than `leased_at + interval`, so
-          // `queue_item_unacked` seeks to the overdue items instead of
-          // reading every unacknowledged one.
-          `SELECT run_id, dispatch_lease AS lease FROM queue_item
-             WHERE state = 'executing' AND dispatch_ack = 0
-               AND leased_at IS NOT NULL AND leased_at <= ?
-             ORDER BY leased_at ASC LIMIT ?`,
+          // `queue_item_lease` seeks to the overdue items instead of
+          // reading every unacknowledged one: the oldest of each of its two
+          // runs (see `LEASES`), merged.
+          `SELECT run_id, dispatch_lease AS lease, leased_at FROM (${([0, 1] as const)
+            .map(
+              (half) => `SELECT * FROM (SELECT run_id, dispatch_lease, leased_at FROM ${leaseRun(half)}
+                 AND dispatch_ack = 0 AND leased_at IS NOT NULL AND leased_at <= ?1 ORDER BY leased_at LIMIT ?2)`
+            )
+            .join(" UNION ALL ")})
+           ORDER BY leased_at ASC LIMIT ?2`,
           now - this.#lostDispatchMs(leaseTimeoutMs),
           LOST_DISPATCH_SWEEP_LIMIT
         )
@@ -10220,6 +10376,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.warn(
             `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
           );
+          noteQueueEvent(this.#who().env, `lost-dispatch:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
           const kick = retryDOCall(async () => {
             const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
             await this.#finishSettled(runId, await stub.resume({ lease: fresh, chain: chain + 1 }), chain);
@@ -10330,6 +10487,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
       const admissible = paused ? [] : this.#admitDue(now);
+      // Taken before anything is awaited, so another pass's admission cannot
+      // stand in for this one's (see the recount's wake below).
+      const defaultFull = !paused && this.#defaultReadFull;
+      if (defaultFull) noteQueueEvent(this.#who().env, "default-full-due");
       // Admission writes nothing until an item is taken, so a pass too deep
       // to start the runs leaves them all waiting for the alarm.
       const due = deep ? [] : admissible;
@@ -10356,13 +10517,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // acknowledged its earlier dispatch, and that acknowledgement says
         // nothing about this one.
         const lease = this.#nextLease(runId, now);
-        this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
-               resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
-          now,
-          lease,
-          rate && spent ? now : null,
-          runId
+        this.#moving(runId, () =>
+          this.#sql.exec(
+            `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
+                 resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
+            now,
+            lease,
+            rate && spent ? now : null,
+            runId
+          )
         );
         this.#kickAdmitted(runId, row, lease, now, chain, row.started);
       }
@@ -10377,7 +10540,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // within the lane's budget.
       //
       // The oldest lease says whether any has expired, and the read of the
-      // expired ones is a range on `queue_item_unacked` for each value of
+      // expired ones is a range on `queue_item_lease` for each value of
       // `dispatch_ack` (only 0 and 1 are ever written), so neither reads
       // every executing item.
       const leaseTimeout = leaseTimeoutMs;
@@ -10387,7 +10550,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ? []
           : this.#sql
               .exec(
-                `SELECT run_id FROM queue_item WHERE state = 'executing' AND dispatch_ack IN (0, 1)
+                `SELECT run_id FROM queue_item INDEXED BY queue_item_lease
+                   WHERE ${LEASES} AND (concurrency_key IS NULL) IN (0, 1) AND dispatch_ack IN (0, 1)
                    AND leased_at IS NOT NULL AND leased_at <= ?`,
                 now - leaseTimeout
               )
@@ -10395,6 +10559,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
       for (const runId of stale) {
         const row = this.#loadItem(runId)!;
+        noteQueueEvent(this.#who().env, `stale-lease:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
         // A dispatch a whole lease old may have run task code before its
         // object reset, so its token is no longer one a later park as
         // `pending-version` may give back.
@@ -10464,30 +10629,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // be read, and that run is asked again on its backoff. Leases taken
       // since are still checked on time, so the next of those counts too.
       if (nextUnacked !== undefined && nextUnacked <= now && unreadableRetryAt !== undefined) {
-        const younger = this.#sql
-          .exec(
-            `SELECT MIN(leased_at) AS at FROM queue_item
-               WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at > ?`,
-            now - lostDispatchMs
-          )
-          .toArray()[0]?.at;
-        nextUnacked =
-          younger === null || younger === undefined
-            ? unreadableRetryAt
-            : Math.min(unreadableRetryAt, Number(younger) + lostDispatchMs);
+        const younger = minLease(this.#sql, `dispatch_ack = 0 AND leased_at > ?1`, now - lostDispatchMs);
+        nextUnacked = younger === undefined ? unreadableRetryAt : Math.min(unreadableRetryAt, younger + lostDispatchMs);
       }
       // A shard holding `pending-version` items checks for their tasks on its
       // own ladder, and a shard the queue directory has not listed yet tries
       // to join again. Both are on this queue's clock.
       const pvCheck = this.#meta("pv_check_at");
       // Something is due and nothing went: a full lane, a spent rate budget,
-      // or a lane record that is wrong. Only the lane check can tell the last
-      // from the others, and on a shard with nothing else going on it would
-      // wait for unrelated traffic, so its next share is a wake as well. The
-      // check's time is real time, and this list is on the queue's clock.
+      // or a lane count that is wrong. Only the lane check can tell a wrong
+      // record from the others, and on a shard with nothing else going on it
+      // would wait for unrelated traffic, so its next share is a wake as
+      // well; so is the next recount of the default lane, the one count
+      // without a record, when this pass's admission read that lane full
+      // with an item due on it (see `#defaultLaneExecuting`). The recount is
+      // on its slower pace here, so a lane rightly full of long runs wakes
+      // its shard at most every 10 s, or 10 ms an item. A shard with no
+      // keyed work runs no check (see `#laneCheckDue`), and waking it for
+      // one would wake it for nothing, at once and for good. Both times are
+      // real time, and this list is on the queue's clock.
+      const stuck = waiting.anyDue && due.length === 0 && !paused;
       const laneCheck =
-        waiting.anyDue && due.length === 0 && !paused && this.#laneCheckAt !== undefined
+        stuck && this.#laneCheckAt !== undefined && !this.#laneCheckEmpty()
           ? this.#laneCheckAt + this.#clockOffset
+          : undefined;
+      const defaultRecount =
+        stuck && defaultFull && this.#defaultExecuting !== undefined
+          ? this.#defaultCountedAt + defaultRecountMs(this.#defaultExecuting, false) + this.#clockOffset
           : undefined;
       // Items a pass was too deep to start are due now: this pass's own, or
       // those of a deep pass that came and went while this one was out on a
@@ -10503,6 +10671,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         pvCheck === undefined ? undefined : Number(pvCheck),
         this.#queueDirRetryAt,
         laneCheck,
+        defaultRecount,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         await this.#armQueueAlarm(Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset));
@@ -10554,22 +10723,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * The oldest lease among executing items, and the oldest one not
-     * acknowledged, from one seek each on `queue_item_unacked` rather than a
+     * acknowledged, from four seeks on `queue_item_lease` (each value of
+     * `dispatch_ack` in each of its two runs, see `minLease`) rather than a
      * read of every executing item.
      */
     #oldestLeases(): { oldest?: number; unacked?: number } {
-      const row = this.#sql
-        .exec(
-          `SELECT
-             (SELECT MIN(leased_at) FROM queue_item
-                WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at IS NOT NULL) AS unacked,
-             (SELECT MIN(leased_at) FROM queue_item
-                WHERE state = 'executing' AND dispatch_ack = 1 AND leased_at IS NOT NULL) AS acked`
-        )
-        .toArray()[0];
-      const at = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
-      const unacked = at(row?.unacked);
-      const acked = at(row?.acked);
+      const unacked = minLease(this.#sql, `dispatch_ack = 0 AND leased_at IS NOT NULL`);
+      const acked = minLease(this.#sql, `dispatch_ack = 1 AND leased_at IS NOT NULL`);
       const oldest = unacked === undefined ? acked : acked === undefined ? unacked : Math.min(unacked, acked);
       return { oldest, unacked };
     }
@@ -10623,12 +10783,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           : Date.now() + Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW);
       this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       if (fixed.length === 0) return;
-      const detail =
+      this.#raiseLaneFault(
         `${fixed.length} lane record(s) disagreed with the queue and were corrected: ` +
-        fixed
-          .slice(0, 5)
-          .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
-          .join("; ");
+          fixed
+            .slice(0, 5)
+            .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
+            .join("; ")
+      );
+    }
+
+    /** Log a lane count the queue corrected, and raise it as an `engine.fault` alert. */
+    #raiseLaneFault(detail: string): void {
       console.error(`[runmill] queue ${this.#who().key}: ${detail}`);
       if (!alertRules.some((r) => r.on === "engine.fault")) return;
       const env = this.#who().env;
@@ -10648,23 +10813,53 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Whether a share of the lane record check is due. A shard holding no
-     * record and no item waiting or executing has nothing a share could read
-     * or correct (parked items belong to no lane), so its share waits, and
-     * writes nothing, until it holds something: three seeks. A probe that
-     * throws reads as due, so the share runs and its own failure path (see
+     * Whether a share of the lane record check is due. The check reads and
+     * corrects keyed lanes only (the default lane has no record), so a shard
+     * holding no record and no keyed item waiting or executing has nothing a
+     * share could read or correct (parked items belong to no lane), and its
+     * share waits, and writes nothing, until it holds something: three
+     * seeks, at most once an interval (see `#laneCheckEmpty`). A shard whose
+     * work is all on the default lane never runs one. A probe that throws
+     * reads as due, so the share runs and its own failure path (see
      * `#checkLanes`) puts it off an interval.
      */
     #laneCheckDue(): boolean {
       this.#laneCheckAt ??= Number(this.#meta("lane_check_at") ?? 0);
       if (Date.now() < this.#laneCheckAt) return false;
+      return !this.#laneCheckEmpty();
+    }
+
+    /**
+     * Whether the shard holds nothing the lane check reads, by the probe of
+     * `#laneCheckHolds`. A probe that finds nothing stands, in this
+     * instance's memory, for `LANE_CHECK_MS` or until the instance stores a
+     * keyed item or grants a keyed run its slot back, whichever is first. So
+     * a shard whose work is all on the default lane pays its three seeks
+     * once an interval rather than on every dispatch, and keyed work it
+     * takes is checked as soon as it would have been. Keyed work that
+     * reaches a lane another way, a parked run requeued for its task coming
+     * back, waits up to the interval for its first share, as it would
+     * behind a share just run.
+     */
+    #laneCheckEmpty(): boolean {
+      const real = Date.now();
+      if (real < this.#laneEmptyUntil) return true;
+      if (this.#laneCheckHolds()) return false;
+      this.#laneEmptyUntil = real + LANE_CHECK_MS;
+      return true;
+    }
+
+    /** Whether the shard holds anything the lane check reads: see `#laneCheckDue`. */
+    #laneCheckHolds(): boolean {
       try {
         return (
           this.#sql
             .exec(
-              `SELECT EXISTS (SELECT 1 FROM queue_lane)
-                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_due WHERE state = 'pending')
-                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_executing WHERE state = 'executing') AS held`
+              `SELECT EXISTS (SELECT 1 FROM queue_lane WHERE lane > '')
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_due
+                                WHERE state = 'pending' AND concurrency_key IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_executing
+                                WHERE state = 'executing' AND concurrency_key IS NOT NULL) AS held`
             )
             .toArray()[0]?.held === 1
         );
@@ -10708,7 +10903,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #sweepParked(now: number, chain: number): Promise<void> {
       // The grace is subtracted here rather than added to `resume_at` in the
       // predicate, so the comparison stays a plain range over the column. That
-      // is what lets `queue_item_parked` answer it: `resume_at + ? <= ?` is an
+      // is what lets `queue_item_park` answer it: `resume_at + ? <= ?` is an
       // expression, which SQLite cannot seek on, so it would read every parked
       // row on the queue and test each one. Written this way the index seeks to
       // the oldest parked item and stops at the first one that is not yet due,
@@ -10770,84 +10965,134 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * alarm of their own. Readings inside one sample bucket collapse to their
      * peak, so a burst that drains within the bucket still shows its height.
      * Returns the waiting count it used, exact or the paced one standing in.
+     *
+     * The peak is kept in memory and written when it matters rather than on
+     * every reading that raises it, which on a busy queue was a row for most
+     * enqueues: a bucket's row is written when the bucket opens, again when a
+     * reading doubles what the row holds, when the shard empties, and when
+     * the next bucket opens (the closing peak of the one before). `depthSeries`
+     * adds the peak in memory to what it reads. So the stored peak is exact
+     * unless the instance is lost inside the bucket, and even then holds at
+     * least half of the peak it saw: a burst that rises from nothing costs
+     * about a row per doubling of its height in all. A new instance reads
+     * the bucket's row before it writes (one row read), and writes only
+     * what a reading would add to it.
      */
     #sampleDepth(): number {
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
-      const last = this.#depthSample;
+      let last = this.#depthSample;
       // The two counts read every waiting and executing item, through their
-      // indexes rather than the whole table. On a deep queue both are paced
-      // (see `QUEUE_DEPTH_EXACT_BELOW`) and the last readings stand in
-      // between; a new bucket always gets fresh ones. The executing count is
+      // indexes rather than the whole table. Both are paced (see `#paced`)
+      // and the last readings stand in between; a new bucket always gets
+      // fresh ones. The executing count is
       // not small by construction: each concurrency key is its own lane with
       // the full limit, so a shard with many keys can hold many times the
       // limit executing, and counting it on every dispatch cost such a shard
       // a row per executing item on every enqueue.
-      const real = Date.now();
       const sameBucket = last !== undefined && last.at === at;
-      const paced = (countedAt: number | undefined, counted: number) =>
-        sameBucket &&
-        countedAt !== undefined &&
-        counted >= QUEUE_DEPTH_EXACT_BELOW &&
-        real - countedAt < counted;
-      const pendingPaced = paced(this.#depthCountedAt, this.#depthCountedPending);
-      const pending = pendingPaced ? this.#depthCountedPending : countWaiting(this.#sql);
-      if (!pendingPaced) {
-        this.#depthCountedAt = real;
-        this.#depthCountedPending = pending;
+      const pending = this.#paced(this.#counted.pending, () => countWaiting(this.#sql), !sameBucket);
+      const executing = this.#paced(this.#counted.executing, () => countExecuting(this.#sql), !sameBucket);
+      if (!sameBucket) {
+        // The bucket before closes with its peak, then this one opens. A new
+        // instance may find this bucket's row already written, by the
+        // instance before it: that row is what the bucket holds, and this
+        // reading is weighed against it as any later reading in the bucket
+        // is, rather than written over it. A quiet shard's object is evicted
+        // between most runs, and writing the row blind cost it a row a run.
+        if (last !== undefined) this.#storeDepth(last);
+        const found = last === undefined ? this.#storedDepth(at) : undefined;
+        if (found === undefined) {
+          this.#depthSample = { at, pending, executing };
+          this.#storeDepth(this.#depthSample);
+          this.#trimDepth();
+          return pending;
+        }
+        this.#depthStored = found;
+        last = found;
       }
-      const executingPaced = paced(this.#depthExecutingAt, this.#depthCountedExecuting);
-      const executing = executingPaced
-        ? this.#depthCountedExecuting
-        : Number(
-            this.#sql
-              .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'executing'`)
-              .toArray()[0]!.n
-          );
-      if (!executingPaced) {
-        this.#depthExecutingAt = real;
-        this.#depthCountedExecuting = executing;
-      }
-      // A busy queue dispatches many times a second. The stored row only ever
-      // rises inside its bucket, so a reading that cannot raise it is dropped
-      // before it reaches SQLite. Losing this cache to an eviction costs one
-      // redundant upsert, which the MAX below makes harmless.
+      const peak = {
+        at,
+        pending: Math.max(pending, last!.pending),
+        executing: Math.max(executing, last!.executing),
+      };
+      this.#depthSample = peak;
+      const stored = this.#depthStored;
+      const doubled = (now: number, held: number | undefined) => now > 0 && now >= 2 * (held ?? 0);
+      const held = stored?.at === at ? stored : undefined;
       if (
-        last !== undefined &&
-        last.at === at &&
-        pending <= last.pending &&
-        executing <= last.executing
+        doubled(pending, held?.pending) ||
+        doubled(executing, held?.executing) ||
+        (pending === 0 && executing === 0)
       ) {
-        return pending;
+        this.#storeDepth(peak);
+      }
+      return pending;
+    }
+
+    /**
+     * A count paced on its own size: the last result while it is younger, in
+     * milliseconds of real time, than the number it found; `count` again
+     * once it is that old, when it found nothing, or when `fresh`. So a
+     * figure of n is at most n milliseconds old (10 seconds at 10,000), zero
+     * is always counted, and a count that reads a row per item costs the
+     * shard about a row per millisecond however large it gets. On a queue
+     * that changes faster than that, the depth sample's peak of the counts
+     * taken in a bucket can show a swing between two counts lower than it
+     * peaked.
+     */
+    #paced(held: PacedCount, count: () => number, fresh = false): number {
+      const real = Date.now();
+      if (!fresh && held.at !== undefined && held.n > 0 && real - held.at < held.n) {
+        return held.n;
+      }
+      held.n = count();
+      held.at = real;
+      return held.n;
+    }
+
+    /** The stored row of the bucket at `at`, if one is: one row read. */
+    #storedDepth(at: number): QueueDepthSample | undefined {
+      const row = this.#sql.exec(`SELECT pending, executing FROM queue_depth WHERE at = ?`, at).toArray()[0];
+      return row === undefined ? undefined : { at, pending: Number(row.pending), executing: Number(row.executing) };
+    }
+
+    /**
+     * Raise a bucket's stored row to `sample`, unless this instance already
+     * stored that much for it. The row only ever rises: another instance may
+     * have written the bucket first, and its peak stands.
+     */
+    #storeDepth(sample: QueueDepthSample): void {
+      const stored = this.#depthStored;
+      if (
+        stored !== undefined &&
+        stored.at === sample.at &&
+        sample.pending <= stored.pending &&
+        sample.executing <= stored.executing
+      ) {
+        return;
       }
       this.#sql.exec(
         `INSERT INTO queue_depth (at, pending, executing) VALUES (?, ?, ?)
          ON CONFLICT(at) DO UPDATE SET
            pending = MAX(pending, excluded.pending),
            executing = MAX(executing, excluded.executing)`,
-        at,
-        pending,
-        executing
+        sample.at,
+        sample.pending,
+        sample.executing
       );
-      // Rows only accumulate when a new bucket opens, so the buffer is trimmed
-      // then rather than on every write.
-      if (last === undefined || last.at !== at) {
-        const kept = Number(
-          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_depth`).toArray()[0]!.n
+      this.#depthStored = { ...sample };
+    }
+
+    /** Keep the newest `QUEUE_DEPTH_SAMPLES` rows. Rows only accumulate when a bucket opens. */
+    #trimDepth(): void {
+      const kept = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_depth`).toArray()[0]!.n);
+      if (kept > QUEUE_DEPTH_SAMPLES) {
+        this.#sql.exec(
+          `DELETE FROM queue_depth WHERE at NOT IN
+             (SELECT at FROM queue_depth ORDER BY at DESC LIMIT ?)`,
+          QUEUE_DEPTH_SAMPLES
         );
-        if (kept > QUEUE_DEPTH_SAMPLES) {
-          this.#sql.exec(
-            `DELETE FROM queue_depth WHERE at NOT IN
-               (SELECT at FROM queue_depth ORDER BY at DESC LIMIT ?)`,
-            QUEUE_DEPTH_SAMPLES
-          );
-        }
       }
-      this.#depthSample = {
-        at,
-        pending: Math.max(pending, last?.at === at ? last.pending : 0),
-        executing: Math.max(executing, last?.at === at ? last.executing : 0),
-      };
-      return pending;
     }
 
     /**
@@ -10876,6 +11121,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             executing: Number(r.executing),
           };
         });
+      // The newest bucket's peak may not be stored yet (see `#sampleDepth`).
+      const peak = this.#depthSample;
+      const held = peak === undefined ? undefined : rows.find((r) => r.at === peak.at);
+      if (held !== undefined) {
+        held.pending = Math.max(held.pending, peak!.pending);
+        held.executing = Math.max(held.executing, peak!.executing);
+      }
       return rows.reverse();
     }
 
@@ -10899,9 +11151,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * hub-initiated chain would deadlock on a reentrant call.
      *
      * `depth` is the depth sample's reading, so the check reads nothing of
-     * its own. Below `QUEUE_DEPTH_EXACT_BELOW` that reading is exact on every
-     * dispatch; above it the reading is paced, so on a deep queue an alert
-     * fires or clears at most one pacing interval (a millisecond per item last
+     * its own. That reading is paced (see `#paced`), so an alert fires or
+     * clears at most one pacing interval (a millisecond per item last
      * counted, and never past the sample bucket) after the depth crossed.
      */
     #checkDepth(depth: number): void {

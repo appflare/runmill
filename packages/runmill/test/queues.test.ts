@@ -78,6 +78,10 @@ describe("queue rate limit config", () => {
     expect(() => resolveQueueSettings("q", { rateLimit: { max: 1, per: 0 } })).toThrow(
       /rateLimit.per/
     );
+    expect(resolveQueueSettings("q", { concurrency: 5_000 })).toEqual({ concurrency: 5_000 });
+    for (const concurrency of [Number.POSITIVE_INFINITY, 0, -1, 2.5, Number.NaN]) {
+      expect(() => resolveQueueSettings("q", { concurrency })).toThrow(/concurrency must be a whole number/);
+    }
     expect(() => resolveQueueSettings("q", { rateLimit: { max: 1, per: "soon" } })).toThrow(
       /invalid duration/
     );

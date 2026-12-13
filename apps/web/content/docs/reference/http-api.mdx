@@ -1157,15 +1157,24 @@ A sharded queue is one row whose counts are summed over its shards.
 | `pending` | number | Items admitted to the queue but not started, including delayed ones |
 | `executing` | number | Runs holding a concurrency slot |
 | `parked` | number | Runs waiting on a sleep, waitpoint, retry delay, child runs, or a task no deployed code serves |
-| `lanes` | number | Distinct lanes holding items, summed over shards. Runs without a key form one lane per shard |
+| `lanes` | number | Distinct lanes holding a waiting or executing item, summed over shards. Runs without a key form one lane per shard; a lane whose runs are all parked is not counted |
 | `paused` | boolean | Whether the queue admits work. True only when every shard is paused |
 | `concurrency` | number | Configured concurrency limit for the whole queue, `100` by default |
 | `rateLimit` | object? | `{ max, per }` with `per` in milliseconds, when configured |
 | `shards` | number | Durable Objects the queue spreads across, `1` by default |
 
+Each figure a shard reports is counted again once it is as many milliseconds
+old as it is large, and a figure of zero is counted on every read: a count of 3
+is at most 3 ms old, one of 10,000 up to 10 seconds. Each figure keeps its own
+pace, so the figures of one read can come from different moments and need not
+add up. `lanes` is counted up to 1,000 per shard, and past that it is a floor.
+Polling this endpoint therefore costs reads that do not grow with the backlog
+or with how often it is polled.
+
 ## POST /api/queues/:name/pause
 
-Stops admissions on the queue and returns its fresh stats. Triggers still
+Stops admissions on the queue and returns its stats, as fresh as
+[`GET /api/queues`](#get-apiqueues) reads them. Triggers still
 enqueue and deduplicate, executing runs finish, and parked runs may still
 resume. A sharded queue is paused on every shard. Authentication requires admin
 credentials.
@@ -1355,7 +1364,15 @@ whole window returns an empty `points` array. Read a gap as "nothing happened",
 not as zero depth.
 
 Readings inside one bucket collapse onto their peak, so a burst that arrives
-and drains within the same minute still shows its height. Each shard keeps its
+and drains within the same minute still shows its height. A shard holds the
+peak in memory and stores it when the bucket opens, when a reading doubles
+what is stored, when the shard holds nothing waiting or running, and when the
+next bucket opens, rather than on every reading that raises it. The series
+reads the peak in memory, so it is exact unless the shard's instance is lost
+before it stores the bucket's last peak: inside the bucket, or after the
+bucket ends and before the shard's next dispatch (a deploy, or an eviction
+while work is waiting or running). The point then shows at least half of the
+peak it reached. Each shard keeps its
 newest 288 samples. A busy shard therefore holds about five hours of history
 and a quiet one holds far more, because its samples are sparse.
 

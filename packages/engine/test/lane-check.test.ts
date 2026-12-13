@@ -132,7 +132,9 @@ describe("the lane record check, a share at a time", () => {
     });
     expect(outcome.one.fixed).toEqual([]);
     expect(outcome.all.fixed).toEqual([]);
-    expect(outcome.one.shares.length).toBeGreaterThan(6);
+    // A share of one row is one step (the first also looks for a record of
+    // the default lane, which has none and reads nothing).
+    expect(outcome.one.shares.length).toBeGreaterThanOrEqual(6);
   });
 
   it("ends a step where SQLite does when a key past U+FFFF is involved", async () => {
@@ -152,7 +154,7 @@ describe("the lane record check, a share at a time", () => {
       return sweep(sql, 1);
     });
     expect(outcome.fixed).toEqual([]);
-    expect(outcome.shares.length).toBeGreaterThan(2);
+    expect(outcome.shares.length).toBeGreaterThanOrEqual(2);
   });
 
   it("puts right every fault planted across the shard, a step at a time", async () => {
@@ -271,7 +273,8 @@ describe("the lane record check on a live queue shard", () => {
     const name = queueDOName(e, "solo");
     const stub = () => env.RUNMILL.get(env.RUNMILL.idFromName(name));
     const q = () => stub() as unknown as QueueStub;
-    await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR });
+    // Keyed work, which is what the check reads: a shard with none runs no check.
+    await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR, concurrencyKey: "k" });
     // From here the check throws, as a storage fault inside it would.
     setLaneCheckFault(e);
     onTestFinished(() => setLaneCheckFault(undefined));
@@ -283,7 +286,7 @@ describe("the lane record check on a live queue shard", () => {
     const before = Date.now();
     // The first dispatch after the reset runs the check, which throws. The
     // enqueue still goes through, once, and its run is dispatched.
-    const { runId } = await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "goes" }) });
+    const { runId } = await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "goes" }), concurrencyKey: "k" });
     const done = await waitFor(
       () => (env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(e, runId))) as unknown as { getState(): Promise<RunSnapshot> }).getState(),
       (s) => s.status === "completed"

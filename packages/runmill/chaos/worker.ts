@@ -32,6 +32,11 @@ export const cxWork = queue({ name: "cx-work", concurrency: 8 });
 export const cxPaused = queue({ name: "cx-paused", concurrency: 4 });
 /** Two shards, so a campaign exercises the sharded dispatch path. */
 export const cxSpread = queue({ name: "cx-spread", concurrency: 4, shards: 2 });
+/**
+ * Concurrency keys: runs on a handful of keyed lanes and the default lane
+ * beside them, two slots a lane, so lanes fill and runs wait in them.
+ */
+export const cxLanes = queue({ name: "cx-lanes", concurrency: 2 });
 
 /** Plain unit of work. The output echoes the payload so a replay is visible. */
 export const cxNoop = task({
@@ -58,6 +63,42 @@ export const cxPausedNoop = task({
 export const cxSteps = task({
   id: "cx-steps",
   queue: cxMain,
+  run: async (payload: { tag: string }, { step, wait: w }) => {
+    const a = await step.do("first", () => payload.tag.length);
+    await w.for("1s");
+    const b = await step.do("second", () => a * 2);
+    return { tag: payload.tag, b };
+  },
+});
+
+/** Plain work on the keyed queue. */
+export const cxLaneNoop = task({
+  id: "cx-lane-noop",
+  queue: cxLanes,
+  run: async (payload: { tag: string }) => ({ tag: payload.tag }),
+});
+
+/**
+ * Holds its lane's slot for a few hundred milliseconds of real time, as a
+ * run doing work does, so a burst of them fills its lanes with work due
+ * behind them.
+ */
+export const cxLaneHold = task({
+  id: "cx-lane-hold",
+  queue: cxLanes,
+  run: async (payload: { tag: string; ms: number }) => {
+    await new Promise((r) => setTimeout(r, payload.ms));
+    return { tag: payload.tag };
+  },
+});
+
+/** Every queue the campaign uses, so its checks know each one's limit and shards. */
+export const CX_QUEUES = [cxMain, cxWork, cxPaused, cxSpread, cxLanes];
+
+/** A step, a timed wait and a step on the keyed queue: a run that gives its lane's slot back and takes it again. */
+export const cxLaneSteps = task({
+  id: "cx-lane-steps",
+  queue: cxLanes,
   run: async (payload: { tag: string }, { step, wait: w }) => {
     const a = await step.do("first", () => payload.tag.length);
     await w.for("1s");
@@ -298,6 +339,9 @@ export const Runmill = createRunmill({
     cxSpreadNoop,
     cxPausedNoop,
     cxSteps,
+    cxLaneNoop,
+    cxLaneSteps,
+    cxLaneHold,
     cxGate,
     cxTimed,
     cxFail,

@@ -16,12 +16,13 @@ export interface LaneRow {
 /**
  * What `queue_lane` should hold for the items in `queue_item`, by lane key.
  *
- * A shard keeps a record only for a lane with an item waiting or with at
- * least two executing (`LANE_RECORD_FLOOR`); a lane with one executing item
- * and nothing waiting is counted from the items.
+ * A shard keeps a record only for a keyed lane with an item waiting or with
+ * at least two executing (`LANE_RECORD_FLOOR`); a keyed lane with one
+ * executing item and nothing waiting, and the default lane, are counted from
+ * the items.
  */
 export function recomputeLanes(sql: SqlStorage): LaneRow[] {
-  return recomputeAllLanes(sql).filter((r) => r.head !== null || r.executing >= 2);
+  return recomputeAllLanes(sql).filter((r) => r.lane !== "" && (r.head !== null || r.executing >= 2));
 }
 
 export function recomputeAllLanes(sql: SqlStorage): LaneRow[] {

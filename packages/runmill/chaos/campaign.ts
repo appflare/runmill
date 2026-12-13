@@ -18,6 +18,9 @@
  */
 import {
   setChaosInjector,
+  setDefaultLaneRecount,
+  setQueueWatch,
+  queueWatch,
   chaosFaults,
   chaosCallCount,
   chaosMethodCounts,
@@ -32,7 +35,7 @@ import {
   runWorkload,
   type WorkloadOptions,
 } from "./generator";
-import { checkInvariants, formatReport, type CheckReport } from "./invariants";
+import { checkInvariants, checkQueuesMidFlight, formatReport, type CheckReport } from "./invariants";
 import { newModel, type ChaosModel } from "./model";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -149,9 +152,17 @@ export async function runEpisode(opts: EpisodeOptions): Promise<EpisodeResult> {
       ...opts.chaos,
     });
   }
+  // Every ask for the default lane's executing count recounts it, so a
+  // count the shard let drift is found at the next ask and reported here,
+  // and the engine's account of its queues is kept for the report.
+  setDefaultLaneRecount(engine.internalEnv, true);
+  setQueueWatch(engine.internalEnv, true);
 
   try {
-    await runWorkload(engine, model, opts);
+    await runWorkload(engine, model, {
+      ...opts,
+      afterAction: (step, action) => checkQueuesMidFlight(engine, model, step, action),
+    });
   } finally {
     // Disarmed before the drain, always. A fault landing during recovery
     // would make a converged engine look stranded and a stranded one look
@@ -172,6 +183,9 @@ export async function runEpisode(opts: EpisodeOptions): Promise<EpisodeResult> {
   // how the drain ended.
   await discoverBatchIds(engine, model);
 
+  model.queueWatch = queueWatch(engine.internalEnv);
+  setQueueWatch(engine.internalEnv, false);
+  setDefaultLaneRecount(engine.internalEnv, false);
   const report = await checkInvariants(engine, model);
 
   // Tear the episode's environment down once the sweep has read it.
@@ -283,6 +297,25 @@ export function episodeLine(result: EpisodeResult): string {
     `runs=${report.stats.modeledRuns} terminal=${report.stats.terminalRuns} ` +
     `waiting=${report.stats.waitingRuns} missing=${report.stats.missingRuns} ` +
     `batches=${report.stats.knownBatches} bulks=${report.stats.modeledBulks} ` +
+    `${lanesLine(result.model)} ` +
     `HARD=${report.hard.length}${soft ? ` soft(${soft})` : ""}`
+  );
+}
+
+/**
+ * The episode's lane contention: shard snapshots taken after the actions,
+ * and how many found a keyed or the default lane at its limit with a due
+ * item behind it; then the engine's own counts of passes whose admission
+ * read the default lane full with work due, and of lost dispatches rescued
+ * and stale leases re-kicked, on keyed and on default lanes.
+ */
+function lanesLine(model: ChaosModel): string {
+  const f = model.midFlight;
+  const ev = model.queueWatch?.events ?? {};
+  const n = (k: string) => ev[k] ?? 0;
+  return (
+    `lanes(snaps=${f.snapshots} fullDue=${f.fullWithDue.keyed}k/${f.fullWithDue.default}d ` +
+    `passesDefaultFull=${n("default-full-due")} lost=${n("lost-dispatch:keyed")}k/${n("lost-dispatch:default")}d ` +
+    `stale=${n("stale-lease:keyed")}k/${n("stale-lease:default")}d drifts=${model.queueWatch?.drifts.length ?? 0})`
   );
 }

@@ -58,7 +58,7 @@ async function listAllRuns(env: unknown): Promise<IndexRow[]> {
 }
 import { DYN_SCHEDULE_OWNERS, knownBatches } from "./generator";
 import { summarizeModel, type ChaosModel } from "./model";
-import { cxAlerts } from "./worker";
+import { CX_QUEUES, cxAlerts } from "./worker";
 
 /**
  * How long the alert check waits for a delivery still on its way before it
@@ -612,6 +612,16 @@ export async function checkInvariants(
     }
   }
 
+  // The queue checks run after every action (see `checkQueuesMidFlight`):
+  // a lane over its limit, or lane records that disagreed with the items,
+  // at any moment of the episode.
+  for (const v of model.midFlight.violations) checks.fail(v.invariant, v.message, v.detail);
+  // Every default-lane count the shards recounted and found wrong. The
+  // campaign has each ask recount, so a drift is found at the next ask.
+  for (const drift of model.queueWatch?.drifts ?? []) {
+    checks.fail("queue-default-lane-drift", `a queue shard's default-lane count drifted: ${drift}`, { drift });
+  }
+
   // 6. Waitpoints: a completed token is no longer listed as outstanding.
   //
   // Soft, and the reason matters. This started as a hard check, and it fired
@@ -983,6 +993,92 @@ async function alertDutyState(
   }
 }
 
+/**
+ * The queue checks run after every action, with chaos armed: on each shard of
+ * each queue the episode used, inside the shard, so the reading is one
+ * moment of its storage. No lane may hold more executing items than the
+ * shard's limit, a lane's own (each concurrency key has the queue's full
+ * limit, and so does the default lane); and the lane records admission reads
+ * must agree with the items at every moment, not only after the drain.
+ * Either failing is a hard violation, kept on the model for the sweep. The
+ * same reading counts the lanes found at their limit with a due item waiting
+ * in them, which is the contention the keyed-lane actions are there to make.
+ */
+export async function checkQueuesMidFlight(engine: TestEngine, model: ChaosModel, step: number, action: string): Promise<void> {
+  const flight = model.midFlight;
+  for (const name of model.queues) {
+    const def = CX_QUEUES.find((q) => q.name === name)?.def;
+    const shards = def?.shards ?? 1;
+    for (let shard = 0; shard < shards; shard++) {
+      const doName = queueShardDOName(engine.internalEnv, name, shard);
+      const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
+      let seen:
+        | {
+            limit: number | undefined;
+            executing: Array<{ lane: string; n: number }>;
+            fullWithDue: string[];
+            records: { stored: LaneRow[]; expected: LaneRow[] } | undefined;
+          }
+        | undefined;
+      try {
+        seen = await runInDurableObject(stub, async (_instance, state) => {
+          const sql = state.storage.sql;
+          const tables = new Set(
+            sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray().map((r) => String(r.name))
+          );
+          if (!tables.has("queue_item")) return undefined;
+          const meta = (key: string) =>
+            tables.has("_rm_meta")
+              ? (sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0]?.value as string | undefined)
+              : undefined;
+          const config = JSON.parse(meta("queue_config") ?? "null") as { concurrency?: number; shards?: number } | null;
+          const total = config?.concurrency ?? def?.concurrency;
+          const limit = total === undefined ? undefined : Math.ceil(total / (config?.shards ?? def?.shards ?? 1));
+          const executing = sql
+            .exec(`SELECT concurrency_key, COUNT(*) AS n FROM queue_item WHERE state = 'executing' GROUP BY 1`)
+            .toArray()
+            .map((r) => ({ lane: r.concurrency_key === null ? "" : `.${String(r.concurrency_key)}`, n: Number(r.n) }));
+          const now = Date.now() + Number(meta("clock_offset") ?? 0);
+          const due = new Set(
+            sql
+              .exec(`SELECT DISTINCT concurrency_key AS k FROM queue_item WHERE state = 'pending' AND score <= ?`, now)
+              .toArray()
+              .map((r) => (r.k === null ? "" : `.${String(r.k)}`))
+          );
+          const fullWithDue = limit === undefined ? [] : executing.filter((e) => e.n >= limit && due.has(e.lane)).map((e) => e.lane);
+          return { limit, executing, fullWithDue, records: tables.has("queue_lane") ? laneRecordsIn(sql) : undefined };
+        });
+      } catch {
+        // A shard that cannot be read now, under faults, is read again after
+        // the next action; the sweep after the drain reads it for certain.
+        continue;
+      }
+      if (seen === undefined) continue;
+      flight.snapshots++;
+      for (const lane of seen.fullWithDue) {
+        if (lane === "") flight.fullWithDue.default++;
+        else flight.fullWithDue.keyed++;
+      }
+      const over = seen.limit === undefined ? [] : seen.executing.filter((e) => e.n > seen!.limit!);
+      if (over.length > 0) {
+        flight.violations.push({
+          invariant: "queue-lane-over-limit",
+          message: `after action ${step} (${action}), queue "${name}" shard ${shard} ran a lane over its limit of ${seen.limit}`,
+          detail: { queue: name, shard, step, action, limit: seen.limit, executing: seen.executing },
+        });
+      }
+      const records = seen.records;
+      if (records && JSON.stringify(records.stored) !== JSON.stringify(records.expected)) {
+        flight.violations.push({
+          invariant: "queue-lane-records-mid-flight",
+          message: `after action ${step} (${action}), queue "${name}" shard ${shard} held lane records that disagree with its items`,
+          detail: { queue: name, shard, step, action, stored: records.stored, expected: records.expected },
+        });
+      }
+    }
+  }
+}
+
 interface StatsStub {
   stats(): Promise<QueueStats>;
 }
@@ -996,6 +1092,45 @@ interface LaneRow {
 
 /**
  * A queue shard's lane records next to the ones its items call for, worked
+ * out from `queue_item` rather than by the engine's own check.
+ */
+function laneRecordsIn(sql: SqlStorage): { stored: LaneRow[]; expected: LaneRow[] } {
+  const byLane = (a: LaneRow, b: LaneRow) => (a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : 0);
+  const expected = new Map<string, LaneRow>();
+  for (const r of sql
+    .exec(`SELECT concurrency_key AS k, state, score, started, metered FROM queue_item`)
+    .toArray()) {
+    if (r.state !== "pending" && r.state !== "executing") continue;
+    const lane = r.k === null ? "" : `.${String(r.k)}`;
+    let row = expected.get(lane);
+    if (!row) expected.set(lane, (row = { lane, executing: 0, head: null, rhead: null }));
+    const score = Number(r.score);
+    if (r.state === "executing") row.executing++;
+    else {
+      if (row.head === null || score < row.head) row.head = score;
+      if (Number(r.started) === 1 && r.metered === null && (row.rhead === null || score < row.rhead)) {
+        row.rhead = score;
+      }
+    }
+  }
+  const stored = sql
+    .exec(`SELECT lane, executing, head, rhead FROM queue_lane`)
+    .toArray()
+    .map((r) => ({
+      lane: String(r.lane),
+      executing: Number(r.executing),
+      head: r.head === null ? null : Number(r.head),
+      rhead: r.rhead === null ? null : Number(r.rhead),
+    }));
+  // The engine keeps a record for a keyed lane only, and only while it
+  // has a waiting item or two or more executing (`LANE_TRIGGERS`); the
+  // default lane never has one.
+  const kept = [...expected.values()].filter((r) => r.lane !== "" && (r.head !== null || r.executing >= 2));
+  return { stored: stored.sort(byLane), expected: kept.sort(byLane) };
+}
+
+/**
+ * A queue shard's lane records next to the ones its items call for, worked
  * out here from `queue_item` rather than by the engine's own check. Undefined
  * for a shard with no lane table, and for one that cannot be read, which is
  * failed as `check-read-failed`.
@@ -1005,43 +1140,15 @@ async function laneRecords(
   engine: TestEngine,
   doName: string
 ): Promise<{ stored: LaneRow[]; expected: LaneRow[] } | undefined> {
-  const byLane = (a: LaneRow, b: LaneRow) => (a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : 0);
   try {
     return await readForCheck(() => {
       const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
       return runInDurableObject(stub, async (_instance, state) => {
-      const sql = state.storage.sql;
-      const table = sql
-        .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_lane'`)
-        .toArray();
-      if (table.length === 0) return undefined;
-      const expected = new Map<string, LaneRow>();
-      for (const r of sql
-        .exec(`SELECT concurrency_key AS k, state, score, started, metered FROM queue_item`)
-        .toArray()) {
-        if (r.state !== "pending" && r.state !== "executing") continue;
-        const lane = r.k === null ? "" : `.${String(r.k)}`;
-        let row = expected.get(lane);
-        if (!row) expected.set(lane, (row = { lane, executing: 0, head: null, rhead: null }));
-        const score = Number(r.score);
-        if (r.state === "executing") row.executing++;
-        else {
-          if (row.head === null || score < row.head) row.head = score;
-          if (Number(r.started) === 1 && r.metered === null && (row.rhead === null || score < row.rhead)) {
-            row.rhead = score;
-          }
-        }
-      }
-      const stored = sql
-        .exec(`SELECT lane, executing, head, rhead FROM queue_lane`)
-        .toArray()
-        .map((r) => ({
-          lane: String(r.lane),
-          executing: Number(r.executing),
-          head: r.head === null ? null : Number(r.head),
-          rhead: r.rhead === null ? null : Number(r.rhead),
-        }));
-      return { stored: stored.sort(byLane), expected: [...expected.values()].sort(byLane) };
+        const sql = state.storage.sql;
+        const table = sql
+          .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_lane'`)
+          .toArray();
+        return table.length === 0 ? undefined : laneRecordsIn(sql);
       });
     });
   } catch (err) {

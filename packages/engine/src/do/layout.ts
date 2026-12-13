@@ -231,11 +231,17 @@ export const TABLES = {
   //   order items arrived in among equal scores).
   // - Each state has its own partial indexes and nothing else, so an item
   //   enters an index when it enters a state and leaves it for free (SQLite
-  //   bills an index entry it inserts, not one it removes). A run admitted
-  //   as it is enqueued is in two indexes, `queue_item_lease` and
-  //   `queue_item_executing`, and never in a waiting one.
-  // - A lane has a record only while it has a waiting item or two or more
-  //   executing (`LANE_TRIGGERS`), so a quiet lane writes none.
+  //   bills an index entry it inserts, not one it removes). An item of the
+  //   default lane (no concurrency key) is in one index while it waits,
+  //   `queue_item_lane` (two once its run has run a pass and spends no rate
+  //   token, `queue_item_resumable` too), one while it executes,
+  //   `queue_item_lease`, and one while parked, `queue_item_park`. A keyed
+  //   item waiting or executing is in one more, `queue_item_due` or
+  //   `queue_item_executing`, which find its lane among many. A run admitted
+  //   as it is enqueued is never in a waiting index.
+  // - A keyed lane has a record only while it has a waiting item or two or
+  //   more executing (`LANE_TRIGGERS`), so a quiet lane writes none; the
+  //   default lane never has one.
   queue_item: {
     table: `CREATE TABLE IF NOT EXISTS queue_item (
       run_id TEXT PRIMARY KEY,
@@ -268,23 +274,32 @@ export const TABLES = {
       idem_key TEXT
     ) WITHOUT ROWID`,
     indexes: [
-      // Waiting items. Admission: a lane's head, the resumable head, and the
-      // next due item, each in admission order (`seq` last, for the rowid).
+      // Waiting items. Admission: a lane's head and the resumable head, each
+      // in admission order (`seq` last, for the rowid). The default lane is
+      // the run of entries with no key, so its due head, its next wake and
+      // its arrivals at one score are seeks here too.
       `CREATE INDEX IF NOT EXISTS queue_item_lane
          ON queue_item (concurrency_key, score, dispatch_ack, leased_at, seq)
          WHERE state = 'pending'`,
       `CREATE INDEX IF NOT EXISTS queue_item_resumable
          ON queue_item (concurrency_key, score, dispatch_ack, leased_at, seq)
          WHERE state = 'pending' AND started = 1 AND metered IS NULL`,
+      // Keyed waiting items by score alone: the next due item across keyed
+      // lanes, which the lane index can only give a lane at a time.
       `CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score, seq)
-         WHERE state = 'pending'`,
+         WHERE state = 'pending' AND concurrency_key IS NOT NULL`,
       // Executing items. The lease watchdog and the lost-dispatch sweep, by
-      // lease time; and each lane's executing items, which the lane records
-      // and their check count.
-      `CREATE INDEX IF NOT EXISTS queue_item_lease ON queue_item (dispatch_ack, leased_at)
+      // lease time, in two runs: the default lane's items (no key) and the
+      // keyed ones. The first run is the default lane's executing items, which
+      // admission counts (see `admitDue`); the watchdog seeks both (see
+      // `LEASES`). An item's key never changes, so the split costs nothing.
+      `CREATE INDEX IF NOT EXISTS queue_item_lease
+         ON queue_item ((concurrency_key IS NULL), dispatch_ack, leased_at)
          WHERE state = 'executing'`,
+      // Each keyed lane's executing items, which the lane records and their
+      // check count.
       `CREATE INDEX IF NOT EXISTS queue_item_executing ON queue_item (concurrency_key)
-         WHERE state = 'executing'`,
+         WHERE state = 'executing' AND concurrency_key IS NOT NULL`,
       // Parked items. The parked sweep, by resume time, and the parked count.
       `CREATE INDEX IF NOT EXISTS queue_item_park ON queue_item (resume_at)
          WHERE state = 'parked'`,

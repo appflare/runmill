@@ -16,12 +16,12 @@ const HEAD_OF = (key: string, resumable: boolean) =>
       AND concurrency_key IS ${key})`;
 
 /**
- * How many items of one lane are executing, counted up to `cap` through
+ * How many items of one keyed lane are executing, counted up to `cap` through
  * `queue_item_executing`: at most `cap` rows read, however many execute.
  */
 export const EXECUTING_UP_TO = (key: string, cap: number) =>
   `(SELECT COUNT(*) FROM (SELECT 1 FROM queue_item INDEXED BY queue_item_executing
-      WHERE state = 'executing' AND concurrency_key IS ${key} LIMIT ${cap}))`;
+      WHERE state = 'executing' AND concurrency_key IS NOT NULL AND concurrency_key = ${key} LIMIT ${cap}))`;
 
 /**
  * Executing items at or above which a shard keeps a lane's record when
@@ -67,11 +67,18 @@ const LANE_SYNC = (key: string, delta: string, head: string, rhead: string) => {
 
 /**
  * The lane triggers of a queue shard (see `layout.ts`). They keep a record
- * for every lane with a waiting item or with `LANE_RECORD_FLOOR` or more
- * executing, and none for a lane that only has
- * one item executing: the usual lane of a quiet queue, whose runs then start
- * and finish without writing a record. `laneExecuting` counts such a lane's
- * one item through `queue_item_executing`.
+ * for every keyed lane (one with a concurrency key) with a waiting item or
+ * with `LANE_RECORD_FLOOR` or more executing, and none for a keyed lane that
+ * only has one item executing: the usual lane of a quiet queue, whose runs
+ * then start and finish without writing a record. `laneExecuting` counts such
+ * a lane's one item through `queue_item_executing`.
+ *
+ * The default lane, of the items with no key, never has a record. There is
+ * only one of it, so admission reads it directly rather than find it among
+ * records: its head with a seek, and its executing items from the count the
+ * shard's instance keeps in memory (see `#defaultExecuting` in `runmill.ts`
+ * and `admitDue`). Its record, on a busy queue, was rewritten on nearly
+ * every change of an item, about four rows a run.
  *
  * A record's executing count is still kept by adding and subtracting, so it
  * is exact whenever the record exists; the heads are read again when a
@@ -82,7 +89,7 @@ export const LANE_TRIGGERS = [
   // that is a write only when something moves; without one, a record is made
   // only for a waiting item or a second executing one.
   `CREATE TRIGGER IF NOT EXISTS queue_lane_insert AFTER INSERT ON queue_item
-     WHEN NEW.state IN ('pending', 'executing')
+     WHEN NEW.state IN ('pending', 'executing') AND NEW.concurrency_key IS NOT NULL
    BEGIN
      UPDATE queue_lane SET
        executing = executing + (NEW.state = 'executing'),
@@ -101,13 +108,14 @@ export const LANE_TRIGGERS = [
              OR ${EXECUTING_UP_TO("NEW.concurrency_key", LANE_RECORD_FLOOR)} >= ${LANE_RECORD_FLOOR});
    END`,
   `CREATE TRIGGER IF NOT EXISTS queue_lane_delete AFTER DELETE ON queue_item
-     WHEN OLD.state IN ('pending', 'executing')
+     WHEN OLD.state IN ('pending', 'executing') AND OLD.concurrency_key IS NOT NULL
    BEGIN
      ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
    END`,
   `CREATE TRIGGER IF NOT EXISTS queue_lane_update
      AFTER UPDATE OF state, score, concurrency_key, started, metered ON queue_item
      WHEN (OLD.state IN ('pending', 'executing') OR NEW.state IN ('pending', 'executing'))
+      AND NEW.concurrency_key IS NOT NULL
       AND (OLD.state IS NOT NEW.state OR OLD.score IS NOT NEW.score
            OR OLD.concurrency_key IS NOT NEW.concurrency_key
            OR OLD.started IS NOT NEW.started OR OLD.metered IS NOT NEW.metered)
@@ -120,7 +128,8 @@ export const LANE_TRIGGERS = [
      )}
    END`,
   `CREATE TRIGGER IF NOT EXISTS queue_lane_move AFTER UPDATE OF concurrency_key ON queue_item
-     WHEN OLD.state IN ('pending', 'executing') AND OLD.concurrency_key IS NOT NEW.concurrency_key
+     WHEN OLD.state IN ('pending', 'executing') AND OLD.concurrency_key IS NOT NULL
+      AND OLD.concurrency_key IS NOT NEW.concurrency_key
    BEGIN
      ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
    END`,

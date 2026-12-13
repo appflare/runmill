@@ -22,9 +22,10 @@ export interface QueueInfo {
   /** Runs holding no slot while they wait on a sleep, token, or child. */
   parked: number;
   /**
-   * Distinct lanes holding items, summed over shards. Runs without a
-   * concurrency key form one lane, and a sharded queue counts that default
-   * lane once per shard that holds unkeyed work.
+   * Distinct lanes holding a waiting or executing item, summed over shards.
+   * Runs without a concurrency key form one lane, and a sharded queue counts
+   * that default lane once per shard that holds unkeyed work. A lane whose
+   * runs are all parked is not counted.
    */
   lanes: number;
   /** True only when every shard of the queue is paused. */

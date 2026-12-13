@@ -46,6 +46,7 @@ interface RunStub {
 
 interface QueueStub {
   enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+  configureQueue(args: { env: string; queue: string; config: { concurrency?: number } }): Promise<void>;
 }
 
 interface AppsStub {
@@ -170,6 +171,20 @@ describe("the app registry", () => {
     ).rejects.toThrow(/registered in this Worker/);
     expect(await hub().removeApp({ env: testEnv, app: "bots" })).toBe(true);
     expect(await hub().resolveAppTask({ env: testEnv, taskId: "app-observant" })).toBeUndefined();
+  });
+
+  it("refuses a queue concurrency that is not a whole number of at least 1, before storing it", async () => {
+    for (const concurrency of [0, -1, 1.5, Number.NaN]) {
+      await expect(registerApp({ queues: { "app-q": { concurrency } } })).rejects.toThrow(
+        /queue "app-q": concurrency must be a whole number of at least 1/
+      );
+      await expect(
+        stub<QueueStub>(queueDOName(testEnv, "app-q")).configureQueue({ env: testEnv, queue: "app-q", config: { concurrency } })
+      ).rejects.toThrow(/queue "app-q": concurrency must be a whole number of at least 1/);
+    }
+    expect(await hub().listApps({ env: testEnv })).toEqual([]);
+    await registerApp();
+    expect((await hub().listApps({ env: testEnv })).map((a) => a.app)).toEqual(["bots"]);
   });
 });
 

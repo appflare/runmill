@@ -34,6 +34,10 @@ export interface ModelRun {
   idempotencyKey?: string;
   /** Token the run parks on, when its task waits on one. */
   tokenId?: string;
+  /** Concurrency key the run was triggered with, when it had one. */
+  concurrencyKey?: string;
+  /** Delay the run was triggered with, in milliseconds. */
+  delayMs?: number;
   wait?: WaitDisposition;
   /** The campaign asked for this run to be canceled, directly or in bulk. */
   canceled: boolean;
@@ -141,6 +145,24 @@ export interface ChaosModel {
   callCount: number;
   /** Calls seen per `role.method`, so a filter matching nothing is visible. */
   methodCounts: Record<string, number>;
+  /**
+   * What the queue checks after each action saw (see `checkQueuesMidFlight`):
+   * the violations they found, failed hard by the sweep, and how often a
+   * lane was found at its limit with a due item waiting in it, the state the
+   * keyed-lane actions are there to produce.
+   */
+  midFlight: {
+    violations: Array<{ invariant: string; message: string; detail?: Record<string, unknown> }>;
+    snapshots: number;
+    fullWithDue: { keyed: number; default: number };
+  };
+  /**
+   * The engine's own account of the episode's queues (see `setQueueWatch`):
+   * every default-lane count a recount found wrong, and how often a shard
+   * rescued a lost dispatch or re-kicked a stale lease, by lane kind, and
+   * how often a pass's admission read the default lane full with work due.
+   */
+  queueWatch?: { drifts: string[]; events: Record<string, number> };
 }
 
 export function newModel(args: {
@@ -169,6 +191,7 @@ export function newModel(args: {
     faultLog: [],
     callCount: 0,
     methodCounts: {},
+    midFlight: { violations: [], snapshots: 0, fullWithDue: { keyed: 0, default: 0 } },
   };
 }
 

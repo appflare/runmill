@@ -14,14 +14,19 @@
  * on every dispatch and the next wake every waiting item, so a queue with a
  * backlog paid for all of it on each enqueue and each finish, whether or not
  * anything could start. "Is anything due" and the next wake are a seek each on
- * `queue_item_due`, and a dispatch with nothing due reads no lane at all.
+ * `queue_item_due` (keyed lanes) and on the default lane's part of
+ * `queue_item_lane`, and a dispatch with nothing due reads no lane at all.
  *
  * When something is due, admission reads the lanes that can take something,
- * not every lane with a waiting item. Each lane that holds an executing or a
- * waiting item has a record in `queue_lane`: its executing
+ * not every lane with a waiting item. Each keyed lane (one with a concurrency
+ * key) that holds a waiting item has a record in `queue_lane`: its executing
  * count and the lowest score among its waiting items, and among the ones that
  * spend no rate token. Triggers on `queue_item` keep it in step inside the
- * statement that changes an item. The records are indexed by executing count
+ * statement that changes an item. The default lane, of the items with no
+ * key, has no record: it is one lane, so admission reads its head with a
+ * seek, and its executing count is kept by the shard's instance in memory
+ * (see `countDefaultExecuting`), rather than pay for a record rewritten on
+ * almost every change of an item. The records are indexed by executing count
  * and then head, so for each executing count below the limit the lanes with a
  * due item are one range: lanes at their limit are never read, however many
  * there are, and the limit is not stored, so changing it needs nothing
@@ -32,7 +37,8 @@
  * `admitDue`). Past that, a lane with room reads at most as many items as it
  * has room for, and a spent rate budget reads only the items that need no
  * token. The item reads go through three partial indexes, `queue_item_due`,
- * `queue_item_lane` and `queue_item_resumable`.
+ * `queue_item_lane` and `queue_item_resumable`; a keyed lane's executing
+ * count through `queue_item_executing`.
  *
  * Among equal scores a never-dispatched item comes first, then earlier
  * leases, then earlier arrivals (`seq`). The lane indexes carry those columns
@@ -61,8 +67,13 @@ export function laneOf(value: unknown): Lane {
  * rate token (fresh items are the rest).
  */
 export const PENDING_ITEMS = ["queue_item_lane", "state = 'pending'"] as const;
-/** Every waiting item by score alone, for the questions that span lanes. */
-const DUE_ITEMS = ["queue_item_due", "state = 'pending'"] as const;
+/**
+ * Keyed waiting items by score alone, for the questions that span lanes; the
+ * default lane's are the entries of `PENDING_ITEMS` with no key, which
+ * `DEFAULT_LANE` names.
+ */
+const DUE_ITEMS = ["queue_item_due", "state = 'pending' AND concurrency_key IS NOT NULL"] as const;
+const DEFAULT_LANE = "concurrency_key IS NULL";
 const RESUMABLE_ITEMS = [
   "queue_item_resumable",
   "state = 'pending' AND started = 1 AND metered IS NULL",
@@ -89,25 +100,47 @@ function laneOfKey(key: unknown): Lane {
 }
 
 /**
- * Executing items in one lane, from its record: one row. A lane without a
- * record has fewer than `LANE_RECORD_FLOOR` executing, one or none, counted
- * through `queue_item_executing` in at most two rows.
+ * Executing items in one keyed lane, counted as far as `limit` (a lane at
+ * `limit` reads as `limit`, whatever it holds past it). It comes from the
+ * lane's record, one row; a lane without a record has fewer than
+ * `LANE_RECORD_FLOOR` executing, one or none, counted through
+ * `queue_item_executing` in at most two rows. The default lane has no record
+ * and is not counted here: its count is the shard's own (see
+ * `#defaultExecuting` in `runmill.ts`), handed to `admitDue`.
  */
-export function laneExecuting(sql: SqlStorage, lane: Lane): number {
+export function laneExecuting(sql: SqlStorage, lane: string, limit: number): number {
   const row = sql.exec(`SELECT executing FROM queue_lane WHERE lane = ?`, laneKey(lane)).toArray()[0];
-  if (row !== undefined) return Number(row.executing);
-  return executingUpTo(sql, lane, LANE_RECORD_FLOOR);
+  if (row !== undefined) return Math.min(Number(row.executing), limit);
+  return Math.min(keyedExecutingUpTo(sql, lane, LANE_RECORD_FLOOR), limit);
 }
 
-/** A lane's executing items, counted up to `cap` through `queue_item_executing`. */
-function executingUpTo(sql: SqlStorage, lane: Lane, cap: number): number {
-  const [index, executing] = EXECUTING_ITEMS;
+/** A keyed lane's executing items through `queue_item_executing`, counted up to `cap`, at most `cap` rows. */
+function keyedExecutingUpTo(sql: SqlStorage, lane: string, cap: number): number {
   const row = sql
     .exec(
-      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM queue_item INDEXED BY ${index}
-          WHERE ${executing} AND concurrency_key IS ? LIMIT ?)`,
-      lane ?? null,
+      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM queue_item INDEXED BY ${EXECUTING_ITEMS[0]}
+          WHERE ${EXECUTING_ITEMS[1]} AND concurrency_key = ? LIMIT ?)`,
+      lane,
       cap
+    )
+    .toArray()[0];
+  return Number(row?.n ?? 0);
+}
+
+/**
+ * Every executing item of the default lane, counted through the run of
+ * `queue_item_lease` that holds them: a row each. A shard's instance counts
+ * once, on its first admission, and from then on moves its count itself at
+ * each write that moves a default-lane item into or out of `executing`
+ * (see `#defaultExecuting` in `runmill.ts`), so admission reads no row for
+ * it however many run. The lane check counts again and corrects a count
+ * that drifted.
+ */
+export function countDefaultExecuting(sql: SqlStorage): number {
+  const row = sql
+    .exec(
+      `SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_lease
+         WHERE ${LEASES} AND (concurrency_key IS NULL) = 1`
     )
     .toArray()[0];
   return Number(row?.n ?? 0);
@@ -125,7 +158,7 @@ interface RoomyLane {
 }
 
 /**
- * Lanes with fewer than `limit` executing and a due waiting item (a due
+ * Keyed lanes with fewer than `limit` executing and a due waiting item (a due
  * resumable one with `resumable`), from their records.
  *
  * The index orders records by executing count and then head, so the read
@@ -160,8 +193,10 @@ function roomyLanes(
     .toArray()
     .map((r) => Number(r.e));
   const out: RoomyLane[] = [];
+  // A record for the default lane (`''`) is never written (see
+  // `LANE_TRIGGERS`), and one found would offer its lane a second time.
   const range = `SELECT lane, ${head} AS h FROM queue_lane INDEXED BY ${index}
-                  WHERE ${head} IS NOT NULL AND executing = ?`;
+                  WHERE ${head} IS NOT NULL AND executing = ? AND lane <> ''`;
   for (const executing of counts) {
     let rows =
       first === undefined
@@ -307,9 +342,10 @@ class DueLane {
 /**
  * Pick the due waiting items that may start now, in the order they are
  * admitted. `limit` is the per-lane concurrency and `budget` the rate tokens
- * left in the window (`Infinity` without a rate limit). Each lane's executing
- * count comes from its record. `fresh` says which admitted items spend a
- * token.
+ * left in the window (`Infinity` without a rate limit). Each keyed lane's
+ * executing count comes from its record; the default lane's from
+ * `defaultExecuting`, the shard's own count, asked only when the lane has a
+ * due head. `fresh` says which admitted items spend a token.
  *
  * Only lanes with room and a due item are read; a lane at its limit admits
  * nothing in any round, so leaving it out changes nothing. A lane with room
@@ -331,7 +367,7 @@ class DueLane {
 export function admitDue(
   sql: SqlStorage,
   now: number,
-  args: { limit: number; budget: number }
+  args: { limit: number; budget: number; defaultExecuting: () => number }
 ): Array<{ runId: RunId; fresh: boolean }> {
   const { limit, budget } = args;
   // Nothing due, nothing to read: a backlog that is all in the future costs
@@ -347,9 +383,16 @@ export function admitDue(
       roomyLanes(sql, now, limit, false, budget + resumable.length).filter((l) => !keys.has(laneKey(l.lane)))
     );
   }
+  // The default lane is one more lane to consider whatever the budget: a lane
+  // read that admits nothing changes nothing (see above).
+  const fallback = dueHead(sql, now, undefined, budget === 0);
+  if (fallback !== undefined) {
+    const running = Math.min(args.defaultExecuting(), limit);
+    if (running < limit) found = [...found, { lane: undefined, executing: running }];
+  }
   const executing = new Map<Lane, number>();
   const lanes = found
-    .map((l) => ({ ...l, head: dueHead(sql, now, l.lane, budget === 0) }))
+    .map((l) => ({ ...l, head: l.lane === undefined ? fallback : dueHead(sql, now, l.lane, budget === 0) }))
     .filter((l): l is RoomyLane & { head: Position } => l.head !== undefined)
     .sort((a, b) => compare(a.head, b.head))
     .map((l) => {
@@ -384,43 +427,120 @@ export function admitDue(
 /**
  * The earliest score among waiting items that are not yet due, which is when
  * the queue next has to look, and whether any waiting item is due. Two seeks
- * on `queue_item_due`, whatever the backlog and however many lanes hold it.
+ * on `queue_item_due` for the keyed lanes and two on `queue_item_lane` for
+ * the default lane, whatever the backlog and however many lanes hold it.
  */
 export function waitingWake(
   sql: SqlStorage,
   now: number
 ): { nextScore: number | undefined; anyDue: boolean } {
-  const [index, waiting] = DUE_ITEMS;
   const row = sql
     .exec(
       `SELECT
-         (SELECT MIN(score) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score > ?) AS next,
-         EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?) AS due`,
-      now,
+         (SELECT MIN(score) FROM ${KEYED_WAITING} AND score > ?1) AS next,
+         (SELECT MIN(score) FROM ${DEFAULT_WAITING} AND score > ?1) AS next0,
+         ${ANY_DUE} AS due`,
       now
     )
     .toArray()[0];
   return {
-    nextScore: row === undefined || row.next === null ? undefined : Number(row.next),
+    nextScore: minOf(row?.next, row?.next0),
     anyDue: row !== undefined && Number(row.due) === 1,
   };
 }
 
-/** Whether any waiting item is due: one seek on `queue_item_due`. */
+/** Whether any waiting item is due: a seek on `queue_item_due` and one on the default lane. */
 export function anyDue(sql: SqlStorage, now: number): boolean {
-  const [index, waiting] = DUE_ITEMS;
-  return (
-    sql
-      .exec(`SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ? LIMIT 1`, now)
-      .toArray().length > 0
-  );
+  return Number(sql.exec(`SELECT ${ANY_DUE} AS due`, now).toArray()[0]?.due) === 1;
 }
+
+/** Keyed waiting items, and the default lane's, as a `FROM ... WHERE` each. */
+const KEYED_WAITING = `queue_item INDEXED BY ${DUE_ITEMS[0]} WHERE ${DUE_ITEMS[1]}`;
+const DEFAULT_WAITING = `queue_item INDEXED BY ${PENDING_ITEMS[0]} WHERE ${PENDING_ITEMS[1]} AND ${DEFAULT_LANE}`;
+/** Whether a waiting item is due at `?1`: a seek on each. */
+const ANY_DUE = `(EXISTS (SELECT 1 FROM ${KEYED_WAITING} AND score <= ?1)
+                  OR EXISTS (SELECT 1 FROM ${DEFAULT_WAITING} AND score <= ?1))`;
 
 /** Waiting items, counted through the lane index rather than the table. */
 export function countWaiting(sql: SqlStorage): number {
   const [index, waiting] = PENDING_ITEMS;
   const row = sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY ${index} WHERE ${waiting}`).toArray()[0]!;
   return Number(row.n);
+}
+
+/** Executing items, counted through `queue_item_lease`: a row each. */
+export function countExecuting(sql: SqlStorage): number {
+  return Number(
+    sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES}`).toArray()[0]!.n
+  );
+}
+
+/** Parked items, counted through `queue_item_park`: a row each. */
+export function countParked(sql: SqlStorage): number {
+  return Number(
+    sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_park WHERE state = 'parked'`).toArray()[0]!.n
+  );
+}
+
+/**
+ * Waiting items due at `now`: the keyed ones through `queue_item_due` and
+ * the default lane's through its part of `queue_item_lane`, a row each.
+ */
+export function countDue(sql: SqlStorage, now: number): number {
+  const row = sql
+    .exec(
+      `SELECT (SELECT COUNT(*) FROM ${KEYED_WAITING} AND score <= ?1)
+            + (SELECT COUNT(*) FROM ${DEFAULT_WAITING} AND score <= ?1) AS n`,
+      now
+    )
+    .toArray()[0]!;
+  return Number(row.n);
+}
+
+/** How far `countLanes` counts: past it the figure is a floor. */
+export const LANES_COUNTED = 1_000;
+
+/**
+ * Distinct lanes holding a waiting or executing item, the default lane one
+ * of them, counted as far as `LANES_COUNTED`. The keys of waiting and
+ * executing items are walked from one key to the next through
+ * `queue_item_lane` and `queue_item_executing`, a seek per lane rather than
+ * a row per item; the default lane is a seek on each of its indexes. A
+ * parked item belongs to no lane until it asks for its slot back, so a lane
+ * whose items are all parked is not counted. So a count reads at most a
+ * few rows per lane up to the ceiling, whatever the backlog, and a shard
+ * with more lanes reads as `LANES_COUNTED`.
+ */
+export function countLanes(sql: SqlStorage): number {
+  const cap = LANES_COUNTED;
+  const walk = (index: string, where: string) =>
+    sql
+      .exec(
+        `WITH RECURSIVE walk(k, i) AS (
+           SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${index}
+                    WHERE ${where} AND concurrency_key IS NOT NULL ORDER BY concurrency_key LIMIT 1), 1
+           UNION ALL
+           SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${index}
+                    WHERE ${where} AND concurrency_key > walk.k ORDER BY concurrency_key LIMIT 1), i + 1
+             FROM walk WHERE walk.k IS NOT NULL AND i < ?
+         )
+         SELECT k FROM walk WHERE k IS NOT NULL`,
+        cap
+      )
+      .toArray()
+      .map((r) => String(r.k));
+  const keys = new Set<string>([...walk(PENDING_ITEMS[0], PENDING_ITEMS[1]), ...walk(EXECUTING_ITEMS[0], EXECUTING_ITEMS[1])]);
+  const [lane, pending] = PENDING_ITEMS;
+  const unkeyed =
+    Number(
+      sql
+        .exec(
+          `SELECT EXISTS (SELECT 1 FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE})
+               OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES} AND (concurrency_key IS NULL) = 1) AS d`
+        )
+        .toArray()[0]!.d
+    ) === 1;
+  return Math.min(keys.size + (unkeyed ? 1 : 0), cap);
 }
 
 /** One lane's record as `queue_lane` holds it. */
@@ -449,6 +569,27 @@ export const LANE_CHECK_ROWS = 1_000;
 export const LANE_CHECK_MS_PER_ROW = 1;
 export const LANE_CHECK_STEP_MS = 1_000;
 
+/**
+ * How long a shard keeps its count of the default lane's executing items
+ * before counting again from storage: `DEFAULT_RECOUNT_MS`, or
+ * `DEFAULT_RECOUNT_MS_PER_ITEM` for each item the count holds when that is
+ * longer, so the recount reads at most a row every 10 ms. When the lane
+ * reads full with work due, the count is checked sooner, after
+ * `DEFAULT_STUCK_RECOUNT_MS` or a millisecond an item, whichever is longer:
+ * a count too high is what would hold such a lane shut. See
+ * `#defaultLaneExecuting` in `runmill.ts`.
+ */
+export const DEFAULT_RECOUNT_MS = 10_000;
+export const DEFAULT_RECOUNT_MS_PER_ITEM = 10;
+export const DEFAULT_STUCK_RECOUNT_MS = 1_000;
+
+/** How long a count of the default lane of `n` items stands; see `DEFAULT_RECOUNT_MS`. */
+export function defaultRecountMs(n: number, full: boolean): number {
+  return full
+    ? Math.max(DEFAULT_STUCK_RECOUNT_MS, n)
+    : Math.max(DEFAULT_RECOUNT_MS, DEFAULT_RECOUNT_MS_PER_ITEM * n);
+}
+
 /** A lane the check found wrong, with what its record held and what it now holds. */
 export interface LaneFix {
   lane: Lane;
@@ -462,14 +603,52 @@ export interface LaneFix {
  */
 const CHECK_STEP_LANES = 64;
 
-/** Executing items by lane; `queue_item_executing`'s predicate. */
-const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing'"] as const;
+/** Executing items by keyed lane; `queue_item_executing`'s predicate. */
+const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing' AND concurrency_key IS NOT NULL"] as const;
+
+/**
+ * `queue_item_lease`'s predicate. The index leads with whether an item is in
+ * the default lane, so a read of leases names that column as well, one value
+ * or both (`(concurrency_key IS NULL) IN (0, 1)`), and seeks on what follows;
+ * without it SQLite would read every executing item.
+ */
+export const LEASES = `state = 'executing'`;
+
+/**
+ * Executing items of one run of `queue_item_lease`: the keyed ones (`0`) or
+ * the default lane's (`1`), as a `FROM ... WHERE` for a read to go on from.
+ */
+export function leaseRun(half: 0 | 1): string {
+  return `queue_item INDEXED BY queue_item_lease WHERE ${LEASES} AND (concurrency_key IS NULL) = ${half}`;
+}
+
+/**
+ * The earliest `leased_at` among executing items matching `where`, a seek
+ * on each run of `queue_item_lease` and the smaller kept (SQLite's
+ * two-argument `MIN` is NULL when either is).
+ */
+export function minLease(sql: SqlStorage, where: string, ...bindings: SqlStorageValue[]): number | undefined {
+  const row = sql
+    .exec(
+      `SELECT (SELECT MIN(leased_at) FROM ${leaseRun(0)} AND ${where}) AS k,
+              (SELECT MIN(leased_at) FROM ${leaseRun(1)} AND ${where}) AS d`,
+      ...bindings
+    )
+    .toArray()[0];
+  return minOf(row?.k, row?.d);
+}
+
+/** The smallest of the values that are not NULL, or undefined. */
+function minOf(...vs: unknown[]): number | undefined {
+  const set = vs.filter((v) => v !== null && v !== undefined).map(Number);
+  return set.length === 0 ? undefined : Math.min(...set);
+}
 
 /**
  * Check the lane records in key order from just past `after` against
  * `queue_item`, correct the ones that disagree, and stop once `budget` rows
  * have been read. `after` is the lane key of the last lane a previous call
- * checked, or undefined to start a new pass with the default lane. Returns
+ * checked, or undefined to start a new pass with the first keyed lane. Returns
  * where to go on from, or undefined once the pass reached the last lane.
  *
  * The triggers keep the records in step, so this finds nothing unless
@@ -500,26 +679,9 @@ export function checkLaneRange(
     return rows;
   };
   const fixed: LaneFix[] = [];
-  let cursor = after;
-  if (cursor === undefined) {
-    // The default lane, on its own: its items have no key to range over.
-    const [ei, ew] = EXECUTING_ITEMS;
-    const [pi, pw] = PENDING_ITEMS;
-    const [ri, rw] = RESUMABLE_ITEMS;
-    const row = exec(
-      `SELECT (SELECT COUNT(*) FROM queue_item INDEXED BY ${ei} WHERE ${ew} AND concurrency_key IS NULL) AS e,
-              (SELECT MIN(score) FROM queue_item INDEXED BY ${pi} WHERE ${pw} AND concurrency_key IS NULL) AS h,
-              (SELECT MIN(score) FROM queue_item INDEXED BY ${ri} WHERE ${rw} AND concurrency_key IS NULL) AS rh,
-              (SELECT executing FROM queue_lane WHERE lane = '') AS re,
-              (SELECT head FROM queue_lane WHERE lane = '') AS rhd,
-              (SELECT rhead FROM queue_lane WHERE lane = '') AS rrh,
-              EXISTS (SELECT 1 FROM queue_lane WHERE lane = '') AS held`
-    )[0]!;
-    const want = expected(Number(row.e), row.h ?? null, row.rh ?? null);
-    const held = Number(row.held) === 1 ? record(row.re ?? 0, row.rhd ?? null, row.rrh ?? null) : undefined;
-    repair(sql, "", held, want, fixed);
-    cursor = "";
-  }
+  // The default lane has no record (see `LANE_TRIGGERS`), and admission
+  // reads none for it, so the check starts past it.
+  let cursor = after ?? "";
   while (rowsRead < budget) {
     const step = laneStep(exec, cursor);
     for (const [key, { held, want }] of step.lanes) repair(sql, key, held, want, fixed);

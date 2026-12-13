@@ -98,7 +98,8 @@ The engine learns about an app three ways, and any one is enough:
 
 The manifest carries task ids, queues and their limits, retry settings, and
 schedules. Queue limits an app declares are pushed to the queues when it
-registers. Schedules it declares start ticking.
+registers; a manifest whose queue concurrency is not a whole number of at least
+1 is refused whole. Schedules it declares start ticking.
 
 ### What changes inside a task
 
