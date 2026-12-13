@@ -323,7 +323,7 @@ function StatTiles({ metrics, range }: { metrics: RunsMetrics; range: MetricsRan
       <StatTile
         label="Failed"
         value={totals.failed.toLocaleString()}
-        hint={finished === 0 ? "no finished runs" : `of ${finished.toLocaleString()} finished`}
+        hint={finished === 0 ? "no finished runs" : `of ${finished.toLocaleString()} finished, listed in the last ${range}`}
         tone={totals.failed > 0 ? "error" : undefined}
       />
       <StatTile
@@ -338,7 +338,7 @@ function StatTiles({ metrics, range }: { metrics: RunsMetrics; range: MetricsRan
       <StatTile
         label="Success rate"
         value={finished === 0 ? "n/a" : `${Math.round((totals.completed / finished) * 100)}%`}
-        hint="completed of finished"
+        hint={`completed of finished, listed in the last ${range}`}
       />
       <StatTile
         label="Busiest task"
