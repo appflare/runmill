@@ -3042,6 +3042,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .toArray().length;
         if (meta > 0) {
           const v = metaGet(this.#sql, "format_version");
+          // Every engine writes a positive integer in its plain decimal form.
+          // Anything else is a damaged row, refused like a run key with no
+          // numeric format, and on every call for the same reason.
+          if (v !== undefined && !/^[1-9][0-9]*$/.test(v)) {
+            throw new EngineError(`this object's "format_version" row holds ${JSON.stringify(v)}, which is not a format`);
+          }
           format = v === undefined ? undefined : Number(v);
         } else {
           const held = this.#kv.get<RunKeyValue>(RUN_KEY);
