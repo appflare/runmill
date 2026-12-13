@@ -129,6 +129,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
   than the budget still answers `400` (`IndexWindowTooWideError`).
 - A schedule more than 1,000 ticks late fires once, for the latest tick.
   Schedule leases on the hub are spread over a quarter of an hour.
+- The schedule watchdog no longer reports a schedule as missed because one
+  kick went unanswered: a healthy schedule that was slow to answer, and whose
+  renewal was lost, was reported to the alert rule though it missed nothing.
+  The hub now reports an unreachable schedule only when a second sweep in a
+  row, 15 minutes later, also gets no answer and nothing came from the
+  schedule in between, so one that is truly gone is reported a sweep later
+  than before. Late ticks a kick finds are reported even when its answer is
+  lost: the schedule hands them to the next sweep's kick. An answer that
+  arrives after the hub stopped waiting is recorded if the hub object has not
+  restarted in the meantime.
 - `run.failed` is alerted once per run, and a schedule's "failing" and
   "payload missing" reports once per run of failures or lost payload copy.
   A schedule's report is marked sent only after the alert hub took it, and
