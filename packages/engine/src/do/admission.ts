@@ -17,11 +17,15 @@
  * `queue_item_due`, and a dispatch with nothing due reads no lane at all.
  *
  * When something is due, admission reads the lanes that can take something,
- * not every lane with a waiting item. Each lane that holds an executing or a
- * waiting item has a record in `queue_lane`: its executing
+ * not every lane with a waiting item. Each keyed lane (one with a concurrency
+ * key) that holds a waiting item has a record in `queue_lane`: its executing
  * count and the lowest score among its waiting items, and among the ones that
  * spend no rate token. Triggers on `queue_item` keep it in step inside the
- * statement that changes an item. The records are indexed by executing count
+ * statement that changes an item. The default lane, of the items with no
+ * key, has no record: it is one lane, so admission reads its head with a
+ * seek and counts its executing items up to the limit, at most the limit's
+ * worth of rows, rather than pay for a record rewritten on almost every
+ * change of an item. The records are indexed by executing count
  * and then head, so for each executing count below the limit the lanes with a
  * due item are one range: lanes at their limit are never read, however many
  * there are, and the limit is not stored, so changing it needs nothing
@@ -89,14 +93,18 @@ function laneOfKey(key: unknown): Lane {
 }
 
 /**
- * Executing items in one lane, from its record: one row. A lane without a
- * record has fewer than `LANE_RECORD_FLOOR` executing, one or none, counted
- * through `queue_item_executing` in at most two rows.
+ * Executing items in one lane, counted as far as `limit` (a lane at `limit`
+ * reads as `limit`, whatever it holds past it). A keyed lane's comes from its
+ * record, one row; a keyed lane without a record has fewer than
+ * `LANE_RECORD_FLOOR` executing, one or none, counted through
+ * `queue_item_executing` in at most two rows. The default lane has no record
+ * and is counted through the index, at most `limit` rows.
  */
-export function laneExecuting(sql: SqlStorage, lane: Lane): number {
+export function laneExecuting(sql: SqlStorage, lane: Lane, limit: number): number {
+  if (lane === undefined) return executingUpTo(sql, undefined, limit);
   const row = sql.exec(`SELECT executing FROM queue_lane WHERE lane = ?`, laneKey(lane)).toArray()[0];
-  if (row !== undefined) return Number(row.executing);
-  return executingUpTo(sql, lane, LANE_RECORD_FLOOR);
+  if (row !== undefined) return Math.min(Number(row.executing), limit);
+  return Math.min(executingUpTo(sql, lane, LANE_RECORD_FLOOR), limit);
 }
 
 /** A lane's executing items, counted up to `cap` through `queue_item_executing`. */
@@ -125,7 +133,7 @@ interface RoomyLane {
 }
 
 /**
- * Lanes with fewer than `limit` executing and a due waiting item (a due
+ * Keyed lanes with fewer than `limit` executing and a due waiting item (a due
  * resumable one with `resumable`), from their records.
  *
  * The index orders records by executing count and then head, so the read
@@ -307,8 +315,9 @@ class DueLane {
 /**
  * Pick the due waiting items that may start now, in the order they are
  * admitted. `limit` is the per-lane concurrency and `budget` the rate tokens
- * left in the window (`Infinity` without a rate limit). Each lane's executing
- * count comes from its record. `fresh` says which admitted items spend a
+ * left in the window (`Infinity` without a rate limit). Each keyed lane's
+ * executing count comes from its record; the default lane's is counted, and
+ * only when it has a due head. `fresh` says which admitted items spend a
  * token.
  *
  * Only lanes with room and a due item are read; a lane at its limit admits
@@ -347,9 +356,16 @@ export function admitDue(
       roomyLanes(sql, now, limit, false, budget + resumable.length).filter((l) => !keys.has(laneKey(l.lane)))
     );
   }
+  // The default lane is one more lane to consider whatever the budget: a lane
+  // read that admits nothing changes nothing (see above).
+  const fallback = dueHead(sql, now, undefined, budget === 0);
+  if (fallback !== undefined) {
+    const running = executingUpTo(sql, undefined, limit);
+    if (running < limit) found = [...found, { lane: undefined, executing: running }];
+  }
   const executing = new Map<Lane, number>();
   const lanes = found
-    .map((l) => ({ ...l, head: dueHead(sql, now, l.lane, budget === 0) }))
+    .map((l) => ({ ...l, head: l.lane === undefined ? fallback : dueHead(sql, now, l.lane, budget === 0) }))
     .filter((l): l is RoomyLane & { head: Position } => l.head !== undefined)
     .sort((a, b) => compare(a.head, b.head))
     .map((l) => {
@@ -502,22 +518,11 @@ export function checkLaneRange(
   const fixed: LaneFix[] = [];
   let cursor = after;
   if (cursor === undefined) {
-    // The default lane, on its own: its items have no key to range over.
-    const [ei, ew] = EXECUTING_ITEMS;
-    const [pi, pw] = PENDING_ITEMS;
-    const [ri, rw] = RESUMABLE_ITEMS;
-    const row = exec(
-      `SELECT (SELECT COUNT(*) FROM queue_item INDEXED BY ${ei} WHERE ${ew} AND concurrency_key IS NULL) AS e,
-              (SELECT MIN(score) FROM queue_item INDEXED BY ${pi} WHERE ${pw} AND concurrency_key IS NULL) AS h,
-              (SELECT MIN(score) FROM queue_item INDEXED BY ${ri} WHERE ${rw} AND concurrency_key IS NULL) AS rh,
-              (SELECT executing FROM queue_lane WHERE lane = '') AS re,
-              (SELECT head FROM queue_lane WHERE lane = '') AS rhd,
-              (SELECT rhead FROM queue_lane WHERE lane = '') AS rrh,
-              EXISTS (SELECT 1 FROM queue_lane WHERE lane = '') AS held`
-    )[0]!;
-    const want = expected(Number(row.e), row.h ?? null, row.rh ?? null);
-    const held = Number(row.held) === 1 ? record(row.re ?? 0, row.rhd ?? null, row.rrh ?? null) : undefined;
-    repair(sql, "", held, want, fixed);
+    // The default lane never has a record (see `LANE_TRIGGERS`): one found
+    // here goes.
+    const row = exec(`SELECT executing, head, rhead FROM queue_lane WHERE lane = ''`)[0];
+    const held = row === undefined ? undefined : record(row.executing ?? 0, row.head ?? null, row.rhead ?? null);
+    repair(sql, "", held, undefined, fixed);
     cursor = "";
   }
   while (rowsRead < budget) {

@@ -8909,7 +8909,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const limit = this.#concurrency();
       for (const { lane, n } of wanted.values()) {
-        if (laneExecuting(this.#sql, lane) + n > limit) return false;
+        if (laneExecuting(this.#sql, lane, limit) + n > limit) return false;
       }
       const rate = this.#rateLimit();
       return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
@@ -9057,7 +9057,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return lease;
       }
       // A resuming run competes only inside its own lane.
-      if (laneExecuting(this.#sql, row.concurrencyKey) < this.#concurrency()) {
+      const limit = this.#concurrency();
+      if (laneExecuting(this.#sql, row.concurrencyKey, limit) < limit) {
         // The lease starts now. The stamp left from the item's last admission
         // can be hours old, and the next dispatch would read it as an expired
         // lease and send this run a start and a resume it does not need. The

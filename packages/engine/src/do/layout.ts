@@ -234,8 +234,9 @@ export const TABLES = {
   //   bills an index entry it inserts, not one it removes). A run admitted
   //   as it is enqueued is in two indexes, `queue_item_lease` and
   //   `queue_item_executing`, and never in a waiting one.
-  // - A lane has a record only while it has a waiting item or two or more
-  //   executing (`LANE_TRIGGERS`), so a quiet lane writes none.
+  // - A keyed lane has a record only while it has a waiting item or two or
+  //   more executing (`LANE_TRIGGERS`), so a quiet lane writes none; the
+  //   default lane never has one.
   queue_item: {
     table: `CREATE TABLE IF NOT EXISTS queue_item (
       run_id TEXT PRIMARY KEY,

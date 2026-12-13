@@ -301,8 +301,8 @@ describe("lane records kept by the triggers", () => {
                 // `acquire` asks the lane's record, then moves the item.
                 const lane = laneOf(item.k);
                 const counted = recomputeAllLanes(sql).find((r) => r.lane === (lane === undefined ? "" : `.${lane}`));
-                expect(laneExecuting(sql, lane), label).toBe(counted?.executing ?? 0);
-                sql.exec(MOVES.setState, laneExecuting(sql, lane) < limit ? "executing" : "pending", item.run_id);
+                expect(laneExecuting(sql, lane, limit), label).toBe(Math.min(counted?.executing ?? 0, limit));
+                sql.exec(MOVES.setState, laneExecuting(sql, lane, limit) < limit ? "executing" : "pending", item.run_id);
                 break;
               }
               case "requeue":

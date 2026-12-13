@@ -9,6 +9,7 @@ import superjson from "superjson";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queueDOName, runDOName, type QueueStats, type RunId, type RunSnapshot } from "../src/index";
 import { expectQueueLanesInStep, storedLanes } from "./lanes";
+import { slotHold } from "./fixtures/worker";
 
 interface QueueStub {
   enqueue(item: {
@@ -71,6 +72,31 @@ describe("lane records on a live queue shard", () => {
       storedLanes(state.storage.sql)
     );
     expect(left).toEqual([]);
+  });
+
+  it("keep none for the default lane, with runs waiting behind a full slot", async () => {
+    const e = `lr${++uniq}`;
+    const name = queueDOName(e, "solo");
+    const q = stub<QueueStub>(name);
+    slotHold.release = undefined;
+    await q.enqueue({ env: e, queue: "solo", taskId: "hold-slot", payload: payload(null) });
+    await waitFor(async () => slotHold.release, (r) => r !== undefined);
+    const ids: RunId[] = [];
+    for (let i = 0; i < 3; i++) {
+      ids.push((await q.enqueue({ env: e, queue: "solo", taskId: "simple", payload: payload({ n: i }) })).runId);
+    }
+    const records = () =>
+      runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) => storedLanes(state.storage.sql));
+    expect(await q.stats()).toMatchObject({ executing: 1, pending: 3 });
+    expect(await records()).toEqual([]);
+    slotHold.release!();
+    // The backlog drains through the one slot, counted from the items.
+    await waitFor(() => q.stats(), (s) => s.executing === 0 && s.pending === 0);
+    for (const runId of ids) {
+      const snap = await stub<{ getState(): Promise<RunSnapshot> }>(runDOName(e, runId)).getState();
+      expect(snap.status).toBe("completed");
+    }
+    expect(await records()).toEqual([]);
   });
 
   it("puts right a record that drifted, and the lane it held back runs", async () => {
