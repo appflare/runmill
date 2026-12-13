@@ -1,8 +1,9 @@
 /**
  * What a queue shard's `stats` reads, counted with the write meter. A
  * dashboard polls it on every shard, so no call may read the backlog every
- * time: its counts are paced as the depth sample's are, and `lanes` is a
- * seek per lane up to `LANES_COUNTED`.
+ * time: each figure, `lanes` with the counts, is paced as the depth sample's
+ * counts are (a figure of n is at most n ms old), and `lanes` is a seek or
+ * two per lane up to `LANES_COUNTED`.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -19,6 +20,7 @@ interface QueueStub {
   enqueue(item: Record<string, unknown>): Promise<unknown>;
   configureQueue(args: unknown): Promise<void>;
   stats(): Promise<QueueStats>;
+  destroySelf(): Promise<{ destroyed: boolean }>;
 }
 
 const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at, seq, resume_at)
@@ -64,7 +66,7 @@ async function shard(fill: Fill) {
   } finally {
     meter.paused = false;
   }
-  return { q, obj: id.toString() };
+  return { q, obj: id.toString(), e, queue };
 }
 
 /** One `stats` call: its result and the rows it read. */
@@ -92,30 +94,64 @@ describe("a queue shard's stats", () => {
         // Half the backlog on the default lane, half over twenty keys.
         ...range(size / 2, (): Fill[number] => ["pending", null]),
         ...range(size / 2, (i): Fill[number] => ["pending", `k${i % 20}`]),
-        ...range(100, (): Fill[number] => ["executing", null]),
-        // Ten lanes held only by parked runs.
-        ...range(200, (i): Fill[number] => ["parked", `p${i % 10}`]),
+        ...range(1_000, (): Fill[number] => ["executing", null]),
+        // Runs parked under ten keys of their own: a parked item belongs
+        // to no lane, so these add none.
+        ...range(2_000, (i): Fill[number] => ["parked", `p${i % 10}`]),
       ]);
       // The first call counts, as the depth sample's first count does.
       const first = await statsCall(s);
-      expect(first.stats).toMatchObject({ pending: size + 1, executing: 100, parked: 200, duePending: size, lanes: 31 });
-      // The next, inside the pace, counts again only what is below
-      // `QUEUE_DEPTH_EXACT_BELOW` (the 100 executing and 200 parked, a row
-      // each), walks the lanes and reads the parked runs' keys.
+      expect(first.stats).toMatchObject({ pending: size + 1, executing: 1_000, parked: 2_000, duePending: size, lanes: 21 });
+      // The next, inside the pace of every count but `lanes` (21 lanes, 21
+      // ms), reads no item; at most it walks the lanes again.
       const next = await statsCall(s);
-      expect(next.stats).toMatchObject({ pending: size + 1, executing: 100, parked: 200, duePending: size, lanes: 31 });
-      expect(next.read, JSON.stringify(next.by)).toBeLessThanOrEqual(600);
+      expect(next.stats).toMatchObject({ pending: size + 1, executing: 1_000, parked: 2_000, duePending: size, lanes: 21 });
+      expect(next.read, JSON.stringify(next.by)).toBeLessThanOrEqual(100);
       later.push(next.read);
     }
-    expect(later[1]).toBe(later[0]);
+    // Printed for the record of what a call reads.
+    console.log(`rows a second stats call read, at 3,000 and 30,000 waiting: ${JSON.stringify(later)}`);
   });
 
-  it("counts lanes a seek each, as far as its ceiling", { timeout: 60_000 }, async () => {
+  it("counts lanes a seek or two each, as far as its ceiling, and not again inside the pace", { timeout: 60_000 }, async () => {
     const s = await shard(range(LANES_COUNTED + 500, (i): Fill[number] => ["pending", `k${i}`]));
-    await statsCall(s);
+    const first = await statsCall(s);
+    expect(first.stats.lanes).toBe(LANES_COUNTED);
+    // A few rows per lane walked, not one per item.
+    const walked = Object.entries(first.by)
+      .filter(([sql]) => sql.startsWith("WITH RECURSIVE walk"))
+      .reduce((n, [, rows]) => n + rows, 0);
+    expect(walked, JSON.stringify(first.by)).toBeGreaterThan(0);
+    expect(walked, JSON.stringify(first.by)).toBeLessThanOrEqual(4 * LANES_COUNTED);
+    // A count of 1,000 lanes stands for a second.
     const next = await statsCall(s);
     expect(next.stats.lanes).toBe(LANES_COUNTED);
-    // A few rows per lane walked, not one per item.
-    expect(next.read, JSON.stringify(next.by)).toBeLessThanOrEqual(4 * LANES_COUNTED);
+    expect(next.read, JSON.stringify(next.by)).toBeLessThanOrEqual(20);
+    console.log(`rows a stats call read at ${LANES_COUNTED + 500} lanes: first ${first.read}, then ${next.read}`);
+  });
+
+  it("paces a small count as it does a large one: a count of n is at most n ms old", { timeout: 60_000 }, async () => {
+    const s = await shard([
+      ...range(300, (): Fill[number] => ["executing", null]),
+      ...range(600, (i): Fill[number] => ["parked", `p${i % 10}`]),
+    ]);
+    const first = await statsCall(s);
+    expect(first.stats).toMatchObject({ executing: 300, parked: 600, lanes: 1 });
+    // Counted every call, the two would read 900 rows again. Inside 300
+    // ms neither is; a slower second call may count the executing again.
+    const next = await statsCall(s);
+    expect(next.stats).toMatchObject({ executing: 300, parked: 600, lanes: 1 });
+    expect(next.read, JSON.stringify(next.by)).toBeLessThanOrEqual(400);
+  });
+
+  it("forgets its counts when its storage is cleared", { timeout: 60_000 }, async () => {
+    const s = await shard(range(2_000, (i): Fill[number] => ["parked", `p${i % 10}`]));
+    expect((await s.q.stats()).parked).toBe(2_000);
+    expect(await s.q.destroySelf()).toEqual({ destroyed: true });
+    await s.q.configureQueue({ env: s.e, queue: s.queue, config: { concurrency: 1 } });
+    await s.q.enqueue({ env: s.e, queue: s.queue, taskId: "simple", payload: superjson.stringify({ n: 0 }), delay: 86_400_000 });
+    // Inside the 2-second pace of the count of 2,000 parked runs, which
+    // went with the storage.
+    expect(await s.q.stats()).toMatchObject({ pending: 1, executing: 0, parked: 0, duePending: 0, lanes: 1 });
   });
 });

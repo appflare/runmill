@@ -373,8 +373,11 @@ describe("queue depth samples", () => {
 
   it("records a sample on enqueue and keeps the peak of a burst", async () => {
     const q = stub<QueueStub>(queueDOName(testEnv, "simple"));
-    // Delayed items stay pending, so the burst is what the sample sees.
+    // Delayed items stay pending, so the burst is what the sample sees. A
+    // count of n stands for n milliseconds, so the enqueues are spaced past
+    // that for each to be counted.
     for (let i = 0; i < 3; i++) {
+      await new Promise((r) => setTimeout(r, 10));
       await q.enqueue({
         env: testEnv,
         queue: "simple",
@@ -408,6 +411,10 @@ describe("queue depth samples", () => {
     for (let i = 0; i < 100; i++) {
       await q.enqueue({ env: testEnv, queue: "burstq", taskId: "simple", payload: payload({ n: i }), delay: 7_200_000 });
     }
+    // A count of n stands for n milliseconds, so the burst's last counts may
+    // trail it; one more enqueue past that pace is counted, at 101.
+    await new Promise((r) => setTimeout(r, 150));
+    await q.enqueue({ env: testEnv, queue: "burstq", taskId: "simple", payload: payload({ n: 100 }), delay: 7_200_000 });
     // At one, two, four and so on to 64: a row per doubling of the height.
     expect(writes.length).toBeLessThanOrEqual(8);
     const stored = async () =>
@@ -418,12 +425,12 @@ describe("queue depth samples", () => {
     // peak in memory on top of it.
     const held = (await stored()).at(-1)!;
     expect(Number(held.pending)).toBeGreaterThanOrEqual(50);
-    expect((await q.depthSeries()).at(-1)).toMatchObject({ at: held.at, pending: 100 });
+    expect((await q.depthSeries()).at(-1)).toMatchObject({ at: held.at, pending: 101 });
     // The next bucket's first dispatch writes the peak of the one before.
     await q.advanceClock(QUEUE_DEPTH_SAMPLE_MS);
     const rows = await stored();
-    expect(rows.find((r) => r.at === held.at)).toMatchObject({ pending: 100 });
-    expect(rows.at(-1)).toMatchObject({ pending: 100 });
+    expect(rows.find((r) => r.at === held.at)).toMatchObject({ pending: 101 });
+    expect(rows.at(-1)).toMatchObject({ pending: 101 });
   });
 
   it("a new instance does not write a bucket's row again when it holds the same", { timeout: 60_000 }, async () => {

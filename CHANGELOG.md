@@ -47,6 +47,14 @@ describes what this release does rather than what it changes.
   when the shard empties, and once more when the next minute opens with the
   minute's closing peak; so a busy shard writes a few rows a minute for it,
   shared by every run in the minute.
+- **A queue's stats read no backlog on every call.** Each figure a shard
+  reports (`pending`, `executing`, `parked`, `duePending`, `lanes`) is
+  counted again once it is as many milliseconds old as it is large, and a
+  figure of zero on every read, so the figures of one read can come from
+  different moments. `lanes` counts lanes holding a waiting or executing
+  run, up to 1,000 per shard; a lane whose runs are all parked is not
+  counted. The depth sample and the `queue.depth` alert count on the same
+  pace.
 - A queue's `concurrency` must be a whole number of at least 1 wherever it
   reaches the engine: `createRunmill`, an app's manifest (`registerApp`
   refuses the whole manifest) and a queue shard's own configuration all

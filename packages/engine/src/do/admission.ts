@@ -497,23 +497,19 @@ export function countDue(sql: SqlStorage, now: number): number {
   return Number(row.n);
 }
 
-/**
- * How far `countLanes` counts, and how many parked items it reads for the
- * lanes only parked runs hold. Past either the figure is a floor.
- */
+/** How far `countLanes` counts: past it the figure is a floor. */
 export const LANES_COUNTED = 1_000;
 
 /**
- * Distinct lanes holding items, the default lane one of them, counted as far
- * as `LANES_COUNTED`. The keys of waiting and executing items are walked
- * from one key to the next through `queue_item_lane` and
- * `queue_item_executing`, a seek per lane rather than a row per item; the
- * default lane is a seek on each of its indexes. A lane whose items are all
- * parked is in no index by its key, so the first `LANES_COUNTED` parked
- * items are read for theirs. So a count reads at most a few rows per lane up
- * to the ceiling and `LANES_COUNTED` parked items, whatever the backlog; a
- * shard with more lanes reads as `LANES_COUNTED`, and one with more parked
- * items may leave out a lane only its later parked items hold.
+ * Distinct lanes holding a waiting or executing item, the default lane one
+ * of them, counted as far as `LANES_COUNTED`. The keys of waiting and
+ * executing items are walked from one key to the next through
+ * `queue_item_lane` and `queue_item_executing`, a seek per lane rather than
+ * a row per item; the default lane is a seek on each of its indexes. A
+ * parked item belongs to no lane until it asks for its slot back, so a lane
+ * whose items are all parked is not counted. So a count reads at most a
+ * few rows per lane up to the ceiling, whatever the backlog, and a shard
+ * with more lanes reads as `LANES_COUNTED`.
  */
 export function countLanes(sql: SqlStorage): number {
   const cap = LANES_COUNTED;
@@ -544,17 +540,7 @@ export function countLanes(sql: SqlStorage): number {
         )
         .toArray()[0]!.d
     ) === 1;
-  let lanes = keys.size + (unkeyed ? 1 : 0);
-  if (lanes >= cap) return cap;
-  let parkedDefault = false;
-  for (const r of sql
-    .exec(`SELECT concurrency_key AS k FROM queue_item INDEXED BY queue_item_park WHERE state = 'parked' LIMIT ?`, cap)
-    .toArray()) {
-    if (r.k === null) parkedDefault = true;
-    else keys.add(String(r.k));
-  }
-  lanes = keys.size + (unkeyed || parkedDefault ? 1 : 0);
-  return Math.min(lanes, cap);
+  return Math.min(keys.size + (unkeyed ? 1 : 0), cap);
 }
 
 /** One lane's record as `queue_lane` holds it. */

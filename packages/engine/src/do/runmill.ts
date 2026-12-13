@@ -724,17 +724,28 @@ export interface QueueStats {
   parked: number;
   /** Pending items whose score is already due at the queue's virtual now. */
   duePending: number;
-  /** Distinct lanes holding items. Runs without a concurrency key form one lane. */
+  /**
+   * Distinct lanes holding a waiting or executing item. Runs without a
+   * concurrency key form one lane; a parked item belongs to none.
+   */
   lanes: number;
   /** A paused queue accepts enqueues but admits nothing. */
   paused: boolean;
 }
 
-/** A queue shard's last count of something, and when it was taken. See `#paced`. */
+/**
+ * A queue shard's last count of something, and when it was taken. A count of
+ * `n` is taken again once it is `n` milliseconds old, and a count of zero
+ * every time it is asked for. See `#paced`.
+ */
 interface PacedCount {
   /** Real time of the count, or undefined before the first. */
   at?: number;
   n: number;
+}
+
+function freshCounts(): Record<"pending" | "executing" | "parked" | "due" | "lanes", PacedCount> {
+  return { pending: { n: 0 }, executing: { n: 0 }, parked: { n: 0 }, due: { n: 0 }, lanes: { n: 0 } };
 }
 
 /** One depth reading from a single queue shard's ring buffer. */
@@ -2023,18 +2034,6 @@ const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
  */
 const QUEUE_DEPTH_SAMPLES = 288;
 /**
- * A depth count reads every waiting item, and another every executing item.
- * A queue shard that held fewer than `QUEUE_DEPTH_EXACT_BELOW` at its last
- * count counts on every dispatch, as it always did. A deeper one counts on the
- * first dispatch of each sample bucket and otherwise waits one millisecond of
- * real time per item it last counted, so counting costs it about one item
- * read per millisecond however deep it gets, and at least one reading per
- * bucket. Each count is paced on its own size. The stored reading is the
- * bucket's peak of the counts taken, so on a deep queue a swing that rises
- * and falls between two counts inside one bucket shows lower than it peaked.
- */
-const QUEUE_DEPTH_EXACT_BELOW = 1_000;
-/**
  * Expired index or tag rows one retention cleanup deletes. A cleanup that
  * fills the batch runs again on the next write; one that does not waits for
  * the interval below. Either way a write pays for at most this many rows.
@@ -2722,16 +2721,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #depthStored?: QueueDepthSample;
     /**
      * Real time and result of this shard's last count of its waiting,
-     * executing, parked and due items, each paced on its own size (see
-     * `QUEUE_DEPTH_EXACT_BELOW` and `#paced`). The depth sample and `stats`
-     * share them.
+     * executing, parked and due items and its lanes, each paced on its own
+     * size (see `#paced`). The depth sample and `stats` share them.
      */
-    #counted = {
-      pending: { n: 0 } as PacedCount,
-      executing: { n: 0 } as PacedCount,
-      parked: { n: 0 } as PacedCount,
-      due: { n: 0 } as PacedCount,
-    };
+    #counted = freshCounts();
     /**
      * Dispatches whose run could not be read, by run and lease, with when to
      * ask again; see `#sweepLostDispatch`. In memory: an evicted instance
@@ -6029,6 +6022,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#eventSeq = undefined;
       this.#runRecord = undefined;
       this.#defaultExecuting = undefined;
+      // A queue shard's counts and depth peak in memory are of the storage
+      // just deleted: kept, a stats call would report the old figures, and
+      // the next bucket's close would write the old peak into the new store.
+      this.#counted = freshCounts();
+      this.#depthSample = undefined;
+      this.#depthStored = undefined;
+      this.#laneCheckAt = undefined;
     }
 
     /**
@@ -9660,18 +9660,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#assertRole("queue", "stats");
       // A dashboard polls this on every shard, so no figure reads the
-      // backlog on every call. The four counts are paced as the depth
-      // sample's are, and share its last results: exact below
-      // `QUEUE_DEPTH_EXACT_BELOW`, and past it at most as many milliseconds
-      // old as the figure is large. `lanes` is counted a seek per lane, up
-      // to `LANES_COUNTED` (see `countLanes`).
+      // backlog on every call. Each figure is paced on its own size, as the
+      // depth sample's counts are, and shares their last results: a figure
+      // of n is at most n milliseconds old, and zero is always counted. So
+      // the figures of one call can come from different moments, and need
+      // not add up (`duePending` above `pending`, say). `lanes` is counted a
+      // seek or two per lane, up to `LANES_COUNTED` (see `countLanes`).
       const now = this.#now();
       return {
         pending: this.#paced(this.#counted.pending, () => countWaiting(this.#sql)),
         executing: this.#paced(this.#counted.executing, () => countExecuting(this.#sql)),
         parked: this.#paced(this.#counted.parked, () => countParked(this.#sql)),
         duePending: this.#paced(this.#counted.due, () => countDue(this.#sql, now)),
-        lanes: countLanes(this.#sql),
+        lanes: this.#paced(this.#counted.lanes, () => countLanes(this.#sql)),
         paused: this.#paused(),
       };
     }
@@ -10823,9 +10824,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
       let last = this.#depthSample;
       // The two counts read every waiting and executing item, through their
-      // indexes rather than the whole table. On a deep queue both are paced
-      // (see `QUEUE_DEPTH_EXACT_BELOW`) and the last readings stand in
-      // between; a new bucket always gets fresh ones. The executing count is
+      // indexes rather than the whole table. Both are paced (see `#paced`)
+      // and the last readings stand in between; a new bucket always gets
+      // fresh ones. The executing count is
       // not small by construction: each concurrency key is its own lane with
       // the full limit, so a shard with many keys can hold many times the
       // limit executing, and counting it on every dispatch cost such a shard
@@ -10871,15 +10872,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * A count paced on its own size (see `QUEUE_DEPTH_EXACT_BELOW`): `count`
-     * again when the last result was below `QUEUE_DEPTH_EXACT_BELOW`, when
-     * `fresh`, or once a millisecond of real time per item last counted has
-     * passed; the last result otherwise. So a figure past the threshold is
-     * at most as many milliseconds old as it is large.
+     * A count paced on its own size: the last result while it is younger, in
+     * milliseconds of real time, than the number it found; `count` again
+     * once it is that old, when it found nothing, or when `fresh`. So a
+     * figure of n is at most n milliseconds old (10 seconds at 10,000), zero
+     * is always counted, and a count that reads a row per item costs the
+     * shard about a row per millisecond however large it gets. On a queue
+     * that changes faster than that, the depth sample's peak of the counts
+     * taken in a bucket can show a swing between two counts lower than it
+     * peaked.
      */
     #paced(held: PacedCount, count: () => number, fresh = false): number {
       const real = Date.now();
-      if (!fresh && held.at !== undefined && held.n >= QUEUE_DEPTH_EXACT_BELOW && real - held.at < held.n) {
+      if (!fresh && held.at !== undefined && held.n > 0 && real - held.at < held.n) {
         return held.n;
       }
       held.n = count();
@@ -10988,9 +10993,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * hub-initiated chain would deadlock on a reentrant call.
      *
      * `depth` is the depth sample's reading, so the check reads nothing of
-     * its own. Below `QUEUE_DEPTH_EXACT_BELOW` that reading is exact on every
-     * dispatch; above it the reading is paced, so on a deep queue an alert
-     * fires or clears at most one pacing interval (a millisecond per item last
+     * its own. That reading is paced (see `#paced`), so an alert fires or
+     * clears at most one pacing interval (a millisecond per item last
      * counted, and never past the sample bucket) after the depth crossed.
      */
     #checkDepth(depth: number): void {

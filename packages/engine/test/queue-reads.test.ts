@@ -10,8 +10,8 @@
  * shard's instance and kept; each test here holds one of them to the same
  * rows behind 100 items as behind 3,000, or at a limit of 5,000. The
  * shard's depth count reads every waiting and executing item on purpose, at
- * its own pace (see `QUEUE_DEPTH_EXACT_BELOW`), so its two statements are
- * left out.
+ * its own pace (see `#paced` in `runmill.ts`), so its two statements and
+ * the depth row it writes are left out.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -33,8 +33,13 @@ interface QueueStub {
 const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at, seq)
   VALUES (?, 'simple', 'null', ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-/** The depth sample's counts, which read the backlog on purpose. */
-const DEPTH_COUNT = /^SELECT COUNT\(\*\) AS n FROM queue_item INDEXED BY queue_item_(lane|lease) WHERE state = '(pending|executing)'$/;
+/**
+ * The depth sample's counts, which read the backlog on purpose, and its row,
+ * which it writes when a count it took doubles what the row holds: on the
+ * time its paced counts were taken, not on the backlog.
+ */
+const DEPTH_COUNT =
+  /^SELECT COUNT\(\*\) AS n FROM queue_item INDEXED BY queue_item_(lane|lease) WHERE state = '(pending|executing)'$|^INSERT INTO queue_depth /;
 
 interface Fill {
   /** run id, score, state, started, concurrency key, dispatch_ack, leased_at */

@@ -1148,23 +1148,24 @@ A sharded queue is one row whose counts are summed over its shards.
 | `pending` | number | Items admitted to the queue but not started, including delayed ones |
 | `executing` | number | Runs holding a concurrency slot |
 | `parked` | number | Runs waiting on a sleep, waitpoint, retry delay, child runs, or a task no deployed code serves |
-| `lanes` | number | Distinct lanes holding items, summed over shards. Runs without a key form one lane per shard |
+| `lanes` | number | Distinct lanes holding a waiting or executing item, summed over shards. Runs without a key form one lane per shard; a lane whose runs are all parked is not counted |
 | `paused` | boolean | Whether the queue admits work. True only when every shard is paused |
 | `concurrency` | number | Configured concurrency limit for the whole queue, `100` by default |
 | `rateLimit` | object? | `{ max, per }` with `per` in milliseconds, when configured |
 | `shards` | number | Durable Objects the queue spreads across, `1` by default |
 
-A shard's counts are exact while they are below 1,000. Past that a shard
-counts again at most once per millisecond per item it last counted, so a
-figure can be as many milliseconds old as it is large: up to 10 seconds at
-10,000. `lanes` is counted up to 1,000 per shard, and a lane that holds only
-parked runs is found among the shard's first 1,000 parked runs, so past either
-it is a floor. Polling this endpoint therefore costs reads that do not grow
-with the backlog.
+Each figure a shard reports is counted again once it is as many milliseconds
+old as it is large, and a figure of zero is counted on every read: a count of 3
+is at most 3 ms old, one of 10,000 up to 10 seconds. Each figure keeps its own
+pace, so the figures of one read can come from different moments and need not
+add up. `lanes` is counted up to 1,000 per shard, and past that it is a floor.
+Polling this endpoint therefore costs reads that do not grow with the backlog
+or with how often it is polled.
 
 ## POST /api/queues/:name/pause
 
-Stops admissions on the queue and returns its fresh stats. Triggers still
+Stops admissions on the queue and returns its stats, as fresh as
+[`GET /api/queues`](#get-apiqueues) reads them. Triggers still
 enqueue and deduplicate, executing runs finish, and parked runs may still
 resume. A sharded queue is paused on every shard. Authentication requires admin
 credentials.

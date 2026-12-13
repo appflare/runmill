@@ -229,8 +229,9 @@ time.
 
 `queues.list()` reports a sharded queue as one row with its shards summed.
 `lanes` counts the default lane once per shard that holds unkeyed work, so it
-can read higher than the number of distinct keys. Each shard counts lanes up
-to 1,000, and a deep shard's counts can be a few seconds old (see
+can read higher than the number of distinct keys, and a lane whose runs are
+all parked is not counted. Each shard counts lanes up to 1,000, and a figure
+can be as many milliseconds old as it is large (see
 [`GET /api/queues`](/docs/reference/http-api#get-apiqueues)). `paused` is true only when
 every shard is paused, and `queues.pause` and `queues.resume` broadcast to all
 of them.
