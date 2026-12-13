@@ -30,13 +30,18 @@ When the alarm fires, the run:
 1. If `archiveTo` names an R2 binding, Runmill writes a JSON summary to
    `runmill/{env}/runs/{YYYY-MM}/{runId}.json`, once. The file contains the
    environment, archive time, run snapshot, and logs. A value the run spilled
-   to R2 that is no longer there stays in the snapshot as its reference, and
-   the summary lists its key under `unreadable`. If the write fails, Runmill
-   keeps the run and tries again later.
+   to R2 that R2 reports is gone stays in the snapshot as its reference, and
+   the summary lists its key under `unreadable`. A spilled value the
+   deployment cannot read because it has no `payloads` option, or no binding
+   by that name, keeps the run instead, as a configuration mistake a deploy
+   fixes; seven days past its deletion time, the run is archived with those
+   values listed under `unreadable` too. If reading a value or writing the
+   summary fails, Runmill keeps the run and tries again later.
 2. It removes the run from each tag index, then from the main index. Live tag
    subscribers receive a `remove` event. If a removal fails, Runmill keeps the
    run, writes back the rows it removed, and tries again later. Tag
-   subscribers then receive the run again.
+   subscribers then receive the run again. The write-back is best-effort: if
+   it fails too, the run can lack a row until its next attempt.
 3. It deletes every object the run spilled to R2 under
    `runmill/spill/{env}/{runId}/`. See [Large
    payloads](/docs/guides/large-payloads).
@@ -45,8 +50,10 @@ When the alarm fires, the run:
 
 A run that Runmill keeps is tried again after as long as it has already waited
 past its deletion time: at least an hour and at most a day, plus up to a
-quarter more at random. The wait about doubles each time, from an hour to a
-day, and runs that finished together do not retry together.
+quarter more at random. When the first attempt fails at the deletion time, the
+wait about doubles each time, from an hour to a day; a first failure that
+comes later waits longer at once. Runs that finished together do not retry
+together.
 
 ## Listing
 
@@ -55,7 +62,8 @@ write is normally the run's start; if that write fails, the run is listed from
 its next status change. Only the run's deletion removes its index and tag
 rows, and retention does not delete a run while it still has one. The index
 and tag objects never decide that a row has expired, so a run kept past its
-retention period stays listed.
+retention period stays listed, though a failed attempt can leave it without a
+tag row until the next one (see step 2 above).
 
 A run keeps the deletion time it was given when it finished. A shorter
 retention period applies to runs that finish after you deploy it.

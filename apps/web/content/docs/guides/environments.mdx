@@ -101,8 +101,9 @@ from the same expression you pass as the name.
 6. `queues` wipes every queue shard, after the runs, so no queue can
    re-dispatch a run that is halfway deleted.
 7. `index` wipes the run index objects whose hour the window covers. From
-   the one or two that a window edge falls in, it removes only the rows
-   listed in the window.
+   those of the one or two hours a window edge falls in, up to eight index
+   objects, it removes only the rows listed in the window, a bounded number
+   per call.
 8. `objects` wipes the alert hub, the waitpoint directory, the batch and
    bulk objects with their directories, and the queue directory. The hub goes last because step 5 reads
    its registry, and each directory is read before it is wiped because it is
@@ -134,7 +135,10 @@ The window decides how long the walk takes rather than whether it finishes.
 Runmill buckets the run index by hour across four shards, so a 90 day window
 visits about 8,600 index objects, spread over as many ticks as that needs. Pass
 a window close to your longest retention period; a narrower one is simply
-faster. Repeating the destroy with a different window is safe.
+faster. Repeating the destroy with a different window is safe, with one
+caveat: a destroy that failed after its `runs` phase leaves the index and tag
+rows of the runs it destroyed listed, until a destroy with the same window or
+a wider one finishes.
 
 ### Emptied, not deleted
 

@@ -73,11 +73,15 @@ Spilled objects are keyed `runmill/spill/{env}/{runId}/{kind}-{suffix}`, where
 run's prefix when it deletes the run, so the bucket follows the same schedule as
 the runs themselves. See [Retention](/docs/guides/retention). If you also
 configure `retention.archiveTo`, the archived summary contains resolved values,
-not references.
+not references, except for a value it cannot read, which it keeps as a
+reference and lists under `unreadable`.
 
-`runs.replay` reuses the source run's payload object instead of copying it, so
-replaying costs no extra storage. Replay a run before retention deletes it: once
-the source run expires, its payload object is gone.
+`runs.replay` copies the source run's payload object for the new run, which
+owns its copy, so pruning the source does not take the replay's payload with
+it. Replay a run before retention deletes it: once the source run expires, its
+payload object is gone. A replay whose source payload object is gone, or made
+on a deployment without the `payloads` option, throws
+`ReplayPayloadUnavailableError` and starts no run.
 
 ## The trigger path
 

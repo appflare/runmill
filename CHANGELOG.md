@@ -104,11 +104,15 @@ describes what this release does rather than what it changes.
   grows from an hour to a day. An environment destroy with a window removes
   the rows of the runs it destroys, and keeps those of runs listed before the
   window. See [Retention](apps/web/content/docs/guides/retention.mdx#listing).
-- A run's archive summary is written once. A spilled value that is gone from
-  R2 stays in it as its reference, listed under `unreadable`, and the run is
-  deleted as usual.
+- A run's archive summary is written once. A spilled value that R2 reports is
+  gone stays in it as its reference, listed under `unreadable`, and the run is
+  deleted as usual. One the deployment cannot read for want of a `payloads`
+  option or binding keeps the run for seven days past its deletion time, and
+  is then archived the same way.
 - A replay keeps its own copy of a payload its source spilled to R2, so
-  pruning the source does not take the replay's payload with it.
+  pruning the source does not take the replay's payload with it. A replay
+  whose source payload cannot be read throws `ReplayPayloadUnavailableError`
+  (`409` over HTTP) and starts no run.
 
 ### Child runs and batches
 

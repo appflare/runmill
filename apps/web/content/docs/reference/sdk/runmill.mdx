@@ -1096,8 +1096,11 @@ The new run dispatches through the task's current queue and records the source
 in `RunSnapshot.replayOf`.
 
 Without a `payload` option, Runmill enqueues the stored payload as it was
-recorded, so a task with a `schema` does not validate it a second time and a
-spilled payload is reused rather than copied. With one, the value takes the
+recorded, so a task with a `schema` does not validate it a second time. A
+payload the source kept in R2 is copied for the new run; when that object is
+gone, or the deployment has no `payloads` option, `runs.replay` throws
+[`ReplayPayloadUnavailableError`](#replaypayloadunavailableerror) and starts no
+run. With one, the value takes the
 trigger path: it is validated against the task's schema exactly as a trigger
 is, so an invalid value throws `PayloadValidationError`, and it spills on its
 own if it is oversized.
@@ -2344,6 +2347,19 @@ class EngineError extends Error {
 `EngineError` reports invalid engine configuration, such as duplicate task ids,
 conflicting queue concurrency values, or a `queue()` without a name. Runmill
 does not retry these errors.
+
+### ReplayPayloadUnavailableError
+
+```ts
+class ReplayPayloadUnavailableError extends EngineError {
+  readonly name = "ReplayPayloadUnavailableError";
+}
+```
+
+`runs.replay` throws this error when the source run's payload is kept in R2
+and cannot be read: the object is gone, or the deployment has no `payloads`
+option. No run is started. A replay with a `payload` option of its own still
+works. Over HTTP the replay route answers `409`.
 
 ### queryRuns
 

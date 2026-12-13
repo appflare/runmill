@@ -614,8 +614,14 @@ The new run records the source in its `replayOf` field and dispatches through
 the task's current queue, which may differ from the queue the source run used.
 
 Without an override, the stored payload is enqueued as it was recorded, so a
-task with a schema does not validate it a second time and a spilled payload is
-reused rather than copied.
+task with a schema does not validate it a second time. A payload the source
+kept in R2 is copied for the new run. When that object is gone, or the
+deployment has no `payloads` option, the replay starts no run and returns
+`409`; a replay with an override still works:
+
+```json
+{ "error": "[runmill_replay_payload_unavailable] the payload to replay is gone from R2 binding \"R2_PAYLOADS\" (\"runmill/spill/...\"); replay with a payload of your own instead" }
+```
 
 With an override, the value takes the trigger path. It is validated against the
 task's schema exactly as `POST /api/tasks/:id/trigger` validates a trigger, so a
