@@ -269,7 +269,7 @@ function parseWakes(raw: string | undefined): number[] {
 }
 
 async function main(): Promise<void> {
-  log(`origin ${h.origin}`);
+  log(`origin ${h.originLabel}`);
   const ff = ONLY === "tree" ? { skipped: true } : await fireAndForget();
   if (ONLY === "both") await sleep(15_000);
   const t = ONLY === "ff" ? { skipped: true } : await tree();

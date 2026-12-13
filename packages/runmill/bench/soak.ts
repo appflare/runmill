@@ -148,7 +148,7 @@ async function tokenLoop(deadline: number): Promise<number> {
 async function main(): Promise<void> {
   const startedAt = Date.now();
   const deadline = startedAt + MINUTES * 60_000;
-  log(`origin ${h.origin}, soaking ${MINUTES} minutes at ${RATE}/s mixed`);
+  log(`origin ${h.originLabel}, soaking ${MINUTES} minutes at ${RATE}/s mixed`);
 
   const scheduleBefore = await api.schedules();
   log(`  schedules: ${JSON.stringify(scheduleBefore.body?.schedules ?? [])}`);

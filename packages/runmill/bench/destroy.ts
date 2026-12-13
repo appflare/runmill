@@ -36,9 +36,14 @@ const MAX_WAIT_MS = Number(arg("wait", "3600000"));
 const h = harness("destroy");
 const { api, log } = h;
 
+/**
+ * What the environment holds, read fresh. The runs list covers the same window
+ * the destroy walks: a wider one would count runs the destroy was never asked
+ * to touch, and reads an index object per bucket shard in it.
+ */
 async function census(label: string): Promise<Record<string, number>> {
   const [runs, batches, actions, waitpoints, queues] = await Promise.all([
-    api.runs(`since=90d&limit=40000`, "census-runs"),
+    api.runsAll(`since=${SINCE}`, "census-runs"),
     api.get<{ batches: unknown[] }>("/batches?limit=500", { label: "census-batches", timeoutMs: 60_000 }),
     api.get<{ actions: unknown[] }>("/bulk?limit=500", { label: "census-bulk", timeoutMs: 60_000 }),
     api.waitpoints(2000),
@@ -57,7 +62,7 @@ async function census(label: string): Promise<Record<string, number>> {
 }
 
 async function main(): Promise<void> {
-  log(`origin ${h.origin}`);
+  log(`origin ${h.originLabel}`);
 
   const env = await api.get<{ name: string; isProduction: boolean }>("/environment", { label: "env" });
   if (!env.ok || env.body === undefined) throw new Error(`cannot read environment: ${env.kind}`);

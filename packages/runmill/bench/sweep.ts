@@ -38,7 +38,8 @@ const arg = (name: string, fallback: string): string => {
 
 const SINCE = arg("since", "6h");
 const QUIET_MS = Number(arg("quiet-ms", "90000"));
-const LIMIT = Number(arg("limit", "40000"));
+/** The most index rows the sweep reads, a thousand to a page. */
+const LIMIT = Number(arg("limit", "250000"));
 
 const h = harness("sweep");
 const { api, log } = h;
@@ -144,7 +145,7 @@ async function classifyStuck(row: IndexRow): Promise<{ ok: boolean; reason: stri
 }
 
 async function main(): Promise<void> {
-  log(`origin ${h.origin}, window ${SINCE}, quiet threshold ${QUIET_MS}ms`);
+  log(`origin ${h.originLabel}, window ${SINCE}, quiet threshold ${QUIET_MS}ms`);
 
   log("waiting for the environment to go quiet");
   const quiet = await waitQuiet(20 * 60_000);
@@ -157,10 +158,10 @@ async function main(): Promise<void> {
 
   // Runs.
   log("checking runs");
-  const runsRes = await api.runs(`since=${SINCE}&limit=${LIMIT}`, "sweep-runs");
+  const runsRes = await api.runsAll(`since=${SINCE}`, "sweep-runs", LIMIT);
   const rows = runsRes.ok ? (runsRes.body?.runs ?? []) : [];
   if (!runsRes.ok) fail("runs-list", `runs list failed: ${runsRes.kind}`);
-  log(`  ${rows.length} index rows in ${round(runsRes.ms)}ms`);
+  log(`  ${rows.length} index rows in ${runsRes.body?.pages ?? 0} pages, ${round(runsRes.ms)}ms`);
 
   const byStatus = new Map<string, number>();
   for (const r of rows) byStatus.set(r.status, (byStatus.get(r.status) ?? 0) + 1);
@@ -310,7 +311,7 @@ async function main(): Promise<void> {
 
   const verdict = {
     at: new Date().toISOString(),
-    origin: h.origin,
+    origin: h.originLabel,
     window: SINCE,
     quiet: quiet.quiet,
     indexRows: rows.length,

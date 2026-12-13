@@ -116,7 +116,7 @@ async function seed(
 }
 
 async function main(): Promise<void> {
-  log(`origin ${h.origin}`);
+  log(`origin ${h.originLabel}`);
 
   // Step 1: terminal population for the filter replay. Bounded by wall clock
   // on both sides so the filter can name exactly this window and sweep
@@ -135,7 +135,7 @@ async function main(): Promise<void> {
   let terminalRows: IndexRow[] = [];
   const wanted = new Set(seeded.ids);
   for (;;) {
-    const res = await api.runs(`task=bench-small&since=2h&limit=40000`, "bulk-terminal-poll");
+    const res = await api.runsAll(`task=bench-small&since=2h`, "bulk-terminal-poll");
     if (res.ok && res.body !== undefined) {
       terminalRows = res.body.runs.filter(
         (r) => wanted.has(r.runId) && ["completed", "failed", "canceled"].includes(r.status)
