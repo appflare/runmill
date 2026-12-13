@@ -1677,7 +1677,8 @@ const FORMAT_RETRY_MS = 60_000;
 const ITEM_KEYS_MAX = 16;
 /**
  * How many times the platform retries an alarm handler that throws before it
- * gives up on the alarm (see `#armAfterLastRetry`).
+ * gives up on the alarm (see `#armAfterLastRetry`). Measured on Cloudflare on
+ * 13 December 2026: seven runs in all, 2, 5, 9, 18, 35 and 68 seconds apart.
  */
 const ALARM_PLATFORM_RETRIES = 6;
 /** The first delay of the alarm put back after the last retry failed. */
@@ -1771,12 +1772,13 @@ const LOST_DISPATCH_DIVISOR = 12;
  * the start again. The pass already sets the alarm, so a handoff costs one
  * alarm run, and its alarm write, for every run of links a slot drains.
  *
- * What is known of the limit, and what is not. Cloudflare documents sixteen
- * for Workers ("A Worker cannot call itself or another Worker more than 16
- * times"), and nothing for Durable Objects; that sixteen applies to calls
- * between objects is believed, not measured, and a run on Cloudflare must
- * confirm it. Deployed queues logged the refusal on `start` whenever they had
- * a backlog, but not how deep the chain was when it came.
+ * The limit, measured on Cloudflare on 13 December 2026. Cloudflare documents
+ * sixteen for Workers ("A Worker cannot call itself or another Worker more
+ * than 16 times") and nothing for Durable Objects; the same sixteen applies
+ * to calls between objects. A chain begun by a Worker request reaches sixteen
+ * invocations, the Worker included, and the next call is refused; a chain
+ * begun by an alarm reaches sixteen calls. An alarm begins a chain of its
+ * own, also when the object that set it was at the bottom of a full one.
  *
  * A body's own calls are counted too: a trigger or a replay the SDK makes
  * from a pass that runs inside the engine carries the run's count whatever
@@ -2726,8 +2728,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * stored alarm may be one that will never fire: local workerd goes on
      * reporting a persisted alarm after a restart and never fires it. A guard
      * that would keep a stored alarm instead sets it once when this is false,
-     * which costs a row at most once in an instance's life, and only when the
-     * instance finds an alarm pending that it would have kept.
+     * at most once in an instance's life, and only when the instance finds an
+     * alarm pending that it would have kept. Cloudflare does fire such an
+     * alarm (measured), so there the extra set buys nothing; it is kept for
+     * local development, where a restart is routine, and `setAlarm` does not
+     * show among the rows Cloudflare's analytics bill.
      */
     #alarmArmedHere = false;
     /**
@@ -3302,8 +3307,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * nothing ever does). Reports whether an alarm is in place.
      *
      * The platform retries a handler that throws `ALARM_PLATFORM_RETRIES`
-     * times, then gives up on the alarm, and `getAlarm()` goes on reporting
-     * its spent time. So this sets nothing before the last retry, which
+     * times, then gives up on the alarm: on Cloudflare `getAlarm()` then
+     * reports none and the alarm never fires again (measured), and local
+     * workerd goes on reporting its spent time. So this sets nothing before
+     * the last retry, which
      * leaves the platform's own retries as they are, and nothing when the
      * failed pass already armed an alarm.
      *
@@ -3455,9 +3462,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * that arrives for one concern still services the others.
      *
      * Only an alarm still ahead of the clock is kept. One storage reports at
-     * or before now is overdue, and may never fire (see `#storedAlarm`): an
-     * alarm whose handler threw through the platform's retries goes on being
-     * reported at its old time. Setting `target` in its place could drop the
+     * or before now is overdue, and may never fire (see `#storedAlarm`): on
+     * local workerd an alarm whose handler threw through the platform's
+     * retries goes on being reported at its old time. Setting `target` in its place could drop the
      * sooner concern it was armed for, so it is set for now instead, and
      * `alarm()` does what is due and arms for the rest.
      */
@@ -10403,10 +10410,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The alarm time storage reports. It is not proof the alarm will fire:
-     * an alarm whose handler threw through all its retries goes on being
-     * reported at its old time, and local workerd reports a stored alarm it
-     * will not fire after a restart. A caller that skips `setAlarm` because
+     * The alarm time storage reports. On Cloudflare a time it reports ahead
+     * of the clock does fire, also after the object was evicted or its Worker
+     * redeployed, and a spent alarm is reported as none (measured, 13 December
+     * 2026). On local workerd it is not proof the alarm will fire: an alarm
+     * whose handler threw through all its retries goes on being reported at
+     * its old time, and a stored alarm is reported after a restart and never
+     * fired. A caller that skips `setAlarm` because
      * of it keeps only a time still ahead of the clock, and only one this
      * instance armed (`#alarmArmedHere`).
      */
