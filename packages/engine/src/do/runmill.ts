@@ -15868,11 +15868,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * While acting, abort stops the action from issuing NEW cancels or replays
      * as soon as the tick in flight sees it: no target is started after that,
      * and the targets already out, at most `bulk.actConcurrency`, finish and
-     * keep the outcome they reach. Operations already issued are not undone: a run that was canceled stays canceled and
-     * a replay that was enqueued keeps running, because a bulk action drives
-     * ordinary runs and there is nothing to roll back. Whatever was never
-     * reached is recorded as skipped for the reason `aborted`, so the counters
-     * still add up to the matched total.
+     * keep the outcome they reach. Operations already issued are not undone:
+     * a run that was canceled stays canceled and a replay that was enqueued
+     * keeps running, because a bulk action drives ordinary runs and there is
+     * nothing to roll back. Whatever was never reached is recorded as skipped
+     * for the reason `aborted`, so the counters still add up to the matched
+     * total.
      */
     async abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
       this.#ensure();
