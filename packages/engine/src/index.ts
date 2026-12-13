@@ -147,6 +147,8 @@ export {
   BULK_MEMBER_PAGE,
   BULK_MEMBER_PAGE_MAX,
   BULK_RESOLVE_SLICE,
+  BULK_RETRY_BACKOFF_MS,
+  BULK_RETRY_TICKS,
   BULK_SCAN_PAGE,
   type BulkDetail,
   type BulkDirectoryRow,

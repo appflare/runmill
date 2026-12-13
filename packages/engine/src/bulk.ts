@@ -63,6 +63,30 @@ export const BULK_ACT_CHUNK = 100;
 export const BULK_ACT_CONCURRENCY = 16;
 
 /**
+ * Wait before the next tick after a tick in which a target's call failed with
+ * an error the engine retries (a reset, an overloaded object, a lost
+ * connection), by how many such ticks there have been in a row. The last
+ * entry repeats. A transient fault on the far side is not the target's
+ * outcome: the target stays pending, the tick stops taking new ones, and the
+ * action waits, so a callee in trouble sees the action slow down instead of
+ * having the action's list burned against it. A tick in which no call failed
+ * that way starts the count again.
+ */
+export const BULK_RETRY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000];
+
+/**
+ * Ticks in a row with a transiently failed call, counting the one that gives
+ * up. On that tick a target whose call still fails is recorded `failed` with
+ * the error, so one object that stays broken cannot hold an action for ever.
+ * The nine waits before it come to 243 seconds (1 + 2 + 4 + 8 + 16 + 32 + 60
+ * + 60 + 60), so a target is given up on about four minutes after its first
+ * failure. The wait after a tick that gave up is the last, a minute, so a
+ * callee that is down for good costs the action at most `actConcurrency`
+ * targets a minute.
+ */
+export const BULK_RETRY_TICKS = 10;
+
+/**
  * Run ids a single `POST /api/bulk` body may carry. This bounds request
  * parsing and nothing else: an action has no size limit, a filter action has
  * no bound at all, and a caller with more ids than this posts several actions.

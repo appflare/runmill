@@ -444,6 +444,19 @@ second run. Bound a bulk action to what you are willing to wait for, and prefer
 several narrow actions to one enormous one, since each reports progress
 independently and each drains on its own object.
 
+**When a target's call fails.** A call is tried three times within a tick. If
+it still fails with an error Cloudflare marks as transient (an overloaded or
+reset object, a dropped connection), the target stays pending and the tick
+takes no new targets. The next tick waits 1 second, then 2, 4, 8, 16, 32 and
+60, and 60 for every tick after that; a tick in which no call failed that way
+starts the count again. The tenth such tick in a row, about four minutes after
+the first, gives up: a target whose call fails on it is recorded `failed` with
+the error, and the tick after it waits a minute, so a callee that stays down
+costs the action at most `bulk.actConcurrency` targets a minute. An error that
+is not transient, such as a run that refuses the replay, records the target
+`failed` at once. The action keeps only the count of ticks in a row; the error
+of a call it waits on is logged, not stored.
+
 The rescue for lost dispatches, described under
 [queues](/docs/concepts/queues), keeps a lost dispatch from holding a
 concurrency slot for a full minute, so runs moving underneath a bulk action do

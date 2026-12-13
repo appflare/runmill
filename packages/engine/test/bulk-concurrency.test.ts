@@ -11,9 +11,12 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bulkDOName,
+  chaosFaults,
   chaosMethodCounts,
   chaosPeakInFlight,
   newBulkId,
+  BULK_RETRY_BACKOFF_MS,
+  BULK_RETRY_TICKS,
   newRunId,
   queryRunsPage,
   queueDOName,
@@ -151,6 +154,13 @@ async function faultOnce(ns: DurableObjectNamespace, bulkId: BulkId, prefix: str
   });
 }
 
+/** Milliseconds until the action's alarm, or -1 when none is set. */
+async function alarmIn(ns: DurableObjectNamespace, bulkId: BulkId): Promise<number> {
+  const object = ns.get(ns.idFromName(bulkDOName(testEnv, bulkId)));
+  const at = await runInDurableObject(object, (_instance, state) => state.storage.getAlarm());
+  return at === null ? -1 : at - Date.now();
+}
+
 /** Runs of `simple` this test's environment has listed. */
 async function simpleRuns(ns: DurableObjectNamespace): Promise<RunId[]> {
   const now = Date.now();
@@ -206,13 +216,15 @@ describe("bulk targets acted on at once", () => {
   });
 
   it("records a target whose call fails as failed and acts on the rest", { timeout: 90_000 }, async () => {
-    // The first two targets' calls fail through every retry. Their workers
-    // record them failed and go on, so the ten behind them are all reached.
+    // The first two targets' calls fail with an error the engine does not
+    // retry. Their workers record them failed and go on, so the ten behind
+    // them are all reached.
     const wide = env.RUNMILL_BULK_WIDE;
     const ids = unstarted(12);
     arm({
       rate: 1,
-      modes: ["before"],
+      modes: ["timeout"],
+      delayMs: 10,
       targets: [runDOName(testEnv, ids[0]!), runDOName(testEnv, ids[1]!)],
       methods: ["cancel"],
     });
@@ -225,6 +237,62 @@ describe("bulk targets acted on at once", () => {
     expect(members.slice(0, 2).map((m) => m.state)).toEqual(["failed", "failed"]);
     for (const m of members.slice(0, 2)) expect(m.error?.message).toBeTruthy();
     expect(members.slice(2).every((m) => m.state === "done")).toBe(true);
+  });
+
+  it("waits instead of failing targets while their calls fail transiently", { timeout: 90_000 }, async () => {
+    // Every cancel is refused with an error the engine retries. The first
+    // tick sends its four, each through its three attempts, records nothing,
+    // and waits a second; the next waits two. Before, the whole list was
+    // burned through as failed within the first second.
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["before"], roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(40));
+    await waitFor(
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 12
+    );
+    await sleep(2_500);
+    const record = (await bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }))!;
+    expect(record.status).toBe("acting");
+    expect([record.done, record.skipped, record.failed]).toEqual([0, 0, 0]);
+    // Two ticks at most in two and a half seconds, four targets each, three
+    // attempts a target.
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBeLessThanOrEqual(24);
+    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(500);
+    await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
+  });
+
+  it("gives up on a target whose call keeps failing transiently, after about four minutes of ticks", { timeout: 90_000 }, async () => {
+    // One target's object refuses every call with an error the engine
+    // retries; the other eleven answer. The ticks are driven by hand rather
+    // than waited for, and each reports the wait it set. The target stays
+    // pending through nine ticks and is recorded failed on the tenth.
+    const wide = env.RUNMILL_BULK_WIDE;
+    const ids = unstarted(12);
+    const broken = runDOName(testEnv, ids[0]!);
+    arm({ rate: 1, modes: ["before"], targets: [broken], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", ids);
+    const waits: number[] = [];
+    let record: BulkRecord | undefined;
+    for (let kick = 0; kick < 3 * BULK_RETRY_TICKS; kick++) {
+      record = await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId });
+      if (record!.status === "completed") break;
+      const [first] = await membersOf(wide, bulkId);
+      expect(first!.state).toBe("pending");
+      waits.push(await alarmIn(wide, bulkId));
+    }
+    expect(record!.status).toBe("completed");
+    expect([record!.done, record!.failed]).toEqual([11, 1]);
+    const [first] = await membersOf(wide, bulkId);
+    expect(first!.state).toBe("failed");
+    expect(first!.error?.message).toBeTruthy();
+    // Ten ticks took the target, three attempts each.
+    expect(chaosFaults(testEnv).filter((f) => f.target === broken)).toHaveLength(3 * BULK_RETRY_TICKS);
+    // The waits doubled up to the ceiling, and the action held there.
+    const ceiling = BULK_RETRY_BACKOFF_MS[BULK_RETRY_BACKOFF_MS.length - 1]!;
+    expect(Math.max(...waits)).toBeGreaterThan(ceiling - 2_000);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(ceiling);
+    for (let i = 1; i < waits.length; i++) expect(waits[i]).toBeGreaterThan(waits[i - 1]! - 2_000);
   });
 
   it("starts no target once an abort lands, and finishes the ones already out", { timeout: 90_000 }, async () => {
@@ -282,15 +350,15 @@ describe("bulk targets acted on at once", () => {
   });
 
   it("keeps its counters equal to its members as outcomes arrive out of order", { timeout: 90_000 }, async () => {
-    // Each call is either held or refused, by the dice, and a refused call is
-    // retried and may be refused again, so targets finish done or failed in no
-    // particular order. The record is read throughout: its counts only ever
+    // Each call is either held a while and answered, or answered at once with
+    // an error the engine does not retry, by the dice, so targets finish done
+    // or failed in no particular order. The record is read throughout: its counts only ever
     // grow, and at the end they are the members' own.
     const wide = env.RUNMILL_BULK_WIDE;
     // The counts each tick adds are right on their own: the recount every
     // settle makes from the members never has to repair them.
     const warn = vi.spyOn(console, "warn");
-    arm({ rate: 1, modes: ["delay", "before"], delayMs: 200, roles: ["run"], methods: ["cancel"] });
+    arm({ rate: 1, modes: ["delay", "after"], delayMs: 200, roles: ["run"], methods: ["cancel"] });
     const bulkId = await startBulk(wide, "cancel", unstarted(36));
     const seen: number[] = [];
     let record: BulkRecord | undefined;
