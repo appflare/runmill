@@ -14,6 +14,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
   past. Before a deploy that crosses v26 or v30 on an object with millions of
   idempotency keys, index rows or queue items, raise `limits.cpu_ms`. See
   [Deploy: Rolling back](apps/web/content/docs/guides/deploy.mdx).
+- **Running the engine locally needs `ctx.storage.kv`**, the synchronous
+  key-value storage of SQLite-backed Durable Objects, which a run object keeps
+  its run in. Cloudflare has it everywhere; `wrangler dev` and
+  `@cloudflare/vitest-pool-workers` have it from their September 2025
+  releases (wrangler 4.35, vitest-pool-workers 0.8.71). On an older local
+  runtime a run fails with an `EngineError` that says to update.
 - **`runs.list()` returns a page**, `{ runs, next }`, not an array. Pass `next`
   as `after` to read on; no `next` means the end. `limit` is a whole number
   from 1 to 1,000. The external client's `runs.list` and `GET /api/runs`
@@ -106,16 +112,25 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 - Run objects, queue shards, index shards, tag objects, token objects and
   schedules created at format 32 write fewer rows, which is what Cloudflare
-  bills SQLite storage by. Measured locally per warm run: a run object 2 fewer
-  (12 to 10 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
+  bills SQLite storage by. Measured locally per warm run: a run object 5 fewer
+  (12 to 7 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
   run that starts when it is triggered (a queue with room and nothing
   waiting), an index shard 5 to 4, a tag object 1 fewer per tag, a schedule 4
-  to 2 per tick, and a token wait 21 to 17 on its run object, 12 to 8 on the
+  to 2 per tick, and a token wait 21 to 12 on its run object, 12 to 8 on the
   token object and 3 to 2 on the token directory. A new object's schema and
   identity cost one row fewer (its identity is kept on its format row), and a
   new queue shard's 29 to 23. Objects created before keep their layout and
   their costs. Such a run is stored already started and is started by the
   trigger call itself; a run that has to wait is queued as before.
+- A run object keeps its run and its steps in the object's key-value storage
+  (`ctx.storage.kv`), not in SQL tables: the start, each step and the settle
+  are a row each, with no table to create first. Its `_rm_meta` is a view
+  whose one row is the format row (two rows to create, where a table and its
+  row were three), so an engine before format 32 still finds format 32 there
+  and refuses the object without writing. A 5-step run writes 12 rows to its
+  run object, and 21 in all warm. A run object created before moves its run
+  there the first time this engine opens it, in one transaction: two rows for
+  the run and two for each step, once.
 - The retention cleanup of an index shard or tag object created at format 32
   walks its rows in update order from where it last stopped, deleting expired
   completed and canceled rows on one walk and expired failed rows on another,
@@ -140,8 +155,8 @@ dashboard would notice. Internal fixes that change no answer are left out.
   deliver one twice, but never not at all.
 - An alarm that finds storage it cannot open (after a rollback) logs, puts
   itself back a minute out and backs off to once every 15 minutes, instead of
-  being dropped after Cloudflare's retries. The count lives in the object's
-  key-value storage, which no engine version uses otherwise. A migration
+  being dropped after Cloudflare's retries. The count lives under a key of
+  the object's key-value storage that no engine version uses otherwise. A migration
   that runs out of CPU ends before it is counted, and retries every minute.
 - An alarm whose handler fails through the last of Cloudflare's retries logs
   the object and the error and puts itself back, a minute out the first time

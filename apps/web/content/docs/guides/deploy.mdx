@@ -119,9 +119,11 @@ raises the storage format. Measured locally (not yet on Cloudflare):
 - v31 rewrites every row of the alert hub's schedule registry (one row per
   schedule in the environment) to fill a new column.
 - v32 adds thirteen columns to every object, a row each. On a run object that
-  holds a run it also moves the run's bookkeeping out of its key-value rows
-  and onto the run's own rows, in a fixed number of statements whatever the
-  run holds: a run parked on a sleep writes 21 rows in all.
+  holds a run it also moves the run's bookkeeping out of its `_rm_meta` rows
+  and onto the run's own row, in a fixed number of statements whatever the
+  run holds, and the engine then moves the run and its steps into the
+  object's key-value storage in one transaction: two rows for the run and two
+  for each step. A run parked on a sleep after one step writes 27 rows in all.
 
 A Durable Object gets 30 seconds of CPU per invocation by default. If a
 migration runs out of CPU, its transaction is rolled back, the object stays at
@@ -150,9 +152,9 @@ error, puts itself back and does nothing else: a minute out the first time,
 then twice as far each time, up to 15 minutes. So a sleeping
 run's wake, a schedule's next tick and a finished run's retention all survive
 the rollback, and run on the first firing after the newer package is deployed
-again, at most 15 minutes after it. The count of refusals is kept in the
-object's key-value storage, which no engine version uses for anything else,
-so the storage the newer engine owns is left exactly as it was. Releases
+again, at most 15 minutes after it. The count of refusals is kept under a key
+of the object's key-value storage that no engine version uses for anything
+else, so what the newer engine stored is left exactly as it was. Releases
 before this one do not do that: there the alarm throws,
 Cloudflare retries it a few times and then stops, and after redeploying the
 newer package a sleeping run comes back only through its queue's sweep of
