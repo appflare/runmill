@@ -100,7 +100,8 @@ export interface RunsListOptions {
    * it. A cursor `{ listedAt, runId }` naming a row also works. A run keeps
    * its place as it changes, so paging neither skips a run nor shows one
    * twice, and a run listed after the first page comes first in a new
-   * listing, never behind a page already read.
+   * listing. Its row reaches the index a moment after its `listedAt` is
+   * set, so it can land just behind a cursor already held.
    */
   after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */

@@ -354,9 +354,11 @@ ignores the window.
 
 A run keeps its place in the listing as it changes, so paging reads each run
 once: a run that changed between two requests is on the page that reaches its
-`listedAt`, with its status then. A run that appears while you page is newer
-than every `next` you hold: it is at the top of a new listing, not on a later
-page.
+`listedAt`, with its status then. A run that appears while you page is at the
+top of a new listing, not on a later page. Its row reaches the index a moment
+after its `listedAt` is set, and later if that write has to be retried, so a
+row can land just behind a `next` you already hold: list again from the top to
+see every run.
 
 A run parked for a long time, waiting two weeks on an approval token for
 example, lists under the time it first appeared. Find it with a window that

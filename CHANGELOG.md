@@ -26,7 +26,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `runmill runs list`, tag listings and the tag stream, `batches.get` members
   and the dashboard's runs list order by it, newest first. A run keeps its
   place as it changes, so paging reads each run once, and a run listed while
-  you page arrives at the top, never behind a page already read. The index no
+  you page arrives at the top. Its row reaches the index a moment after its
+  `listedAt` is set, later if that write has to be retried, so a new listing
+  from the top is what shows every run. The index no
   longer keeps a row per run ordered by its last change, which cost two rows
   written per run and one more per status change. `since` and `until` (and a
   bulk filter's `since`/`until`, `resolvedSince`/`resolvedUntil`, and an

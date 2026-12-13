@@ -2738,7 +2738,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     readonly #restarted = new Set<RunId>();
     /**
      * How far a lean index or tag object's retention walk has got, as
-     * `(created_at, run_id)`; read from `_rm_meta` once per wake. See
+     * `(listed_at, run_id)`; read from `_rm_meta` once per wake. See
      * `#pruneByWalk`.
      */
     #pruneFrom: PruneCursor | undefined;

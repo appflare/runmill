@@ -162,7 +162,7 @@ const catalogueShape = () =>
  * objects were released (see `layout.ts` and `queue-shape.ts`): it adds `seq`
  * in place of the rowid and `idem_key`, the key it was admitted under, and has
  * its own indexes and lane triggers. Its `idem` table has no index by run id,
- * which the item's key replaces. A lean `index_run` is keyed by creation
+ * which the item's key replaces. A lean `index_run` is keyed by listing
  * time and run id, the order listings read, and has no index by update or
  * of finished rows: the key serves the listings and the retention walk. A
  * lean `token_directory` has no index by creation, which a capped directory

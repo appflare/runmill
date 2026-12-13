@@ -504,11 +504,11 @@ rows written under another layout are only found where the two agree:
 - **Lowering `shards`** hides old rows in the shards past the new count.
 - **Changing `bucketMs`** renumbers every bucket, so no old row is reachable.
 
-Hidden rows are not lost, and nothing migrates them. A run that is still live
-moves its row to the new layout the next time it writes it, on its next status
-change. A finished run stays out of listings, metrics, batch member lists, bulk
-filters and environment destroys until retention deletes it, which removes the
-run's storage whatever the layout. To keep every run visible, raise `shards`
+Hidden rows are not lost, and nothing migrates them. A run keeps its row in
+the index object its start chose for its whole life, so a hidden run, live or
+finished, stays out of listings, metrics, batch member lists, bulk filters and
+environment destroys until retention deletes it, which removes the run's
+storage whatever the layout. To keep every run visible, raise `shards`
 rather than lowering it, and leave `bucketMs` alone once a deployment has
 runs.
 
@@ -976,7 +976,8 @@ page is full returns the rows it found, possibly none, and a `next` at the
 time it stopped, so a sparse filter over a long window takes several calls.
 A run keeps its place as it changes, so paging returns each run once, and a
 run that appears while you page comes first in a new listing, not on a later
-page. A run parked for weeks lists under the time it first appeared, so look
+page. Its row reaches the index a moment after its `listedAt` is set, so list
+again from the top to see every run. A run parked for weeks lists under the time it first appeared, so look
 for it with a window that reaches back that far and `status: "waiting"`,
 following `next` to the end, or by a tag.
 

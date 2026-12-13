@@ -210,8 +210,10 @@ export interface RunsQuery {
    * Where the previous page ended (its `next`): this page holds the rows after
    * it in listing order. A run keeps its place in that order as it changes,
    * so paging neither skips a run nor shows one twice, and a run listed
-   * after the first page is newer than every cursor: it comes first in a
-   * new listing, never behind a page already read.
+   * after the first page comes first in a new listing. Its row reaches the
+   * index after its `listedAt` is set (after the write's retries, or at the
+   * run's next status change if the first write failed), so it can land
+   * just behind a cursor already held.
    */
   after?: RunsCursor;
 }
