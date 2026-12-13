@@ -574,6 +574,34 @@ describe("a completion and a status write", () => {
     return { name, token, envName };
   }
 
+  it("apply a completion that came before the wait without listing the steps again", async () => {
+    const lists = async (steps: number) => {
+      const envName = `kv-early-${++seq}`;
+      const runId = `run_kvearly${seq}` as RunId;
+      const token = `tok-early-${seq}`;
+      // Completed with no one waiting: the token object holds it for the
+      // first run that registers, which is this one when it parks.
+      const tokenStub = raw(env.RUNMILL, tokenDOName(envName, token)) as unknown as {
+        completeTokenById(a: { env: string; key: string; resultJson: string }): Promise<boolean>;
+      };
+      expect(await tokenStub.completeTokenById({ env: envName, key: token, resultJson: superjson.stringify({ note: "early" }) })).toBe(true);
+      let done: RunSnapshot | undefined;
+      const counts = await counted(runDOName(envName, runId), async (run) => {
+        done = await run.start({ env: envName, runId, taskId: "steps-then-gate", payload: superjson.stringify({ n: steps, token }) });
+      });
+      return { counts, status: done?.status };
+    };
+    const small = await lists(1);
+    const large = await lists(1_000);
+    expect(large.status).toBe("completed");
+    // Each of the two passes (the one that parks and the one the completion
+    // owes) reads the steps to replay them, twice (`#replayMemo` and the
+    // executor), and the snapshot `start` answers with reads them once:
+    // five, and none for applying the completion.
+    expect(large.counts.lists).toBe(5);
+    expect(large.counts.lists).toBe(small.counts.lists);
+  }, 120_000);
+
   it("read the same few keys on a run of 1,000 steps as on a run of 1, and list none of them", async () => {
     const cost = async (steps: number) => {
       const complete = await parked(steps);

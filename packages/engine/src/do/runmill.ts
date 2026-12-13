@@ -40,7 +40,6 @@ import {
   waitingWake,
   type Lane,
 } from "./admission";
-import { completeToken } from "../replay/memory-store";
 import { itemKeys, itemKeysText, nextSeq, queueShapeOf, type QueueShape } from "./queue-shape";
 import type {
   MemoEntry,
@@ -4242,12 +4241,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * push now answered "nothing waiting", until the run settles.
      */
     async #applyEarly(early: EarlyCompletion): Promise<boolean> {
-      const taken = completeToken(
-        this.#memo(),
-        early.tokenId,
-        early.result,
-        early.waitKey
-      );
+      // Found by its key, as a completion finds its wait (see `waitsOn`).
+      const store = this.#memo();
+      const key = store
+        .waitsOn(early.tokenId)
+        .find((w) => w.status === "pending" && (early.waitKey === undefined || w.key === early.waitKey))?.key;
+      const taken = key !== undefined && store.complete(key, early.result, undefined, this.#now());
       if (isEngineWaitToken(early.tokenId)) this.#dropKeptCompletion(early.tokenId);
       if (taken && early.tokenId.startsWith("$batch:")) {
         await this.#ackBatchWake(early.tokenId);
