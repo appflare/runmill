@@ -1325,7 +1325,26 @@ export const TestRunmillAlert = defineRunmill(registry, {
  * told apart step by step: `step i` covers the step's start, `step i done`
  * (set inside the step's function) its finish, `finish` what follows the body.
  */
+/**
+ * Gates for `meter-busy`: the resolvers of the runs holding their slot under
+ * each key, which a busy scenario opens to let its backlog through.
+ */
+export const meterHolds = new Map<string, Array<() => void>>();
+
 const meterTasks: TaskRegistry = {
+  // With `hold`, occupies its queue slot until the test opens that gate, as
+  // a long run does; without, a trivial run on the same queue.
+  "meter-busy": {
+    id: "meter-busy",
+    run: async (payload: { hold?: string } | null) => {
+      const hold = payload?.hold;
+      if (hold !== undefined) {
+        await new Promise<void>((resolve) => meterHolds.set(hold, [...(meterHolds.get(hold) ?? []), resolve]));
+      }
+      meterMark("finish");
+      return 1;
+    },
+  },
   "meter-trivial": {
     id: "meter-trivial",
     run: async () => {

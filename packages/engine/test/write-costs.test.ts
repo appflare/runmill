@@ -12,11 +12,13 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { KV_KINDS } from "./meter";
 import { setRunRowCheck } from "../src/index";
 import {
+  busyScenarios,
   dropIndexes,
   formatMeasurement,
   formatSummary,
   indexNames,
   onlyTables,
+  pricePerRun,
   pruneScenario,
   replay,
   scenarios,
@@ -94,5 +96,17 @@ describe("write costs", () => {
       lines.push("");
     }
     console.log(lines.join("\n"));
+  });
+
+  it("prints what a run costs on a busy queue, by role", { timeout: 180_000 }, async () => {
+    const lines = ["", "## Busy queues: rows written per priced run, by role", ""];
+    const breakdowns: string[] = [];
+    for (const run of Object.values(busyScenarios)) {
+      const m = await run();
+      expect(m.priced?.length, m.scenario).toBeGreaterThan(0);
+      lines.push(`${m.scenario.padEnd(14)} ${[...pricePerRun(m)].map(([role, n]) => `${role} ${n}`).join(", ")}`);
+      breakdowns.push(formatMeasurement(m), "");
+    }
+    console.log([...lines, "", ...breakdowns].join("\n"));
   });
 });
