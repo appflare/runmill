@@ -1,7 +1,6 @@
 import { LANE_OF, LANE_TRIGGERS, RESUMABLE } from "./lanes";
 import type { Migration, FormatMeta } from "../storage/format";
 import { RUN_INFO_KEYS } from "./run-store";
-import { metaIsView, setViewFormat } from "./layout";
 import { LANE_CHECK_MS } from "./admission";
 
 /**
@@ -1250,11 +1249,7 @@ export function bootstrapMeta(sql: SqlStorage): FormatMeta {
   return formatMeta(sql);
 }
 
-/**
- * The format version of an object whose `_rm_meta` exists. On a lean run
- * object `_rm_meta` is a view whose one row is the format row, and a rung
- * moves the format by replacing the view (see `layout.ts`).
- */
+/** The format version of an object whose `_rm_meta` exists. */
 export function formatMeta(sql: SqlStorage): FormatMeta {
   return {
     getFormatVersion() {
@@ -1262,8 +1257,7 @@ export function formatMeta(sql: SqlStorage): FormatMeta {
       return v === undefined ? null : Number(v);
     },
     setFormatVersion(version: number) {
-      if (metaIsView(sql)) setViewFormat(sql, version);
-      else metaSet(sql, "format_version", String(version));
+      metaSet(sql, "format_version", String(version));
     },
   };
 }

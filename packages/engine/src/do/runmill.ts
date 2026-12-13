@@ -96,7 +96,7 @@ export {
   WAITPOINT_DIRECTORY_CAP,
   type RunStatus,
 };
-import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/format";
+import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT, type FormatMeta } from "../storage/format";
 import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
   alarmDropped,
@@ -252,7 +252,6 @@ import {
   RunMemoStore,
   META_PREFIX,
   RUN_KEY,
-  moveRunFromSql,
   packRun,
   unpackRun,
   versionRows,
@@ -270,7 +269,6 @@ import {
   createLeanLayout,
   createLeanTable,
   createStoredObject,
-  keepsMetaInKv,
   presentTables,
   readStoredObject,
   writeStoredObject,
@@ -886,48 +884,38 @@ function canonicalJson(value: unknown): string {
   );
 }
 
+/**
+ * What a run object's `run` key holds before its run's first start, when a
+ * cancel arrived first: the format, when the cancel came, and when the
+ * record expires. It has no `id`, which is how it is told from a run.
+ */
+interface CancelRecord {
+  format: number;
+  cancelRequested: number;
+  pruneAt: number;
+}
+
+/** What a run object's `run` key holds: its run, or a cancel that came first. */
+type RunKeyValue = PackedRun<RunRow> | CancelRecord;
+
+const isCancelRecord = (v: RunKeyValue): v is CancelRecord => !("id" in v);
+
 /** A deep copy of a run record that shares its two large strings, which cannot change. */
 function copyRun(run: RunRow): RunRow {
   const { payload, output, ...rest } = run;
   return { ...structuredClone(rest), payload, output };
 }
 
-/**
- * A run as the SQL `run` row of an object the ladder built holds it, after
- * rung 32 (see `#moveRunFromSql`).
- */
-function runFromSqlRow(r: Record<string, unknown>): RunRow {
-  const num = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
-  return {
-    id: String(r.id) as RunId,
-    taskId: String(r.task_id),
-    status: r.status as RunStatus,
-    runFormat: Number(r.run_format),
-    payload: String(r.payload),
-    output: r.output === null ? undefined : String(r.output),
-    error: r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
-    runAttempts: Number(r.run_attempts),
-    createdAt: Number(r.created_at),
-    updatedAt: Number(r.updated_at),
-    dequeuedAt: num(r.dequeued_at),
-    startedAt: num(r.started_at),
-    finishedAt: num(r.finished_at),
-    tags: r.tags === null || r.tags === undefined ? [] : (JSON.parse(String(r.tags)) as string[]),
-    info: parseJson<RunInfo>(r.info) ?? {},
-    pass: num(r.pass),
-    passLease: r.pass_lease === null || r.pass_lease === undefined ? undefined : String(r.pass_lease),
-    dispatchLease: num(r.dispatch_lease),
-    attempt: parseJson<AttemptRow>(r.attempt),
-    version: parseJson<VersionRow>(r.version),
-    duties: parseJson<DutyRecord>(r.duties),
-    pruneAt: num(r.prune_at),
-    indexState: parseJson<IndexState>(r.index_state) ?? {},
-    passLog: parseJson<PassLog>(r.pass_log),
-  };
-}
-
 interface RunRow {
   id: RunId;
+  /**
+   * The object's format (`ENGINE_FORMAT_VERSION` of the engine that started
+   * the run): the marker every run object carries on its `run` key (see
+   * `RUN_KEY`).
+   */
+  format: number;
+  /** The run's environment: with `id`, the object's name. */
+  env: string;
   taskId: string;
   status: RunStatus;
   /** The run behaviour version it was stored with (`RUN_FORMAT`). */
@@ -2864,6 +2852,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * wipe drop it.
      */
     #runRecord: RunRow | null | undefined;
+    /** Whether `#storedFormat` has looked this wake, and what it found. */
+    #probed = false;
+    #probedFormat: number | undefined;
+    /** A run object's `run` key as the probe read it, for `#ensure`. */
+    #heldRun: RunKeyValue | undefined;
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env);
@@ -2980,9 +2973,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Write an object's name where its layout keeps it: a lean object on its
      * format row, a full one in the three `do_*` rows an engine before
      * format 32 reads (all three, which also repairs an object that lost its
-     * role row, as that engine did).
+     * role row, as that engine did). A run object's name is on its run
+     * record, which the start that names it writes next.
      */
     #recordName(o: StoredObject): void {
+      if (o.role === "run") return;
       if (o.layout === "lean") {
         writeStoredObject(this.#sql, o);
         return;
@@ -2994,9 +2989,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * What an object's storage says about it. A lean object carries it on its
-     * format row; an object the ladder built does not, and its name, when it
-     * has one, is in the `do_*` rows.
+     * What an object's storage says about it, on every role but the run's
+     * (see `#ensure`). A lean object carries it on its format row; an object
+     * the ladder built does not, and its name, when it has one, is in the
+     * `do_*` rows.
      */
     #readObject(): StoredObject {
       const lean = readStoredObject(this.#sql);
@@ -3020,12 +3016,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * runs the whole ladder the way an engine before format 32 created every
      * object, followed by the rungs since, and names it in the `do_*` rows.
      *
+     * A run object is the exception, whatever the test asks: nothing is
+     * created for it here. Its storage comes into being with the first write
+     * of its `run` key (`#putRun`, `#putCancelRecord`), which carries its
+     * format and its name, and nothing is written before that (see
+     * `RUN_KEY`). Until then it is named in memory only.
+     *
      * A lean schedule directory also gets a `do_role` row. An engine before
      * format 32 lists a directory by reading that row ahead of its format
      * check, and answers an empty page when it is missing; with the row there
      * it goes on to the check and refuses, as it does on every other object.
      */
     #create(role: DORole, name?: ParsedDOName): void {
+      if (role === "run") {
+        this.#object = { layout: "lean", role, env: name?.env, key: name?.key };
+        this.#runRecord = null;
+        if (name) this.#name = name;
+        return;
+      }
       const legacy = legacyLayoutFor(name?.env);
       const o: StoredObject = { layout: legacy ? "full" : "lean", role, env: name?.env, key: name?.key };
       this.#tx(() => {
@@ -3046,17 +3054,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (name) this.#name = name;
     }
 
+    /**
+     * Open this object's storage once per wake: check its format, and learn
+     * what it is. A run object is opened from its `run` key, which the probe
+     * (`#storedFormat`) has read already and which fills the cached run
+     * record; it has no rungs, so a format other than this engine's is
+     * refused (a newer one) or a fault (an older one, which no engine wrote).
+     * Every other object climbs the ladder and is read from its `_rm_meta`.
+     */
     #ensure(): void {
       if (!this.#ready) {
-        if (this.#storedFormat() !== undefined) {
-          ensureFormat(formatMeta(this.#sql), this.#sql, DO_MIGRATIONS, undefined, (apply) =>
-            this.#tx(apply)
-          );
-          this.#object = this.#readObject();
+        const format = this.#storedFormat();
+        if (format !== undefined) {
+          const held = this.#heldRun;
+          if (held !== undefined) {
+            const fixed: FormatMeta = {
+              getFormatVersion: () => format,
+              setFormatVersion: () => {
+                throw new EngineError("a run object's format is written only with its run record");
+              },
+            };
+            ensureFormat(fixed, this.#sql, []);
+            this.#object = isCancelRecord(held)
+              ? { layout: "lean", role: "run" }
+              : { layout: "lean", role: "run", env: held.env, key: held.id };
+            this.#runRecord = isCancelRecord(held) ? null : unpackRun(held);
+          } else {
+            ensureFormat(formatMeta(this.#sql), this.#sql, DO_MIGRATIONS, undefined, (apply) =>
+              this.#tx(apply)
+            );
+            this.#object = this.#readObject();
+          }
           this.#stored = true;
-          this.#moveRunFromSql(this.#object);
           this.#clockOffset = Number(this.#metaRead("clock_offset") ?? 0);
         }
+        this.#heldRun = undefined;
+        this.#probed = false;
         this.#ready = true;
       }
       this.#maybeRefuseFormat();
@@ -3064,16 +3097,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * The stored format version, read without creating anything: undefined
-     * on an object that has no storage. (A `_rm_meta` with no version is
-     * what an engine before format 32 left when its first ladder rolled
-     * back, which held nothing either.) A lean run object's `_rm_meta` is a
-     * view (see `layout.ts`).
+     * on an object that has no storage. An object of any role but the run's
+     * keeps it in `_rm_meta`. (A `_rm_meta` with no version is what an engine
+     * before format 32 left when its first ladder rolled back, which held
+     * nothing either.) An object with no `_rm_meta` is a run object or holds
+     * nothing, and a run object keeps its format on its `run` key, which is
+     * kept for `#ensure` in `#heldRun`. Read once per wake.
      */
-    #storedFormat(): string | undefined {
-      const meta = this.#sql
-        .exec(`SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = '_rm_meta'`)
-        .toArray().length;
-      return meta > 0 ? metaGet(this.#sql, "format_version") : undefined;
+    #storedFormat(): number | undefined {
+      if (!this.#probed) {
+        this.#probed = true;
+        this.#probedFormat = undefined;
+        this.#heldRun = undefined;
+        const meta = this.#sql
+          .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
+          .toArray().length;
+        if (meta > 0) {
+          const v = metaGet(this.#sql, "format_version");
+          this.#probedFormat = v === undefined ? undefined : Number(v);
+        } else {
+          const held = this.#kv.get<RunKeyValue>(RUN_KEY);
+          if (held !== undefined) {
+            if (typeof held.format !== "number") {
+              throw new EngineError(`this run object's "${RUN_KEY}" key carries no numeric format`);
+            }
+            this.#heldRun = held;
+            this.#probedFormat = held.format;
+          }
+        }
+      }
+      return this.#probedFormat;
     }
 
     /** A `_rm_meta` value; undefined on an object without storage. */
@@ -3082,22 +3135,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.#stored ? this.#metaRead(key) : undefined;
     }
 
-    /**
-     * Where this object's `_rm_meta` keys are: in key-value storage on a lean
-     * run object, whose `_rm_meta` is a view (see `run-store.ts`), and in the
-     * table everywhere else.
-     */
-    #metaRead(key: string): string | undefined {
-      return keepsMetaInKv(this.#object) ? this.#kv.get<string>(META_PREFIX + key) : metaGet(this.#sql, key);
+    /** Whether this object keeps its `_rm_meta` keys in key-value storage: a run object does. */
+    #metaInKv(): boolean {
+      return this.#object?.role === "run";
     }
 
-    /** Write a `_rm_meta` value. Only an object with storage can. */
+    /** Where this object's `_rm_meta` keys are (see `#metaInKv`). */
+    #metaRead(key: string): string | undefined {
+      return this.#metaInKv() ? this.#kv.get<string>(META_PREFIX + key) : metaGet(this.#sql, key);
+    }
+
+    /**
+     * Write a `_rm_meta` value. Only an object with storage can, which a run
+     * object has once its `run` key is written (see `RUN_KEY`).
+     */
     #setMeta(key: string, value: string): void {
       if (!this.#ready) this.#ensure();
       if (!this.#stored) {
         throw new EngineError(`engine object wrote "${key}" before its storage was created for a role`);
       }
-      if (keepsMetaInKv(this.#object)) this.#kv.put(META_PREFIX + key, value);
+      if (this.#metaInKv()) this.#kv.put(META_PREFIX + key, value);
       else metaSet(this.#sql, key, value);
     }
 
@@ -3105,7 +3162,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #dropMeta(...keys: string[]): void {
       if (!this.#ready) this.#ensure();
       if (!this.#stored) return;
-      if (keepsMetaInKv(this.#object)) {
+      if (this.#metaInKv()) {
         for (const key of keys) this.#kv.delete(META_PREFIX + key);
         return;
       }
@@ -3130,7 +3187,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** The run's steps (see `run-store.ts`). */
     #memo(spans?: PassSpans): RunMemoStore {
-      return new RunMemoStore(this.#kv, this.#sql, this.#tableAccess(), spans);
+      return new RunMemoStore(this.#kv, spans);
     }
 
     /** `#has` and `#need`, for the storage helpers in `run-store.ts`. */
@@ -3167,6 +3224,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch (err) {
         this.#tables = undefined;
         this.#runRecord = undefined;
+        // A run object's first write may have been the one rolled back.
+        if (this.#object?.role === "run") this.#stored = this.#kv.get(RUN_KEY) !== undefined;
         throw err;
       }
     }
@@ -3675,10 +3734,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         return this.#startReply(served, startOpts.lease);
       }
-      if (startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset) {
-        this.#clockOffset = startOpts.clockOffset;
-        this.#setMeta("clock_offset", String(this.#clockOffset));
-      }
+      // Kept once the record is written: nothing comes before it (see `RUN_KEY`).
+      const clockMoved = startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset;
+      if (clockMoved) this.#clockOffset = startOpts.clockOffset!;
       const now = this.#now();
       // What the run is started with, kept on its row (see `RUN_INFO_KEYS`).
       const info: RunInfo = {};
@@ -3702,8 +3760,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A cancel that arrived before dispatch left a record instead of a run.
       // The first start attempt turns it into a canceled run and executes
       // nothing, and keeps the record's expiry as the run's.
-      const canceled = this.#meta("cancel_requested") !== undefined;
-      const cancelPruneAt = canceled ? this.#meta("prune_at") : undefined;
+      const cancelRecord = this.#cancelRecord();
+      const canceled = cancelRecord !== undefined;
       // A queue dispatch supplies both stamps. A direct start has no queue
       // stage at all, so it leaves `dequeued_at` null rather than inventing it.
       const createdAt = startOpts.createdAt ?? now;
@@ -3726,6 +3784,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const first = task === undefined ? undefined : this.#passOpening(undefined, 0, startOpts.lease, { version }, now);
       this.#putRun({
         id: startOpts.runId,
+        format: ENGINE_FORMAT_VERSION,
+        env: startOpts.env,
         taskId: startOpts.taskId,
         status: canceled ? "canceled" : "running",
         runFormat: RUN_FORMAT,
@@ -3738,10 +3798,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         dequeuedAt,
         info,
         duties: canceled ? { p: [...DUTIES_CANCELED], a: 0 } : undefined,
-        pruneAt: cancelPruneAt === undefined ? undefined : Number(cancelPruneAt),
+        pruneAt: cancelRecord?.pruneAt,
         indexState,
         ...first?.fields,
       });
+      if (clockMoved) this.#setMeta("clock_offset", String(this.#clockOffset));
       if (first !== undefined) {
         // The pass is this call's from the write on: a repeat of this start,
         // a resume or a read meanwhile finds it in flight. Its first index
@@ -3805,16 +3866,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#named()) this.#assertRole("run", "cancel");
       const run = this.#loadRun();
       if (!run) {
-        if (this.#meta("cancel_requested") !== undefined) {
+        if (this.#cancelRecord() !== undefined) {
           // The record is already there, so this call changed nothing. The
           // cancel still stands: whoever planted it gets the credit.
           return { canceled: false, pending: true };
         }
-        // Only a run is ever canceled, so the record is kept in a run's
-        // storage, which the first start then names.
+        // Only a run is ever canceled, so the record is kept as a run
+        // object's `run` key, which the first start then replaces with the
+        // run (see `CancelRecord`).
         if (!this.#hasStorage()) this.#create("run");
-        this.#setMeta("cancel_requested", String(Date.now()));
-        await this.#armCancelRecordPrune();
+        await this.#keepCancelRecord();
         return { canceled: true, pending: true };
       }
       if (isTerminalStatus(run.status)) {
@@ -4287,6 +4348,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "run", key: args.runId });
       this.#assertRole("run", "recordChildren");
+      // A run that is gone (destroyed, or pruned) keeps no children, and a
+      // run object holds nothing before its run (see `RUN_KEY`).
+      if (this.#loadRun() === undefined) return;
       for (const child of args.children) {
         this.#recordChild({ ...child, waited: child.waited === true });
       }
@@ -5177,8 +5241,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #readRunRecord(): RunRow | undefined {
-      const stored = this.#kv.get<PackedRun<RunRow>>(RUN_KEY);
-      return stored === undefined ? undefined : unpackRun(stored);
+      const stored = this.#kv.get<RunKeyValue>(RUN_KEY);
+      return stored === undefined || isCancelRecord(stored) ? undefined : unpackRun(stored);
     }
 
     /**
@@ -5188,6 +5252,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #putRun(run: RunRow): void {
       this.#kv.put(RUN_KEY, packRun(run));
       this.#runRecord = copyRun(run);
+      this.#stored = true;
+    }
+
+    /** The cancel that came before the run's first start, if one did (see `CancelRecord`). */
+    #cancelRecord(): CancelRecord | undefined {
+      if (!this.#ready) this.#ensure();
+      if (!this.#stored || this.#object?.role !== "run") return undefined;
+      const held = this.#kv.get<RunKeyValue>(RUN_KEY);
+      return held !== undefined && isCancelRecord(held) ? held : undefined;
+    }
+
+    /**
+     * Keep a cancel that came before the run's first start: the object's
+     * first write, so it carries the format (see `RUN_KEY`).
+     */
+    #putCancelRecord(record: Omit<CancelRecord, "format">): void {
+      this.#kv.put(RUN_KEY, { format: ENGINE_FORMAT_VERSION, ...record } satisfies CancelRecord);
+      this.#runRecord = null;
+      this.#stored = true;
     }
 
     /** Change fields of the run record; a run with none stays so. */
@@ -5196,22 +5279,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (run !== undefined) this.#putRun({ ...run, ...fields });
     }
 
-    /**
-     * Move the run an object the ladder built holds in its SQL tables into
-     * key-value storage, the first time this engine opens it (see
-     * `moveRunFromSql`). Only an object that is or may become a run's can
-     * hold one: one named for another role is not looked at.
-     */
-    #moveRunFromSql(o: StoredObject): void {
-      if (o.layout !== "full" || (o.role !== undefined && o.role !== "run")) return;
-      if (this.#sql.exec(`SELECT 1 FROM run LIMIT 1`).toArray().length === 0) return;
-      this.#tx(() => moveRunFromSql(this.#sql, this.#kv, runFromSqlRow));
-    }
-
-    /**
-     * A fact the run was started with, under the `_rm_meta` key an engine
-     * before format 32 kept it in. Undefined before the run's first start.
-     */
+    /** A fact the run was started with (see `RUN_INFO_KEYS`). Undefined before the run's first start. */
     #fact(key: RunInfoKey): string | undefined {
       return this.#loadRun()?.info[key];
     }
@@ -5876,12 +5944,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * when it fires. That is what keeps a mistyped run id in a bulk selection
      * from leaving an object behind forever.
      *
-     * `prune_at` is written once. A second cancel of the same id finds the
-     * record already there, returns early, and never reaches this.
+     * The record and its expiry are one write, made once. A second cancel
+     * of the same id finds the record already there, returns early, and
+     * never reaches this.
      */
-    async #armCancelRecordPrune(): Promise<void> {
-      const at = Date.now() + cancelRecordTtlMs;
-      this.#setMeta("prune_at", String(at));
+    async #keepCancelRecord(): Promise<void> {
+      const now = Date.now();
+      const at = now + cancelRecordTtlMs;
+      this.#putCancelRecord({ cancelRequested: now, pruneAt: at });
       await this.#armAlarmAt(at);
     }
 
@@ -5891,9 +5961,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * without archiving or index cleanup.
      */
     async #pruneCancelRecord(): Promise<void> {
-      const raw = this.#meta("prune_at");
-      if (raw === undefined) return;
-      const at = Number(raw);
+      const at = this.#cancelRecord()?.pruneAt;
+      if (at === undefined) return;
       if (Date.now() < at) {
         await this.#setAlarm(at);
         return;
@@ -6031,7 +6100,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!this.#named()) {
         // A run canceled before dispatch holds only a cancellation record, and
         // a name that was never used holds nothing at all.
-        const held = this.#meta("cancel_requested") !== undefined;
+        const held = this.#cancelRecord() !== undefined;
         await this.#clearStorage();
         return { destroyed: held, tags: [], tokenIds: [] };
       }

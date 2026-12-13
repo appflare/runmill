@@ -1,25 +1,22 @@
 /**
  * A run in key-value storage (see `src/do/run-store.ts`): its record, its
- * steps and, on a lean run object, its `_rm_meta` keys. These tests hold what
- * the move to key-value storage must not give up: writes to both stores in
- * one transaction commit together or not at all, a run the ladder left in SQL
- * moves in one transaction, the values the engine allows still fit, and
- * deleting a run leaves nothing in either store.
+ * steps and its `_rm_meta` keys. These tests hold what key-value storage must
+ * not give up: writes to both stores in one transaction commit together or
+ * not at all, a run object's format is on its `run` key whatever it holds
+ * (see `RUN_KEY`), the values the engine allows still fit, and deleting a
+ * run leaves nothing in either store.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
-  bootstrapMeta,
-  DO_MIGRATIONS,
-  ensureFormat,
+  ENGINE_FORMAT_VERSION,
   MAX_INLINE_BYTES,
   runDOName,
   setLegacyLayout,
   type RunId,
   type RunSnapshot,
 } from "../src/index";
-import { metaSet } from "../src/do/schema";
 import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
@@ -32,7 +29,13 @@ declare module "cloudflare:test" {
 interface RunStub {
   start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
   getState(): Promise<RunSnapshot>;
+  cancel(): Promise<{ canceled: boolean; pending: boolean }>;
   destroy(): Promise<{ destroyed: boolean }>;
+  recordChildren(args: {
+    env: string;
+    runId: RunId;
+    children: Array<{ runId: RunId; taskId: string; createdAt: number }>;
+  }): Promise<void>;
 }
 
 let seq = 0;
@@ -61,7 +64,7 @@ async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: str
 describe("a write to both stores in one transaction", () => {
   // The engine relies on this: a step's result goes to key-value storage
   // and its span or attempt rows to SQL, a settle writes the record and the
-  // attempt's end, the move from SQL writes keys and deletes rows. Cloudflare's
+  // attempt's end. Cloudflare's
   // documentation says each store's writes are transactional and that
   // `transactionSync` rolls back when its callback throws; it does not say in
   // so many words that one transaction spans both. This is the proof.
@@ -100,74 +103,124 @@ describe("a write to both stores in one transaction", () => {
   });
 });
 
-describe("a run the ladder left in SQL", () => {
-  /** A full object at the current format, named, holding a run row and steps. */
-  async function ladderRun(name: string, envName: string, runId: string, steps: Array<[string, string | null]>) {
-    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
-      const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS);
-      metaSet(sql, "do_env", envName);
-      metaSet(sql, "do_role", "run");
-      metaSet(sql, "do_key", runId);
-      sql.exec(
-        `INSERT INTO run (id, task_id, status, payload, run_attempts, run_format, created_at, updated_at, info, index_state)
-         VALUES (?, 'simple', 'completed', ?, 1, 1, 1000, 2000, '{}', '{}')`,
-        runId,
-        superjson.stringify({ n: 1 })
-      );
-      steps.forEach(([key, error], i) =>
-        sql.exec(
-          `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, created_at)
-           VALUES (?, ?, 'step', ?, ?, 1, ?, ?, 1000)`,
-          key,
-          key.split("#")[0],
-          i,
-          error === null ? "completed" : "failed",
-          error === null ? superjson.stringify(i) : null,
-          error
-        )
-      );
-    });
-  }
-
-  const sqlCounts = (name: string) =>
+describe("a run object's format", () => {
+  /** Everything the object holds, values included, read without the engine. */
+  const contents = (name: string) =>
     runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => ({
-      run: Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM run`).one().n),
-      memo: Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM memo`).one().n),
-      keys: [...state.storage.kv.list()].map(([k]) => k),
+      schema: state.storage.sql
+        .exec(`SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE '_cf_%' ORDER BY name`)
+        .toArray(),
+      kv: [...state.storage.kv.list()],
+      alarm: await state.storage.getAlarm(),
     }));
 
-  it("moves into key-value storage when the engine opens it, and reads the same", async () => {
-    const envName = `kv-move-${++seq}`;
-    setLegacyLayout(envName, true);
-    const runId = `run_kvmove${seq}` as RunId;
+  /** Change the object's `run` key, then drop the instance so the next call opens it again. */
+  async function setFormat(name: string, format: number): Promise<void> {
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
+      const held = state.storage.kv.get<Record<string, unknown>>("run")!;
+      state.storage.kv.put("run", { ...held, format });
+    });
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
+      try {
+        state.abort("reopen");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+  }
+
+  /** A call that may land on the instance `setFormat` dropped first. */
+  async function settled<T>(call: () => Promise<T>): Promise<{ value?: T; error?: string }> {
+    let last = "";
+    for (let i = 0; i < 20; i++) {
+      try {
+        return { value: await call() };
+      } catch (err) {
+        last = String(err);
+        if (!/reopen|outputGateBroken|reset/i.test(last)) return { error: last };
+      }
+    }
+    return { error: last };
+  }
+
+  it("is on the cancel that came before the first start, the one key the object holds", async () => {
+    const envName = `kv-fmt-${++seq}`;
+    const runId = `run_kvfmt${seq}` as RunId;
     const name = runDOName(envName, runId);
-    await ladderRun(name, envName, runId, [
-      ["a#0", null],
-      ["b#0", null],
-    ]);
-    const state = await (raw(env.RUNMILL, name) as unknown as RunStub).getState();
-    expect(state.status).toBe("completed");
-    expect(state.steps.map((s) => [s.id, superjson.parse(s.result!)])).toEqual([
-      ["a", 0],
-      ["b", 1],
-    ]);
-    expect(await sqlCounts(name)).toEqual({ run: 0, memo: 0, keys: ["memo:a#0", "memo:b#0", "run"] });
+    const stub = raw(env.RUNMILL, name) as unknown as RunStub;
+    expect(await stub.cancel()).toEqual({ canceled: true, pending: true });
+    const held = await contents(name);
+    expect(held.schema).toEqual([]);
+    expect(held.kv.map(([k]) => k)).toEqual(["run"]);
+    expect(held.kv[0]![1]).toEqual({
+      format: ENGINE_FORMAT_VERSION,
+      cancelRequested: expect.any(Number),
+      pruneAt: held.alarm,
+    });
+    // The first start turns it into the run, born canceled and named.
+    const snap = await stub.start({ env: envName, runId, taskId: "simple", payload: superjson.stringify({ n: 1 }) });
+    expect(snap.status).toBe("canceled");
+    expect(await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => readRun(state))).toMatchObject({
+      format: ENGINE_FORMAT_VERSION,
+      env: envName,
+      id: runId,
+    });
   });
 
-  it("moves in one transaction: a step that fails to convert leaves the run in SQL and nothing in key-value storage", async () => {
-    const envName = `kv-move-${++seq}`;
-    setLegacyLayout(envName, true);
-    const runId = `run_kvmove${seq}` as RunId;
+  it("is not needed by a report of children that reaches no run: it writes nothing", async () => {
+    const envName = `kv-fmt-${++seq}`;
+    const child = { runId: "run_kvfmtchild" as RunId, taskId: "simple", createdAt: Date.now() };
+    // An object nothing has written to.
+    const runId = `run_kvfmt${seq}` as RunId;
     const name = runDOName(envName, runId);
-    // The run row and the first step convert; the second step's error is
-    // not JSON, so the move throws after it wrote the record and one step.
-    await ladderRun(name, envName, runId, [
-      ["a#0", null],
-      ["b#0", "{not json"],
-    ]);
-    await expect((raw(env.RUNMILL, name) as unknown as RunStub).getState()).rejects.toThrow();
-    expect(await sqlCounts(name)).toEqual({ run: 1, memo: 2, keys: [] });
+    const stub = raw(env.RUNMILL, name) as unknown as RunStub;
+    await stub.recordChildren({ env: envName, runId, children: [child] });
+    expect(await contents(name)).toEqual({ schema: [], kv: [], alarm: null });
+    // A run that is gone.
+    const gone = `run_kvfmtgone${seq}` as RunId;
+    const goneName = runDOName(envName, gone);
+    const goneStub = raw(env.RUNMILL, goneName) as unknown as RunStub;
+    await goneStub.start({ env: envName, runId: gone, taskId: "simple", payload: superjson.stringify({ n: 1 }) });
+    expect((await goneStub.destroy()).destroyed).toBe(true);
+    await goneStub.recordChildren({ env: envName, runId: gone, children: [child] });
+    expect(await contents(goneName)).toEqual({ schema: [], kv: [], alarm: null });
+  });
+
+  it("refuses a newer format without writing anything, on a run and on a cancel", async () => {
+    const envName = `kv-fmt-${++seq}`;
+    // A run parked on a token: a record, steps, and a lazy table or two.
+    const parkedId = `run_kvfmtpark${seq}` as RunId;
+    const parked = runDOName(envName, parkedId);
+    const parkedStub = () => raw(env.RUNMILL, parked) as unknown as RunStub;
+    expect(
+      (await parkedStub().start({ env: envName, runId: parkedId, taskId: "approval", payload: superjson.stringify(null) }))
+        .status
+    ).toBe("waiting");
+    // A cancel that came before its run.
+    const earlyId = `run_kvfmtearly${seq}` as RunId;
+    const early = runDOName(envName, earlyId);
+    const earlyStub = () => raw(env.RUNMILL, early) as unknown as RunStub;
+    await earlyStub().cancel();
+    for (const name of [parked, early]) await setFormat(name, ENGINE_FORMAT_VERSION + 1);
+    const before = { parked: await contents(parked), early: await contents(early) };
+
+    const refused = `storage format is v${ENGINE_FORMAT_VERSION + 1}`;
+    expect((await settled(() => parkedStub().getState())).error).toContain(refused);
+    expect((await settled(() => parkedStub().cancel())).error).toContain(refused);
+    expect((await settled(() => earlyStub().cancel())).error).toContain(refused);
+    expect(
+      (await settled(() => earlyStub().start({ env: envName, runId: earlyId, taskId: "simple", payload: "null" }))).error
+    ).toContain(refused);
+    expect((await settled(() => earlyStub().destroy())).error).toContain(refused);
+    expect({ parked: await contents(parked), early: await contents(early) }).toEqual(before);
+
+    // An older format than this engine's was never written, and is not opened either.
+    await setFormat(parked, ENGINE_FORMAT_VERSION - 1);
+    expect((await settled(() => parkedStub().getState())).error).toMatch(/migration sequence is incomplete/);
+
+    // Put back, the run carries on.
+    await setFormat(parked, ENGINE_FORMAT_VERSION);
+    expect((await settled(() => parkedStub().getState())).value?.status).toBe("waiting");
   });
 });
 
@@ -246,7 +299,8 @@ describe("deleting a run", () => {
     const before = await holdings(env.RUNMILL, name);
     expect(before.keys).toContain("run");
     expect(before.keys.some((k) => k.startsWith("memo:"))).toBe(true);
-    expect(before.schema).toContain("view _rm_meta");
+    expect(before.schema).toContain("table logs");
+    expect(before.schema).not.toContain("table _rm_meta");
     expect((await stub.destroy()).destroyed).toBe(true);
     expect(await holdings(env.RUNMILL, name)).toEqual({ schema: [], keys: [] });
   });

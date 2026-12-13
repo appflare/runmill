@@ -19,11 +19,12 @@
  * ("deletes are counted as rows written") but nobody has measured; a delete
  * of a missing key as none, also unmeasured. A `get` that finds its key
  * reads one row, and a `list` one per key it yields. The key names the
- * "table": the run record is `run`, a step is `memo`, and a lean run
- * object's `_rm_meta` keys are `_rm_meta` with their key.
+ * "table": the run record is `run`, a step is `memo`, and a run object's
+ * `_rm_meta` keys are `_rm_meta` with their key.
  *
  * Attribution:
- * - the object: its id, resolved to the engine's role and key from `_rm_meta`;
+ * - the object: its id, resolved to the engine's role and key from a run
+ *   object's run record, or from `_rm_meta` on any other;
  * - the statement: its kind (DDL, INSERT, UPDATE, DELETE, SELECT) and table,
  *   parsed from the SQL text, and for `_rm_meta` the key it writes;
  * - the phase: the RPC method or alarm the object was entered through (an
@@ -288,7 +289,7 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
         }
         const keys = [...ctx.storage.kv.list()].length;
         if (keys > 0) tables["(kv)"] = keys;
-        const ident = identityOf(sql);
+        const ident = identityOf(ctx.storage);
         return { size: sql.databaseSize, alarm: await ctx.storage.getAlarm(), tables, ...ident };
       } finally {
         meter.paused = false;
@@ -385,7 +386,7 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
           entryId: ++entrySeq,
           label: labelOf(name, args),
         };
-        const done = () => learnIdentity(obj, ctx.storage.sql);
+        const done = () => learnIdentity(obj, ctx.storage);
         const result = als.run(store, () => orig.apply(this, args));
         if (result instanceof Promise) return result.finally(done);
         done();
@@ -396,9 +397,12 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
   return Metered as unknown as T;
 }
 
-function identityOf(sql: SqlStorage): { env?: string; role?: string; key?: string } {
+function identityOf(storage: DurableObjectStorage): { env?: string; role?: string; key?: string } {
   try {
-    const rows = sql
+    // A run object is named by its run record (see `RUN_KEY`).
+    const run = storage.kv.get<{ id?: string; env?: string }>("run");
+    if (run !== undefined) return run.id === undefined ? {} : { env: run.env, role: "run", key: run.id };
+    const rows = storage.sql
       .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_env', 'do_role', 'do_key')`)
       .toArray();
     const get = (k: string) => rows.find((r) => r.key === k)?.value as string | undefined;
@@ -417,12 +421,12 @@ function identityOf(sql: SqlStorage): { env?: string; role?: string; key?: strin
 }
 
 /** Read and keep an object's identity once it has one, uncounted. */
-function learnIdentity(obj: string, sql: SqlStorage): void {
+function learnIdentity(obj: string, storage: DurableObjectStorage): void {
   const known = meter.objects.get(obj);
   if (known?.role !== undefined) return;
   meter.paused = true;
   try {
-    const ident = identityOf(sql);
+    const ident = identityOf(storage);
     if (ident.role !== undefined) meter.objects.set(obj, { obj, ...ident });
   } catch {
     // Storage deleted or unreadable: identity stays unknown.
@@ -451,16 +455,13 @@ function instrument(ctx: DurableObjectState): void {
         meter.schemaOpen.add(obj);
       }
       // `metaSet` and `DELETE ... WHERE key = ?` bind the key first; a key
-      // written as a literal is read from the text. A lean run object's
-      // `_rm_meta` view is its format row (see `layout.ts`).
+      // written as a literal is read from the text.
       const metaKey =
-        c.kind === "DDL" && c.ddl === "view" && c.table === "_rm_meta"
-          ? "format_version"
-          : c.table !== "_rm_meta" || (c.kind !== "INSERT" && c.kind !== "DELETE")
-            ? undefined
-            : /VALUES \(\?|key = \?/i.test(query) && typeof bindings[0] === "string"
-              ? (bindings[0] as string)
-              : (/'(\w+)'/.exec(query)?.[1] ?? undefined);
+        c.table !== "_rm_meta" || (c.kind !== "INSERT" && c.kind !== "DELETE")
+          ? undefined
+          : /VALUES \(\?|key = \?/i.test(query) && typeof bindings[0] === "string"
+            ? (bindings[0] as string)
+            : (/'(\w+)'/.exec(query)?.[1] ?? undefined);
       const schema = meter.schemaOpen.has(obj) || c.kind === "DDL";
       const cursor = exec(query, ...bindings);
       const ec = context();

@@ -89,23 +89,16 @@ async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: stri
   }
 }
 
-/**
- * A write that starts a run's retention: the run record's first with
- * `pruneAt` (from format 32), or the `_rm_meta` key an older engine kept it
- * in.
- */
+/** A write that starts a run's retention: the run record's first with `pruneAt`. */
 export const setsPruneAt = (r: MeterRow): boolean =>
-  r.metaKey === "prune_at" ||
   (r.table === "run" && r.kind === "put" && r.after?.pruneAt !== undefined && r.before?.pruneAt === undefined);
 
 /**
  * A write that commits a settled run's duty list: the terminal status flip,
- * the first write of a stored run record with duties (from format 32), or
- * the `_rm_meta` key an older engine kept it in. A run born canceled stores
- * its duties with the record itself, which is its start.
+ * the first write of a stored run record with duties. A run born canceled
+ * stores its duties with the record itself, which is its start.
  */
 export const commitsDuties = (r: MeterRow): boolean =>
-  (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") ||
   (r.table === "run" && r.kind === "put" && r.before !== undefined && r.before.duties === undefined && r.after?.duties !== undefined);
 
 /** Runs whose retention alarm is armed, which is the last duty of a settled run. */
@@ -364,12 +357,11 @@ async function scheduleTicks(): Promise<Measurement[]> {
   for (const temp of ["cold", "warm"] as const) {
     if (temp === "warm") await warmIndexShards(e, ns);
     meter.reset();
-    // A whole tick: a run whose identity and retention are both in this window.
+    // A whole tick: a run whose first write and retention are both in this
+    // window. A run object's first write is its run record (see `RUN_KEY`).
     const whole = (rows: MeterRow[]) => {
       const born = new Set(
-        rows
-          .filter((r) => r.role === "run" && (r.metaKey === "format_version" || r.metaKey === "do_role"))
-          .map((r) => r.obj)
+        rows.filter((r) => r.role === "run" && r.kind === "put" && r.table === "run" && r.before === undefined).map((r) => r.obj)
       );
       return rows.some((r) => setsPruneAt(r) && born.has(r.obj));
     };

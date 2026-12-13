@@ -12,7 +12,8 @@ export default defineWorkersConfig({
     // `src/do/layout.ts`). "full" creates every object the way an engine
     // before storage format 32 did, by running the whole migration ladder,
     // so everything also holds on the objects that already exist, which
-    // keep that layout and only climb the rungs since. The two run one
+    // keep that layout and only climb the rungs since. A run object is
+    // created one way in both (see `RUN_KEY`). The two run one
     // after the other: side by side they double the load on one workerd
     // and the slowest tests time out.
     projects: [

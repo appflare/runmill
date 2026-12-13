@@ -15,14 +15,12 @@ import type { DORole } from "../../src/do/naming";
 
 export interface FrozenLeanLayout {
   tables: Record<string, string[]>;
-  roles: Partial<Record<DORole, { eager: string[]; lazy: string[] }>>;
   /**
-   * Roles whose `_rm_meta` is a view whose one row is the format row, and
-   * the statement that creates it, with `{format}` and `{object}` standing
-   * for the format and the object's identity JSON as SQL text literals.
-   * Such an object has no `_rm_meta` table.
+   * Each role's tables besides `_rm_meta`, which every role but the run's
+   * has. A run object keeps its format on its `run` key and climbs no rungs
+   * (see `RUN_KEY`), so its entry is a record of its tables only.
    */
-  metaView?: { roles: DORole[]; statement: string };
+  roles: Partial<Record<DORole, { eager: string[]; lazy: string[] }>>;
 }
 
 const V32_TABLES: Record<string, string[]> = {
@@ -188,12 +186,5 @@ const V32_ROLES: FrozenLeanLayout["roles"] = {
 };
 
 export const FROZEN_LEAN_LAYOUTS: Record<number, FrozenLeanLayout> = {
-  32: {
-    tables: V32_TABLES,
-    roles: V32_ROLES,
-    metaView: {
-      roles: ["run"],
-      statement: "CREATE VIEW _rm_meta (key, value, object) AS SELECT 'format_version', {format}, {object}",
-    },
-  },
+  32: { tables: V32_TABLES, roles: V32_ROLES },
 };

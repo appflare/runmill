@@ -24,25 +24,24 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 21, or 22 when the run's dispatch opens a new queue depth bucket
+ * Measured 19, or 20 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 22;
+const WARM_BUDGET = 20;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 61, or 62 when the clock opens a second queue depth bucket while it runs.
+ * Measured 59, or 60 when the clock opens a second queue depth bucket while it runs.
  */
-const COLD_BUDGET = 62;
+const COLD_BUDGET = 60;
 
 /**
- * Rows the run object itself writes, schema and alarms included. Lower as
- * cuts land. A 5-step run: its `_rm_meta` view, which is its format and
- * identity (2), the start with its first pass open (1), one key per step
- * (5), the settle (1), the duty list's last write (1) and two alarms. The
- * record and steps are key-value entries, a row each, in no table of their
- * own (see `run-store.ts`).
+ * Rows the run object itself writes, alarms included. Lower as cuts land. A
+ * 5-step run: the start with its first pass open (1), which is also the
+ * object's format and name, one key per step (5), the settle (1), the duty
+ * list's last write (1) and two alarms. The record and steps are key-value
+ * entries, a row each, in no table of their own (see `run-store.ts`).
  */
-const RUN_OBJECT_BUDGET = { fiveSteps: 12, perStep: 1, trivial: 7 };
+const RUN_OBJECT_BUDGET = { fiveSteps: 10, perStep: 1, trivial: 5 };
 
 /**
  * Rows the run object writes for a run that parks once and resumes, schema and
@@ -50,7 +49,7 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 12, perStep: 1, trivial: 7 };
  * token object holds it on the wait's own memo row, so it costs no more than
  * a sleep.
  */
-const PARKED_RUN_BUDGET = { sleep: 14, token: 12 };
+const PARKED_RUN_BUDGET = { sleep: 12, token: 10 };
 
 /**
  * Memo rows a parent writes for each further child it awaits in turn: the
@@ -121,8 +120,8 @@ const PARK_RESUME_BUDGET: Record<string, number> = {
  * not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
-  // Its `_rm_meta` view: the schema entry and its definition.
-  run: 2,
+  // A run object creates nothing: its first write is its run (see
+  // `RUN_KEY`), and it is checked to write no row of creation below.
   queue: 23,
   index: 7,
   queuedir: 5,
@@ -262,6 +261,7 @@ describe("row-write budget", () => {
       }
       for (const { role, rows } of byObject.values()) worst.set(role, Math.max(worst.get(role) ?? 0, rows));
     }
+    expect(worst.get("run"), "a new run object wrote rows of schema or identity").toBeUndefined();
     for (const [role, budget] of Object.entries(NEW_OBJECT_BUDGET)) {
       const rows = worst.get(role);
       expect(rows, `no new ${role} object was measured`).toBeDefined();

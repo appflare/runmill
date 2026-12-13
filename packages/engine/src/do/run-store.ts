@@ -5,9 +5,9 @@ import type { RunId } from "../id";
 import type { RunAttemptRecord, SpanRow } from "./trace";
 
 /**
- * A run object's own storage, from format 32: its record and its steps in
- * the object's key-value storage, a step stored once, and the run's
- * bookkeeping on its one record.
+ * A run object's own storage: its record and its steps in the object's
+ * key-value storage, a step stored once, and the run's bookkeeping on its one
+ * record.
  *
  * Cloudflare bills a Durable Object by rows written, and a run is mostly
  * bookkeeping, so the shapes here are chosen for how few rows each phase of
@@ -16,10 +16,11 @@ import type { RunAttemptRecord, SpanRow } from "./trace";
  * to create before its first row.
  *
  * - The run is one record (`RUN_KEY`), rewritten whole on every change: the
- *   facts it was started with (`info`, under the `_rm_meta` keys an engine
- *   before format 32 stored them in), the pass counter, the leases, the duty
- *   list, the retention time and the index bookkeeping are fields of it, so
- *   a phase that changes several of them writes one row.
+ *   object's format and name, the facts the run was started with (`info`),
+ *   the pass counter, the leases, the duty list, the retention time and the
+ *   index bookkeeping are fields of it, so a phase that changes several of
+ *   them writes one row. A run object has no `_rm_meta` table, and holds
+ *   nothing before this key (see `RUN_KEY`).
  * - A step is one record (`MEMO_PREFIX` and its key). It carries the span of
  *   its latest execution (`span`), so a step that runs once is written once,
  *   when it finishes, with its result and its timing together. A step that
@@ -27,40 +28,45 @@ import type { RunAttemptRecord, SpanRow } from "./trace";
  *   storage: nothing is written when it starts. A wait's record is written
  *   when the run parks, with its span open, and closed by the write that
  *   settles it, or by the first pass that sees it settled.
- * - A lean run object's `_rm_meta` keys are key-value keys too
- *   (`META_PREFIX`), and its `_rm_meta` is a view, so an engine before format
- *   32 still finds the format and refuses the object (see `layout.ts`).
+ * - The object's other `_rm_meta` keys, which no run has on most phases,
+ *   are key-value keys too (`META_PREFIX`).
  * - The payload, the output and a step's result are stored as UTF-8 bytes. A
  *   string is stored at one byte a character only while every character
  *   fits in one; one character past that makes it two bytes a character, so
  *   a value at the engine's inline limit (`MAX_INLINE_BYTES`, counted in
- *   UTF-8) could take twice the room it took in an SQL row. As bytes it
- *   takes what it took there.
+ *   UTF-8) could take twice the room it takes as bytes.
  * - `run_span` holds what a step's record no longer describes: the earlier
  *   executions of a step that was retried, a span that ended without a memo
- *   write, and every span stored before format 32. It is created on first use.
+ *   write, and a step's start in a pass that follows one cut off
+ *   (`durableStarts`). It is created on first use.
  * - `run_attempt` and `run_version` hold the earlier body attempts and code
  *   versions; the current ones are on the run record (`attempt`, `version`).
  *   Both are created on first use.
- *
- * An object the ladder built (formats 1 to 31) climbs rung 32, which moves
- * its run's bookkeeping onto its `run` row and its spans onto its `memo` rows
- * (see `schema.ts`); the engine then moves that row and those rows here the
- * first time it opens the object (`moveRunFromSql`), in one transaction, and
- * reads them nowhere else. Spans already in `run_span` stay there, and a span
- * found there is read and closed where it is. Its `_rm_meta` keys stay in its
- * `_rm_meta` table, next to the name an engine before format 32 reads.
  *
  * Keys starting `runmill:` are not the run's: a refused alarm counts its
  * refusals under them, on any object (see `FORMAT_RETRY_KEY` in
  * `runmill.ts`), so no key here may start that way.
  */
 
-/** Key of the run record. */
+/**
+ * Key of the run record, and the rule a run object's format follows: a run
+ * object that holds anything has this key, and its value carries the
+ * object's format as a number, in `format` (see `ENGINE_FORMAT_VERSION`). An
+ * engine reads it before it touches anything else, and refuses a format it
+ * does not know. So the key is the object's first write, and its last to go:
+ *
+ * - From its first start, it holds the run, whose `id` and `env` are the
+ *   object's name.
+ * - A cancel that comes before the first start leaves the cancel there (a
+ *   record with no `id`: when the cancel came, and when the record expires),
+ *   which that start replaces with the run, born canceled.
+ * - Nothing else writes to a run object that has neither: a report of its
+ *   children reaching a run that is gone is dropped.
+ */
 export const RUN_KEY = "run";
 /** Key prefix of a step's record; the step's memo key follows. */
 export const MEMO_PREFIX = "memo:";
-/** Key prefix of a lean run object's `_rm_meta` keys. */
+/** Key prefix of a run object's `_rm_meta` keys. */
 export const META_PREFIX = "meta:";
 
 const encoder = new TextEncoder();
@@ -298,54 +304,6 @@ export class MemoRows {
   }
 }
 
-/** A step from an SQL `memo` row an object the ladder built held (see `moveRunFromSql`). */
-export function memoFromSqlRow(r: Record<string, unknown>): StoredMemo {
-  const m: StoredMemo = {
-    id: String(r.id),
-    kind: r.kind as MemoEntry["kind"],
-    seq: Number(r.seq),
-    status: r.status as MemoEntry["status"],
-    attempts: Number(r.attempts),
-    createdAt: Number(r.created_at),
-  };
-  if (r.result !== null && r.result !== undefined) m.result = utf8(String(r.result));
-  if (r.error !== null && r.error !== undefined) m.error = JSON.parse(String(r.error)) as SerializedError;
-  if (r.resume_at !== null && r.resume_at !== undefined) m.resumeAt = Number(r.resume_at);
-  if (r.token_id !== null && r.token_id !== undefined) m.tokenId = String(r.token_id);
-  if (Number(r.aborted)) m.aborted = true;
-  if (r.body_attempt !== null && r.body_attempt !== undefined) m.bodyAttempt = Number(r.body_attempt);
-  const span = parseJson<StoredSpan>(r.span);
-  if (span !== undefined) m.span = span;
-  if (r.took !== null && r.took !== undefined) m.took = String(r.took);
-  if (r.token_reg !== null && r.token_reg !== undefined) m.tokenReg = true;
-  return m;
-}
-
-/**
- * Move the run an object the ladder built holds in its SQL `run` and `memo`
- * tables into key-value storage: the record `toRecord` makes of the run row,
- * and each memo row. The rows go, so this runs once; the caller wraps it in a
- * transaction, so the run is in one place or the other, never both or
- * neither. Returns whether there was a run to move.
- */
-export function moveRunFromSql<T extends RunText>(
-  sql: SqlStorage,
-  kv: SyncKvStorage,
-  toRecord: (row: Record<string, unknown>) => T
-): boolean {
-  const run = sql.exec(`SELECT * FROM run LIMIT 1`).toArray()[0] as Record<string, unknown> | undefined;
-  if (run === undefined) return false;
-  kv.put(RUN_KEY, packRun(toRecord(run)));
-  const memo = new MemoRows(kv);
-  for (const raw of sql.exec(`SELECT * FROM memo`)) {
-    const r = raw as Record<string, unknown>;
-    memo.put(String(r.key), memoFromSqlRow(r));
-  }
-  sql.exec(`DELETE FROM memo`);
-  sql.exec(`DELETE FROM run`);
-  return true;
-}
-
 // Steps and their spans
 
 /**
@@ -353,7 +311,6 @@ export function moveRunFromSql<T extends RunText>(
  * so no pass needs to read what an earlier one numbered. A pass may number
  * this many spans, and a run may take 2^29 passes, before a number passes
  * `Number.MAX_SAFE_INTEGER`; a run's spans are capped far below either.
- * Spans stored before format 32 are numbered from 1 up, below every pass's.
  */
 const PASS_SPANS = 2 ** 24;
 
@@ -399,8 +356,8 @@ export interface PassSpans {
    */
   closeOnPut: boolean;
   /**
-   * Whether a step's start is written when it opens, as every start was
-   * before format 32, rather than held by the live pass. True only in a pass
+   * Whether a step's start is written when it opens, in `run_span`, rather
+   * than held by the live pass. True only in a pass
    * that follows one that was cut off, so a step that cuts this pass off too
    * stays in the trace, as running.
    */
@@ -548,9 +505,6 @@ export class SpanLog {
       return { span, history: stored !== undefined && stored.execution !== span.execution ? stored : undefined };
     }
     if (stored === undefined) {
-      // A wait recorded before spans lived on memo rows has its span in
-      // `run_span`, where the event that closes it finds it.
-      if (existing !== undefined) return {};
       const span: StoredSpan = {
         seq: this.#nextSeq(ctx.pass),
         execution: 1,
@@ -599,7 +553,7 @@ export class SpanLog {
         .exec(`SELECT 1 FROM run_span WHERE memo_key = ? AND execution = ?`, ev.key, ev.execution)
         .toArray().length > 0
     ) {
-      // Stored before format 32, or kept as history: closed where it is.
+      // Kept as history, or kept from its start (see below): closed where it is.
       if (ev.endedAt === undefined) return;
       this.sql.exec(
         `UPDATE run_span SET
@@ -784,25 +738,11 @@ export class SpanLog {
  * The steps in call order: by `seq`; a token created ahead of its await (a
  * child's, a batch's) has no call position yet (`seq` -1), and those come in
  * the order they were created, which the span each one opened records (the
- * span's `seq` counts up, on the step or in `run_span`, on either layout).
- * Spans can be trimmed, so the time and the key settle what is left. The
- * order an SQL `memo` gave them, before format 32 moved steps out of SQL:
- * a step with no span to go by comes first among its equals.
+ * span's `seq` counts up). Spans can be trimmed, so the time and the key
+ * settle what is left.
  */
-function inCallOrder(sql: SqlStorage, tables: TableAccess, rows: Array<[string, StoredMemo]>): Array<[string, StoredMemo]> {
-  let firstSpans: Map<string, number> | undefined;
-  const spanSeq = (key: string, m: StoredMemo): number => {
-    if (m.span !== undefined) return m.span.seq;
-    if (!tables.has("run_span")) return -Infinity;
-    firstSpans ??= new Map(
-      sql
-        .exec(`SELECT memo_key, MIN(seq) AS seq FROM run_span GROUP BY memo_key`)
-        .toArray()
-        .map((r) => [String(r.memo_key), Number(r.seq)])
-    );
-    return firstSpans.get(key) ?? -Infinity;
-  };
-  const keyed = rows.map(([key, m]) => ({ key, m, early: m.seq < 0 ? spanSeq(key, m) : 0 }));
+function inCallOrder(rows: Array<[string, StoredMemo]>): Array<[string, StoredMemo]> {
+  const keyed = rows.map(([key, m]) => ({ key, m, early: m.seq < 0 ? (m.span?.seq ?? -Infinity) : 0 }));
   keyed.sort(
     (a, b) =>
       a.m.seq - b.m.seq ||
@@ -824,8 +764,6 @@ export class RunMemoStore implements MemoStore {
 
   constructor(
     kv: SyncKvStorage,
-    private readonly sql: SqlStorage,
-    private readonly tables: TableAccess,
     private readonly spans?: PassSpans
   ) {
     this.#rows = new MemoRows(kv);
@@ -842,9 +780,7 @@ export class RunMemoStore implements MemoStore {
    * end of its registration, since the token object that completed it
    * removed its own row, and the end of its span at `at`, which is when the
    * wait ended (the pass that resumes the run finds it closed, and writes
-   * nothing for it). A span stored before format 32, in `run_span`, is
-   * closed there by that pass as before. Returns false when the wait is not
-   * pending.
+   * nothing for it). Returns false when the wait is not pending.
    */
   complete(key: string, resultJson: string, delivery: string | undefined, at: number): boolean {
     const row = this.#rows.get(key);
@@ -867,7 +803,7 @@ export class RunMemoStore implements MemoStore {
   waitsOn(tokenId: string): Array<{ key: string; status: MemoEntry["status"]; took?: string }> {
     const waits: Array<[string, StoredMemo]> = [];
     for (const [key, m] of this.#rows.list()) if (m.kind === "token" && m.tokenId === tokenId) waits.push([key, m]);
-    return inCallOrder(this.sql, this.tables, waits).map(([key, m]) => ({
+    return inCallOrder(waits).map(([key, m]) => ({
       key,
       status: m.status,
       ...(m.took === undefined ? {} : { took: m.took }),
@@ -909,7 +845,7 @@ export class RunMemoStore implements MemoStore {
 
   /** In call order (see `inCallOrder`). */
   all(): MemoEntry[] {
-    return inCallOrder(this.sql, this.tables, [...this.#rows.list()]).map(([key, m]) => toEntry(key, m));
+    return inCallOrder([...this.#rows.list()]).map(([key, m]) => toEntry(key, m));
   }
 
   /**

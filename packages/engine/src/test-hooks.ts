@@ -543,8 +543,9 @@ export function alarmDropped(id: string): boolean {
 // through this seam: an environment named here (or every environment, with
 // `"*"`) creates its new objects by running the ladder, exactly as an engine
 // before format 32 did, and then the rungs since. The engine suite runs once
-// with every object full this way. Production never sets it, so the check
-// is one map lookup per object created.
+// with every object full this way. A run object is the exception: it is
+// created one way, whatever is set here (see `RUN_KEY`). Production never
+// sets it, so the check is one map lookup per object created.
 
 let legacyLayout: Map<string, boolean> | undefined;
 

@@ -144,14 +144,14 @@ const holdsState = (name: string) =>
   runInDurableObject(
     env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as DurableObjectStub,
     async (_i, state) =>
-      // A run object keeps its run in key-value storage.
+      // A run object keeps everything it has behind its `run` key.
       [...state.storage.kv.list({ limit: 1 })].length > 0 ||
       (state.storage.sql
-        .exec(`SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name = '_rm_meta'`)
+        .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
         .toArray().length > 0 &&
         // The object's record: on a lean object, the `object` column of its
-        // format row (a view's one row, on a run object); on a full one (and
-        // for engines before format 32), the `do_role` row.
+        // format row; on a full one (and for engines before format 32), the
+        // `do_role` row.
         state.storage.sql
           .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_role')`)
           .toArray()
@@ -168,7 +168,7 @@ describe("destroyEnvironment", () => {
     const shards = Array.from({ length: SCHEDULE_DIR_SHARDS }, (_, i) => scheduleShardDOName(envName, i));
     for (const name of owners) expect(await holdsState(name)).toBe(true);
     expect((await Promise.all(shards.map(holdsState))).some(Boolean)).toBe(true);
-    // Run objects: their run in key-value storage, their format in SQL.
+    // Run objects: their run, format and name in key-value storage.
     const runObjects = [seeded.completedRunId, seeded.parkedRunId].map((id) => runDOName(envName, id as RunId));
     for (const name of runObjects) expect(await holdsState(name)).toBe(true);
 

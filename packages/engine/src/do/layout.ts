@@ -23,15 +23,12 @@ import { EngineError } from "../errors";
  * format row has no such column, or none set, is full. The engine never
  * infers a layout from the tables it finds.
  *
- * A lean run object has no `_rm_meta` table: its record, its steps and its
- * `_rm_meta` keys are in the object's key-value storage (see `run-store.ts`),
- * which costs nothing to create, and `_rm_meta` is a view whose one row is
- * the format row (`META_VIEW_ROLES`). An engine before format 32 opens every
- * object with `CREATE TABLE IF NOT EXISTS _rm_meta`, which a view of that
- * name satisfies, and reads its format from it, so it refuses a run object
- * as it refuses every other lean object, without writing. The view's one
- * row is its definition: a new format, or a name given later, replaces it
- * (`writeStoredObject`, `formatMeta` in `schema.ts`).
+ * A run object has no `_rm_meta` at all, and is created one way whatever
+ * the layout of other objects: its format and its name are fields of its run
+ * record, and its run, its steps and its other `_rm_meta` keys are in the
+ * object's key-value storage (see `run-store.ts`, which states the rule a
+ * run object's format follows). `StoredObject`, `createStoredObject` and
+ * `writeStoredObject` are for every other role.
  *
  * This module imports nothing from the ladder (`schema.ts`), so rungs can
  * import `ifTable` from it.
@@ -93,45 +90,6 @@ export function readStoredObject(sql: SqlStorage): StoredObject | undefined {
   return storedObjectOf(sql.exec(`SELECT * FROM _rm_meta WHERE key = ?`, FORMAT_META_KEY).toArray()[0]);
 }
 
-/**
- * Roles whose lean objects keep `_rm_meta` as a view (see the header): their
- * data, `_rm_meta` keys included, is in key-value storage.
- */
-export const META_VIEW_ROLES: readonly DORole[] = ["run"];
-
-/** Whether an object keeps `_rm_meta` as a view and its keys in key-value storage. */
-export function keepsMetaInKv(o: StoredObject | undefined): boolean {
-  return o?.layout === "lean" && o.role !== undefined && META_VIEW_ROLES.includes(o.role);
-}
-
-/** Whether this object's `_rm_meta` is the view a lean run object has. */
-export function metaIsView(sql: SqlStorage): boolean {
-  return sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = '_rm_meta'`).toArray().length > 0;
-}
-
-/** A text value as an SQL literal: the view's row is written into its definition. */
-const literal = (s: string) => `'${s.replace(/'/g, "''")}'`;
-
-/**
- * Create `_rm_meta` as a view whose one row is the format row, or replace
- * the one there: two rows written, for the schema entry and its definition.
- */
-function writeMetaView(sql: SqlStorage, format: string, object: string): void {
-  sql.exec(`DROP VIEW IF EXISTS _rm_meta`);
-  sql.exec(
-    `CREATE VIEW _rm_meta (key, value, object) AS SELECT ${literal(FORMAT_META_KEY)}, ${literal(format)}, ${literal(object)}`
-  );
-}
-
-/** Move the format on a view's row, keeping what the row says the object is. */
-export function setViewFormat(sql: SqlStorage, format: number): void {
-  const row = sql.exec(`SELECT object FROM _rm_meta WHERE key = ?`, FORMAT_META_KEY).toArray()[0];
-  if (row?.object === undefined || row.object === null) {
-    throw new EngineError("an object whose `_rm_meta` is a view has no format row naming it");
-  }
-  writeMetaView(sql, String(format), String(row.object));
-}
-
 /** Only the fields that are set, in a fixed order, so the value stays short. */
 function storedObjectJson(o: StoredObject): string {
   const value: StoredObject = { layout: o.layout };
@@ -141,15 +99,8 @@ function storedObjectJson(o: StoredObject): string {
   return JSON.stringify(value);
 }
 
-/**
- * A new lean object's format row, with what it is: one row, or on an object
- * that keeps `_rm_meta` as a view, the view that is that row.
- */
+/** A new lean object's format row, with what it is: one row. Not for a run object. */
 export function createStoredObject(sql: SqlStorage, format: number, o: StoredObject): void {
-  if (keepsMetaInKv(o)) {
-    writeMetaView(sql, String(format), storedObjectJson(o));
-    return;
-  }
   sql.exec(
     `INSERT INTO _rm_meta (key, value, object) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, object = excluded.object`,
@@ -161,12 +112,6 @@ export function createStoredObject(sql: SqlStorage, format: number, o: StoredObj
 
 /** Record a lean object's name on the format row it was created with. */
 export function writeStoredObject(sql: SqlStorage, o: StoredObject): void {
-  if (keepsMetaInKv(o)) {
-    const format = sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, FORMAT_META_KEY).toArray()[0]?.value;
-    if (format === undefined) throw new EngineError("a lean object is named on its format row, and this object has none");
-    writeMetaView(sql, String(format), storedObjectJson(o));
-    return;
-  }
   const changed = sql
     .exec(`UPDATE _rm_meta SET object = ? WHERE key = ? RETURNING key`, storedObjectJson(o), FORMAT_META_KEY)
     .toArray().length;
@@ -785,15 +730,14 @@ export type LeanTable = keyof typeof LEAN_TABLES;
 /**
  * The tables of each role. `eager` ones are created with the object; `lazy`
  * ones by the first write that needs them (and a read before that answers
- * as an empty table would). `_rm_meta` is every role's and always eager, a
- * view on a role in `META_VIEW_ROLES`. `run` and `memo` are no role's: only a
- * full object has them, and a run there moves out of them into key-value
- * storage when it is opened (see `run-store.ts`).
+ * as an empty table would). `_rm_meta` is every role's but the run's, and
+ * always eager. `run` and `memo` are no role's: only an object the ladder
+ * built has them, and no run is kept there.
  */
 export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: readonly LeanTable[] }> = {
-  // A run's record and its steps are in key-value storage, and its
-  // `_rm_meta` is a view (see `run-store.ts`), so a new run object creates no
-  // table. These are features a run may not use: earlier body attempts,
+  // A run's record, its steps and its `_rm_meta` keys are in key-value
+  // storage (see `run-store.ts`), so a new run object creates no table.
+  // These are features a run may not use: earlier body attempts,
   // earlier code versions and spans a step no longer carries, logs,
   // metadata, streams, children, app sessions, drift findings, and
   // completions that arrive before their wait.
@@ -845,11 +789,12 @@ export function createLeanTable(sql: SqlStorage, table: LeanTable): void {
 
 /**
  * Create a new object's lean layout for `role`: `_rm_meta` and the role's
- * eager tables. The caller writes the format row (`createStoredObject`),
- * which on a role in `META_VIEW_ROLES` is all of `_rm_meta`.
+ * eager tables. The caller writes the format row (`createStoredObject`). A
+ * run object has none: it creates its lazy tables as it needs them.
  */
 export function createLeanLayout(sql: SqlStorage, role: DORole): void {
-  if (!META_VIEW_ROLES.includes(role)) createLeanTable(sql, "_rm_meta");
+  if (role === "run") throw new EngineError("a run object has no SQL layout to create (see `run-store.ts`)");
+  createLeanTable(sql, "_rm_meta");
   // Tables first, then the triggers that write from one to another.
   const tables = ROLE_TABLES[role].eager;
   for (const t of tables) sql.exec((LEAN_TABLES[t] as TableDef).table);
