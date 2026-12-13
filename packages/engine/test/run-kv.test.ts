@@ -6,7 +6,7 @@
  * (see `RUN_KEY`), the values the engine allows still fit, and deleting a
  * run leaves nothing in either store.
  */
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
@@ -259,6 +259,23 @@ describe("a run object's format", () => {
       env: envName,
       id: runId,
     });
+  });
+
+  it("expires on its alarm even after a call named the object in memory", async () => {
+    const envName = `kv-cancel-expire-${++seq}`;
+    const runId = `run_kvcancelexpire${seq}` as RunId;
+    const name = runDOName(envName, runId);
+    const stub = raw(env.RUNMILL, name) as unknown as RunStub;
+    expect(await stub.cancel()).toMatchObject({ canceled: true, pending: true });
+    // The same instance is named by this call, and holds no run to record on.
+    await stub.recordChildren({ env: envName, runId, children: [{ runId: `run_kvchild${seq}` as RunId, taskId: "simple", createdAt: 1 }] });
+    // The stub is due now.
+    await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => {
+      const held = state.storage.kv.get<Record<string, unknown>>("run")!;
+      state.storage.kv.put("run", { ...held, pruneAt: Date.now() - 1 });
+    });
+    expect(await runDurableObjectAlarm(raw(env.RUNMILL, name))).toBe(true);
+    expect(await holdings(env.RUNMILL, name)).toEqual({ schema: [], keys: [] });
   });
 
   it("is not needed by a report of children that reaches no run: it writes nothing", async () => {

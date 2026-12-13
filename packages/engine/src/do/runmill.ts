@@ -3457,9 +3457,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (alarmFaultEnvName() !== undefined && this.#named() && alarmFaultEnvName() === this.#who().env) {
         throw new Error("alarm fault (test)");
       }
-      // A run canceled before it was ever dispatched has no identity. Its only
+      // A run canceled before it was ever dispatched has no run record (it may
+      // have a name in memory, from a call that addressed it since). Its only
       // alarm is the retention sweep of the cancellation record.
-      if (!this.#named()) {
+      if (!this.#named() || this.#cancelRecord() !== undefined) {
         await this.#pruneCancelRecord();
         return;
       }
