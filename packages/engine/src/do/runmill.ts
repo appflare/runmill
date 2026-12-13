@@ -3584,7 +3584,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
-          (existing.pass === undefined || this.#passAbandoned(existing))
+          (existing.pass === undefined || this.#rescuesPass(existing, startOpts.lease))
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
         }
@@ -3832,8 +3832,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // A pass that opened for this dispatch and was then abandoned (a reset
       // cut it off) landed, but nothing runs it: answered as not landed, the
-      // queue resumes the run now rather than a lease later.
-      if (this.#passAbandoned(run)) return false;
+      // queue resumes the run now rather than a lease later. A run that keeps
+      // dying is answered as landed and left to the lease (see `#rescuesPass`).
+      if (this.#rescuesPass(run, args.lease)) return false;
       return run.dispatchLease !== undefined && run.dispatchLease >= args.lease;
     }
 
@@ -6154,7 +6155,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * settled, as a reset inside the pass's body always has, and that is
      * recovered as quickly: the queue's check of the dispatch is told the
      * pass is abandoned and resumes the run, and a repeat of the start runs
-     * it (see `#passAbandoned`).
+     * it (see `#rescuesPass`).
      */
     #passOpening(
       current: RunRow | undefined,
@@ -6200,23 +6201,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Whether the run's latest pass is abandoned: a pass of a task this
-     * Worker serves, opened and never settled, that this instance is not
-     * running. A local pass runs only in the instance that opened it, so
-     * only a reset (or a body that threw past its settle) leaves one, and
-     * nothing will finish it: whoever asks for the run next has to run it
-     * again. An app's pass runs elsewhere and is never abandoned here.
+     * Whether a dispatch leased at `lease` (none from a direct start) should
+     * run the run's latest pass again now, because that pass is abandoned:
+     * over without having settled (`#passOver`, the rule `#cutOff` records
+     * by), on a run still live, with no pass running in this instance.
+     * `checkDispatch` answers such a dispatch as not landed, so the queue
+     * resumes the run at its rescue interval, and a repeated start runs it.
+     *
+     * Only the first in a row is rescued that fast. A pass that follows one
+     * that was cut off belongs to a run that keeps dying (a body that runs
+     * out of memory or CPU as it starts, say), and is left to the lease
+     * watchdog, a whole lease later, as every cut-off pass was before. The
+     * streak is the pass log's own record of cut-off passes, so it survives
+     * the resets that make it, needs no write of its own, and ends with the
+     * first pass that settles. And a dispatch older than the one the row
+     * holds is a late copy: running the pass under it would put the pass on
+     * a lease the queue has already moved past, and its release would be set
+     * aside as stale.
      */
-    #passAbandoned(run: RunRow): boolean {
+    #rescuesPass(run: RunRow, lease: number | undefined): boolean {
       const log = run.passLog;
-      return (
-        log !== undefined &&
-        (log.end ?? 0) < log.pass &&
-        !this.#localPass &&
-        !this.#passesHere.has(log.pass) &&
-        !isTerminalStatus(run.status) &&
-        registry[run.taskId] !== undefined
-      );
+      if (log === undefined || isTerminalStatus(run.status) || this.#localPass || !this.#passOver(run)) return false;
+      if (log.cut?.some((c) => c.pass === log.pass - 1)) return false;
+      return lease === undefined || run.dispatchLease === undefined || lease >= run.dispatchLease;
     }
 
     /**
@@ -6376,14 +6383,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #cutOff(run: RunRow, found: number): CutPass | undefined {
       const log = run.passLog;
-      if (log === undefined || (log.end ?? 0) >= log.pass || this.#passesHere.has(log.pass)) return undefined;
+      if (log === undefined || !this.#passOver(run)) return undefined;
       // Written down already, by a read or a status write.
       if (log.cut?.at(-1)?.pass === log.pass) return undefined;
-      const session = this.#sessionRow(log.pass);
-      if (session !== undefined && (session.attachedAt === undefined || isLiveSessionState(session.state))) {
-        return undefined;
-      }
       return { pass: log.pass, attempt: run.attempt?.attempt ?? run.runAttempts + 1, at: log.at, found };
+    }
+
+    /**
+     * Whether the run's latest pass is over without having settled, by the
+     * pass's own record: the rule for `#cutOff`, and for whether a dispatch
+     * runs the pass again (`#rescuesPass`). See `#cutOff` for what it says
+     * of local and app passes.
+     */
+    #passOver(run: RunRow): boolean {
+      const log = run.passLog;
+      if (log === undefined || (log.end ?? 0) >= log.pass || this.#passesHere.has(log.pass)) return false;
+      const session = this.#sessionRow(log.pass);
+      return !(session !== undefined && (session.attachedAt === undefined || isLiveSessionState(session.state)));
     }
 
     /** `log` with `found` added to its cut-off passes, at most the latest `MAX_INTERRUPTED_PASSES`. */
