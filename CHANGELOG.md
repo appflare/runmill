@@ -130,7 +130,9 @@ describes what this release does rather than what it changes.
 ### Bulk actions
 
 - **A bulk action acts on up to 16 targets at once**, set by
-  `createRunmill({ bulk: { actConcurrency } })`, a whole number of at least 1.
+  `createRunmill({ bulk: { actConcurrency } })`, a whole number from 1 to 166;
+  `bulk.actChunk` has the same ceiling, so a tick stays inside its 1,000
+  subrequests. A tick takes no new target after five seconds.
   Outcomes are recorded as they arrive, every target still reaches exactly
   one, and a target whose call fails for good is recorded as failed without
   holding up the rest. An abort starts no target once it lands; the targets already in

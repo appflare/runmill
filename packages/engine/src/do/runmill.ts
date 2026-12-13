@@ -128,6 +128,7 @@ import {
   bulkMemberLimit,
   BULK_ACT_CHUNK,
   BULK_ACT_CONCURRENCY,
+  BULK_ACT_MAX,
   BULK_RETRY_BACKOFF_MS,
   BULK_RETRY_TICKS,
   BULK_CLOCK_SLACK_MS,
@@ -136,6 +137,7 @@ import {
   BULK_LIST_LIMIT_MAX,
   BULK_RESOLVE_SLICE,
   BULK_SCAN_PAGE,
+  BULK_TICK_MS,
   type BulkDirectoryRow,
   type BulkFilter,
   type BulkKind,
@@ -429,7 +431,9 @@ export interface RunmillOptions {
    * index bucket-shard targets one resolve tick scans (8 by default),
    * `actChunk` the members one tick cancels or replays (100 by default), and
    * `actConcurrency` how many of those targets the tick has out at once (16
-   * by default, see `BULK_ACT_CONCURRENCY`). Lowering them is how a test
+   * by default, see `BULK_ACT_CONCURRENCY`). `actChunk` and `actConcurrency`
+   * are at most `BULK_ACT_MAX`, 166, so a tick stays inside the subrequests
+   * an invocation may make. Lowering them is how a test
    * exercises several resolve and drain ticks without thousands of runs.
    */
   bulk?: { resolveSlice?: number; actChunk?: number; actConcurrency?: number };
@@ -2611,6 +2615,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   ] as const) {
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
+    }
+    if (name !== "resolveSlice" && value > BULK_ACT_MAX) {
+      throw new EngineError(
+        `bulk.${name} must be at most ${BULK_ACT_MAX} (got ${value}): a replay target is up to two ` +
+          `Durable Object calls of three attempts each, and one tick may make 1,000 subrequests`
+      );
     }
   }
   const pvFirstCheck = opts.pendingVersion?.firstCheck;
@@ -16065,6 +16075,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * broken cannot hold the action for ever. Any other error is the target's
      * outcome at once. Returns the wait before the next tick when one is owed.
      *
+     * A tick takes no new target once it has run for `BULK_TICK_MS`; the
+     * targets already out finish, and the next tick follows at once.
+     *
      * Acting on a target never throws (`#bulkTargetOutcome`); what can throw
      * is this object's own storage, reading the abort flag or writing an
      * outcome. A throw stops every worker from taking another target, and
@@ -16091,12 +16104,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Outcomes this tick wrote, added to the record's counters once when the
       // tick ends rather than once per target (see `#recordBulkOutcome`).
       const counted: Record<BulkOutcome, number> = { done: 0, skipped: 0, failed: 0 };
+      const until = Date.now() + BULK_TICK_MS;
       let next = 0;
       let stopped = false;
       let transient = false;
       const worker = async (): Promise<void> => {
         try {
-          while (!stopped && next < targets.length && !this.#bulkAborting()) {
+          while (!stopped && next < targets.length && Date.now() < until && !this.#bulkAborting()) {
             const { ordinal, runId } = targets[next++]!;
             const acted = await this.#bulkTargetOutcome(meta, runId, giveUp);
             if (acted.transient) {

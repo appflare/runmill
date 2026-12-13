@@ -423,10 +423,13 @@ The engine now keeps up to 16 targets in flight, so the rate is set by that
 bound rather than by one round trip at a time. **This has not been measured on
 Cloudflare.** If a target still takes about a quarter of a second, 16 at once
 is about 60 targets a second, 10,000 in under three minutes, and a tick of 100
-takes about two seconds rather than 25. The bound does not change the calls a
-tick makes, which `bulk.actChunk` sets (at most 600 for a replay tick, retries
-included); it changes how many are open at once, and so the burst on the
-objects they reach. A replay's enqueues land on its task's queue shards, so 16
+takes about two seconds rather than 25. A tick takes no new target after five
+seconds; the targets already out finish, and the next tick follows at once. The
+bound does not change the calls a tick makes, which `bulk.actChunk` sets (at
+most 600 for a replay tick, retries included); it changes how many are open at
+once, and so the burst on the objects they reach. Both `bulk.actChunk` and
+`bulk.actConcurrency` are at most 166, the most targets whose calls, every one
+retried, fit in the 1,000 subrequests one tick may make. A replay's enqueues land on its task's queue shards, so 16
 at once is 16 admissions in a row on a single-threaded shard. Lower it if a
 replay competes with live traffic on a busy queue; raising it past the chunk
 does nothing.

@@ -15,8 +15,10 @@ import {
   chaosMethodCounts,
   chaosPeakInFlight,
   newBulkId,
+  BULK_ACT_MAX,
   BULK_RETRY_BACKOFF_MS,
   BULK_RETRY_TICKS,
+  BULK_TICK_MS,
   newRunId,
   queryRunsPage,
   queueDOName,
@@ -192,6 +194,31 @@ describe("bulk targets acted on at once", () => {
       );
     }
     expect(() => defineRunmill({}, { bulk: { actConcurrency: 1 } })).not.toThrow();
+  });
+
+  it("refuses a chunk or a bound that could take a tick past its subrequests", () => {
+    for (const name of ["actChunk", "actConcurrency"] as const) {
+      expect(() => defineRunmill({}, { bulk: { [name]: BULK_ACT_MAX + 1 } })).toThrowError(
+        new RegExp(`bulk\\.${name} must be at most ${BULK_ACT_MAX} .*1,000 subrequests`)
+      );
+      expect(() => defineRunmill({}, { bulk: { [name]: BULK_ACT_MAX } })).not.toThrow();
+    }
+  });
+
+  it("takes no new target once a tick has run for its allotted time", { timeout: 90_000 }, async () => {
+    // Each cancel takes three seconds. The tick sends four, then four more
+    // at three seconds, and at six it is past its five and takes no more:
+    // eight of the twelve are done when it ends, and the next tick does the
+    // rest.
+    expect(BULK_TICK_MS).toBe(5_000);
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 3_000, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(12));
+    const record = (await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId }))!;
+    expect(record.done).toBe(8);
+    expect(record.status).toBe("acting");
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(8);
+    expect((await driven(wide, bulkId)).done).toBe(12);
   });
 
   it("has as many targets out as the bound allows and never more", { timeout: 90_000 }, async () => {
