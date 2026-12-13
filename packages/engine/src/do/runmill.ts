@@ -12,7 +12,14 @@ import {
   type AlertsConfig,
 } from "../alerts";
 import { parseDuration, type DurationInput } from "../duration";
-import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeError } from "../errors";
+import {
+  EngineError,
+  EngineFormatError,
+  FORMAT_REFUSAL_CODE,
+  PayloadTooLargeError,
+  REPLAY_PAYLOAD_UNAVAILABLE_CODE,
+  ReplayPayloadUnavailableError,
+} from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import {
   CHILD_KEY_PREFIX,
@@ -897,6 +904,16 @@ const isCancelRecord = (v: RunKeyValue): v is CancelRecord => !("id" in v);
 function copyRun(run: RunRow): RunRow {
   const { payload, output, ...rest } = run;
   return { ...structuredClone(rest), payload, output };
+}
+
+/**
+ * The spilled values an archive could not read (see `#resolve`): `gone` are
+ * objects R2 says are not there, `unconfigured` are ones this deployment has
+ * no `payloads` option or binding to read.
+ */
+interface Unreadable {
+  gone: string[];
+  unconfigured: string[];
 }
 
 /** A wait on a directory token that ended, and whether its token may still hold a row for it. */
@@ -2020,6 +2037,15 @@ const QUEUE_DEPTH_EXACT_BELOW = 1_000;
  * run's `pruneAt` is the start of the wait.
  */
 const PRUNE_RETRY_MIN_MS = 3_600_000;
+/**
+ * How long past its prune time a run's archive waits for a `payloads` option
+ * (or its R2 binding) to come back before it archives the run's spilled values
+ * as unreadable references. A missing option is a configuration mistake that
+ * a deploy fixes, not proof that the values are gone, and the objects are
+ * still in R2: archived and deleted meanwhile, the run would leave them there
+ * for good and its archive would lack them.
+ */
+const ARCHIVE_UNCONFIGURED_GRACE_MS = 7 * 86_400_000;
 const PRUNE_RETRY_MAX_MS = 86_400_000;
 const pruneRetryDelay = (waited: number): number =>
   Math.min(PRUNE_RETRY_MAX_MS, Math.max(PRUNE_RETRY_MIN_MS, waited)) * (1 + Math.random() / 4);
@@ -3238,47 +3264,51 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #ownSpill(kind: SpillKind, runId: RunId, ref: SpillRef, value: string): Promise<string> {
       const env = this.#who().env;
       if (ref.key.startsWith(spillPrefix(env, runId))) return value;
+      // Refused in words that survive the RPC hop (see `isReplayPayloadUnavailable`).
       if (!spill) {
-        throw new EngineError(
-          `run ${runId} was given spilled value "${ref.key}" but this deployment has no payloads option`
+        throw new ReplayPayloadUnavailableError(
+          `[${REPLAY_PAYLOAD_UNAVAILABLE_CODE}] the payload to replay is kept in R2 at "${ref.key}", ` +
+            `and this deployment has no payloads option to read it`
         );
       }
       const bucket = spillBucket(this.env, spill.binding);
       const object = await bucket.get(ref.key);
       if (!object) {
-        throw new EngineError(
-          `spilled value "${ref.key}" that run ${runId} was given is missing from R2 binding "${spill.binding}"`
+        throw new ReplayPayloadUnavailableError(
+          `[${REPLAY_PAYLOAD_UNAVAILABLE_CODE}] the payload to replay is gone from R2 binding ` +
+            `"${spill.binding}" ("${ref.key}"); replay with a payload of your own instead`
         );
       }
       const key = spillObjectKey(env, runId, kind);
-      await bucket.put(key, await object.text());
+      await bucket.put(key, object.body);
       return spillRefString({ key, bytes: ref.bytes });
     }
 
     /**
      * Read back a stored value, following a reference when there is one. A
-     * value that cannot be read because it is gone (or this deployment has no
-     * `payloads` option) throws, unless `missing` is given: its key is added
-     * there and the reference comes back as it is stored.
+     * value that cannot be read because it is gone, or because this
+     * deployment has no `payloads` option or binding to read it with, throws,
+     * unless `unreadable` is given: its key is added there and the reference
+     * comes back as it is stored. Any other read error throws.
      */
-    async #resolve(stored: string, missing?: string[]): Promise<string> {
+    async #resolve(stored: string, unreadable?: Unreadable): Promise<string> {
       const ref = spillRef(stored);
       if (ref === undefined) return stored;
       const cached = this.#spilled.get(ref.key);
       if (cached !== undefined) return cached;
+      if (unreadable && (!spill || !(this.env as Record<string, unknown>)[spill.binding])) {
+        unreadable.unconfigured.push(ref.key);
+        return stored;
+      }
       if (!spill) {
-        if (missing) {
-          missing.push(ref.key);
-          return stored;
-        }
         throw new EngineError(
           `run holds a spilled value at "${ref.key}" but this deployment has no payloads option`
         );
       }
       const object = await spillBucket(this.env, spill.binding).get(ref.key);
       if (!object) {
-        if (missing) {
-          missing.push(ref.key);
+        if (unreadable) {
+          unreadable.gone.push(ref.key);
           return stored;
         }
         throw new EngineError(
@@ -4175,11 +4205,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The run as `getState` reports it. With `missing`, a spilled value that
-     * is gone is left as its reference and its key added there (see
-     * `#resolve`), which is what the archive takes.
+     * The run as `getState` reports it. With `unreadable`, a spilled value
+     * that cannot be read is left as its reference and its key added there
+     * (see `#resolve`), which is what the archive takes.
      */
-    async #snapshot(run: RunRow, missing?: string[]): Promise<RunSnapshot> {
+    async #snapshot(run: RunRow, unreadable?: Unreadable): Promise<RunSnapshot> {
       const metadata: Record<string, string> = {};
       for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
@@ -4189,15 +4219,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // to know that a value was stored outside the run.
       const steps = this.#memo().all();
       for (const step of steps) {
-        if (step.result !== undefined) step.result = await this.#resolve(step.result, missing);
+        if (step.result !== undefined) step.result = await this.#resolve(step.result, unreadable);
       }
       const task = registry[run.taskId];
       return {
         id: run.id,
         taskId: run.taskId,
         status: run.status,
-        payloadJson: await this.#resolve(run.payload, missing),
-        output: run.output === undefined ? undefined : await this.#resolve(run.output, missing),
+        payloadJson: await this.#resolve(run.payload, unreadable),
+        output: run.output === undefined ? undefined : await this.#resolve(run.output, unreadable),
         error: run.error,
         runAttempts: run.runAttempts,
         steps,
@@ -5914,10 +5944,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * skips it. Returns false only when a configured archive refused the
      * write, which means the run must stay where it is.
      *
-     * A spilled value that is gone from R2 (a bucket lifecycle rule, a
-     * `payloads` option since removed) does not refuse the archive: the
-     * summary keeps its reference in place and names it under `unreadable`.
-     * Refusing would keep the run, and its rows, for good.
+     * A spilled value that R2 says is gone (a bucket lifecycle rule, say)
+     * does not refuse the archive: the summary keeps its reference in place
+     * and names it under `unreadable`. Refusing would keep the run, and its
+     * rows, for good. One this deployment has no `payloads` option or
+     * binding to read refuses it for `ARCHIVE_UNCONFIGURED_GRACE_MS` past
+     * the run's prune time, and is archived the same way after that. A read
+     * error refuses it.
      */
     async #archiveRun(env: string, run: RunRow): Promise<boolean> {
       if (retention.archiveTo === undefined || run.archived) return true;
@@ -5926,17 +5959,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         | undefined;
       if (!bucket) return true;
       try {
-        const unreadable: string[] = [];
+        const missing: Unreadable = { gone: [], unconfigured: [] };
+        const snapshot = await this.#snapshot(run, missing);
+        if (
+          missing.unconfigured.length > 0 &&
+          Date.now() - (run.pruneAt ?? Date.now()) < ARCHIVE_UNCONFIGURED_GRACE_MS
+        ) {
+          console.error(
+            `[runmill] archive of ${run.id} waits: spilled values ${missing.unconfigured.join(", ")} ` +
+              `cannot be read, because this deployment has no payloads option or binding for them`
+          );
+          return false;
+        }
+        const unreadable = [...missing.gone, ...missing.unconfigured];
         const summary = {
           env,
           archivedAt: Date.now(),
-          run: await this.#snapshot(run, unreadable),
+          run: snapshot,
           logs: await this.logs({ limit: logCap }),
           ...(unreadable.length > 0 ? { unreadable } : {}),
         };
         if (unreadable.length > 0) {
           console.error(
-            `[runmill] archive of ${run.id}: spilled values ${unreadable.join(", ")} are missing; archiving their references`
+            `[runmill] archive of ${run.id}: spilled values ${unreadable.join(", ")} cannot be read; archiving their references`
           );
         }
         const month = new Date(run.createdAt).toISOString().slice(0, 7);

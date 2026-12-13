@@ -93,6 +93,26 @@ export function isFormatRefusal(err: unknown): boolean {
   return err instanceof Error && err.message.includes(FORMAT_REFUSAL_CODE);
 }
 
+/** Token carried inside the message of a replay refusal; see `FORMAT_REFUSAL_CODE`. */
+export const REPLAY_PAYLOAD_UNAVAILABLE_CODE = "runmill_replay_payload_unavailable";
+
+/**
+ * A replay that cannot start because the source run's payload, kept in R2,
+ * cannot be read: the object is gone (the source was pruned, or a bucket rule
+ * removed it), or this deployment has no `payloads` option to read it with.
+ * No run is created. Replaying with a `payload` of your own still works. An
+ * HTTP route answers 409.
+ */
+export class ReplayPayloadUnavailableError extends EngineError {
+  override readonly name = "ReplayPayloadUnavailableError";
+}
+
+/** True for a replay refusal, including one that arrived over an RPC hop. */
+export function isReplayPayloadUnavailable(err: unknown): boolean {
+  if (err instanceof ReplayPayloadUnavailableError) return true;
+  return err instanceof Error && err.message.includes(REPLAY_PAYLOAD_UNAVAILABLE_CODE);
+}
+
 /**
  * A payload larger than this deployment can store: over the inline limit with
  * no `payloads` R2 binding to move it to. An HTTP route answers 413.

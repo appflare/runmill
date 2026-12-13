@@ -6,7 +6,10 @@ export {
   FORMAT_REFUSAL_CODE,
   isFormatRefusal,
   isPayloadTooLarge,
+  isReplayPayloadUnavailable,
   PayloadTooLargeError,
+  REPLAY_PAYLOAD_UNAVAILABLE_CODE,
+  ReplayPayloadUnavailableError,
   StepError,
   WaitpointTimeoutError,
 } from "./errors";

@@ -92,6 +92,22 @@ const reset = (ns: NS, name: string) =>
     }
   }).catch(() => {});
 
+/** The bucket's methods the engine uses, bound to it. */
+const bucketOf = (real: R2Bucket) => ({
+  put: (k: string, v: ReadableStream | string) => real.put(k, v),
+  get: (k: string) => real.get(k),
+  head: (k: string) => real.head(k),
+  list: (o: R2ListOptions) => real.list(o),
+  delete: (keys: string | string[]) => real.delete(keys),
+});
+
+/** Give the run's current instance another `R2_PAYLOADS`, or none. */
+const withBucket = (ns: NS, envName: string, runId: RunId, make: (real: R2Bucket) => unknown) =>
+  runInDurableObject(runOf(ns, envName, runId), async (instance) => {
+    const self = instance as unknown as { env: Record<string, unknown> };
+    self.env = { ...self.env, R2_PAYLOADS: make(self.env.R2_PAYLOADS as R2Bucket) };
+  });
+
 /** Fire the run's alarm until its storage is gone. */
 const prunedAway = (ns: NS, envName: string, runId: RunId, ms = 20_000) =>
   waitFor(
@@ -161,6 +177,72 @@ describe("a run's archive", () => {
       const archived = await archiveOf(envName, runId);
       expect((archived?.unreadable as string[]).sort()).toEqual([...spilled].sort());
       expect((archived?.run as RunSnapshot).output).toMatch(/^\{"/);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("is refused, and the run kept, while R2 fails to read a spilled value", async () => {
+    const ns = env.RUNMILL_SPILL_PRUNE;
+    const envName = `prune-read-error-${++seq}`;
+    const runId = `run_01prunereaderror${seq}`.padEnd(30, "0") as RunId;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    setAlarmFault(envName);
+    try {
+      await enqueue(ns, envName, "sq", "big-output", { size: 2_000, pad: "p".repeat(1_000) }, runId);
+      await waitFor(() => recordOf(ns, envName, runId), (r) => r?.status === "completed" && r.duties?.p.length === 0);
+      // A new instance, which holds no value in memory, and whose reads fail.
+      await reset(ns, runDOName(envName, runId));
+      await withBucket(ns, envName, runId, (real) => ({
+        ...bucketOf(real),
+        get: async () => {
+          throw new Error("R2 is having a bad day");
+        },
+      }));
+      setAlarmFault(undefined);
+      await waitFor(
+        () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
+        () => errors.mock.calls.some((c) => String(c[0]).includes(`archive of ${runId} failed`))
+      );
+      expect((await recordOf(ns, envName, runId))?.status).toBe("completed");
+      expect(await archiveOf(envName, runId)).toBeUndefined();
+      expect(await spilledOf(envName, runId)).toHaveLength(2);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("waits seven days for a missing payloads binding before it archives the values as unreadable", async () => {
+    const ns = env.RUNMILL_SPILL_PRUNE;
+    const envName = `prune-unconfigured-${++seq}`;
+    const runId = `run_01pruneunconfigured${seq}`.padEnd(30, "0") as RunId;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    setAlarmFault(envName);
+    try {
+      await enqueue(ns, envName, "sq", "big-output", { size: 2_000, pad: "p".repeat(1_000) }, runId);
+      await waitFor(() => recordOf(ns, envName, runId), (r) => r?.status === "completed" && r.duties?.p.length === 0);
+      const spilled = await spilledOf(envName, runId);
+      // A deploy that lost the binding: the run is kept.
+      await reset(ns, runDOName(envName, runId));
+      await withBucket(ns, envName, runId, () => undefined);
+      setAlarmFault(undefined);
+      await waitFor(
+        () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
+        () => errors.mock.calls.some((c) => String(c[0]).includes(`archive of ${runId} waits`))
+      );
+      expect((await recordOf(ns, envName, runId))?.status).toBe("completed");
+      expect(await archiveOf(envName, runId)).toBeUndefined();
+
+      // Eight days past its prune time, the run is archived without them.
+      await runInDurableObject(runOf(ns, envName, runId), async (_i, state) => {
+        editRun(state, (run) => {
+          run.pruneAt = Date.now() - 8 * 86_400_000;
+        });
+      });
+      await reset(ns, runDOName(envName, runId));
+      await withBucket(ns, envName, runId, () => undefined);
+      await prunedAway(ns, envName, runId);
+      expect(((await archiveOf(envName, runId))?.unreadable as string[]).sort()).toEqual([...spilled].sort());
     } finally {
       errors.mockRestore();
     }
@@ -277,6 +359,26 @@ describe("a run's spilled values", () => {
   });
 });
 
+describe("a replay", () => {
+  it("whose source payload is gone from R2 is refused, and starts no run", async () => {
+    const ns = env.RUNMILL_SPILL_PRUNE;
+    const envName = `prune-replay-gone-${++seq}`;
+    const source = `run_01prunereplaygonea${seq}`.padEnd(30, "0") as RunId;
+    const replay = `run_01prunereplaygoneb${seq}`.padEnd(30, "0") as RunId;
+    setAlarmFault(envName);
+    await enqueue(ns, envName, "sq", "payload-size", { blob: "x".repeat(5_000) }, source);
+    await waitFor(() => recordOf(ns, envName, source), (r) => r?.status === "completed");
+    const from = await (runOf(ns, envName, source) as unknown as {
+      replaySource(): Promise<{ taskId: string; payload: string }>;
+    }).replaySource();
+    await env.R2_PAYLOADS.delete(await spilledOf(envName, source));
+    await expect(
+      enqueue(ns, envName, "sq", from.taskId, undefined, replay, { replayOf: source, raw: from.payload })
+    ).rejects.toThrow(/runmill_replay_payload_unavailable/);
+    expect(await recordOf(ns, envName, replay)).toBeUndefined();
+  });
+});
+
 describe("a prune that cannot finish", () => {
   it("is tried again after as long as it has waited, from an hour up to a day", async () => {
     const ns = env.RUNMILL_PRUNE;
@@ -315,6 +417,42 @@ describe("a prune that cannot finish", () => {
         expect(next).toBeLessThan(most);
       }
       expect((await recordOf(ns, envName, runId))?.status).toBe("completed");
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("is tried again at a time of its own, not with every run kept as long", async () => {
+    const ns = env.RUNMILL_PRUNE;
+    const envName = `prune-jitter-${++seq}`;
+    const runIds = [0, 1, 2].map((i) => `run_01prunejitter${seq}x${i}`.padEnd(30, "0") as RunId);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      chaosEnvs.push(envName);
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteIndexRun"] });
+      for (const runId of runIds) await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId);
+      await waitFor(async () => chaosFaults(envName).length, (n) => n >= 9);
+      await sleep(200);
+      // The three were due at the same moment ten hours ago, and are tried now.
+      const due = Date.now() - 10 * 3_600_000;
+      const waits: number[] = [];
+      for (const runId of runIds) {
+        await runInDurableObject(runOf(ns, envName, runId), async (_i, state) => {
+          editRun(state, (run) => {
+            run.pruneAt = due;
+          });
+        });
+        await reset(ns, runDOName(envName, runId));
+        const faults = chaosFaults(envName).length;
+        await waitFor(
+          () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
+          () => chaosFaults(envName).length >= faults + 3
+        );
+        waits.push((await alarmOf(ns, envName, runId)) - due);
+      }
+      // Without the random part the three would be due within the few
+      // seconds these attempts took of each other.
+      expect(Math.max(...waits) - Math.min(...waits)).toBeGreaterThan(60_000);
     } finally {
       errors.mockRestore();
     }
