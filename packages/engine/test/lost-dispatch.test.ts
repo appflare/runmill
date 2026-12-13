@@ -54,6 +54,7 @@ interface QueueStub {
     taskId: string;
     payload: string;
     runId?: RunId;
+    concurrencyKey?: string;
   }): Promise<{ runId: RunId }>;
   stats(): Promise<QueueStats>;
 }
@@ -151,6 +152,39 @@ describe("a dispatch that never lands", () => {
     expect(elapsed).toBeGreaterThanOrEqual(RESCUE_MS);
 
     // The slot the lost dispatch was holding is free again.
+    await waitFor(
+      async () => await queue("solo").stats(),
+      (s) => s.executing === 0 && s.pending === 0
+    );
+  });
+
+  it("is rescued on a keyed lane as on the default one", { timeout: 60_000 }, async () => {
+    // The lease index keeps a keyed lane's executing items apart from the
+    // default lane's, and the rescue reads both.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["start"], modes: ["before"], maxFaults: 3 });
+    const startedAt = Date.now();
+    const { runId } = await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "simple",
+      payload: payload({ n: 21 }),
+      concurrencyKey: "tenant-a",
+    });
+    await sleep(200);
+    expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["start", "start", "start"]);
+    const snapshot = await waitFor(
+      async () => {
+        try {
+          return await runStub(runId).getState();
+        } catch {
+          return undefined;
+        }
+      },
+      (s) => s?.status === "completed",
+      LEASE_MS - 2_000
+    );
+    expect(snapshot!.output).toBe(superjson.stringify(42));
+    expect(Date.now() - startedAt).toBeLessThan(LEASE_MS);
     await waitFor(
       async () => await queue("solo").stats(),
       (s) => s.executing === 0 && s.pending === 0
