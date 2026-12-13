@@ -2679,11 +2679,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Schedule payload copies being written to R2, not yet committed or dropped. */
     #spillInFlight = new Set<string>();
     /**
-     * Newest depth reading this queue shard stored, so a dispatch that cannot
-     * change the row skips the write. Eviction clears it, which costs one
-     * redundant upsert.
+     * The peak of this instance's depth readings in the newest sample bucket,
+     * and what it last wrote to that bucket's row (see `#sampleDepth`).
      */
     #depthSample?: QueueDepthSample;
+    #depthStored?: QueueDepthSample;
     /** Real time and result of this shard's last depth count. See `QUEUE_DEPTH_EXACT_BELOW`. */
     #depthCountedAt?: number;
     #depthCountedPending = 0;
@@ -10645,6 +10645,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * alarm of their own. Readings inside one sample bucket collapse to their
      * peak, so a burst that drains within the bucket still shows its height.
      * Returns the waiting count it used, exact or the paced one standing in.
+     *
+     * The peak is kept in memory and written when it matters rather than on
+     * every reading that raises it, which on a busy queue was a row for most
+     * enqueues: a bucket's row is written when the bucket opens, again when a
+     * reading doubles what the row holds, when the shard empties, and when
+     * the next bucket opens (the closing peak of the one before). `depthSeries`
+     * adds the peak in memory to what it reads. So the stored peak is exact
+     * unless the instance is lost inside the bucket, and even then holds at
+     * least half of the peak it saw: a burst that rises from nothing costs
+     * about two rows per doubling of its height in all.
      */
     #sampleDepth(): number {
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
@@ -10682,47 +10692,70 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#depthExecutingAt = real;
         this.#depthCountedExecuting = executing;
       }
-      // A busy queue dispatches many times a second. The stored row only ever
-      // rises inside its bucket, so a reading that cannot raise it is dropped
-      // before it reaches SQLite. Losing this cache to an eviction costs one
-      // redundant upsert, which the MAX below makes harmless.
-      if (
-        last !== undefined &&
-        last.at === at &&
-        pending <= last.pending &&
-        executing <= last.executing
-      ) {
+      if (!sameBucket) {
+        // The bucket before closes with its peak, then this one opens.
+        if (last !== undefined) this.#storeDepth(last);
+        this.#depthSample = { at, pending, executing };
+        this.#storeDepth(this.#depthSample);
+        this.#trimDepth();
         return pending;
+      }
+      const peak = {
+        at,
+        pending: Math.max(pending, last.pending),
+        executing: Math.max(executing, last.executing),
+      };
+      this.#depthSample = peak;
+      const stored = this.#depthStored;
+      const doubled = (now: number, held: number | undefined) => now > 0 && now >= 2 * (held ?? 0);
+      const held = stored?.at === at ? stored : undefined;
+      if (
+        doubled(pending, held?.pending) ||
+        doubled(executing, held?.executing) ||
+        (pending === 0 && executing === 0)
+      ) {
+        this.#storeDepth(peak);
+      }
+      return pending;
+    }
+
+    /**
+     * Raise a bucket's stored row to `sample`, unless this instance already
+     * stored that much for it. The row only ever rises: another instance may
+     * have written the bucket first, and its peak stands.
+     */
+    #storeDepth(sample: QueueDepthSample): void {
+      const stored = this.#depthStored;
+      if (
+        stored !== undefined &&
+        stored.at === sample.at &&
+        sample.pending <= stored.pending &&
+        sample.executing <= stored.executing
+      ) {
+        return;
       }
       this.#sql.exec(
         `INSERT INTO queue_depth (at, pending, executing) VALUES (?, ?, ?)
          ON CONFLICT(at) DO UPDATE SET
            pending = MAX(pending, excluded.pending),
            executing = MAX(executing, excluded.executing)`,
-        at,
-        pending,
-        executing
+        sample.at,
+        sample.pending,
+        sample.executing
       );
-      // Rows only accumulate when a new bucket opens, so the buffer is trimmed
-      // then rather than on every write.
-      if (last === undefined || last.at !== at) {
-        const kept = Number(
-          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_depth`).toArray()[0]!.n
+      this.#depthStored = { ...sample };
+    }
+
+    /** Keep the newest `QUEUE_DEPTH_SAMPLES` rows. Rows only accumulate when a bucket opens. */
+    #trimDepth(): void {
+      const kept = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_depth`).toArray()[0]!.n);
+      if (kept > QUEUE_DEPTH_SAMPLES) {
+        this.#sql.exec(
+          `DELETE FROM queue_depth WHERE at NOT IN
+             (SELECT at FROM queue_depth ORDER BY at DESC LIMIT ?)`,
+          QUEUE_DEPTH_SAMPLES
         );
-        if (kept > QUEUE_DEPTH_SAMPLES) {
-          this.#sql.exec(
-            `DELETE FROM queue_depth WHERE at NOT IN
-               (SELECT at FROM queue_depth ORDER BY at DESC LIMIT ?)`,
-            QUEUE_DEPTH_SAMPLES
-          );
-        }
       }
-      this.#depthSample = {
-        at,
-        pending: Math.max(pending, last?.at === at ? last.pending : 0),
-        executing: Math.max(executing, last?.at === at ? last.executing : 0),
-      };
-      return pending;
     }
 
     /**
@@ -10751,6 +10784,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             executing: Number(r.executing),
           };
         });
+      // The newest bucket's peak may not be stored yet (see `#sampleDepth`).
+      const peak = this.#depthSample;
+      const held = peak === undefined ? undefined : rows.find((r) => r.at === peak.at);
+      if (held !== undefined) {
+        held.pending = Math.max(held.pending, peak!.pending);
+        held.executing = Math.max(held.executing, peak!.executing);
+      }
       return rows.reverse();
     }
 

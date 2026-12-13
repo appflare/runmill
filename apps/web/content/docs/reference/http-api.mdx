@@ -1346,7 +1346,13 @@ whole window returns an empty `points` array. Read a gap as "nothing happened",
 not as zero depth.
 
 Readings inside one bucket collapse onto their peak, so a burst that arrives
-and drains within the same minute still shows its height. Each shard keeps its
+and drains within the same minute still shows its height. A shard holds the
+peak in memory and stores it when the bucket opens, when a reading doubles
+what is stored, when the shard empties and when the next bucket opens, rather
+than on every reading that raises it. The series reads the peak in memory, so
+it is exact unless the shard's instance is lost inside the bucket (a deploy,
+or an eviction while work is still queued); the point then shows at least half
+of the peak it reached before. Each shard keeps its
 newest 288 samples. A busy shard therefore holds about five hours of history
 and a quiet one holds far more, because its samples are sparse.
 

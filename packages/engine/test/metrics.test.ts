@@ -392,6 +392,57 @@ describe("queue depth samples", () => {
     expect(series.filter((s) => s.at === newest.at)).toHaveLength(1);
   });
 
+  it("writes a burst's peak a few times rather than on every enqueue that raises it", async () => {
+    const name = queueDOName(testEnv, "burstq");
+    const q = stub<QueueStub>(name);
+    const writes: string[] = [];
+    await runInDurableObject(env.RUNMILL.get(env.RUNMILL.idFromName(name)), async (_i, state) => {
+      const sql = state.storage.sql as unknown as { exec: (...a: unknown[]) => SqlStorageCursor<Record<string, SqlStorageValue>> };
+      const exec = sql.exec.bind(sql);
+      sql.exec = (...a: unknown[]) => {
+        if (/INSERT INTO queue_depth/.test(String(a[0]))) writes.push(String(a[2]));
+        return exec(...a);
+      };
+    });
+    for (let i = 0; i < 100; i++) {
+      await q.enqueue({ env: testEnv, queue: "burstq", taskId: "simple", payload: payload({ n: i }), delay: 7_200_000 });
+    }
+    // At one, two, four and so on to 64: a row per doubling of the height.
+    expect(writes.length).toBeLessThanOrEqual(8);
+    const stored = async () =>
+      runInDurableObject(env.RUNMILL.get(env.RUNMILL.idFromName(name)), async (_i, state) =>
+        state.storage.sql.exec(`SELECT at, pending FROM queue_depth ORDER BY at`).toArray()
+      );
+    // What is stored holds at least half the peak, and the series reads the
+    // peak in memory on top of it.
+    const held = (await stored()).at(-1)!;
+    expect(Number(held.pending)).toBeGreaterThanOrEqual(50);
+    expect((await q.depthSeries()).at(-1)).toMatchObject({ at: held.at, pending: 100 });
+    // The next bucket's first dispatch writes the peak of the one before.
+    await q.advanceClock(QUEUE_DEPTH_SAMPLE_MS);
+    const rows = await stored();
+    expect(rows.find((r) => r.at === held.at)).toMatchObject({ pending: 100 });
+    expect(rows.at(-1)).toMatchObject({ pending: 100 });
+  });
+
+  it("stores a bucket's peak once the shard empties", async () => {
+    const name = queueDOName(testEnv, "drainq");
+    const q = stub<QueueStub>(name);
+    for (let i = 0; i < 3; i++) {
+      await q.enqueue({ env: testEnv, queue: "drainq", taskId: "simple", payload: payload({ n: i }), delay: 7_200_000 });
+    }
+    // Three waiting, of which the row was last written at two.
+    for (const item of await runInDurableObject(env.RUNMILL.get(env.RUNMILL.idFromName(name)), async (_i, state) =>
+      state.storage.sql.exec(`SELECT run_id FROM queue_item`).toArray()
+    )) {
+      await (q as unknown as { cancelPending(id: string): Promise<boolean> }).cancelPending(String(item.run_id));
+    }
+    const rows = await runInDurableObject(env.RUNMILL.get(env.RUNMILL.idFromName(name)), async (_i, state) =>
+      state.storage.sql.exec(`SELECT pending FROM queue_depth`).toArray()
+    );
+    expect(rows.map((r) => Number(r.pending))).toContain(3);
+  });
+
   it("bounds the ring buffer and returns it oldest first", async () => {
     const q = stub<QueueStub>(queueDOName(testEnv, "ringq"));
     await q.enqueue({
