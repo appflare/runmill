@@ -975,7 +975,11 @@ time it stopped, so a sparse filter over a long window takes several calls.
 A run keeps its place as it changes, so paging returns each run once. A run
 parked for weeks lists under the time it was created, so look for it with a
 window that reaches back that far and `status: "waiting"`, following `next` to
-the end, or by a tag.
+the end, or by a tag. A run an engine before storage format 32 indexed lists
+under the hour of its last change before the upgrade, after the runs created
+in that hour, with `bucketAt` set; a window finds it only when it covers both
+its creation and that hour (see
+[Paging](/docs/reference/http-api#paging-and-what-one-request-costs)).
 
 For a tag filter, Runmill ignores `since` and returns the retained rows for that
 tag, one object read per call. A tag with no runs returns an empty page.
@@ -997,7 +1001,7 @@ tag, one object read per call. A tag with no runs returns an empty page.
 | `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
 | `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. |
 | `limit` | `number` | `100` | Max rows, at most 1,000. A larger value throws `EngineError`. |
-| `after` | `RunsCursor` | none | The previous page's `next`; the listing returns the rows after it. `{ createdAt, runId }` names a row; `{ createdAt }` alone is a time, and the rows created before it follow. |
+| `after` | `RunsCursor` | none | The previous page's `next`; the listing returns the rows after it. `{ createdAt, runId }` names a row, with the row's `bucketAt` when it has one; `{ createdAt }` alone is a time, and the rows created before it follow. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 
 A schedule filter that cannot match any run throws `EngineError` rather than
@@ -1361,9 +1365,10 @@ now.
 | `p95` | `number \| undefined` | 95th percentile execution duration in ms. |
 
 Durations measure execution: the first replay pass to the first terminal
-status, with queue time excluded. Runs that finished before the deployment
-reached storage format v10 have no stamps, so they count in `runs` and stay out
-of `sampled`.
+status, with queue time excluded. They sample finished runs created in the
+range, so a run still running, or created before the range, is not in them.
+Runs that finished before the deployment reached storage format v10 have no
+stamps, so they count in `runs` and stay out of `sampled`.
 
 ### metrics.queues
 
@@ -2416,6 +2421,11 @@ interface IndexRow {
   codeVersion?: string;
   /** Tag of that version, when the Worker deploy set one with `--tag`. */
   codeTag?: string;
+  /**
+   * Start of the index bucket that holds the row, on a row a listing returns
+   * that an engine before format 32 indexed under the hour of its last change.
+   */
+  bucketAt?: number;
 }
 ```
 

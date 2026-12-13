@@ -256,7 +256,7 @@ Query parameters:
 | `drifted` | string | No | Set `drifted=1` (or `true`) to keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `codeVersion` | string | No | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. A tag does not match |
 | `limit` | number | No | Max rows, from 1 to 1,000. Default `100`. Any other value returns `400` |
-| `after` | string | No | The `next` of the page before, to read the rows after it. Either `<createdAt>:<runId>`, a row, or `<createdAt>` alone, a time: the rows created before it. Anything else returns `400` |
+| `after` | string | No | The `next` of the page before, to read the rows after it. Either `<createdAt>:<runId>:<bucketAt>`, a row (`bucketAt` set on a row an older engine indexed, see below, and empty otherwise), or `<createdAt>` alone, a time: the rows created before it. A row cursor of a release before this one, `<updatedAt>:<runId>`, returns `400` saying to list again without `after`, as does anything else |
 
 A schedule filter that cannot match any run is a `400` rather than an empty
 list: `schedule` with `scheduleTask`, one of `scheduleTask` and `scheduleId`
@@ -318,6 +318,7 @@ Response `200` contains index rows:
 | `drifted` | boolean? | `true` when the run recorded replay drift |
 | `codeVersion` | string? | Code version id of the run's latest pass. Absent when it reported none |
 | `codeTag` | string? | Tag of that version, when the Worker deploy set one with `--tag`. Absent for an untagged version, an app deployment, and rows written before storage format v24 |
+| `bucketAt` | number? | Start of the index bucket that holds the row, on a row an engine before storage format 32 indexed under the hour of its last change. Absent otherwise |
 
 | `next` | string? | On the response, beside `runs`: present when the page is full. Pass it as `after` |
 
@@ -340,8 +341,16 @@ ignores the window.
 
 A run keeps its place in the listing as it changes, so paging reads each run
 once: a run that changed between two requests is on the page that reaches its
-creation time, with its status then. A run created after the first request is
-newer than every cursor, and shows up in a new listing.
+creation time, with its status then.
+
+A run that an engine before storage format 32 indexed is listed with the hour
+of its last change before the upgrade, not of its creation: such an engine
+kept a run's row where the run last changed, and the row stays there. It lists
+after the runs created in that hour, carries `bucketAt`, the start of that
+hour, and a `next` at it names it. Paging still reads it once. A `since` and
+`until` window finds such a run only when it covers both its creation and the
+hour of that last change. Runs created after the upgrade list by creation
+alone.
 
 A run parked for a long time, waiting two weeks on an approval token for
 example, lists under the time it was created. Find it with a window that
@@ -1248,9 +1257,11 @@ Each `tasks` entry:
 | `p95` | number? | 95th percentile execution duration in ms. Absent with no samples |
 
 Durations measure execution: the first replay pass to the first terminal
-status, excluding queue time. Runs that finished before the deployment upgraded
-to storage format v10 carry no stamps. They are counted in `runs` and left out
-of `sampled` and the percentiles.
+status, excluding queue time. They sample finished runs created in the range,
+so a run that is still running, or one created before the range, is not in
+them: a task whose runs last longer than the range has no samples. Runs that
+finished before the deployment upgraded to storage format v10 carry no stamps.
+They are counted in `runs` and left out of `sampled` and the percentiles.
 
 Each index shard aggregates its own rows and returns capped duration samples,
 so the response size does not grow with the number of runs in the window.

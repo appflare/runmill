@@ -24,20 +24,28 @@ dashboard would notice. Internal fixes that change no answer are left out.
   client, `GET /api/runs`, `runmill runs list`, tag listings and the tag
   stream, `batches.get` members and the dashboard's runs list order by
   creation time, and a run keeps its place as it changes, so paging reads each
-  run once. `since` and `until` (and a bulk filter's `since`/`until`,
+  run once. A run an older release indexed keeps its row in the hour of its
+  last change before the upgrade: it lists with that hour, after the runs
+  created in it, with `bucketAt` set on its row, and is found by a window only
+  when the window covers both its creation and that hour. `since` and `until` (and a bulk filter's `since`/`until`,
   `resolvedSince`/`resolvedUntil`, and an environment destroy's `since`) bound
   when a run was created, not when it last changed: a run created before the
   window that finished inside it is no longer listed, swept or destroyed. The
-  cursor is `{ createdAt, runId? }` (`RunsCursor`, was `{ updatedAt, runId? }`),
-  and over HTTP `<createdAt>:<runId>`; a cursor from an older release pages
-  by the wrong time. `metrics.runs` counts each run in the bucket it was
-  created in, under its status now, and its duration samples are the newest
-  created finished runs. `runmill runs list` prints a `created` column where
-  it printed `updated`. An index or tag object from format 31 or earlier,
-  migrated to 32, builds an index by creation time and drops the one by
-  update time: a one-time write of a row per run it holds. A run an older
-  release indexed by its last update moves its row to the bucket it was
-  created in on its next write.
+  cursor is `{ createdAt, runId?, bucketAt? }` (`RunsCursor`, was
+  `{ updatedAt, runId? }`), and over HTTP `<createdAt>:<runId>:<bucketAt>`,
+  `bucketAt` empty but for a row an older release indexed; `GET /api/runs`
+  refuses a row cursor of an older release, `<updatedAt>:<runId>`, with a
+  `400` that says to list again. `metrics.runs` counts each run in the bucket
+  it was created in, under its status now, and its duration samples are the
+  newest created finished runs, so a run longer than the range is not in
+  them; the dashboard's metrics labels say so. `runmill runs list` prints a
+  `created` column where it printed `updated`. An index or tag object from
+  format 31 or earlier, migrated to 32, builds an index by creation time and
+  drops the one by update time: a one-time write of a row per run it holds,
+  in one step of the migration that is not split across invocations (131 ms
+  for 200,000 rows locally, linear in the rows; not yet measured on
+  Cloudflare). `deleteIndexRun` and `deleteTagRun` take the run's creation
+  time, which a lean object requires.
 - **Dynamic schedules are keyed by `id`.** `schedules.create`, `get`,
   `delete` and the new calls take `{ id }`; `externalId` is now an optional
   owner label that many schedules may share. A call that passes only

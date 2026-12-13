@@ -230,20 +230,27 @@ cannot be resumed afterwards, only replayed.
 
 ## Metrics
 
-A range control of 6h, 12h, or 24h governs the page. Under the header, a live
-strip carries counts of runs still running and still waiting, failures in the
-range, the p95 of the busiest task, total runs, the queue count, a sparkline of
-runs per bucket, and whether the polls are streaming or paused with a hidden
-tab.
+A range control of 6h, 12h, or 24h governs the page. Every run count on it is
+of runs created in a window, by their status now: the run index files a run
+under its creation time, so a run created before the window is in none of
+them, however recently it changed. Under the header, a live strip carries the
+runs created in the last 24 hours that are running and waiting now (a run
+created earlier is not counted, however long it has been running), the runs
+created in the range that failed, the p95 of the busiest task, the runs
+created in the range, the queue count, a sparkline of runs per bucket, and
+whether the polls are streaming or paused with a hidden tab.
 
 Below it:
 
 - **Runs by status.** A stacked area over the range. Each run counts once, in
   the bucket it was created in, by its status now.
 - **Stat tiles.** Completed, failed, canceled, success rate, busiest task, and
-  the peak bucket.
+  the peak bucket, over the runs created in the range.
 - **Duration per task.** p50 and p95 bars for the busiest tasks, with run and
-  sample counts. A task sampled past the cap says so.
+  sample counts. The percentiles sample finished runs created in the range, so
+  a run created before it, or still running, is not in them: a task whose runs
+  last longer than the range shows no samples. A task sampled past the cap says
+  so.
 - **Queue depth.** Pending and executing sparklines per queue, on one scale
   inside a queue. Shards sample as they dispatch, so the rightmost number is
   the newest sample rather than a live reading.

@@ -63,12 +63,17 @@ the next write, from where the last one stopped, and records its place if it
 passed rows a restart would read again. A walk that reaches its end starts a
 new lap from the oldest row, after a wait of 1/24 of the shorter retention
 period (14 hours with the defaults), because a lap reads again every row it
-passed. With at most `L` rows created before the walk's end, an expired row is
-deleted within `2 × (⌊L / 200⌋ + 1)` cleanups after it expires, besides the
-wait between laps: the rest of the lap under way, and the next lap up to it.
-Each cleanup needs a write to the index object. A run that was created long ago and
-finished recently is not deleted early, since its retention counts from its
-finish, and is not passed over for good, since every lap reads it.
+passed. A lap that recorded its place along the way records, at its end,
+when the next lap may start, so the wait holds after the index object
+restarts. A lap that recorded nothing (one cleanup, or every row it read
+deleted) records no wait either, and after a restart its next write reads up
+to one batch again. With at most `L` rows created before the walk's end, an
+expired row is deleted within `2 × (⌊L / 200⌋ + 1)` cleanups after it
+expires, besides the wait between laps: the rest of the lap under way, and the
+next lap up to it. Each cleanup needs a write to the index object. A run that
+was created long ago and finished recently is not deleted early, since its
+retention counts from its finish, and is not passed over for good, since every
+lap reads it.
 
 ## After deletion
 
