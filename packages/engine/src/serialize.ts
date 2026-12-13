@@ -6,7 +6,10 @@ export interface SerializedError {
 
 export function serializeError(err: unknown): SerializedError {
   if (err instanceof Error) {
-    return { name: err.name, message: err.message, stack: err.stack };
+    // Text, whatever a subclass or the thrower set: a run keeps its errors in
+    // key-value storage, which refuses a function or a symbol outright.
+    const stack = err.stack === undefined ? undefined : String(err.stack);
+    return { name: String(err.name), message: String(err.message), ...(stack === undefined ? {} : { stack }) };
   }
   return { name: "Error", message: String(err) };
 }

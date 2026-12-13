@@ -804,6 +804,17 @@ export const registry: TaskRegistry = {
     run: async (payload: { blob: string }) => payload.blob.length,
   },
 
+  /** Fail with an error whose message is not text. */
+  "odd-error": {
+    id: "odd-error",
+    retry: { maxAttempts: 1 },
+    run: async () => {
+      const err = new Error("odd");
+      Object.defineProperty(err, "message", { value: () => "a function" });
+      throw err;
+    },
+  },
+
   /** Return the payload's blob: an output as large as the payload. */
   "echo-blob": {
     id: "echo-blob",

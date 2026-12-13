@@ -194,6 +194,19 @@ describe("the largest values the engine allows", () => {
   });
 });
 
+describe("an error that is not text", () => {
+  it("is stored as text, so the run still settles", async () => {
+    // Key-value storage clones a value instead of writing its JSON, and a
+    // clone of a function or a symbol throws where JSON dropped it.
+    const envName = `kv-odd-${++seq}`;
+    const runId = `run_kvodd${seq}` as RunId;
+    const stub = raw(env.RUNMILL, runDOName(envName, runId)) as unknown as RunStub;
+    const done = await stub.start({ env: envName, runId, taskId: "odd-error", payload: superjson.stringify(null) });
+    expect(done.status).toBe("failed");
+    expect(done.error).toMatchObject({ name: "Error", message: expect.stringContaining("a function") });
+  });
+});
+
 describe("a runtime without key-value storage", () => {
   it("is refused with an error that names what to update", async () => {
     const envName = `kv-missing-${++seq}`;

@@ -126,7 +126,10 @@ function writeMetaView(sql: SqlStorage, format: string, object: string): void {
 /** Move the format on a view's row, keeping what the row says the object is. */
 export function setViewFormat(sql: SqlStorage, format: number): void {
   const row = sql.exec(`SELECT object FROM _rm_meta WHERE key = ?`, FORMAT_META_KEY).toArray()[0];
-  writeMetaView(sql, String(format), String(row?.object));
+  if (row?.object === undefined || row.object === null) {
+    throw new EngineError("an object whose `_rm_meta` is a view has no format row naming it");
+  }
+  writeMetaView(sql, String(format), String(row.object));
 }
 
 /** Only the fields that are set, in a fixed order, so the value stays short. */

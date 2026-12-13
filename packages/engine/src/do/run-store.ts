@@ -278,11 +278,13 @@ export class MemoRows {
     return this.kv.get<StoredMemo>(MEMO_PREFIX + key);
   }
 
-  /** Every step, in key order. */
-  list(): Array<[string, StoredMemo]> {
-    const out: Array<[string, StoredMemo]> = [];
-    for (const [k, v] of this.kv.list<StoredMemo>({ prefix: MEMO_PREFIX })) out.push([k.slice(MEMO_PREFIX.length), v]);
-    return out;
+  /**
+   * Every step, in key order, read as it is iterated. A scan that keeps
+   * only some steps holds one step's result at a time, not every result the
+   * run stored.
+   */
+  *list(): Generator<[string, StoredMemo]> {
+    for (const [k, v] of this.kv.list<StoredMemo>({ prefix: MEMO_PREFIX })) yield [k.slice(MEMO_PREFIX.length), v];
   }
 
   put(key: string, row: StoredMemo): void {
@@ -863,7 +865,8 @@ export class RunMemoStore implements MemoStore {
    * them), with the delivery each took.
    */
   waitsOn(tokenId: string): Array<{ key: string; status: MemoEntry["status"]; took?: string }> {
-    const waits = this.#rows.list().filter(([, m]) => m.kind === "token" && m.tokenId === tokenId);
+    const waits: Array<[string, StoredMemo]> = [];
+    for (const [key, m] of this.#rows.list()) if (m.kind === "token" && m.tokenId === tokenId) waits.push([key, m]);
     return inCallOrder(this.sql, this.tables, waits).map(([key, m]) => ({
       key,
       status: m.status,
@@ -878,10 +881,9 @@ export class RunMemoStore implements MemoStore {
 
   /** Token waits whose token object holds a row for them. */
   registered(): Array<{ key: string; tokenId: string }> {
-    return this.#rows
-      .list()
-      .filter(([, m]) => m.tokenReg === true)
-      .map(([key, m]) => ({ key, tokenId: String(m.tokenId) }));
+    const out: Array<{ key: string; tokenId: string }> = [];
+    for (const [key, m] of this.#rows.list()) if (m.tokenReg === true) out.push({ key, tokenId: String(m.tokenId) });
+    return out;
   }
 
   /**
@@ -900,12 +902,14 @@ export class RunMemoStore implements MemoStore {
 
   /** How many entries the run holds. */
   count(): number {
-    return this.#rows.list().length;
+    let n = 0;
+    for (const _ of this.#rows.list()) n++;
+    return n;
   }
 
   /** In call order (see `inCallOrder`). */
   all(): MemoEntry[] {
-    return inCallOrder(this.sql, this.tables, this.#rows.list()).map(([key, m]) => toEntry(key, m));
+    return inCallOrder(this.sql, this.tables, [...this.#rows.list()]).map(([key, m]) => toEntry(key, m));
   }
 
   /**
