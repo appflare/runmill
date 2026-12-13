@@ -99,14 +99,16 @@ describes what this release does rather than what it changes.
 - A queued run canceled through `runs.cancel` settles as canceled, and its
   parent and batch hear of it like any other settle.
 - Run metadata comes back with its keys sorted.
-- A run's index and tag rows live exactly as long as its run object, and
-  only the run removes them. A run removes its rows before it deletes its
-  storage; if a removal fails, the run is kept, rows and all, and its
-  deletion is tried again an hour later. Index shards and tag objects no
-  longer remove rows they judge expired, so a run kept past its retention
-  period, or one that finished under a longer period than the one deployed
-  now, stays listed until it is deleted. See
-  [Retention](apps/web/content/docs/guides/retention.mdx).
+- A run stays listed until it is deleted. Retention keeps a run whose
+  archive or row removal fails, still listed, and tries again on a wait that
+  grows from an hour to a day. An environment destroy with a window removes
+  the rows of the runs it destroys, and keeps those of runs listed before the
+  window. See [Retention](apps/web/content/docs/guides/retention.mdx#listing).
+- A run's archive summary is written once. A spilled value that is gone from
+  R2 stays in it as its reference, listed under `unreadable`, and the run is
+  deleted as usual.
+- A replay keeps its own copy of a payload its source spilled to R2, so
+  pruning the source does not take the replay's payload with it.
 
 ### Child runs and batches
 

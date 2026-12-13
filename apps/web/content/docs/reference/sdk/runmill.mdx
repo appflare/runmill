@@ -482,7 +482,7 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `pendingVersion` | `{ firstCheck?: DurationInput; maxCheck?: DurationInput }` | `{ firstCheck: "1m", maxCheck: "1h" }` | How often a queue shard holding `pending-version` runs checks whether their task is back. The first check comes `firstCheck` after a task's first run parks on the shard, and the interval doubles up to `maxCheck`, where it stays for as long as such runs remain. A duration shorter than 1ms throws `EngineError`. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover). |
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
 | `versionBinding` | `string` | `"CF_VERSION_METADATA"` | Name of the Worker's version metadata binding, which each pass reads to record the code version it ran on. Set it when your Wrangler config already binds version metadata under another name; a Worker can have only one. See [Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs). |
-| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. A run is listed for as long as it remains: it removes its own index and tag rows when it is deleted, and a run whose archive or row removal fails is kept, still listed, and tried again an hour later. A run keeps the deletion time it was given when it finished, so a shorter period applies to runs that finish after it is deployed. `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
+| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. A run stays listed until it is deleted; see [Retention](/docs/guides/retention). `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
 | `destroy` | `{ tickCalls?: number }` | `{ tickCalls: 100 }` | Durable Object calls one environment-destroy tick may make, counting index reads and object wipes alike. Lowering it makes a destroy take more ticks rather than less work. A value that is not a whole number of at least 1 throws `EngineError`. |
 | `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, `queue.depth`, `run.drifted`, and `task.missing` events. A throttled rule combines repeat events into a digest. |
 | `payloads` | `{ spillTo: string; threshold?: number }` | none | R2 binding that stores trigger payloads, run outputs, and step results larger than `threshold` serialized bytes, which defaults to `131_072` (128 KiB). `createRunmill` throws `EngineError` for an empty `spillTo` or a `threshold` that is not a whole number of at least 1. |
@@ -2286,9 +2286,10 @@ interface DestroyCounts {
 }
 ```
 
-Each count is the number of Durable Objects that held state and were wiped,
-except `indexBuckets`, which counts every index object in the walked window
-whether or not it held rows.
+Each count is the number of Durable Objects that held state and were wiped.
+An index object whose hour the window covers is wiped. A tag object, or an
+index object that a window edge falls in, loses only the rows listed in the
+window, and is wiped only when no row is left.
 
 ## Errors and types re-exported from @runmill/engine
 
