@@ -107,7 +107,7 @@ interface QueueDef extends QueueSettings {
 }
 
 interface QueueSettings {
-  /** Maximum number of runs executing concurrently. Waiting runs release their slots. */
+  /** Maximum number of runs executing concurrently, a whole number of at least 1. Waiting runs release their slots. */
   concurrency?: number;
   /** At most `max` runs started per sliding window of `per`. */
   rateLimit?: { max: number; per: DurationInput };
