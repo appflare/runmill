@@ -97,10 +97,10 @@ export interface RunsListOptions {
   limit?: number;
   /**
    * Where the previous page ended: pass its `next` to read the rows after
-   * it. A cursor `{ createdAt, runId }` naming a row also works. A run keeps
-   * its place as it changes, so paging neither skips a run nor shows one
-   * twice; runs created after the first page are newer than every cursor
-   * and show up only on a new listing.
+   * it. A cursor naming a row also works: `{ createdAt, runId }`, with the
+   * row's `bucketAt` when it has one (a row an engine before format 32 left
+   * in the bucket of a later update). A run keeps its place as it changes,
+   * so paging neither skips a run nor shows one twice.
    */
   after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */

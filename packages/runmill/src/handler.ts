@@ -603,9 +603,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // `limit` is 100 by default and at most 1,000. Any window is accepted;
     // one request reads at most the read budget of index objects. `next` is
     // the cursor to pass back as `after` for the rows after this page: the
-    // last row's `<createdAt>:<runId>` on a full page, or `<createdAt>`
-    // alone, a bucket boundary, on a page the budget cut short. Runs are
+    // last row's `<createdAt>:<runId>:<bucketAt>` on a full page, or
+    // `<createdAt>` alone, a bucket boundary, on a page the budget cut short.
+    // `bucketAt` is the row's own, set on a row an engine before format 32
+    // left in the bucket of a later update, and empty otherwise. Runs are
     // listed newest created first, and `since`/`until` bound creation times.
+    // A row cursor of an older release, `<updatedAt>:<runId>`, is refused:
+    // it names an update time, and read as a creation time it would page
+    // from the wrong place.
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -641,13 +646,26 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         );
       }
       const afterParam = url.searchParams.get("after");
-      let after: { createdAt: number; runId?: RunId } | undefined;
+      let after: { createdAt: number; runId?: RunId; bucketAt?: number } | undefined;
       if (afterParam !== null) {
-        const m = /^(\d+)(?::(.*))?$/.exec(afterParam);
+        const old = /^\d+:([^:]*)$/.exec(afterParam);
+        if (old !== null && isRunId(old[1]!)) {
+          return json(
+            {
+              error:
+                `cursor "${afterParam}" is from an older release, which listed runs by when they last changed; ` +
+                `list again without after`,
+            },
+            400
+          );
+        }
+        const m = /^(\d+)(?::([^:]*):(\d*))?$/.exec(afterParam);
         if (m === null || (m[2] !== undefined && !isRunId(m[2]))) {
           return json({ error: `malformed cursor "${afterParam}"` }, 400);
         }
-        after = { createdAt: Number(m[1]), runId: m[2] as RunId | undefined };
+        after = { createdAt: Number(m[1]) };
+        if (m[2] !== undefined) after.runId = m[2] as RunId;
+        if (m[3] !== undefined && m[3] !== "") after.bucketAt = Number(m[3]);
       }
       // `schedule` is a schedule's key; `scheduleTask` with `scheduleId`
       // names a dynamic schedule. A filter that can match nothing is a 400.
@@ -686,7 +704,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json(
         next === undefined
           ? { runs: page.runs }
-          : { runs: page.runs, next: next.runId === undefined ? `${next.createdAt}` : `${next.createdAt}:${next.runId}` }
+          : {
+              runs: page.runs,
+              next:
+                next.runId === undefined
+                  ? `${next.createdAt}`
+                  : `${next.createdAt}:${next.runId}:${next.bucketAt ?? ""}`,
+            }
       );
     }
 
