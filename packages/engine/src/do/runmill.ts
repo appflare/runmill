@@ -13,7 +13,7 @@ import {
 } from "../alerts";
 import { parseDuration, type DurationInput } from "../duration";
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeError } from "../errors";
-import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
+import { deriveBulkReplayRunId, newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import {
   CHILD_KEY_PREFIX,
   ReservedIdempotencyKeyError,
@@ -16080,7 +16080,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // exactly as a single-run replay does.
       const task = registry[source.taskId];
       const queue = task?.queue ?? source.queue ?? source.taskId;
-      const replayRunId = newRunId();
+      // Derived rather than minted, so acting on this target again after a
+      // reset cut off its outcome names the replay it already made instead of
+      // making a second one (see `deriveBulkReplayRunId`). The shard follows
+      // from the id, so the repeat reaches the shard holding the first item.
+      const replayRunId = await deriveBulkReplayRunId(this.#who().key, runId);
       const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, shardsOf(queue)));
       const enqueued = await retryDOCall(() => {
         const stub = this.#stubFor(queueDOName(env, shardKey)) as QueueEnqueueStubApi;

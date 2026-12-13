@@ -127,6 +127,14 @@ describes what this release does rather than what it changes.
 - `batches.get` takes `runs` (default 100, at most 1,000) and reads members
   under the listing read budget.
 
+### Bulk actions
+
+- **A bulk replay makes one run per target.** The replay's run id is derived
+  from the action and the run it replays (`deriveBulkReplayRunId`), so a
+  target the action acts on again, because its object restarted after the
+  enqueue and before the outcome was written, names the replay it already
+  made instead of starting a second one.
+
 ### Waitpoints
 
 - **Completing a waitpoint answers whether the completion was accepted.**

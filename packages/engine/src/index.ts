@@ -30,6 +30,7 @@ export {
   deriveBatchId,
   deriveChildRunId,
   deriveTriggeredRunId,
+  deriveBulkReplayRunId,
   newBulkId,
   newSpillSuffix,
   isRunId,
