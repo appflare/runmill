@@ -334,15 +334,14 @@ export const TABLES = {
   index_run: {
     // Keyed by when the run was first listed (`listed_at`, see the run's
     // `index_state`), then run id: a listing reads newest listed first, and
-    // so does the metrics sample and the retention walk (see
-    // `#pruneByWalk`), all straight off the primary key. A run's row is
+    // so does the metrics sample, straight off the primary key. A run's row is
     // written where it was first put and only its other columns change, so
     // a write costs the row and nothing else. A run id alone does not give
     // that order: the id of a child run is a hash (see `deriveChildRunId`).
     // A run's listing time never changes, and every write carries it, so
-    // the run finds its row by the pair. There is no index by update time
-    // or of finished rows: each would cost a row on every write, or on every
-    // finish (see `#pruneByWalk` for the retention cleanup).
+    // the run finds its row by the pair, and only the run deletes it (see
+    // `#wipeRun`). There is no index by update time or of finished rows:
+    // each would cost a row on every write, or on every finish.
     table: `CREATE TABLE IF NOT EXISTS index_run (
       run_id TEXT NOT NULL,
       task_id TEXT NOT NULL,

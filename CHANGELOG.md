@@ -99,13 +99,20 @@ describes what this release does rather than what it changes.
 - A queued run canceled through `runs.cancel` settles as canceled, and its
   parent and batch hear of it like any other settle.
 - Run metadata comes back with its keys sorted.
-- The retention cleanup of an index shard or tag object walks its rows in
-  listing order from where it last stopped, deleting expired completed and
-  canceled rows on one walk and expired failed rows on another, at most 200
-  rows read per write. Each walk gets at least half of them while it has rows
-  left, and records where it stopped whenever it has, so it makes progress
-  even when the object restarts between writes. See
-  [Retention](apps/web/content/docs/guides/retention.mdx).
+- A run stays listed until it is deleted. Retention keeps a run whose
+  archive or row removal fails, still listed, and tries again on a wait that
+  grows from an hour to a day. An environment destroy with a window removes
+  the rows of the runs it destroys, and keeps those of runs listed before the
+  window. See [Retention](apps/web/content/docs/guides/retention.mdx#listing).
+- A run's archive summary is written once. A spilled value that R2 reports is
+  gone stays in it as its reference, listed under `unreadable`, and the run is
+  deleted as usual. One the deployment cannot read for want of a `payloads`
+  option or binding keeps the run for seven days past its deletion time, and
+  is then archived the same way.
+- A replay keeps its own copy of a payload its source spilled to R2, so
+  pruning the source does not take the replay's payload with it. A replay
+  whose source payload cannot be read throws `ReplayPayloadUnavailableError`
+  (`409` over HTTP) and starts no run.
 
 ### Child runs and batches
 
