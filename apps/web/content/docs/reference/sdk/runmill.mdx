@@ -1809,8 +1809,10 @@ Stops an action.
 Before it acts, this discards it outright: nothing has been touched, so every
 target it resolved is recorded as skipped for the reason `aborted`.
 
-While acting, abort stops the action from issuing new cancels or replays at the
-next target boundary. Operations already issued are not undone: a run that was
+While acting, abort stops the action from issuing new cancels or replays as
+soon as it lands: no target is started after it, and the targets already in
+flight, at most `bulk.actConcurrency`, finish and keep their outcome. Operations
+already issued are not undone: a run that was
 canceled stays canceled and a replay that was enqueued keeps running, because a
 bulk action drives ordinary runs and there is nothing to roll back. Whatever was
 never reached is recorded as skipped, so `done + skipped + failed` still equals

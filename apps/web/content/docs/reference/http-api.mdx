@@ -1871,9 +1871,10 @@ While resolving or awaiting confirmation this discards the action outright:
 nothing has been acted on, so every target it had resolved is recorded as
 skipped for the reason `aborted` and the action finishes as `aborted`.
 
-While acting, abort stops the action from issuing new cancels or replays at the
-next target boundary, and no later than the next tick. Operations already issued
-are not undone: a run that was canceled stays canceled and a replay that was
+While acting, abort stops the action from issuing new cancels or replays as
+soon as it lands: no target is started after it, and the targets already in
+flight, at most `bulk.actConcurrency` (16 by default), finish and keep their
+outcome. Operations already issued are not undone: a run that was canceled stays canceled and a replay that was
 enqueued keeps running, because a bulk action drives ordinary runs and there is
 nothing to roll back. Whatever was never reached is recorded as skipped, so the
 counters still add up to `matched`.

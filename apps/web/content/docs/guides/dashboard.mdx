@@ -394,8 +394,9 @@ Two buttons live in the header while the action is unfinished.
   that the count was resolved from the index rather than estimated.
 - **Abort** is available while the action is resolving, awaiting confirmation,
   or acting. Its dialog says which of the two things it will do: before the
-  action acts it discards it outright, and while it is acting it stops issuing
-  new operations at the next target and records the rest as skipped. Operations
+  action acts it discards it outright, and while it is acting it starts no new
+  operation, lets the ones already in flight finish, and records the rest as
+  skipped. Operations
   already issued are not undone, because a bulk action drives ordinary runs and
   there is nothing to roll back.
 
