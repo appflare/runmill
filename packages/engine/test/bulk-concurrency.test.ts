@@ -201,13 +201,13 @@ describe("bulk targets acted on at once", () => {
     expect(() => defineRunmill({}, { bulk: { actConcurrency: 1 } })).not.toThrow();
   });
 
-  it("refuses a chunk or a bound that could take a tick past its subrequests", () => {
-    for (const name of ["actChunk", "actConcurrency"] as const) {
-      expect(() => defineRunmill({}, { bulk: { [name]: BULK_ACT_MAX + 1 } })).toThrowError(
-        new RegExp(`bulk\\.${name} must be at most ${BULK_ACT_MAX} .*1,000 subrequests`)
-      );
-      expect(() => defineRunmill({}, { bulk: { [name]: BULK_ACT_MAX } })).not.toThrow();
-    }
+  it("refuses a chunk that could take a tick past its subrequests", () => {
+    expect(() => defineRunmill({}, { bulk: { actChunk: BULK_ACT_MAX + 1 } })).toThrowError(
+      new RegExp(`bulk\\.actChunk must be at most ${BULK_ACT_MAX} .*1,000 calls to internal services`)
+    );
+    expect(() => defineRunmill({}, { bulk: { actChunk: BULK_ACT_MAX } })).not.toThrow();
+    // A bound above the chunk acts like the chunk, so it needs no ceiling.
+    expect(() => defineRunmill({}, { bulk: { actConcurrency: 1_000 } })).not.toThrow();
   });
 
   it("takes no new target once a tick has run for its allotted time", { timeout: 90_000 }, async () => {
@@ -347,6 +347,9 @@ describe("bulk targets acted on at once", () => {
     const wait = await alarmIn(wide, bulkId);
     expect(wait).toBeGreaterThan(25_000);
     expect(wait).toBeLessThan(45_000);
+    // A confirm during the wait leaves it alone.
+    await bulk.confirmBulk({ env: testEnv, bulkId });
+    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(25_000);
     await bulk.advanceClock(BULK_GIVE_UP_MS - 30_000 - 20_000);
     expect(await alarmIn(wide, bulkId)).toBeLessThanOrEqual(BULK_RETRY_WAIT_MAX_MS);
     expect(await alarmIn(wide, bulkId)).toBeGreaterThan(BULK_RETRY_WAIT_MAX_MS - 5_000);
@@ -427,9 +430,9 @@ describe("bulk targets acted on at once", () => {
 
   it("settles an aborted action only once the targets already out have answered", { timeout: 90_000 }, async () => {
     // The abort lands while four cancels are out, and a confirm follows it at
-    // once. The confirm settles the aborted action, but only after the tick:
-    // the four keep the outcome their calls reached instead of being swept up
-    // as aborted underneath it.
+    // once. Neither settles the action under the tick: the settle that sweeps
+    // the rest as aborted is the tick's own, once its calls have answered, so
+    // the four keep the outcome their calls reached.
     const warn = vi.spyOn(console, "warn");
     const wide = env.RUNMILL_BULK_WIDE;
     arm({ rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
@@ -439,7 +442,11 @@ describe("bulk targets acted on at once", () => {
       (n) => n >= 4
     );
     await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
-    const record = (await bulkOf(wide, bulkId).confirmBulk({ env: testEnv, bulkId }))!;
+    // A confirm of an acting action answers at once and settles nothing.
+    const confirmed = (await bulkOf(wide, bulkId).confirmBulk({ env: testEnv, bulkId }))!;
+    expect(confirmed.status).toBe("acting");
+    expect(confirmed.skipped).toBe(0);
+    const record = await driven(wide, bulkId);
     expect(record.status).toBe("aborted");
     expect([record.done, record.skipped, record.failed]).toEqual([4, 8, 0]);
     const members = await membersOf(wide, bulkId);

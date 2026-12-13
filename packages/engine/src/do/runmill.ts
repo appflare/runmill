@@ -433,10 +433,11 @@ export interface RunmillOptions {
    * index bucket-shard targets one resolve tick scans (8 by default),
    * `actChunk` the members one tick cancels or replays (100 by default), and
    * `actConcurrency` how many of those targets the tick has out at once (16
-   * by default, see `BULK_ACT_CONCURRENCY`). `actChunk` and `actConcurrency`
-   * are at most `BULK_ACT_MAX`, 166, so a tick stays inside the subrequests
-   * an invocation may make. Lowering them is how a test
-   * exercises several resolve and drain ticks without thousands of runs.
+   * by default, see `BULK_ACT_CONCURRENCY`). `actChunk` is at most
+   * `BULK_ACT_MAX`, 166, so a tick stays inside the subrequests an invocation
+   * may make; `actConcurrency` above `actChunk` acts like `actChunk`.
+   * Lowering them is how a test exercises several resolve and drain ticks
+   * without thousands of runs.
    */
   bulk?: { resolveSlice?: number; actChunk?: number; actConcurrency?: number };
   /**
@@ -2657,10 +2658,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
     }
-    if (name !== "resolveSlice" && value > BULK_ACT_MAX) {
+    if (name === "actChunk" && value > BULK_ACT_MAX) {
       throw new EngineError(
-        `bulk.${name} must be at most ${BULK_ACT_MAX} (got ${value}): a replay target is up to two ` +
-          `Durable Object calls of three attempts each, and one tick may make 1,000 subrequests`
+        `bulk.actChunk must be at most ${BULK_ACT_MAX} (got ${value}): a replay target is up to two ` +
+          `Durable Object calls of three attempts each, and one tick may make 1,000 calls to internal services ` +
+          `on the Workers Free plan`
       );
     }
   }
@@ -15905,23 +15907,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (meta === undefined) return undefined;
       // Nothing outside these two states has a confirmation to give: a
       // resolving action has not finished asking, and a finished one is
-      // finished. An action already `acting` falls through instead, because the
-      // status flip is the guard on this method: if it landed and the settle or
-      // the alarm below then threw, an early return on the retry would leave
-      // the action acting with pending members and nothing armed to drain them.
+      // finished.
       if (meta.status !== "awaiting-confirmation" && meta.status !== "acting") {
         return this.#bulkView();
       }
-      if (meta.status === "awaiting-confirmation") {
-        this.#sql.exec(
-          `UPDATE bulk_meta SET status = 'acting', updated_at = ?`,
-          this.#now()
-        );
-        await this.#publishBulk();
+      // An action already acting needs only its alarm, which a confirm whose
+      // status flip landed and whose settle or arm below then threw may have
+      // left unset: the tick it wakes settles and re-arms. Nothing else is
+      // done here, so a confirm cannot settle an action under a tick that has
+      // calls out, nor bring forward a tick a backoff is waiting for.
+      if (meta.status === "acting") {
+        if ((await this.ctx.storage.getAlarm()) === null) await this.#setAlarm(Date.now() + 1);
+        return this.#bulkView();
       }
-      // An action aborted while acting is finished by the settle below, which
-      // must not sweep members whose calls a tick still has out.
-      await this.#bulkTickEnded();
+      this.#sql.exec(
+        `UPDATE bulk_meta SET status = 'acting', updated_at = ?`,
+        this.#now()
+      );
+      await this.#publishBulk();
       await this.#settleBulkIfDone(); // An action that matched nothing is done.
       await this.#armBulkAlarm();
       return this.#bulkView();
@@ -15944,9 +15947,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * for the reason `aborted`, so the counters still add up to the matched
      * total.
      *
-     * Nothing settles an action under a tick that is running: the sweep waits
-     * for the tick, so a target whose call is out keeps the outcome it
-     * reaches. A reset of the object is the exception. It loses the tick, and
+     * Nothing settles an action under a tick that is running: while acting,
+     * abort only raises the flag, and the sweep is the settle of a tick, which
+     * runs once that tick's calls have answered, so a target whose call is
+     * out keeps the outcome it reaches. A reset of the object is the
+     * exception. It loses the tick, and
      * with it whatever the calls it had out came to, so a member the sweep
      * then records as aborted may have been canceled or replayed.
      */
@@ -15967,8 +15972,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#setAlarm(Date.now() + 1);
         return this.#bulkView();
       }
-      // A resolve tick may be in flight, about to add members.
-      await this.#bulkTickEnded();
       await this.#settleBulkIfDone();
       return this.#bulkView();
     }
@@ -15982,22 +15985,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * of the instance, and a failed add clears it (see `#settleBulkIfDone`).
      */
     #bulkCountsChecked = false;
-
-    /**
-     * Wait until this instance has no bulk tick running, whatever it ended
-     * in: a tick that threw is the alarm's to retry, not the waiter's. The
-     * caller goes on with no await between this and its decision, so no tick
-     * can start in between.
-     */
-    async #bulkTickEnded(): Promise<void> {
-      while (this.#bulkTick !== undefined) {
-        try {
-          await this.#bulkTick;
-        } catch {
-          // The tick's own caller reports it.
-        }
-      }
-    }
 
     /**
      * One drain tick: resolve or act, then settle and re-arm.

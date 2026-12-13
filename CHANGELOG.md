@@ -130,9 +130,10 @@ describes what this release does rather than what it changes.
 ### Bulk actions
 
 - **A bulk action acts on up to 16 targets at once**, set by
-  `createRunmill({ bulk: { actConcurrency } })`, a whole number from 1 to 166;
-  `bulk.actChunk` has the same ceiling, so a tick stays inside its 1,000
-  subrequests. A tick takes no new target after five seconds. Outcomes are
+  `createRunmill({ bulk: { actConcurrency } })`, a whole number of at least
+  1. `bulk.actChunk` is at most 166, so a tick stays inside the Workers Free
+  plan's 1,000 calls to internal services. A tick takes no new target after
+  five seconds. Outcomes are
   recorded as they arrive, every target reaches exactly one, and a target
   whose call fails for good is recorded as failed without holding up the
   rest. An abort starts no target once it lands; the targets already in
@@ -147,8 +148,8 @@ describes what this release does rather than what it changes.
   the record shows it as `retrying` (`runId`, `since`, `error`), and the
   action waits before its next tick as long as that target has been failing,
   from a second to a minute. A target that has itself been failing for four
-  minutes is recorded `failed`; a kick or a confirm meanwhile is one more
-  attempt and does not hasten that. An overloaded callee counts as transient
+  minutes is recorded `failed`; a kick meanwhile is one more attempt and
+  does not hasten that. An overloaded callee counts as transient
   and is not sent the call again within the tick. An error that is not
   transient records `failed` at once.
 - **A bulk replay makes one run per target.** The replay's run id is derived

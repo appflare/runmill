@@ -108,8 +108,8 @@ export interface RunmillConfig {
    * (`resolveSlice`, 8), targets canceled or replayed per drain tick
    * (`actChunk`, 100), and how many of those are in flight at once
    * (`actConcurrency`, 16). None caps how many runs an action may cover;
-   * they decide how the work is spread out. `actChunk` and `actConcurrency`
-   * are at most 166.
+   * they decide how the work is spread out. `actChunk` is at most 166;
+   * `actConcurrency` above `actChunk` acts like `actChunk`.
    */
   bulk?: RunmillOptions["bulk"];
   /**

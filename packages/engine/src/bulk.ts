@@ -46,7 +46,7 @@ export const BULK_ACT_CHUNK = 100;
  * - **The tick's subrequests do not depend on it.** A tick makes at most
  *   `BULK_ACT_CHUNK` targets' calls, each in the three-attempt retry, so a
  *   replay tick's worst case is 600 calls whatever the bound, inside the
- *   1,000 an invocation can count on (see `BULK_ACT_MAX`).
+ *   1,000 an invocation may make on the Free plan (see `BULK_ACT_MAX`).
  * - **The tick's length does.** At a quarter of a second a target, 100
  *   targets one at a time held the object in one alarm for 25 seconds. At 16
  *   it is seven rounds, about two seconds, inside the five a tick is allowed
@@ -63,11 +63,13 @@ export const BULK_ACT_CHUNK = 100;
 export const BULK_ACT_CONCURRENCY = 16;
 
 /**
- * The most `actChunk` or `actConcurrency` may be. A replay target is up to two
- * Durable Object calls, each in the three-attempt retry, so six subrequests at
- * worst, and a tick may make 1,000 of them, three of which its directory write
- * can take: 166 targets is the most a tick can act on and stay inside that
- * when every call is retried. More at once than a tick acts on does nothing.
+ * The most `actChunk` may be. A replay target is up to two Durable Object
+ * calls, each in the three-attempt retry, so six subrequests at worst, and the
+ * tick's directory write can take three more. The limit it is sized for is the
+ * Workers Free plan's 1,000 calls to internal services per invocation (the
+ * Paid plan's default is 10,000): 166 targets is the most a tick can act on
+ * and stay inside it when every call is retried. `actConcurrency` needs no
+ * bound of its own, since a tick never has more targets out than its chunk.
  */
 export const BULK_ACT_MAX = 166;
 

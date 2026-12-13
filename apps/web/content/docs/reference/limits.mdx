@@ -427,12 +427,13 @@ takes about two seconds rather than 25. A tick takes no new target after five
 seconds; the targets already out finish, and the next tick follows at once. The
 bound does not change the calls a tick makes, which `bulk.actChunk` sets (at
 most 600 for a replay tick, retries included); it changes how many are open at
-once, and so the burst on the objects they reach. Both `bulk.actChunk` and
-`bulk.actConcurrency` are at most 166, the most targets whose calls, every one
-retried, fit in the 1,000 subrequests one tick may make. A replay's enqueues land on its task's queue shards, so 16
-at once is 16 admissions in a row on a single-threaded shard. Lower it if a
-replay competes with live traffic on a busy queue; raising it past the chunk
-does nothing.
+once, and so the burst on the objects they reach. `bulk.actChunk` is at most
+166, the most targets whose calls, every one retried, fit in the 1,000 calls
+to internal services an invocation may make on the Workers Free plan (the Paid
+plan's default is 10,000). A replay's enqueues land on its task's queue
+shards, so 16 at once is 16 admissions in a row on a single-threaded shard.
+Lower it if a replay competes with live traffic on a busy queue; raising it
+past the chunk does nothing.
 
 Every target reaches exactly one outcome, in whatever order the calls
 answer. Each member's outcome is written as it arrives, and the record's
@@ -473,8 +474,8 @@ four minutes, its next failure is recorded `failed` with the error, at about
 244 seconds and the eleventh attempt; a callee that stays down costs the action
 one target every four minutes. The clock is the target's own: a tick in which
 it goes through clears it, and a different target failing starts a new one. A
-kick or a confirm while the action waits is one more attempt now and does not
-bring the give-up forward. An error that is not transient records the target
+kick while the action waits is one more attempt now and does not bring the
+give-up forward, and a confirm leaves the wait alone. An error that is not transient records the target
 `failed` at once.
 
 The rescue for lost dispatches, described under
