@@ -16,12 +16,12 @@ const HEAD_OF = (key: string, resumable: boolean) =>
       AND concurrency_key IS ${key})`;
 
 /**
- * How many items of one lane are executing, counted up to `cap` through
+ * How many items of one keyed lane are executing, counted up to `cap` through
  * `queue_item_executing`: at most `cap` rows read, however many execute.
  */
 export const EXECUTING_UP_TO = (key: string, cap: number) =>
   `(SELECT COUNT(*) FROM (SELECT 1 FROM queue_item INDEXED BY queue_item_executing
-      WHERE state = 'executing' AND concurrency_key IS ${key} LIMIT ${cap}))`;
+      WHERE state = 'executing' AND concurrency_key IS NOT NULL AND concurrency_key = ${key} LIMIT ${cap}))`;
 
 /**
  * Executing items at or above which a shard keeps a lane's record when

@@ -36,6 +36,7 @@ import {
   LANE_CHECK_STEP_MS,
   laneExecuting,
   laneKey,
+  LEASES,
   laneOf,
   waitingWake,
   type Lane,
@@ -10007,12 +10008,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const overdue = this.#sql
         .exec(
           // A range on the lease time rather than `leased_at + interval`, so
-          // `queue_item_unacked` seeks to the overdue items instead of
-          // reading every unacknowledged one.
-          `SELECT run_id, dispatch_lease AS lease FROM queue_item
-             WHERE state = 'executing' AND dispatch_ack = 0
-               AND leased_at IS NOT NULL AND leased_at <= ?
-             ORDER BY leased_at ASC LIMIT ?`,
+          // `queue_item_lease` seeks to the overdue items instead of
+          // reading every unacknowledged one: the oldest of each of its two
+          // runs (see `LEASES`), merged.
+          `SELECT run_id, dispatch_lease AS lease, leased_at FROM (
+             SELECT * FROM (SELECT run_id, dispatch_lease, leased_at FROM queue_item INDEXED BY queue_item_lease
+               WHERE ${LEASES} AND (concurrency_key IS NULL) = 0 AND dispatch_ack = 0
+                 AND leased_at IS NOT NULL AND leased_at <= ?1 ORDER BY leased_at LIMIT ?2)
+             UNION ALL
+             SELECT * FROM (SELECT run_id, dispatch_lease, leased_at FROM queue_item INDEXED BY queue_item_lease
+               WHERE ${LEASES} AND (concurrency_key IS NULL) = 1 AND dispatch_ack = 0
+                 AND leased_at IS NOT NULL AND leased_at <= ?1 ORDER BY leased_at LIMIT ?2))
+           ORDER BY leased_at ASC LIMIT ?2`,
           now - this.#lostDispatchMs(leaseTimeoutMs),
           LOST_DISPATCH_SWEEP_LIMIT
         )
@@ -10253,7 +10260,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // within the lane's budget.
       //
       // The oldest lease says whether any has expired, and the read of the
-      // expired ones is a range on `queue_item_unacked` for each value of
+      // expired ones is a range on `queue_item_lease` for each value of
       // `dispatch_ack` (only 0 and 1 are ever written), so neither reads
       // every executing item.
       const leaseTimeout = leaseTimeoutMs;
@@ -10263,7 +10270,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ? []
           : this.#sql
               .exec(
-                `SELECT run_id FROM queue_item WHERE state = 'executing' AND dispatch_ack IN (0, 1)
+                `SELECT run_id FROM queue_item INDEXED BY queue_item_lease
+                   WHERE ${LEASES} AND (concurrency_key IS NULL) IN (0, 1) AND dispatch_ack IN (0, 1)
                    AND leased_at IS NOT NULL AND leased_at <= ?`,
                 now - leaseTimeout
               )
@@ -10342,11 +10350,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (nextUnacked !== undefined && nextUnacked <= now && unreadableRetryAt !== undefined) {
         const younger = this.#sql
           .exec(
-            `SELECT MIN(leased_at) AS at FROM queue_item
-               WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at > ?`,
+            `SELECT
+               (SELECT MIN(leased_at) FROM queue_item INDEXED BY queue_item_lease
+                  WHERE ${LEASES} AND (concurrency_key IS NULL) = 0 AND dispatch_ack = 0 AND leased_at > ?1) AS k,
+               (SELECT MIN(leased_at) FROM queue_item INDEXED BY queue_item_lease
+                  WHERE ${LEASES} AND (concurrency_key IS NULL) = 1 AND dispatch_ack = 0 AND leased_at > ?1) AS d`,
             now - lostDispatchMs
           )
-          .toArray()[0]?.at;
+          .toArray()
+          .flatMap((r) => [r.k, r.d])
+          .filter((v) => v !== null && v !== undefined)
+          .map(Number)
+          .reduce<number | undefined>((m, v) => (m === undefined || v < m ? v : m), undefined);
         nextUnacked =
           younger === null || younger === undefined
             ? unreadableRetryAt
@@ -10430,22 +10445,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * The oldest lease among executing items, and the oldest one not
-     * acknowledged, from one seek each on `queue_item_unacked` rather than a
+     * acknowledged, from four seeks on `queue_item_lease` (each value of
+     * `dispatch_ack` in each of its two runs, see `LEASES`) rather than a
      * read of every executing item.
      */
     #oldestLeases(): { oldest?: number; unacked?: number } {
+      const min = (lane: 0 | 1, ack: 0 | 1) =>
+        `(SELECT MIN(leased_at) FROM queue_item INDEXED BY queue_item_lease
+            WHERE ${LEASES} AND (concurrency_key IS NULL) = ${lane} AND dispatch_ack = ${ack} AND leased_at IS NOT NULL)`;
       const row = this.#sql
-        .exec(
-          `SELECT
-             (SELECT MIN(leased_at) FROM queue_item
-                WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at IS NOT NULL) AS unacked,
-             (SELECT MIN(leased_at) FROM queue_item
-                WHERE state = 'executing' AND dispatch_ack = 1 AND leased_at IS NOT NULL) AS acked`
-        )
+        .exec(`SELECT ${min(0, 0)} AS u0, ${min(1, 0)} AS u1, ${min(0, 1)} AS a0, ${min(1, 1)} AS a1`)
         .toArray()[0];
-      const at = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
-      const unacked = at(row?.unacked);
-      const acked = at(row?.acked);
+      const at = (...vs: unknown[]) => {
+        const set = vs.filter((v) => v !== null && v !== undefined).map(Number);
+        return set.length === 0 ? undefined : Math.min(...set);
+      };
+      const unacked = at(row?.u0, row?.u1);
+      const acked = at(row?.a0, row?.a1);
       const oldest = unacked === undefined ? acked : acked === undefined ? unacked : Math.min(unacked, acked);
       return { oldest, unacked };
     }
@@ -10539,8 +10555,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#sql
             .exec(
               `SELECT EXISTS (SELECT 1 FROM queue_lane)
-                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_due WHERE state = 'pending')
-                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_executing WHERE state = 'executing') AS held`
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_lane WHERE state = 'pending')
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES}) AS held`
             )
             .toArray()[0]?.held === 1
         );
@@ -10584,7 +10600,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #sweepParked(now: number, chain: number): Promise<void> {
       // The grace is subtracted here rather than added to `resume_at` in the
       // predicate, so the comparison stays a plain range over the column. That
-      // is what lets `queue_item_parked` answer it: `resume_at + ? <= ?` is an
+      // is what lets `queue_item_park` answer it: `resume_at + ? <= ?` is an
       // expression, which SQLite cannot seek on, so it would read every parked
       // row on the queue and test each one. Written this way the index seeks to
       // the oldest parked item and stops at the first one that is not yet due,
@@ -10686,7 +10702,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         ? this.#depthCountedExecuting
         : Number(
             this.#sql
-              .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'executing'`)
+              .exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES}`)
               .toArray()[0]!.n
           );
       if (!executingPaced) {

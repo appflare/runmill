@@ -14,7 +14,8 @@
  * on every dispatch and the next wake every waiting item, so a queue with a
  * backlog paid for all of it on each enqueue and each finish, whether or not
  * anything could start. "Is anything due" and the next wake are a seek each on
- * `queue_item_due`, and a dispatch with nothing due reads no lane at all.
+ * `queue_item_due` (keyed lanes) and on the default lane's part of
+ * `queue_item_lane`, and a dispatch with nothing due reads no lane at all.
  *
  * When something is due, admission reads the lanes that can take something,
  * not every lane with a waiting item. Each keyed lane (one with a concurrency
@@ -36,7 +37,9 @@
  * `admitDue`). Past that, a lane with room reads at most as many items as it
  * has room for, and a spent rate budget reads only the items that need no
  * token. The item reads go through three partial indexes, `queue_item_due`,
- * `queue_item_lane` and `queue_item_resumable`.
+ * `queue_item_lane` and `queue_item_resumable`; the default lane's executing
+ * count through `queue_item_lease`, and a keyed lane's through
+ * `queue_item_executing`.
  *
  * Among equal scores a never-dispatched item comes first, then earlier
  * leases, then earlier arrivals (`seq`). The lane indexes carry those columns
@@ -65,8 +68,13 @@ export function laneOf(value: unknown): Lane {
  * rate token (fresh items are the rest).
  */
 export const PENDING_ITEMS = ["queue_item_lane", "state = 'pending'"] as const;
-/** Every waiting item by score alone, for the questions that span lanes. */
-const DUE_ITEMS = ["queue_item_due", "state = 'pending'"] as const;
+/**
+ * Keyed waiting items by score alone, for the questions that span lanes; the
+ * default lane's are the entries of `PENDING_ITEMS` with no key, which
+ * `DEFAULT_LANE` names.
+ */
+const DUE_ITEMS = ["queue_item_due", "state = 'pending' AND concurrency_key IS NOT NULL"] as const;
+const DEFAULT_LANE = "concurrency_key IS NULL";
 const RESUMABLE_ITEMS = [
   "queue_item_resumable",
   "state = 'pending' AND started = 1 AND metered IS NULL",
@@ -107,17 +115,29 @@ export function laneExecuting(sql: SqlStorage, lane: Lane, limit: number): numbe
   return Math.min(executingUpTo(sql, lane, LANE_RECORD_FLOOR), limit);
 }
 
-/** A lane's executing items, counted up to `cap` through `queue_item_executing`. */
+/**
+ * A lane's executing items, counted up to `cap`, at most `cap` rows: a keyed
+ * lane's through `queue_item_executing`, the default lane's through the run
+ * of `queue_item_lease` that holds them.
+ */
 function executingUpTo(sql: SqlStorage, lane: Lane, cap: number): number {
-  const [index, executing] = EXECUTING_ITEMS;
-  const row = sql
-    .exec(
-      `SELECT COUNT(*) AS n FROM (SELECT 1 FROM queue_item INDEXED BY ${index}
-          WHERE ${executing} AND concurrency_key IS ? LIMIT ?)`,
-      lane ?? null,
-      cap
-    )
-    .toArray()[0];
+  const row =
+    lane === undefined
+      ? sql
+          .exec(
+            `SELECT COUNT(*) AS n FROM (SELECT 1 FROM queue_item INDEXED BY queue_item_lease
+                WHERE ${LEASES} AND (concurrency_key IS NULL) = 1 LIMIT ?)`,
+            cap
+          )
+          .toArray()[0]
+      : sql
+          .exec(
+            `SELECT COUNT(*) AS n FROM (SELECT 1 FROM queue_item INDEXED BY ${EXECUTING_ITEMS[0]}
+                WHERE ${EXECUTING_ITEMS[1]} AND concurrency_key = ? LIMIT ?)`,
+            lane,
+            cap
+          )
+          .toArray()[0];
   return Number(row?.n ?? 0);
 }
 
@@ -400,35 +420,46 @@ export function admitDue(
 /**
  * The earliest score among waiting items that are not yet due, which is when
  * the queue next has to look, and whether any waiting item is due. Two seeks
- * on `queue_item_due`, whatever the backlog and however many lanes hold it.
+ * on `queue_item_due` for the keyed lanes and two on `queue_item_lane` for
+ * the default lane, whatever the backlog and however many lanes hold it.
  */
 export function waitingWake(
   sql: SqlStorage,
   now: number
 ): { nextScore: number | undefined; anyDue: boolean } {
   const [index, waiting] = DUE_ITEMS;
+  const [lane, pending] = PENDING_ITEMS;
   const row = sql
     .exec(
       `SELECT
-         (SELECT MIN(score) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score > ?) AS next,
-         EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?) AS due`,
-      now,
+         (SELECT MIN(score) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score > ?1) AS next,
+         (SELECT MIN(score) FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score > ?1) AS next0,
+         EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?1)
+           OR EXISTS (SELECT 1 FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score <= ?1) AS due`,
       now
     )
     .toArray()[0];
+  const next = [row?.next, row?.next0].filter((v) => v !== null && v !== undefined).map(Number);
   return {
-    nextScore: row === undefined || row.next === null ? undefined : Number(row.next),
+    nextScore: next.length === 0 ? undefined : Math.min(...next),
     anyDue: row !== undefined && Number(row.due) === 1,
   };
 }
 
-/** Whether any waiting item is due: one seek on `queue_item_due`. */
+/** Whether any waiting item is due: a seek on `queue_item_due` and one on the default lane. */
 export function anyDue(sql: SqlStorage, now: number): boolean {
   const [index, waiting] = DUE_ITEMS;
+  const [lane, pending] = PENDING_ITEMS;
   return (
-    sql
-      .exec(`SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ? LIMIT 1`, now)
-      .toArray().length > 0
+    Number(
+      sql
+        .exec(
+          `SELECT EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?1)
+               OR EXISTS (SELECT 1 FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score <= ?1) AS due`,
+          now
+        )
+        .toArray()[0]?.due
+    ) === 1
   );
 }
 
@@ -478,8 +509,16 @@ export interface LaneFix {
  */
 const CHECK_STEP_LANES = 64;
 
-/** Executing items by lane; `queue_item_executing`'s predicate. */
-const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing'"] as const;
+/** Executing items by keyed lane; `queue_item_executing`'s predicate. */
+const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing' AND concurrency_key IS NOT NULL"] as const;
+
+/**
+ * `queue_item_lease`'s predicate. The index leads with whether an item is in
+ * the default lane, so a read of leases names that column as well, one value
+ * or both (`(concurrency_key IS NULL) IN (0, 1)`), and seeks on what follows;
+ * without it SQLite would read every executing item.
+ */
+export const LEASES = `state = 'executing'`;
 
 /**
  * Check the lane records in key order from just past `after` against

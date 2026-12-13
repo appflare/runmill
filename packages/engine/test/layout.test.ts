@@ -110,7 +110,8 @@ function shapeOf(sql: SqlStorage): Shape {
         columns: sql
           .exec(`PRAGMA index_info("${o.name}")`)
           .toArray()
-          .map((c) => String(c.name)),
+          // An expression has no column name; the test names it from the SQL.
+          .map((c) => (c.name === null ? "<expr>" : String(c.name))),
         where: /\bWHERE\b([\s\S]*)$/i.exec(o.sql)?.[1] ? squash(/\bWHERE\b([\s\S]*)$/i.exec(o.sql)![1]!) : null,
       };
     } else if (o.type === "trigger") {
@@ -154,13 +155,17 @@ describe("the layout's shapes", () => {
       queue_item_lane: "(concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending'",
       queue_item_resumable:
         "(concurrency_key, score, dispatch_ack, leased_at, seq) WHERE state = 'pending' AND started = 1 AND metered IS NULL",
-      queue_item_due: "(score, seq) WHERE state = 'pending'",
-      queue_item_lease: "(dispatch_ack, leased_at) WHERE state = 'executing'",
-      queue_item_executing: "(concurrency_key) WHERE state = 'executing'",
+      queue_item_due: "(score, seq) WHERE state = 'pending' AND concurrency_key IS NOT NULL",
+      queue_item_lease: "(<expr>, dispatch_ack, leased_at) WHERE state = 'executing'",
+      queue_item_executing: "(concurrency_key) WHERE state = 'executing' AND concurrency_key IS NOT NULL",
       queue_item_park: "(resume_at) WHERE state = 'parked'",
       queue_item_pending_version: "(task_id) WHERE pending_version = 1",
       queue_item_metered: "(task_id) WHERE metered = 1",
     });
+    // The lease index leads with whether an item is in the default lane.
+    expect(squash(TABLES.queue_item.indexes!.find((i) => i.includes("queue_item_lease"))!)).toContain(
+      "ON queue_item ((concurrency_key IS NULL), dispatch_ack, leased_at)"
+    );
     const triggers = Object.values(shape.triggers).filter((t) => t.includes(" ON queue_item "));
     // SQLite keeps a trigger's statement without its IF NOT EXISTS.
     expect(triggers.sort()).toEqual(LANE_TRIGGERS.map((t) => squash(t).replace(" IF NOT EXISTS", "")).sort());
