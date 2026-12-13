@@ -25,8 +25,9 @@ describe("runmill runs", () => {
     expect(() => runsQuery({ "code-version": true })).toThrow("--code-version needs a version id");
   });
 
-  it("shows the version by tag or short id, and marks drifted runs", () => {
-    const updatedAt = Date.parse("2026-12-09T10:00:00.000Z");
+  it("shows the version by tag or short id, marks drifted runs, and when each run was created", () => {
+    const createdAt = Date.parse("2026-12-09T10:00:00.000Z");
+    const updatedAt = createdAt + 60_000;
     const { headers, rows } = runsTable([
       {
         runId: "run_01aaaaaa",
@@ -35,6 +36,7 @@ describe("runmill runs", () => {
         drifted: true,
         codeVersion: "0f5e9a7c-1b2d-4c3e-9f80-1234567890ab",
         codeTag: "v1.4.2",
+        createdAt,
         updatedAt,
       },
       {
@@ -43,11 +45,13 @@ describe("runmill runs", () => {
         status: "failed",
         errorName: "StepError",
         codeVersion: "0f5e9a7c-1b2d-4c3e-9f80-1234567890ab",
+        createdAt,
         updatedAt,
       },
-      { runId: "run_01cccccc", taskId: "sync", status: "completed", updatedAt },
+      { runId: "run_01cccccc", taskId: "sync", status: "completed", createdAt, updatedAt },
     ]);
-    expect(headers).toEqual(["run", "task", "status", "version", "error", "updated"]);
+    expect(headers).toEqual(["run", "task", "status", "version", "error", "created"]);
+    expect(rows.map((r: string[]) => r[5])).toEqual(Array(3).fill("2026-12-09T10:00:00.000Z"));
     expect(rows.map((r: string[]) => r.slice(2, 5))).toEqual([
       ["waiting (drifted)", "v1.4.2", ""],
       ["failed", "0f5e9a7c", "StepError"],

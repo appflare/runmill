@@ -42,14 +42,15 @@ export function versionCell(run) {
 
 /** Header and rows of the runs table. */
 export function runsTable(runs) {
-  const headers = ["run", "task", "status", "version", "error", "updated"];
+  // Runs come newest created first, so the table shows when each was created.
+  const headers = ["run", "task", "status", "version", "error", "created"];
   const rows = runs.map((r) => [
     r.runId.slice(0, 8),
     r.taskId,
     r.drifted ? `${r.status} (drifted)` : r.status,
     versionCell(r),
     r.errorName ?? "",
-    new Date(r.updatedAt).toISOString(),
+    new Date(r.createdAt).toISOString(),
   ]);
   return { headers, rows };
 }
