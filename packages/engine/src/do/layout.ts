@@ -232,11 +232,13 @@ export const TABLES = {
   // - Each state has its own partial indexes and nothing else, so an item
   //   enters an index when it enters a state and leaves it for free (SQLite
   //   bills an index entry it inserts, not one it removes). An item of the
-  //   default lane (no concurrency key) is in one index per state: waiting
-  //   in `queue_item_lane`, executing in `queue_item_lease`. A keyed item is
-  //   in one more each, `queue_item_due` and `queue_item_executing`, which
-  //   find its lane among many. A run admitted as it is enqueued is never in
-  //   a waiting index.
+  //   default lane (no concurrency key) is in one index while it waits,
+  //   `queue_item_lane` (two once its run has run a pass and spends no rate
+  //   token, `queue_item_resumable` too), one while it executes,
+  //   `queue_item_lease`, and one while parked, `queue_item_park`. A keyed
+  //   item waiting or executing is in one more, `queue_item_due` or
+  //   `queue_item_executing`, which find its lane among many. A run admitted
+  //   as it is enqueued is never in a waiting index.
   // - A keyed lane has a record only while it has a waiting item or two or
   //   more executing (`LANE_TRIGGERS`), so a quiet lane writes none; the
   //   default lane never has one.

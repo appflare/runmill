@@ -27,22 +27,26 @@ describes what this release does rather than what it changes.
   that one key too, so it costs a row and its expiry alarm. Completing a
   waitpoint and a run's status write read the waits they need by their keys,
   so they cost the same on a run of 1,000 steps as on a run of one. Measured
-  locally, a 5-step run writes 10 rows to its run object and 16 in all warm
-  (4 on its queue shard, 2 on its index shard), counting each alarm it sets
-  as a row, which Cloudflare does not bill.
+  locally and counted as Cloudflare bills them, which leaves out the alarms
+  an object sets, a 5-step run writes 8 rows to its run object and 13 in all
+  warm (3 on its queue shard, 2 on its index shard).
 - **Every other object holds only its role's tables**, and creates the rarely
   used ones on first write; its identity rides on its format row. A run that
   can start when it is triggered (a queue with room and nothing waiting) is
   stored already started and is started by the trigger call itself.
-- **A queue shard writes a few rows per run, busy or quiet.** A run that
-  starts at once costs its queue shard 3 rows: its item, stored executing
-  with one index entry, and the item's delete when it settles. A run that
+- **A queue shard writes a few rows per run, busy or quiet.** Counted as
+  Cloudflare bills them, so leaving out the alarms a shard sets: a run on
+  the default lane that starts at once costs its queue shard 3 rows, its
+  item stored executing with one index entry and the item's delete when it
+  settles; on a keyed lane 4, as its item is in one more index. A run that
   waits behind others on the default lane costs 5, as its item enters the
-  line and then the lease index; a run on a keyed lane costs about 6 more,
-  for its lane's record, which counts the lane's executing runs. Each
-  minute's depth sample is written when the minute opens and again only when
-  the depth at least doubles or the shard empties, not on every rise, so a
-  busy shard writes a few rows a minute for it.
+  line and then the lease index. On a keyed lane it costs about 6 more, for
+  its lane's record, which counts the lane's executing runs: measured, 11.3
+  rows a run with one busy keyed lane and 10.5 with 200. Each minute's depth
+  sample is written when the minute opens, when the depth at least doubles,
+  when the shard empties, and once more when the next minute opens with the
+  minute's closing peak; so a busy shard writes a few rows a minute for it,
+  shared by every run in the minute.
 - **Running the engine locally needs `ctx.storage.kv`**, the synchronous
   key-value storage of SQLite-backed Durable Objects. Cloudflare has it
   everywhere; `wrangler dev` and `@cloudflare/vitest-pool-workers` have it
