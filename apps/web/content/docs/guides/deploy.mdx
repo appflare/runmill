@@ -118,12 +118,7 @@ raises the storage format. Measured locally (not yet on Cloudflare):
   one scan of `queue_item`: about 75 ms per 100,000 items.
 - v31 rewrites every row of the alert hub's schedule registry (one row per
   schedule in the environment) to fill a new column.
-- v32 adds thirteen columns to every object, a row each. On a run object that
-  holds a run it also moves the run's bookkeeping out of its `_rm_meta` rows
-  and onto the run's own row, in a fixed number of statements whatever the
-  run holds, and the engine then moves the run and its steps into the
-  object's key-value storage in one transaction: two rows for the run and two
-  for each step. A run parked on a sleep after one step writes 27 rows in all.
+- v32 adds thirteen columns to every object, a row each.
 
 A Durable Object gets 30 seconds of CPU per invocation by default. If a
 migration runs out of CPU, its transaction is rolled back, the object stays at

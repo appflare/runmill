@@ -112,25 +112,25 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 - Run objects, queue shards, index shards, tag objects, token objects and
   schedules created at format 32 write fewer rows, which is what Cloudflare
-  bills SQLite storage by. Measured locally per warm run: a run object 5 fewer
-  (12 to 7 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
+  bills SQLite storage by. Measured locally per warm run: a run object 7 fewer
+  (12 to 5 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
   run that starts when it is triggered (a queue with room and nothing
   waiting), an index shard 5 to 4, a tag object 1 fewer per tag, a schedule 4
-  to 2 per tick, and a token wait 21 to 12 on its run object, 12 to 8 on the
+  to 2 per tick, and a token wait 21 to 10 on its run object, 12 to 8 on the
   token object and 3 to 2 on the token directory. A new object's schema and
   identity cost one row fewer (its identity is kept on its format row), and a
   new queue shard's 29 to 23. Objects created before keep their layout and
   their costs. Such a run is stored already started and is started by the
   trigger call itself; a run that has to wait is queued as before.
 - A run object keeps its run and its steps in the object's key-value storage
-  (`ctx.storage.kv`), not in SQL tables: the start, each step and the settle
-  are a row each, with no table to create first. Its `_rm_meta` is a view
-  whose one row is the format row (two rows to create, where a table and its
-  row were three), so an engine before format 32 still finds format 32 there
-  and refuses the object without writing. A 5-step run writes 12 rows to its
-  run object, and 21 in all warm. A run object created before moves its run
-  there the first time this engine opens it, in one transaction: two rows for
-  the run and two for each step, once.
+  (`ctx.storage.kv`), not in SQL tables, and has no `_rm_meta` table: its
+  format and its name are fields of the run record, under the key `run`. The
+  start, each step and the settle are a row each, with nothing to create
+  first. A cancel that comes before a run's first start is that one key too,
+  holding the format, so it costs a row and its expiry alarm. A run object
+  that holds anything has the `run` key, and an engine refuses one whose
+  format it does not know without writing. A 5-step run writes 10 rows to its
+  run object, and 19 in all warm.
 - The retention cleanup of an index shard or tag object created at format 32
   walks its rows in update order from where it last stopped, deleting expired
   completed and canceled rows on one walk and expired failed rows on another,
