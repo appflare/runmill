@@ -1103,6 +1103,17 @@ export const TestRunmillBulk = defineRunmill(registry, {
 });
 
 /**
+ * Bulk targets acted on several at a time: twelve a tick, four at once. A test
+ * holds the calls in flight and counts them, so the bound is small enough to
+ * fill with a handful of targets and the chunk is three rounds of it.
+ */
+export const TestRunmillBulkWide = defineRunmill(registry, {
+  binding: "RUNMILL_BULK_WIDE",
+  leaseTimeoutMs: 1_000,
+  bulk: { actChunk: 12, actConcurrency: 4 },
+});
+
+/**
  * Cancel-before-dispatch, in a namespace of its own.
  *
  * `solo` runs one at a time, so a run holding the slot leaves everything behind

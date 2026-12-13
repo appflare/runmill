@@ -35,6 +35,34 @@ export const BULK_SCAN_PAGE = 500;
 export const BULK_ACT_CHUNK = 100;
 
 /**
+ * Targets one act tick has out at once. A target is one call (a cancel) or
+ * two in a row (a replay's read of its source and its enqueue), and on
+ * Cloudflare each took about a quarter of a second end to end, so one at a
+ * time held an action to about four targets a second however fast the
+ * objects it called were.
+ *
+ * The bound sets the rate, and three things set the bound:
+ *
+ * - **The tick's subrequests do not depend on it.** A tick makes at most
+ *   `BULK_ACT_CHUNK` targets' calls, each in the three-attempt retry, so a
+ *   replay tick's worst case is 600 calls whatever the bound, inside the
+ *   1,000 an invocation can count on.
+ * - **The tick's length does.** At a quarter of a second a target, 100
+ *   targets one at a time held the object in one alarm for 25 seconds. At 16
+ *   it is seven rounds, about two seconds, well inside the five the
+ *   environment destroyer holds its ticks to.
+ * - **The objects it calls take the burst.** A replay's targets mostly land
+ *   on one task's queue shards, and a shard is single threaded: 16 enqueues
+ *   at once is 16 short admissions in a row on a shard measured to accept
+ *   about 500 a second, which leaves it room for the runs it is already
+ *   serving. A cancel's calls go to run objects, one each.
+ *
+ * At the measured latency that is about 60 targets a second: 10,000 in
+ * under three minutes.
+ */
+export const BULK_ACT_CONCURRENCY = 16;
+
+/**
  * Run ids a single `POST /api/bulk` body may carry. This bounds request
  * parsing and nothing else: an action has no size limit, a filter action has
  * no bound at all, and a caller with more ids than this posts several actions.

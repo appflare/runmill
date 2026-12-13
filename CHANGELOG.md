@@ -129,6 +129,15 @@ describes what this release does rather than what it changes.
 
 ### Bulk actions
 
+- **A bulk action acts on up to 16 targets at once**, set by
+  `createRunmill({ bulk: { actConcurrency } })`, a whole number of at least 1.
+  Outcomes are recorded as they arrive, every target still reaches exactly
+  one, and a target whose call fails is recorded as failed without holding up
+  the rest. An abort starts no target once it lands; the targets already in
+  flight finish and keep their outcome. A `bulk.kick`
+  (`POST /api/bulk/:id/kick`) that arrives while a tick is running waits for
+  that tick instead of starting a second one. See
+  [Limits: Batches and bulk actions](apps/web/content/docs/reference/limits.mdx).
 - **A bulk replay makes one run per target.** The replay's run id is derived
   from the action and the run it replays (`deriveBulkReplayRunId`), so a
   target the action acts on again, because its object restarted after the

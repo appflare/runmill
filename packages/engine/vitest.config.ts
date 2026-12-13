@@ -29,6 +29,7 @@ export default defineWorkersConfig({
             RUNMILL_BATCH_NOTIFY: { className: "TestRunmillBatchNotify", useSQLite: true },
             RUNMILL_BATCH_PRUNE: { className: "TestRunmillBatchPrune", useSQLite: true },
             RUNMILL_BULK: { className: "TestRunmillBulk", useSQLite: true },
+            RUNMILL_BULK_WIDE: { className: "TestRunmillBulkWide", useSQLite: true },
             RUNMILL_CANCEL: { className: "TestRunmillCancel", useSQLite: true },
             RUNMILL_CANCEL_EXPIRY: { className: "TestRunmillCancelExpiry", useSQLite: true },
             RUNMILL_LOST: { className: "TestRunmillLostDispatch", useSQLite: true },

@@ -12,7 +12,9 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   bulkDOName,
   chaosMethodCounts,
+  chaosPeakInFlight,
   newBulkId,
+  newRunId,
   queryRunsPage,
   queueDOName,
   runDOName,
@@ -25,11 +27,13 @@ import {
   type RunId,
   type RunSnapshot,
 } from "../src/index";
+import { defineRunmill } from "../src/do/index";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL: DurableObjectNamespace;
     RUNMILL_BULK: DurableObjectNamespace;
+    RUNMILL_BULK_WIDE: DurableObjectNamespace;
   }
 }
 
@@ -136,6 +140,127 @@ async function simpleRuns(ns: DurableObjectNamespace): Promise<RunId[]> {
   return page.runs.map((row) => row.runId);
 }
 
+/** Count members by state, which is what the record's counters cache. */
+function histogram(members: Array<{ state: string }>): Record<string, number> {
+  const counts: Record<string, number> = { pending: 0, done: 0, skipped: 0, failed: 0 };
+  for (const m of members) counts[m.state] = (counts[m.state] ?? 0) + 1;
+  return counts;
+}
+
+/** Run ids nothing started: a cancel plants a record on each and is done. */
+const unstarted = (n: number) => Array.from({ length: n }, () => newRunId());
+
+describe("bulk targets acted on at once", () => {
+  it("refuses a bound that is not a whole number of at least 1", () => {
+    for (const actConcurrency of [0, -1, 2.5, Number.NaN]) {
+      expect(() => defineRunmill({}, { bulk: { actConcurrency } })).toThrowError(
+        /bulk\.actConcurrency must be a whole number of at least 1/
+      );
+    }
+    expect(() => defineRunmill({}, { bulk: { actConcurrency: 1 } })).not.toThrow();
+  });
+
+  it("has as many targets out as the bound allows and never more", { timeout: 90_000 }, async () => {
+    // Every cancel is held for a while before it reaches its run, so the
+    // calls the action has out pile up to whatever it allows. This namespace
+    // allows four out of a twelve-target tick.
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 300, roles: ["run"], methods: ["cancel"] });
+    const record = await driven(wide, await startBulk(wide, "cancel", unstarted(12)));
+    expect(record.done).toBe(12);
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(12);
+    expect(chaosPeakInFlight(testEnv)["run.cancel"]).toBe(4);
+  });
+
+  it("allows sixteen at once by default", { timeout: 90_000 }, async () => {
+    const ns = env.RUNMILL;
+    arm({ rate: 1, modes: ["delay"], delayMs: 300, roles: ["run"], methods: ["cancel"] });
+    const record = await driven(ns, await startBulk(ns, "cancel", unstarted(40)));
+    expect(record.done).toBe(40);
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(40);
+    expect(chaosPeakInFlight(testEnv)["run.cancel"]).toBe(16);
+  });
+
+  it("records a target whose call fails as failed and acts on the rest", { timeout: 90_000 }, async () => {
+    // The first two targets' calls fail through every retry. Their workers
+    // record them failed and go on, so the ten behind them are all reached.
+    const wide = env.RUNMILL_BULK_WIDE;
+    const ids = unstarted(12);
+    arm({
+      rate: 1,
+      modes: ["before"],
+      targets: [runDOName(testEnv, ids[0]!), runDOName(testEnv, ids[1]!)],
+      methods: ["cancel"],
+    });
+    const bulkId = await startBulk(wide, "cancel", ids);
+    const record = await driven(wide, bulkId);
+    expect(record.status).toBe("completed");
+    expect(record.failed).toBe(2);
+    expect(record.done).toBe(10);
+    const members = await membersOf(wide, bulkId);
+    expect(members.slice(0, 2).map((m) => m.state)).toEqual(["failed", "failed"]);
+    for (const m of members.slice(0, 2)) expect(m.error?.message).toBeTruthy();
+    expect(members.slice(2).every((m) => m.state === "done")).toBe(true);
+  });
+
+  it("starts no target once an abort lands, and finishes the ones already out", { timeout: 90_000 }, async () => {
+    // Each cancel is held long enough for the abort to land while the first
+    // four are out. Those four finish and keep their outcome; the other eight
+    // are never called, and the settle records them aborted.
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(12));
+    await waitFor(
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 4
+    );
+    await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
+    const record = await waitFor(
+      () => bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }),
+      (r) => r !== undefined && r.status === "aborted"
+    );
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(4);
+    expect(record!.done).toBe(4);
+    expect(record!.skipped).toBe(8);
+    expect(record!.failed).toBe(0);
+    const members = await membersOf(wide, bulkId);
+    expect(members.filter((m) => m.reason === "aborted")).toHaveLength(8);
+    expect(members.filter((m) => m.state === "done")).toHaveLength(4);
+  });
+
+  it("keeps its counters equal to its members as outcomes arrive out of order", { timeout: 90_000 }, async () => {
+    // Each call is either held or refused, by the dice, and a refused call is
+    // retried and may be refused again, so targets finish done or failed in no
+    // particular order. The record is read throughout: its counts only ever
+    // grow, and at the end they are the members' own.
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay", "before"], delayMs: 200, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(36));
+    const seen: number[] = [];
+    let record: BulkRecord | undefined;
+    for (const deadline = Date.now() + 60_000; Date.now() < deadline; ) {
+      record = await bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId });
+      seen.push(record!.done + record!.skipped + record!.failed);
+      expect(record!.done + record!.skipped + record!.failed).toBeLessThanOrEqual(record!.matched);
+      if (record!.status === "completed") break;
+      await sleep(20);
+    }
+    expect(record!.status).toBe("completed");
+    for (let i = 1; i < seen.length; i++) expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]!);
+
+    const members = await membersOf(wide, bulkId);
+    const counts = histogram(members);
+    expect(counts.pending).toBe(0);
+    expect(record!.matched).toBe(36);
+    expect([record!.done, record!.skipped, record!.failed]).toEqual([counts.done, counts.skipped, counts.failed]);
+    // The dice did make both outcomes, and they landed out of ordinal order.
+    expect(counts.done).toBeGreaterThan(0);
+    expect(counts.failed).toBeGreaterThan(0);
+    const order = [...members].sort((a, b) => a.updatedAt - b.updatedAt || a.ordinal - b.ordinal);
+    expect(order.map((m) => m.ordinal)).not.toEqual(members.map((m) => m.ordinal));
+  });
+});
+
 describe("a reset of a bulk action mid-tick", () => {
   it("makes one replay of a target whose enqueue landed before the reset", { timeout: 90_000 }, async () => {
     // This namespace acts on two targets a tick. The first target's enqueue
@@ -174,5 +299,39 @@ describe("a reset of a bulk action mid-tick", () => {
     await waitFor(() => simpleRuns(ns), (ids) => ids.length >= 4);
     await sleep(1_500);
     expect((await simpleRuns(ns)).sort()).toEqual([...sources, ...created].sort());
+  });
+
+  it("leaves one outcome per target and one replay per target with several in flight", { timeout: 90_000 }, async () => {
+    // Four replays are out at once and every enqueue has landed with its
+    // reply held when the reset comes. The next tick acts on all four again.
+    const wide = env.RUNMILL_BULK_WIDE;
+    const sources = await finishedRuns(wide, 12);
+    arm({ rate: 1, modes: ["delay-after"], delayMs: 3_000, roles: ["queue"], methods: ["enqueue"] });
+    const bulkId = await startBulk(wide, "replay", sources);
+    await waitFor(
+      async () => chaosMethodCounts(testEnv)["queue.enqueue"] ?? 0,
+      (n) => n >= 4
+    );
+    await sleep(500);
+    expect(chaosPeakInFlight(testEnv)["queue.enqueue"]).toBe(4);
+    setChaosInjector(testEnv, undefined);
+    await reset(wide, bulkId);
+
+    const record = await driven(wide, bulkId);
+    expect(record.status).toBe("completed");
+    expect([record.matched, record.done, record.skipped, record.failed]).toEqual([12, 12, 0, 0]);
+    const members = await membersOf(wide, bulkId);
+    expect(histogram(members)).toEqual({ pending: 0, done: 12, skipped: 0, failed: 0 });
+    const created = members.map((m) => m.createdRunId!);
+    expect(new Set(created).size).toBe(12);
+    for (const runId of created) {
+      await waitFor(
+        () => stub<{ getState(): Promise<RunSnapshot> }>(wide, runDOName(testEnv, runId)).getState(),
+        (s) => s.status === "completed"
+      );
+    }
+    await waitFor(() => simpleRuns(wide), (ids) => ids.length >= 24);
+    await sleep(1_500);
+    expect((await simpleRuns(wide)).sort()).toEqual([...sources, ...created].sort());
   });
 });

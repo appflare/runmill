@@ -289,6 +289,10 @@ interface ChaosState {
   faults: ChaosFault[];
   /** Calls seen per `role.method`, whether or not a filter let them fault. */
   seen: Map<string, number>;
+  /** Faulted calls per `role.method` that have not answered yet. */
+  inFlight: Map<string, number>;
+  /** The most of those there have been at once. */
+  peak: Map<string, number>;
 }
 
 const chaosByEnv = new Map<string, ChaosState>();
@@ -326,6 +330,8 @@ export function setChaosInjector(env: string, config: ChaosConfig | undefined): 
       calls: 0,
       faults: [],
       seen: new Map(),
+      inFlight: new Map(),
+      peak: new Map(),
     });
   }
   armed = chaosByEnv.size > 0;
@@ -348,6 +354,16 @@ export function chaosCallCount(env: string): number {
  */
 export function chaosMethodCounts(env: string): Record<string, number> {
   return Object.fromEntries(chaosByEnv.get(env)?.seen ?? []);
+}
+
+/**
+ * The most faulted calls per `role.method` that were out at once: made and
+ * not yet answered. With a `delay` fault on every call of one method, that is
+ * how many of those calls the caller had in flight together, which is what a
+ * test of a concurrency bound reads.
+ */
+export function chaosPeakInFlight(env: string): Record<string, number> {
+  return Object.fromEntries(chaosByEnv.get(env)?.peak ?? []);
 }
 
 /** True when any environment has chaos armed. The production fast path. */
@@ -418,8 +434,9 @@ const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
  * the wrapper needs nothing from the object making the call.
  */
 export function chaosWrap<T extends object>(name: string, stub: T, env: string, role: string): T {
-  const state = chaosByEnv.get(env);
-  if (state === undefined) return stub;
+  const armedState = chaosByEnv.get(env);
+  if (armedState === undefined) return stub;
+  const state: ChaosState = armedState;
   return new Proxy(stub, {
     get(target, prop) {
       // The receiver is deliberately the stub and not the proxy. A Durable
@@ -455,6 +472,14 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
                 return value;
               });
         if (fault === undefined) return invoke();
+        const key = `${role}.${method}`;
+        const out = (state.inFlight.get(key) ?? 0) + 1;
+        state.inFlight.set(key, out);
+        state.peak.set(key, Math.max(state.peak.get(key) ?? 0, out));
+        const answered = () => state.inFlight.set(key, (state.inFlight.get(key) ?? 1) - 1);
+        return faulted(fault, invoke).finally(answered);
+      };
+      function faulted(fault: ChaosFault, invoke: () => unknown): Promise<unknown> {
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
         if (fault.mode === "timeout") {
@@ -485,7 +510,7 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
             throw err;
           }
         );
-      };
+      }
     },
   });
 }

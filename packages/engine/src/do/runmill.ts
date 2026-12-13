@@ -127,6 +127,7 @@ import {
   bulkListLimit,
   bulkMemberLimit,
   BULK_ACT_CHUNK,
+  BULK_ACT_CONCURRENCY,
   BULK_CLOCK_SLACK_MS,
   BULK_DEFAULT_WINDOW_MS,
   BULK_DIRECTORY_CAP,
@@ -421,14 +422,15 @@ export interface RunmillOptions {
     notifyCeilMs?: number;
   };
   /**
-   * Bulk action pacing. Neither number caps how many runs an action may cover;
-   * both decide how the work is spread out. `resolveSlice` is the index
-   * bucket-shard targets one resolve tick scans (8 by default) and `actChunk`
-   * the members one tick cancels or replays (100 by default). Lowering them is
-   * how a test exercises several resolve and drain ticks without thousands of
-   * runs.
+   * Bulk action pacing. None of these numbers caps how many runs an action
+   * may cover; they decide how the work is spread out. `resolveSlice` is the
+   * index bucket-shard targets one resolve tick scans (8 by default),
+   * `actChunk` the members one tick cancels or replays (100 by default), and
+   * `actConcurrency` how many of those targets the tick has out at once (16
+   * by default, see `BULK_ACT_CONCURRENCY`). Lowering them is how a test
+   * exercises several resolve and drain ticks without thousands of runs.
    */
-  bulk?: { resolveSlice?: number; actChunk?: number };
+  bulk?: { resolveSlice?: number; actChunk?: number; actConcurrency?: number };
   /**
    * How passes reach apps that serve task code over HTTP. `fetch` replaces
    * the global one, which is how tests run the app half in the same isolate.
@@ -2583,9 +2585,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   const bulkResolveSlice = opts.bulk?.resolveSlice ?? BULK_RESOLVE_SLICE;
   const bulkActChunk = opts.bulk?.actChunk ?? BULK_ACT_CHUNK;
+  const bulkActConcurrency = opts.bulk?.actConcurrency ?? BULK_ACT_CONCURRENCY;
   for (const [name, value] of [
     ["resolveSlice", bulkResolveSlice],
     ["actChunk", bulkActChunk],
+    ["actConcurrency", bulkActConcurrency],
   ] as const) {
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
@@ -15852,8 +15856,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * skipped for the reason `aborted` and the action finishes as `aborted`.
      *
      * While acting, abort stops the action from issuing NEW cancels or replays
-     * at the next member boundary, and no later than the next tick. Operations
-     * already issued are not undone: a run that was canceled stays canceled and
+     * as soon as the tick in flight sees it: no target is started after that,
+     * and the targets already out, at most `bulk.actConcurrency`, finish and
+     * keep the outcome they reach. Operations already issued are not undone: a run that was canceled stays canceled and
      * a replay that was enqueued keeps running, because a bulk action drives
      * ordinary runs and there is nothing to roll back. Whatever was never
      * reached is recorded as skipped for the reason `aborted`, so the counters
@@ -15880,8 +15885,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.#bulkView();
     }
 
-    /** One drain tick: resolve or act, then settle and re-arm. */
+    /** The bulk tick this instance is running, which a second caller joins. */
+    #bulkTick: Promise<void> | undefined;
+
+    /**
+     * One drain tick: resolve or act, then settle and re-arm.
+     *
+     * A kick (`kickBulk`, `advanceClock`) can arrive while the alarm's tick is
+     * awaiting its calls. It joins that tick rather than starting a second one
+     * beside it, which would read the same pending members and act on each of
+     * them twice at once, and would have twice the calls the bound allows out.
+     * The tick it joins settles and re-arms, which is all a kick asks for.
+     */
     async #bulkAlarm(): Promise<void> {
+      if (this.#bulkTick !== undefined) return this.#bulkTick;
+      const tick = this.#runBulkTick();
+      this.#bulkTick = tick;
+      try {
+        await tick;
+      } finally {
+        if (this.#bulkTick === tick) this.#bulkTick = undefined;
+      }
+    }
+
+    async #runBulkTick(): Promise<void> {
       this.#assertRole("bulk", "bulkAlarm");
       const meta = this.#bulkRow();
       if (meta === undefined) return;
@@ -15987,11 +16014,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Cancel or replay the next chunk of members. Every target reaches an
+     * Cancel or replay the next chunk of members, up to `actConcurrency` of
+     * them at once (see `BULK_ACT_CONCURRENCY`). Every target reaches an
      * outcome: a run that cannot be found or is already terminal is skipped
      * with a reason rather than failing the action, and a target whose call
      * fails after its retries is recorded as failed with the error. Neither
-     * stalls the members behind it.
+     * stalls the members behind it: the worker that had it takes the next one.
+     *
+     * Each worker takes the next member from the chunk in ordinal order, so
+     * every member of the chunk is taken once, and records each outcome as it
+     * arrives, in whatever order the calls answer. An outcome is its own write,
+     * guarded on the member still being pending, so a reset loses at most the
+     * outcomes of the targets in flight: those members are still pending, and
+     * the next tick acts on them again. Acting again is safe for both kinds: a
+     * cancel is idempotent on the run, and a replay derives its run id from
+     * the target (`deriveBulkReplayRunId`), so it names the run it already made.
+     *
+     * An abort is checked before each target is taken, so once it lands no
+     * worker starts another one. The targets already out, at most
+     * `actConcurrency`, finish and keep the outcome they reached, and the
+     * settle that follows records the rest as aborted.
+     *
+     * A write that throws out of a worker (both its outcome and the failure it
+     * then tried to record) stops every worker from taking another target and
+     * is thrown out of the tick once the calls still out have answered, so the
+     * platform retries the tick and nothing acts on in the background.
      */
     async #drainBulkAct(): Promise<void> {
       const meta = this.#bulkRow()!;
@@ -16002,26 +16049,39 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           bulkActChunk
         )
         .toArray()
-        .map((raw) => raw as Record<string, unknown>);
-      for (const raw of rows) {
-        // Checked per member rather than per tick, so an abort that lands mid
-        // tick stops the action at the next target instead of the next chunk.
-        if (this.#bulkRow()!.aborting) return;
-        const ordinal = Number(raw.ordinal);
-        const runId = String(raw.run_id) as RunId;
-        try {
-          this.#recordBulkOutcome(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
-        } catch (err) {
-          console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
-          this.#recordBulkOutcome(ordinal, {
-            outcome: "failed",
-            error: {
-              name: err instanceof Error ? err.name : "Error",
-              message: err instanceof Error ? err.message : String(err),
-            },
-          });
+        .map((raw) => ({ ordinal: Number(raw.ordinal), runId: String(raw.run_id) as RunId }));
+      let next = 0;
+      let thrown: { err: unknown } | undefined;
+      const worker = async (): Promise<void> => {
+        while (next < rows.length && thrown === undefined) {
+          if (this.#bulkAborting()) return;
+          const { ordinal, runId } = rows[next++]!;
+          try {
+            try {
+              this.#recordBulkOutcome(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
+            } catch (err) {
+              console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
+              this.#recordBulkOutcome(ordinal, {
+                outcome: "failed",
+                error: {
+                  name: err instanceof Error ? err.name : "Error",
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
+          } catch (err) {
+            thrown ??= { err };
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(bulkActConcurrency, rows.length) }, worker));
+      if (thrown !== undefined) throw thrown.err;
+    }
+
+    /** Whether an abort has landed on this action, read on its own. */
+    #bulkAborting(): boolean {
+      const row = this.#sql.exec(`SELECT aborting FROM bulk_meta LIMIT 1`).toArray()[0];
+      return row !== undefined && !!row.aborting;
     }
 
     /**

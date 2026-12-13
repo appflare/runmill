@@ -403,9 +403,11 @@ settled. Children with real work settle at the rate their queue runs them, so
 size a batch by how long you can wait for the last member, not the first.
 
 **Draining a bulk action.** The acting phase works through about 100 targets per
-tick (`bulk.actChunk`), one target at a time. A cancel target is one Durable
-Object call and a replay target is two, a read of the source run and the enqueue
-that follows it. The measured rate is far below what that arithmetic suggests:
+tick (`bulk.actChunk`), with up to 16 of them in flight at once
+(`bulk.actConcurrency`). A cancel target is one Durable Object call and a replay
+target is two, a read of the source run and the enqueue that follows it. The
+build measured below acted on one target at a time, and its rate was far below
+what that arithmetic suggests:
 
 | Action | Targets | Acting rate | Wall clock |
 | --- | --- | --- | --- |
@@ -413,10 +415,31 @@ that follows it. The measured rate is far below what that arithmetic suggests:
 | Cancel of runs in flight on a slow queue, by selection | 2,000 | 4/sec mean, 5/sec peak | 9 min 15 s |
 
 Consecutive targets finished a median of 254 ms apart, for a cancel as for a
-replay. Plan on **roughly 4 targets a second**: 10,000 targets take about 40
-minutes and a million take about three days. Bound a bulk action to what you
-are willing to wait for, and prefer several narrow actions to one enormous one,
-since each reports progress independently and each drains on its own object.
+replay: the round trips of one target, waited out before the next one began. At
+that rate 10,000 targets took about 40 minutes and a million would take about
+three days.
+
+The engine now keeps up to 16 targets in flight, so the rate is set by that
+bound rather than by one round trip at a time. **This has not been measured on
+Cloudflare.** If a target still takes about a quarter of a second, 16 at once
+is about 60 targets a second, 10,000 in under three minutes, and a tick of 100
+takes about two seconds rather than 25. The bound does not change the calls a
+tick makes, which `bulk.actChunk` sets (at most 600 for a replay tick, retries
+included); it changes how many are open at once, and so the burst on the
+objects they reach. A replay's enqueues land on its task's queue shards, so 16
+at once is 16 admissions in a row on a single-threaded shard. Lower it if a
+replay competes with live traffic on a busy queue; raising it past the chunk
+does nothing.
+
+Every target still reaches exactly one outcome, in whatever order the calls
+answer. An abort starts no target once it lands; the ones already in flight,
+at most `bulk.actConcurrency`, finish and keep their outcome. A reset of the
+action's object loses only the outcomes of the targets in flight, which the
+next tick acts on again: a cancel is idempotent, and a replay's run id is
+derived from the action and the run it replays, so acting on it again makes no
+second run. Bound a bulk action to what you are willing to wait for, and prefer
+several narrow actions to one enormous one, since each reports progress
+independently and each drains on its own object.
 
 The rescue for lost dispatches, described under
 [queues](/docs/concepts/queues), keeps a lost dispatch from holding a
@@ -535,3 +558,4 @@ regions and optimistic for the latency such callers would see.
 | Runs replaying slowly late in life | fewer, coarser steps, or child runs |
 | A batch takes too long to create its children | `batch.createChunk`, weighed against the load each tick puts on the target queues |
 | A bulk filter takes too long to resolve | a narrower time range first, then `bulk.resolveSlice` |
+| A bulk replay crowds live runs off a busy queue | `bulk.actConcurrency`, lower |
