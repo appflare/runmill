@@ -6,15 +6,14 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, it } from "vitest";
 import { newRunId, queueDOName, runDOName, type RunId } from "../src/index";
+import { createLeanTable } from "../src/do/layout";
 import { fmt, instrument, seed, sizes, sleep, stub, take, topOf } from "./lib";
 
+/** The run finished and owes nothing: its record, in key-value storage (see `RUN_KEY`), says so. */
 async function settled(e: string, runId: RunId): Promise<boolean> {
   return runInDurableObject(stub(runDOName(e, runId)), async (_i, state) => {
-    const t = state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='run'`).toArray();
-    if (!t.length) return false;
-    const r = state.storage.sql.exec(`SELECT status FROM run`).toArray()[0];
-    const d = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key='duties'`).toArray()[0];
-    return r?.status === "completed" && d !== undefined && JSON.parse(String(d.value)).p.length === 0;
+    const run = state.storage.kv.get<{ status?: string; duties?: { p: unknown[] } }>("run");
+    return run?.status === "completed" && run.duties !== undefined && run.duties.p.length === 0;
   });
 }
 
@@ -58,8 +57,10 @@ describe("queue shard cost", () => {
         const q = "noop";
         const name = queueDOName(e, q);
         // Build the schema without a dispatch, so the seeded rows are there
-        // for the shard's first cleanup.
+        // for the shard's first cleanup. A new shard's `idem` is created on
+        // its first key (see `layout.ts`); here it is there from the start.
         await stub(name).stats();
+        await runInDurableObject(stub(name), async (_i, state) => createLeanTable(state.storage.sql, "idem"));
         const now = Date.now();
         await seed(name, IDEM, K, (i) => [
           `child:run_seed${i}`,
