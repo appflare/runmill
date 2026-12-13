@@ -1,4 +1,4 @@
-import type { LeanTable } from "./layout";
+import type { TableName } from "./layout";
 import type { MemoEntry, MemoStore, SpanEvent } from "../replay/types";
 import type { SerializedError } from "../serialize";
 import type { RunId } from "../id";
@@ -127,10 +127,10 @@ export function isDirectoryToken(tokenId: string): boolean {
   );
 }
 
-/** Tables a lean object may not have yet. */
+/** Lazy tables an object may not have yet. */
 export interface TableAccess {
-  has(table: LeanTable): boolean;
-  need(table: LeanTable): void;
+  has(table: TableName): boolean;
+  need(table: TableName): void;
 }
 
 /** `_rm_meta` keys of a run's start facts, kept in the run row's `info` column. */

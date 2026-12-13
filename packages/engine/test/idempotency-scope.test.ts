@@ -9,7 +9,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import { queueDOName, ReservedIdempotencyKeyError, assertCallerKey, type RunId } from "../src/index";
-import { createLeanTable } from "../src/do/layout";
+import { createTable } from "../src/do/layout";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -99,7 +99,7 @@ describe("idempotency key scope", () => {
     // A row an engine at storage version 25 wrote: the caller's key, as sent.
     // (A lean shard creates its key table with its first key.)
     await runInDurableObject(queueStub(), async (_i, state) => {
-      createLeanTable(state.storage.sql, "idem");
+      createTable(state.storage.sql, "idem");
       state.storage.sql.exec(
         `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`,
         "legacy-order",

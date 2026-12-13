@@ -20,7 +20,6 @@ import {
   queueDOName,
   runDOName,
   tokenDOName,
-  setLegacyLayout,
   type RunId,
   type RunSnapshot,
 } from "../src/index";
@@ -691,7 +690,6 @@ describe("a runtime without key-value storage", () => {
 describe("deleting a run", () => {
   it("leaves nothing in either store, by destroy", async () => {
     const envName = `kv-destroy-${++seq}`;
-    setLegacyLayout(envName, false);
     const runId = `run_kvdestroy${seq}` as RunId;
     const name = runDOName(envName, runId);
     const stub = raw(env.RUNMILL, name) as unknown as RunStub;

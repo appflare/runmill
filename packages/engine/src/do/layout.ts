@@ -1,85 +1,49 @@
 import type { DORole } from "./naming";
-import { LEAN_LANE_TRIGGERS } from "./lanes";
+import { LANE_TRIGGERS } from "./lanes";
 import { EngineError } from "../errors";
 
 /**
- * Storage layouts.
+ * The storage layout of each role.
  *
- * An object created by the migration ladder (formats 1 to 31) holds every
- * table of every role: about 180 rows of schema before it stores anything,
- * which on a run object was most of what a whole run wrote. From format 32 a
- * new object is created in its *lean* layout instead: only the tables its
- * role uses, each written directly in its current shape, keyed `WITHOUT
- * ROWID` where nothing reads rowid order, and without `AUTOINCREMENT` where
- * nothing needs an id never handed out twice. Tables a role rarely needs are
- * created the first time something writes to them (`lazy`).
+ * An object holds only the tables its role uses, each written directly in its
+ * current shape, keyed `WITHOUT ROWID` where nothing reads rowid order, and
+ * without `AUTOINCREMENT` where nothing needs an id never handed out twice.
+ * Tables a role rarely needs are created the first time something writes to
+ * them (`lazy`). An object records its role and its name on its format row
+ * when it is created, in the `object` column (see `StoredObject`).
  *
- * Objects the ladder created keep their *full* layout forever, and their
- * rows as they were: nothing is rebuilt, and their name stays in the `do_*`
- * rows an engine before format 32 reads. Rung 32 only moves their format
- * number, so such an engine refuses them. A lean object records `lean`, its
- * role and its name on its format row when it is created, in the `object`
- * column only a lean `_rm_meta` has (see `StoredObject`); an object whose
- * format row has no such column, or none set, is full. The engine never
- * infers a layout from the tables it finds.
- *
- * A run object has no `_rm_meta` at all, and is created one way whatever
- * the layout of other objects: its format and its name are fields of its run
- * record, and its run, its steps and its other `_rm_meta` keys are in the
- * object's key-value storage (see `run-store.ts`, which states the rule a
- * run object's format follows). `StoredObject`, `createStoredObject` and
+ * A run object has no `_rm_meta` at all: its format and its name are fields
+ * of its run record, and its run, its steps and its other `_rm_meta` keys are
+ * in the object's key-value storage (see `run-store.ts`, which states the rule
+ * a run object's format follows). `StoredObject`, `createStoredObject` and
  * `writeStoredObject` are for every other role.
  *
- * This module imports nothing from the ladder (`schema.ts`), so rungs can
- * import `ifTable` from it.
- *
- * Writing a rung after 32: it runs on both kinds of object. A full object has
- * every table; a lean one has only its role's eager tables and the lazy ones
- * it has used, in any combination. So a rung goes through `ifTable` once per
- * table it touches (never one guard for two tables), and the table's entry in
- * `LEAN_TABLES` is changed to the shape the rung produces, because new
- * objects (and lazy tables created later) are built from it. Then freeze the
- * new lean layout in `test/fixtures/lean-layouts.ts`. `test/layout.test.ts`
- * holds a rung to all of that: every lean table must match the ladder's shape
- * column for column, and each frozen lean layout of an earlier format, with
- * no lazy tables, all of them, each alone and all but each, migrated to the
- * current format must equal a lean object created now with the same tables.
+ * How a later format changes a table is in `schema.ts` (`DO_MIGRATIONS`).
  */
-
-/** The first format whose new objects are lean. */
-export const LEAN_FORMAT = 32;
-
-export type StorageLayout = "full" | "lean";
 
 /**
- * What an object is: its layout, and its name once something named it. A
- * lean object records this on its format row (`_rm_meta` key
- * `format_version`, column `object`) when it is created, with its role, so
- * a new object writes one row of bookkeeping, not two. It may lack a name
- * when it was created by a call that knows the role but not the name (a
- * cancel before the run's first start, a pause of a queue nothing has
- * enqueued on yet). An object the ladder built has no `object` column: it
- * is full, and its name is in the `do_env`, `do_role` and `do_key` rows,
- * where an engine before format 32 reads it.
+ * What an object is: its role, and its name once something named it. An
+ * object records this on its format row (`_rm_meta` key `format_version`,
+ * column `object`) when it is created, so a new object writes one row of
+ * bookkeeping, not two. It may lack a name when it was created by a call that
+ * knows the role but not the name (a cancel before the run's first start, a
+ * pause of a queue nothing has enqueued on yet).
  *
- * An engine before format 32 reads the format row by `SELECT value ... WHERE
- * key = 'format_version'`, which the extra column does not change, so it
- * still finds format 32 there and refuses the object without writing.
+ * The format itself is the row's `value`, read by `SELECT value ... WHERE key
+ * = 'format_version'`, which the `object` column does not change: an engine
+ * reads it before anything else, and refuses the object without writing when
+ * it is newer than the engine (see `ensureFormat`).
  */
 export interface StoredObject {
-  layout: StorageLayout;
-  role?: DORole;
+  role: DORole;
   env?: string;
   key?: string;
 }
 
-/** The `_rm_meta` key of the format row, which a lean object's identity rides on. */
+/** The `_rm_meta` key of the format row, which an object's identity rides on. */
 export const FORMAT_META_KEY = "format_version";
 
-/**
- * The object a format row read with `SELECT *` describes: undefined for a
- * full object (no `object` column) and for an object with no format row.
- */
+/** The object a format row read with `SELECT *` describes: undefined when there is no such row. */
 export function storedObjectOf(formatRow: Record<string, SqlStorageValue> | undefined): StoredObject | undefined {
   const raw = formatRow?.object;
   if (raw === undefined || raw === null) return undefined;
@@ -92,14 +56,13 @@ export function readStoredObject(sql: SqlStorage): StoredObject | undefined {
 
 /** Only the fields that are set, in a fixed order, so the value stays short. */
 function storedObjectJson(o: StoredObject): string {
-  const value: StoredObject = { layout: o.layout };
-  if (o.role !== undefined) value.role = o.role;
+  const value: StoredObject = { role: o.role };
   if (o.env !== undefined) value.env = o.env;
   if (o.key !== undefined) value.key = o.key;
   return JSON.stringify(value);
 }
 
-/** A new lean object's format row, with what it is: one row. Not for a run object. */
+/** A new object's format row, with what it is: one row. Not for a run object. */
 export function createStoredObject(sql: SqlStorage, format: number, o: StoredObject): void {
   sql.exec(
     `INSERT INTO _rm_meta (key, value, object) VALUES (?, ?, ?)
@@ -110,26 +73,24 @@ export function createStoredObject(sql: SqlStorage, format: number, o: StoredObj
   );
 }
 
-/** Record a lean object's name on the format row it was created with. */
+/** Record an object's name on the format row it was created with. */
 export function writeStoredObject(sql: SqlStorage, o: StoredObject): void {
   const changed = sql
     .exec(`UPDATE _rm_meta SET object = ? WHERE key = ? RETURNING key`, storedObjectJson(o), FORMAT_META_KEY)
     .toArray().length;
-  if (changed === 0) throw new EngineError("a lean object is named on its format row, and this object has none");
+  if (changed === 0) throw new EngineError("an object is named on its format row, and this object has none");
 }
 
 interface TableDef {
-  /** `CREATE TABLE IF NOT EXISTS`, in the shape the ladder's rungs leave it in. */
+  /** `CREATE TABLE IF NOT EXISTS`, in the table's current shape. */
   table: string;
   indexes?: readonly string[];
   triggers?: readonly string[];
 }
 
 /**
- * Every table in its current shape. Columns are in the order the ladder
- * leaves them (its `ALTER`s append), so `SELECT *` reads alike on both
- * layouts. A table whose primary key is text or several columns is `WITHOUT
- * ROWID`, so a row is one b-tree entry instead of a row plus a primary key
+ * Every table in its current shape. A table whose primary key is text or
+ * several columns is `WITHOUT ROWID`, so a row is one b-tree entry instead of a row plus a primary key
  * entry, except where code reads rowid order:
  *
  * - `kept_completion`: applied oldest first by `kept_at, rowid`.
@@ -143,18 +104,16 @@ interface TableDef {
  * hold the same row, and an id handed out again in between would let the
  * slower one delete or reschedule a newer delivery.
  *
- * Secondary indexes are the ladder's, all of them: each serves a query of
- * the role that owns its table (see the rung that created it).
+ * Each secondary index serves a query of the role that owns its table.
  */
-export const LEAN_TABLES = {
+export const TABLES = {
   // `object` is set on the format row only: see `StoredObject`.
   _rm_meta: {
     table: `CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, object TEXT) WITHOUT ROWID`,
   },
 
   // Run objects. A run's record and its steps are not here: see
-  // `run-store.ts`. A full object keeps the ladder's `run` and `memo`, empty
-  // once its run moved out of them.
+  // `run-store.ts`.
   run_attempt: {
     table: `CREATE TABLE IF NOT EXISTS run_attempt (
       attempt INTEGER PRIMARY KEY,
@@ -265,9 +224,7 @@ export const LEAN_TABLES = {
     )`,
   },
 
-  // Queue shards. A lean shard is shaped for what one run writes there, and
-  // differs from the ladder's in three ways, all of them read through
-  // `queue-shape.ts` so the rest of the engine does not tell the two apart:
+  // Queue shards, shaped for what one run writes there:
   //
   // - `queue_item` is keyed without rowid, so an item is one b-tree entry,
   //   and `seq` stands in for the rowid as admission's last tie-break (the
@@ -278,7 +235,7 @@ export const LEAN_TABLES = {
   //   as it is enqueued is in two indexes, `queue_item_lease` and
   //   `queue_item_executing`, and never in a waiting one.
   // - A lane has a record only while it has a waiting item or two or more
-  //   executing (`LEAN_LANE_TRIGGERS`), so a quiet lane writes none.
+  //   executing (`LANE_TRIGGERS`), so a quiet lane writes none.
   queue_item: {
     table: `CREATE TABLE IF NOT EXISTS queue_item (
       run_id TEXT PRIMARY KEY,
@@ -339,7 +296,7 @@ export const LEAN_TABLES = {
       `CREATE INDEX IF NOT EXISTS queue_item_metered ON queue_item (task_id)
          WHERE metered = 1`,
     ],
-    triggers: LEAN_LANE_TRIGGERS,
+    triggers: LANE_TRIGGERS,
   },
   queue_lane: {
     table: `CREATE TABLE IF NOT EXISTS queue_lane (
@@ -360,8 +317,8 @@ export const LEAN_TABLES = {
       expires_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
     indexes: [
-      // The bounded purge of expired keys. (No index by run id: a lean
-      // shard keeps the key a run was admitted under on its item,
+      // The bounded purge of expired keys. (No index by run id: a shard
+      // keeps the key a run was admitted under on its item,
       // `queue_item.idem_key`.)
       `CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)`,
     ],
@@ -384,9 +341,9 @@ export const LEAN_TABLES = {
     // a write costs the row and nothing else. A run id alone does not give
     // that order: the id of a child run is a hash (see `deriveChildRunId`).
     // A run's listing time never changes, and every write carries it, so
-    // the run finds its row by the pair. The ladder's `index_run_updated`
-    // and `index_run_expiry` are not here: each cost a row on every write,
-    // or on every finish.
+    // the run finds its row by the pair. There is no index by update time
+    // or of finished rows: each would cost a row on every write, or on every
+    // finish (see `#pruneByWalk` for the retention cleanup).
     table: `CREATE TABLE IF NOT EXISTS index_run (
       run_id TEXT NOT NULL,
       task_id TEXT NOT NULL,
@@ -425,7 +382,7 @@ export const LEAN_TABLES = {
   },
 
   // Waitpoint tokens and their directory. The directory has no index by
-  // `created_at`, which the ladder's has: it holds at most
+  // `created_at`: it holds at most
   // `WAITPOINT_DIRECTORY_CAP` (2,000) rows, so a listing or a trim sorts at
   // most that many rows read, and an index would cost a row written for
   // every token that parks a run.
@@ -734,16 +691,15 @@ export const LEAN_TABLES = {
   },
 } as const satisfies Record<string, TableDef>;
 
-export type LeanTable = keyof typeof LEAN_TABLES;
+export type TableName = keyof typeof TABLES;
 
 /**
  * The tables of each role. `eager` ones are created with the object; `lazy`
  * ones by the first write that needs them (and a read before that answers
  * as an empty table would). `_rm_meta` is every role's but the run's, and
- * always eager. `run` and `memo` are no role's: only an object the ladder
- * built has them, and no run is kept there.
+ * always eager.
  */
-export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: readonly LeanTable[] }> = {
+export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: readonly TableName[] }> = {
   // A run's record, its steps and its `_rm_meta` keys are in key-value
   // storage (see `run-store.ts`), so a new run object creates no table.
   // These are features a run may not use: earlier body attempts,
@@ -789,26 +745,26 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: re
 };
 
 /** Create one table in its current shape, with its indexes and triggers. */
-export function createLeanTable(sql: SqlStorage, table: LeanTable): void {
-  const def: TableDef = LEAN_TABLES[table];
+export function createTable(sql: SqlStorage, table: TableName): void {
+  const def: TableDef = TABLES[table];
   sql.exec(def.table);
   for (const statement of def.indexes ?? []) sql.exec(statement);
   for (const statement of def.triggers ?? []) sql.exec(statement);
 }
 
 /**
- * Create a new object's lean layout for `role`: `_rm_meta` and the role's
+ * Create a new object's layout for `role`: `_rm_meta` and the role's
  * eager tables. The caller writes the format row (`createStoredObject`). A
  * run object has none: it creates its lazy tables as it needs them.
  */
-export function createLeanLayout(sql: SqlStorage, role: DORole): void {
+export function createLayout(sql: SqlStorage, role: DORole): void {
   if (role === "run") throw new EngineError("a run object has no SQL layout to create (see `run-store.ts`)");
-  createLeanTable(sql, "_rm_meta");
+  createTable(sql, "_rm_meta");
   // Tables first, then the triggers that write from one to another.
   const tables = ROLE_TABLES[role].eager;
-  for (const t of tables) sql.exec((LEAN_TABLES[t] as TableDef).table);
-  for (const t of tables) for (const s of (LEAN_TABLES[t] as TableDef).indexes ?? []) sql.exec(s);
-  for (const t of tables) for (const s of (LEAN_TABLES[t] as TableDef).triggers ?? []) sql.exec(s);
+  for (const t of tables) sql.exec((TABLES[t] as TableDef).table);
+  for (const t of tables) for (const s of (TABLES[t] as TableDef).indexes ?? []) sql.exec(s);
+  for (const t of tables) for (const s of (TABLES[t] as TableDef).triggers ?? []) sql.exec(s);
 }
 
 /** The user tables this object has, read from the schema. */
@@ -823,12 +779,12 @@ export function presentTables(sql: SqlStorage): Set<string> {
 }
 
 /**
- * For a rung after `LEAN_FORMAT`: run `apply` when this object has `table`.
- * A full object has every table; a lean one only its role's, and a lazy
- * table only once it was first written. A lazy table created after the rung
- * is built from `LEAN_TABLES`, which must already carry what the rung does.
+ * For a rung (see `DO_MIGRATIONS`): run `apply` when this object has
+ * `table`. An object has only its role's tables, and a lazy table only once
+ * it was first written. A lazy table created after the rung is built from
+ * `TABLES`, which must already carry what the rung does.
  */
-export function ifTable(sql: SqlStorage, table: LeanTable, apply: () => void): void {
+export function ifTable(sql: SqlStorage, table: TableName, apply: () => void): void {
   const found = sql
     .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, table)
     .toArray().length;

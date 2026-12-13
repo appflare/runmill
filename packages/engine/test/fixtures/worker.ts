@@ -499,32 +499,6 @@ export const registry: TaskRegistry = {
     },
   },
 
-  /**
-   * Leaves a run parked holding a bit of everything a run object stores:
-   * completed steps, a failed body attempt, logs, metadata and a finished
-   * child, then sleeps an hour. For the tests that move a run stored at an
-   * earlier format to this one.
-   */
-  "upgrade-mix": {
-    id: "upgrade-mix",
-    retry: { maxAttempts: 3, minDelay: "1s" },
-    run: async (_payload: { key: string }, ctx: TaskContext) => {
-      const { step, logger, metadata, wait } = ctx;
-      const a = await step.do("a", () => "a");
-      logger.info("past a", { a });
-      metadata.set("stage", "a");
-      // By the attempt number the run stores, so a frozen run replays the
-      // same way in a runtime that never saw its first attempt.
-      if (ctx.run.attempt === 1) throw new Error("first attempt fails");
-      const child = await ctx.triggerAndWait("simple", { n: 4 });
-      metadata.append("events", "child");
-      await wait.for("1h");
-      const b = await step.do("b", () => "b");
-      logger.warn("past b");
-      return child.ok ? `${a}${b}${child.output}` : "child failed";
-    },
-  },
-
   /** Two steps, with places to stop the pass between them (see `resetHold`). */
   "reset-points": {
     id: "reset-points",

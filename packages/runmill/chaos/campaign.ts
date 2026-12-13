@@ -193,7 +193,7 @@ export async function runEpisode(opts: EpisodeOptions): Promise<EpisodeResult> {
   // therefore built eight hundred index objects on the first chunk alone, for
   // an episode whose runs span minutes: enough new SQLite databases that
   // workerd could not allocate for the next one, after which every object born
-  // in this runtime failed at `bootstrapMeta` with `SQLITE_NOMEM` and every
+  // in this runtime failed at its first table with `SQLITE_NOMEM` and every
   // later episode reported zero calls and zero runs. An episode advances its
   // own clock by minutes and index rows are written on that clock, so hours of
   // headroom is generous and costs a couple of dozen objects instead.

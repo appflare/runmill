@@ -606,7 +606,7 @@ function versionOf(
 
 /**
  * Removals past their keep, oldest first, a few per write. Picked by key
- * rather than rowid: a lean directory keeps this table without one.
+ * rather than rowid: the table is kept without one.
  */
 function pruneGone(sql: SqlStorage, now: number): void {
   sql.exec(

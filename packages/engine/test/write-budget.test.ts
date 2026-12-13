@@ -15,7 +15,6 @@ import {
   appResidentTokenWait,
   appSteps,
   formatMeasurement,
-  IDENTITY_KEYS,
   phaseOf,
   scenarios,
   sequentialChildren,
@@ -144,10 +143,8 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   tag: 6,
   schedule: 3,
   alert: 14,
-  // Each also writes a `do_role` row for engines before format 32 (see
-  // `#create`).
-  schedowner: 9,
-  schedshard: 9,
+  schedowner: 8,
+  schedshard: 8,
 };
 
 // The run record check (see `setup-checks.ts`) reads the record again on every use,
@@ -287,8 +284,7 @@ describe("row-write budget", () => {
   it("a new object of each role writes its schema and identity within budget", async () => {
     // A lazy table is created when first written, not with the object.
     const lazy = new Set<string>(Object.values(ROLE_TABLES).flatMap((t) => [...t.lazy]));
-    const creation = (r: MeterRow) =>
-      (r.schema && !lazy.has(r.table)) || (!!r.metaKey && IDENTITY_KEYS.has(r.metaKey));
+    const creation = (r: MeterRow) => r.schema && !lazy.has(r.table);
     const worst = new Map<string, number>();
     // A 5-step run creates a run, a queue shard, an index shard and the
     // queue directory; a token wait a token; two tags two tag objects; a

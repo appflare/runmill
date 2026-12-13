@@ -7,23 +7,22 @@
  * finished run's retention would be lost for good. The alarm instead puts
  * itself back, a minute out and then twice as far each time up to a quarter
  * of an hour, and does nothing else, until an engine that can read the
- * storage is deployed again. A rung that throws partway is handled the same
- * way.
+ * storage is deployed again. A rung that throws partway (here, a test's
+ * own: the engine has none yet) is handled the same way.
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  bootstrapMeta,
-  DO_MIGRATIONS,
   ENGINE_FORMAT_VERSION,
-  ensureFormat,
   queueDOName,
+  setTestLadder,
   runDOName,
   type QueueStats,
   type RunSnapshot,
   type RunId,
 } from "../src/index";
+import { ifTable } from "../src/do/layout";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -157,30 +156,29 @@ describe("an alarm on storage this engine cannot open", () => {
 
   it("keeps re-arming while a rung throws partway, and migrates once it can", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    // The engine has no rungs yet, so this one is the test's: it adds a
+    // column and then throws, as a rung that fails partway would, until it
+    // is told not to. Its transaction takes the column back each time.
+    let failing = true;
+    const target = ENGINE_FORMAT_VERSION + 1;
     try {
-      // A queue shard an engine at v30 wrote: built through the real rungs,
-      // named in its rows, holding one item that is due, and an alarm. One of
-      // v31's columns is already there, so rung 31 adds it again without a
-      // guard and throws on every wake, as a rung that fails would.
-      await runInDurableObject(queue(), async (_i, state) => {
-        const sql = state.storage.sql;
-        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 30);
-        for (const [key, value] of [
-          ["do_env", testEnv],
-          ["do_role", "queue"],
-          ["do_key", QUEUE],
-        ]) {
-          sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, key, value);
-        }
-        sql.exec(
-          `INSERT INTO queue_item (run_id, task_id, payload, score, state, enqueued_at)
-           VALUES ('run_fmtalarm', 'simple', ?, ?, 'pending', ?)`,
-          superjson.stringify({}),
-          Date.now() - 1_000,
-          Date.now() - 1_000
-        );
-        sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
-        await state.storage.setAlarm(Date.now() + 60_000);
+      await delayedItem();
+      await rewrite(pastDelay);
+      setTestLadder({
+        target,
+        rungs: [
+          {
+            to: target,
+            describe: "a column on queue items",
+            // Through `ifTable`, as a real rung goes: every object that
+            // wakes while the test's rungs are set climbs them.
+            up: (sql) =>
+              ifTable(sql, "queue_item", () => {
+                sql.exec(`ALTER TABLE queue_item ADD COLUMN test_rung INTEGER`);
+                if (failing) throw new Error("the test's rung fails partway");
+              }),
+          },
+        ],
       });
       const delays: number[] = [];
       for (let i = 0; i < 3; i++) {
@@ -191,18 +189,19 @@ describe("an alarm on storage this engine cannot open", () => {
         delays.push(Math.round((at! - fired) / 60_000));
       }
       expect(delays).toEqual([1, 2, 4]);
-      expect(errors.mock.calls.some((c) => /duplicate column/i.test(String(c.join(" "))))).toBe(true);
+      expect(errors.mock.calls.some((c) => /fails partway/.test(String(c.join(" "))))).toBe(true);
 
-      // Whatever made the rung fail is gone (here: the column it adds), and
-      // every rung from 31 on runs once, on storage as v30 left it.
-      await rewrite((sql) => sql.exec(`ALTER TABLE schedule_registry DROP COLUMN due_at`));
+      // Whatever made the rung fail is gone, and the rung runs once, on
+      // storage as format 1 left it.
+      failing = false;
       expect(await fire()).toBe(true);
       await drained();
       const version = await reopened(() => runInDurableObject(queue(), async (_i, state) =>
         state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
       ));
-      expect(version).toBe(String(ENGINE_FORMAT_VERSION));
+      expect(version).toBe(String(target));
     } finally {
+      setTestLadder(undefined);
       errors.mockRestore();
     }
   });

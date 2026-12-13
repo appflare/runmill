@@ -1,25 +1,19 @@
 /**
  * Storage layouts (see `src/do/layout.ts`).
  *
- * A new object is lean: only its role's tables, in their current shape, with
- * the rarely used ones created on first write. An object the migration
- * ladder built keeps every table and climbs the rungs since. These tests hold
- * the lean layout to the ladder's shapes, pin what each role creates, check
- * the lazy tables, show that an engine before format 32 refuses a lean
- * object, and carry objects written at format 25 through the real rungs into
- * use. `lean-layouts.ts` freezes the lean layout of each format, so a later
- * rung is checked on lean objects of every earlier format as well.
+ * An object holds only its role's tables, in their current shape, with the
+ * rarely used ones created on first write. These tests pin what each role
+ * creates and the shapes it creates them in, check the lazy tables, and hold
+ * a rung to `ifTable`.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
-  bootstrapMeta,
   DEFAULT_INDEX_BUCKET_MS,
   DEFAULT_INDEX_SHARDS,
   DO_MIGRATIONS,
   ENGINE_FORMAT_VERSION,
-  EngineFormatError,
   ensureFormat,
   indexDOName,
   queryRuns,
@@ -31,7 +25,6 @@ import {
   runDOName,
   scheduleOwnerDOName,
   scheduleShardDOName,
-  setLegacyLayout,
   shardOf,
   tagDOName,
   tokenDOName,
@@ -41,23 +34,19 @@ import {
   type RunId,
   type RunSnapshot,
 } from "../src/index";
-import { formatMeta, metaSet } from "../src/do/schema";
-import { legacyLayoutFor } from "../src/test-hooks";
+import { formatMeta } from "../src/do/schema";
 import {
-  LEAN_FORMAT,
-  LEAN_TABLES,
+  TABLES,
   ROLE_TABLES,
-  createLeanLayout,
-  createLeanTable,
+  createLayout,
+  createTable,
   createStoredObject,
   ifTable,
   writeStoredObject,
-  type LeanTable,
+  type TableName,
 } from "../src/do/layout";
-import { LEAN_LANE_TRIGGERS } from "../src/do/lanes";
+import { LANE_TRIGGERS } from "../src/do/lanes";
 import type { DORole } from "../src/do/naming";
-import { FROZEN_LEAN_LAYOUTS } from "./fixtures/lean-layouts";
-import { FROZEN_RUNS } from "./fixtures/frozen-runs";
 import { editStep, readSteps } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
@@ -67,12 +56,8 @@ declare module "cloudflare:test" {
 }
 
 let seq = 0;
-/** An environment whose new objects are lean in either test project. */
-const leanEnv = (tag: string) => {
-  const e = `layout${++seq}${tag}`;
-  setLegacyLayout(e, false);
-  return e;
-};
+/** A new environment for one test. */
+const newEnv = (tag: string) => `layout${++seq}${tag}`;
 const stubOf = <T>(name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as T;
 const raw = (name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as DurableObjectStub;
 /** A fresh object nothing in the engine has touched, for raw SQL. */
@@ -142,96 +127,16 @@ const names = (shape: Shape) => ({
   triggers: Object.keys(shape.triggers).sort(),
 });
 
-/** The ladder's full layout at the current format. */
-const ladderShape = () =>
-  runInDurableObject(scratch(), async (_i, state) => {
-    const sql = state.storage.sql;
-    ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS);
-    return shapeOf(sql);
-  });
-
-/** Every table of the lean catalogue, created in one object. */
+/** Every table of the catalogue (`TABLES`), created in one object. */
 const catalogueShape = () =>
   runInDurableObject(scratch(), async (_i, state) => {
     const sql = state.storage.sql;
-    for (const table of Object.keys(LEAN_TABLES) as LeanTable[]) createLeanTable(sql, table);
+    for (const table of Object.keys(TABLES) as TableName[]) createTable(sql, table);
     return shapeOf(sql);
   });
 
-/**
- * Where the lean layout departs from the ladder's on purpose, all in one
- * place. The lean queue item was reshaped for what a run writes before lean
- * objects were released (see `layout.ts` and `queue-shape.ts`): it adds `seq`
- * in place of the rowid and `idem_key`, the key it was admitted under, and has
- * its own indexes and lane triggers. Its `idem` table has no index by run id,
- * which the item's key replaces. A lean `index_run` is keyed by listing
- * time and run id, the order listings read, and has no index by update or
- * of finished rows: the key serves the listings and the retention walk. A
- * lean `token_directory` has no index by creation, which a capped directory
- * does without. A lean `_rm_meta` has an
- * `object` column, which its format row carries the object's identity in. A
- * full object keeps the ladder's shape, and the engine reads both.
- *
- * The ladder's `run` and `memo` tables are not in the catalogue: a run is
- * kept in key-value storage, and on an object the ladder built those tables
- * hold a run only until the engine moves it there (see `run-store.ts`).
- */
-const LEAN_ONLY = {
-  columns: { queue_item: ["seq", "idem_key"], _rm_meta: ["object"] } as Record<string, string[]>,
-  /** Tables keyed otherwise than the ladder's, by these columns in order. */
-  keys: { index_run: ["listed_at", "run_id"] } as Record<string, string[]>,
-  /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
-  reshaped: ["queue_item", "idem", "index_run", "token_directory"],
-  /** The ladder's tables no lean object has. */
-  ladderOnly: ["memo", "run"],
-};
-
-describe("the lean layout's shapes", () => {
-  it("are the ladder's: every table, column for column, with the same indexes and triggers", async () => {
-    const [ladder, lean] = await Promise.all([ladderShape(), catalogueShape()]);
-    // No table of the ladder is missing from the catalogue but those it
-    // leaves out on purpose, and the catalogue invents none.
-    expect(Object.keys(lean.tables).sort()).toEqual(
-      Object.keys(ladder.tables)
-        .filter((t) => !LEAN_ONLY.ladderOnly.includes(t))
-        .sort()
-    );
-    expect(LEAN_ONLY.ladderOnly.every((t) => t in ladder.tables)).toBe(true);
-    for (const [name, table] of Object.entries(lean.tables)) {
-      // A primary key column is never null either way; WITHOUT ROWID just
-      // says so in the pragma.
-      const rekeyed = LEAN_ONLY.keys[name];
-      const columns = (t: Shape["tables"][string]) =>
-        t.columns.map((c) => ({
-          ...c,
-          notnull: c.pk > 0 || rekeyed !== undefined ? null : c.notnull,
-          pk: rekeyed !== undefined ? null : c.pk,
-        }));
-      if (rekeyed !== undefined) {
-        const key = table.columns.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
-        expect(key, name).toEqual(rekeyed);
-      }
-      const extra = LEAN_ONLY.columns[name] ?? [];
-      expect(columns(table).filter((c) => !extra.includes(c.name)), name).toEqual(columns(ladder.tables[name]!));
-      expect(table.columns.filter((c) => extra.includes(c.name)).map((c) => c.name), name).toEqual(extra);
-    }
-    // Every secondary index and trigger the ladder builds is kept, with the
-    // same columns and the same partial clause, except on a reshaped table.
-    const declared = (shape: Shape) =>
-      Object.fromEntries(
-        Object.entries(shape.indexes).filter(
-          ([n, i]) => !n.startsWith("sqlite_autoindex_") && !LEAN_ONLY.reshaped.includes(i.table)
-        )
-      );
-    expect(declared(lean)).toEqual(declared(ladder));
-    const kept = (shape: Shape) =>
-      Object.fromEntries(
-        Object.entries(shape.triggers).filter(([, t]) => !LEAN_ONLY.reshaped.some((r) => t.includes(` ON ${r} `)))
-      );
-    expect(kept(lean)).toEqual(kept(ladder));
-  });
-
-  it("give the queue item one index per state it is read in, idem and index_run no index the item or the walk replaces, and the lean lane triggers", async () => {
+describe("the layout's shapes", () => {
+  it("give the queue item one index per state it is read in, idem and index_run no index the item or the walk replaces, and the lane triggers", async () => {
     const lean = await catalogueShape();
     const indexesOf = (table: string) =>
       Object.fromEntries(
@@ -258,7 +163,7 @@ describe("the lean layout's shapes", () => {
     });
     const triggers = Object.values(lean.triggers).filter((t) => t.includes(" ON queue_item "));
     // SQLite keeps a trigger's statement without its IF NOT EXISTS.
-    expect(triggers.sort()).toEqual(LEAN_LANE_TRIGGERS.map((t) => squash(t).replace(" IF NOT EXISTS", "")).sort());
+    expect(triggers.sort()).toEqual(LANE_TRIGGERS.map((t) => squash(t).replace(" IF NOT EXISTS", "")).sort());
   });
 
   it("are keyed without rowid except where code reads rowid order, and keep AUTOINCREMENT only on the alert outbox", async () => {
@@ -268,8 +173,8 @@ describe("the lean layout's shapes", () => {
       .map(([n]) => n)
       .sort();
     // kept_completion: applied by `kept_at, rowid`. pool_instance: placement
-    // breaks ties by connection order. (A lean queue item breaks admission's
-    // ties by its own `seq`, not the rowid.)
+    // breaks ties by connection order. (A queue item breaks admission's ties
+    // by its own `seq`, not the rowid.)
     expect(rowidTables).toEqual(["kept_completion", "pool_instance"]);
     const autoincrement = Object.entries(lean.tables)
       .filter(([, t]) => t.autoincrement)
@@ -366,10 +271,10 @@ describe("a new object of each role", () => {
         // A run object's first write is its run (see `RUN_KEY`), and the
         // layout has nothing to create for it.
         if (role === "run") {
-          expect(() => createLeanLayout(state.storage.sql, role)).toThrow(/no SQL layout/);
+          expect(() => createLayout(state.storage.sql, role)).toThrow(/no SQL layout/);
           return names(shapeOf(state.storage.sql));
         }
-        createLeanLayout(state.storage.sql, role);
+        createLayout(state.storage.sql, role);
         return names(shapeOf(state.storage.sql));
       });
       expect(shape, role).toEqual(expectedNames(role));
@@ -377,8 +282,8 @@ describe("a new object of each role", () => {
     }
   });
 
-  it("is created lean by the first call that names it, with its format and identity in one row", async () => {
-    const e = leanEnv("roles");
+  it("is created by the first call that names it, with its format and identity in one row", async () => {
+    const e = newEnv("roles");
     const row = (runId: RunId): IndexRow => ({
       runId,
       taskId: "simple",
@@ -481,15 +386,13 @@ describe("a new object of each role", () => {
       }
       const meta = await stored(name);
       expect(meta.format_version, role).toBe(String(ENGINE_FORMAT_VERSION));
-      expect(JSON.parse(meta.object!), role).toMatchObject({ layout: "lean", role, env: e });
-      // Only a schedule directory carries a `do_role` row as well: see below.
-      expect(meta.do_role, role).toBe(role === "schedowner" || role === "schedshard" ? role : undefined);
-      expect([meta.do_env, meta.do_key], role).toEqual([undefined, undefined]);
+      expect(JSON.parse(meta.object!), role).toMatchObject({ role, env: e });
+      expect(Object.keys(meta).sort(), role).toEqual(["format_version", "object"]);
     }
   });
 
   it("is not created by a read: an index, a tag, a queue and a token answer empty and stay empty", async () => {
-    const e = leanEnv("reads");
+    const e = newEnv("reads");
     const index = indexDOName(e, 7, 0);
     expect(
       await stubOf<{ indexQuery(a: unknown): Promise<IndexRow[]> }>(index).indexQuery({
@@ -540,11 +443,11 @@ describe("a new object of each role", () => {
   });
 
   it("keeps a queue's lane records through the triggers its layout creates", async () => {
-    const e = leanEnv("lanes");
-    // The lean catalogue carries the lean lane triggers; it once read the
-    // ladder's through an import cycle that left them undefined.
-    expect(LEAN_LANE_TRIGGERS).toHaveLength(4);
-    expect(LEAN_TABLES.queue_item.triggers).toEqual(LEAN_LANE_TRIGGERS);
+    const e = newEnv("lanes");
+    // The catalogue carries the lane triggers, defined (not left undefined
+    // by an import cycle).
+    expect(LANE_TRIGGERS).toHaveLength(4);
+    expect(TABLES.queue_item.triggers).toEqual(LANE_TRIGGERS);
     const name = queueDOName(e, "lanes");
     await stubOf<{ enqueue(a: unknown): Promise<unknown> }>(name).enqueue({
       env: e,
@@ -561,11 +464,7 @@ describe("a new object of each role", () => {
   });
 
   it("made by a call that knows only its role gets that role's layout, and its first name later", async () => {
-    const e = leanEnv("early");
-    // Such a call knows no environment to pin, so pin every one for now.
-    const project = legacyLayoutFor(undefined);
-    setLegacyLayout("*", false);
-    onTestFinished(() => setLegacyLayout("*", project));
+    const e = newEnv("early");
     // A cancel before the run's first start, and a pause before any enqueue.
     const runId = "run_early1" as RunId;
     const run = stubOf<{ cancel(): Promise<unknown>; start(a: unknown): Promise<RunSnapshot> }>(runDOName(e, runId));
@@ -590,13 +489,13 @@ describe("a new object of each role", () => {
     const queue = queueDOName(e, "paused");
     await stubOf<{ pauseQueue(): Promise<QueueStats> }>(queue).pauseQueue();
     expect(await namesIn(queue)).toEqual(expectedNames("queue"));
-    expect(JSON.parse((await stored(queue)).object!)).toEqual({ layout: "lean", role: "queue" });
+    expect(JSON.parse((await stored(queue)).object!)).toEqual({ role: "queue" });
   });
 });
 
 describe("a lazy table", () => {
   it("is absent until a run first writes to it, and reads before then answer empty without creating it", async () => {
-    const e = leanEnv("lazy");
+    const e = newEnv("lazy");
     const runId = "run_lazy1" as RunId;
     type RunStub = {
       start(a: unknown): Promise<RunSnapshot>;
@@ -629,7 +528,7 @@ describe("a lazy table", () => {
   });
 
   it("keeps a token's early completion without creating a table", async () => {
-    const e = leanEnv("token");
+    const e = newEnv("token");
     type TokenStub = {
       registerToken(a: unknown): Promise<{ buffered?: string }>;
       completeTokenById(a: unknown): Promise<boolean>;
@@ -647,434 +546,38 @@ describe("a lazy table", () => {
   });
 });
 
-describe("an engine before format 32", () => {
-  /**
-   * What an engine at `format` runs on every wake before anything else
-   * (`#ensure` in both the published format 25 and the last engine before
-   * lean objects, at format 31): `CREATE TABLE IF NOT EXISTS _rm_meta`, a read
-   * of the format row, and a refusal when it is newer. The rows its
-   * statements write are counted.
-   */
-  function oldEngineWakes(sql: SqlStorage, format: number): { error: unknown; written: number } {
-    const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
-    const counted = new Proxy(sql, {
-      get(target, prop) {
-        if (prop === "exec") {
-          return (query: string, ...bindings: SqlStorageValue[]) => {
-            const cursor = target.exec(query, ...bindings);
-            cursors.push(cursor);
-            return cursor;
-          };
-        }
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    let error: unknown;
-    try {
-      ensureFormat(bootstrapMeta(counted), counted, DO_MIGRATIONS.slice(0, format), format);
-    } catch (err) {
-      error = err;
-    }
-    return { error, written: cursors.reduce((n, c) => n + c.rowsWritten, 0) };
-  }
-
-  it("refuses a lean object and leaves it as it was", async () => {
-    const e = leanEnv("old");
-    const queue = queueDOName(e, "q");
-    await stubOf<{ configureQueue(a: unknown): Promise<void> }>(queue).configureQueue({ env: e, queue: "q", config: {} });
-    for (const format of [25, LEAN_FORMAT - 1]) {
-      const seen = await runInDurableObject(raw(queue), async (_i, state) => {
-        const sql = state.storage.sql;
-        const snapshot = () => ({
-          schema: sql.exec(`SELECT type, name, sql FROM sqlite_master ORDER BY name`).toArray(),
-          meta: sql.exec(`SELECT key, value FROM _rm_meta ORDER BY key`).toArray(),
-        });
-        const before = snapshot();
-        const { error, written } = oldEngineWakes(sql, format);
-        return { before, after: snapshot(), error, written };
-      });
-      const what = `queue at format ${format}`;
-      expect(seen.error, what).toBeInstanceOf(EngineFormatError);
-      expect(String((seen.error as Error).message), what).toContain(`storage format is v${ENGINE_FORMAT_VERSION}`);
-      expect(seen.written, what).toBe(0);
-      expect(seen.after, what).toEqual(seen.before);
-    }
-  });
-
-  /**
-   * An engine before format 32 refuses an object in its format check, which
-   * every entry point runs first, with two reads ahead of it: whether
-   * `_rm_meta` exists as a table (an index, tag, queue or queue directory
-   * read, which answers empty without it), and, to list a schedule
-   * directory, the `do_role` row (an empty page without it). A lean object
-   * of those roles has the `_rm_meta` table, and a lean directory has its
-   * `do_role` row, so that engine reaches its check and refuses rather than
-   * answering as if nothing were there. A run object, which has no
-   * `_rm_meta`, is not looked at here: no engine before format 32 is run.
-   */
-  it("finds what it reads ahead of its format check on every lean object, and refuses", async () => {
-    for (const role of (Object.keys(EXPECTED) as DORole[]).filter((r) => r !== "run")) {
-      const seen = await runInDurableObject(scratch(), async (_i, state) => {
-        const sql = state.storage.sql;
-        createLeanLayout(sql, role);
-        createStoredObject(sql, ENGINE_FORMAT_VERSION, { layout: "lean", role });
-        // What the engine writes at creation besides the tables (`#create`).
-        if (role === "schedowner" || role === "schedshard") {
-          sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('do_role', ?)`, role);
-        }
-        const hasMeta =
-          sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`).toArray().length > 0;
-        const doRole = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'do_role'`).toArray()[0]?.value;
-        let refused = false;
-        try {
-          ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS.slice(0, LEAN_FORMAT - 1), LEAN_FORMAT - 1);
-        } catch (err) {
-          refused = err instanceof EngineFormatError;
-        }
-        return { hasMeta, doRole, refused };
-      });
-      expect(seen, role).toEqual({
-        hasMeta: true,
-        doRole: role === "schedowner" || role === "schedshard" ? role : undefined,
-        refused: true,
-      });
-    }
-  });
-
-  it("finds an object it built with its rows as it left them after rung 32", async () => {
-    const rows = await runInDurableObject(scratch(), async (_i, state) => {
-      const sql = state.storage.sql;
-      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, LEAN_FORMAT - 1);
-      for (const [key, value] of [
-        ["do_env", "e"],
-        ["do_role", "schedshard"],
-        ["do_key", "3"],
-      ]) {
-        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, key, value);
-      }
-      const read = () =>
-        sql
-          .exec(`SELECT key, value FROM _rm_meta WHERE key <> 'format_version' ORDER BY key`)
-          .toArray();
-      const before = read();
-      ensureFormat(formatMeta(sql), sql, DO_MIGRATIONS);
-      return { before, after: read() };
-    });
-    expect(rows.after).toEqual(rows.before);
-  });
-});
-
-describe("objects written at format 25", () => {
-  it("climb the real rungs to the current format and are used: a queue dispatches, runs finish and are listed", async () => {
-    const e = `layout${++seq}v25`;
-    const now = Date.now();
-    const bucket = Math.floor(now / DEFAULT_INDEX_BUCKET_MS);
-    const queue = "old";
-    const fresh = "run_v25fresh" as RunId;
-    const listed = "run_v25listed" as RunId;
-
-    /** Build `name` at format 25 through the real ladder, then fill it. */
-    const at25 = (name: string, fill: (sql: SqlStorage) => void) =>
-      runInDurableObject(raw(name), async (_i, state) => {
-        const sql = state.storage.sql;
-        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 25);
-        fill(sql);
-      });
-    const identity = (sql: SqlStorage, role: string, key: string) => {
-      for (const [k, v] of [
-        ["do_env", e],
-        ["do_role", role],
-        ["do_key", key],
-      ]) {
-        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, k, v);
-      }
-    };
-
-    // A queue shard holding a run waiting for admission. (A run object is
-    // never built by the ladder: see `RUN_KEY`.)
-    await at25(queueDOName(e, queue), (sql) => {
-      identity(sql, "queue", queue);
-      sql.exec(
-        `INSERT INTO queue_item (run_id, task_id, payload, score, state, enqueued_at)
-         VALUES (?, 'simple', ?, ?, 'pending', ?)`,
-        fresh,
-        superjson.stringify({ n: 5 }),
-        now - 1_000,
-        now - 1_000
-      );
-    });
-    // An index shard holding a run that finished before the upgrade.
-    const listedShard = shardOf(listed, DEFAULT_INDEX_SHARDS);
-    await at25(indexDOName(e, bucket, listedShard), (sql) => {
-      identity(sql, "index", `${bucket}:${listedShard}`);
-      sql.exec(
-        `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at)
-         VALUES (?, 'simple', 'completed', ?, ?, ?, ?, ?)`,
-        listed,
-        queue,
-        now - 5_000,
-        now - 4_000,
-        now - 5_000,
-        now - 4_000
-      );
-    });
-
-    // A new trigger on the old queue: the shard migrates and dispatches what
-    // it held along with it.
-    type QueueStub = { enqueue(a: unknown): Promise<{ runId: RunId }>; stats(): Promise<QueueStats> };
-    const q = stubOf<QueueStub>(queueDOName(e, queue));
-    const { runId: added } = await q.enqueue({ env: e, queue, taskId: "simple", payload: superjson.stringify({ n: 6 }) });
-    const deadline = Date.now() + 20_000;
-    for (;;) {
-      const s = await q.stats();
-      if (s.pending + s.executing + s.parked === 0) break;
-      if (Date.now() > deadline) throw new Error(`queue never drained: ${JSON.stringify(s)}`);
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    const state = (runId: RunId) => stubOf<{ getState(): Promise<RunSnapshot> }>(runDOName(e, runId)).getState();
-    expect((await state(fresh)).status).toBe("completed");
-    expect(superjson.parse((await state(fresh)).output!)).toBe(10);
-    expect((await state(added)).status).toBe("completed");
-
-    // Every run is listed, the one from before the upgrade included.
-    const deadlineList = Date.now() + 20_000;
-    let ids: string[] = [];
-    for (;;) {
-      const rows = await queryRuns(env.RUNMILL, { env: e, since: now - 3_600_000, until: Date.now() + 3_600_000 });
-      ids = rows.map((r) => r.runId).sort();
-      if (ids.length === 3 || Date.now() > deadlineList) break;
-      await new Promise((r) => setTimeout(r, 20));
-    }
-    expect(ids).toEqual([added, fresh, listed].sort());
-
-    // Each old object is at the current format, and keeps its name in the
-    // three rows an older engine reads; it has no `object` row, which is what
-    // makes it full.
-    const ladderTables = Object.keys((await ladderShape()).tables).sort();
-    for (const [name, role, key] of [
-      [queueDOName(e, queue), "queue", queue],
-      [indexDOName(e, bucket, listedShard), "index", `${bucket}:${listedShard}`],
-    ] as const) {
-      const meta = await stored(name);
-      expect(meta.format_version, name).toBe(String(ENGINE_FORMAT_VERSION));
-      expect(meta.object, name).toBeUndefined();
-      expect([meta.do_env, meta.do_role, meta.do_key], name).toEqual([e, role, key]);
-      // Nothing was rebuilt: the old object still holds every table.
-      expect((await namesIn(name)).tables, name).toEqual(ladderTables);
-    }
-    // The index shard lists by listing time from rung 32 on: its update-order
-    // index gave way to one in that order, and its schedule index
-    // follows. Its index of finished rows stays, for its retention cleanup.
-    const indexes = async (name: string) =>
-      (await namesIn(name)).indexes.filter((n) => n.startsWith("index_run_")).sort();
-    expect(await indexes(indexDOName(e, bucket, listedShard))).toEqual([
-      "index_run_expiry",
-      "index_run_listed",
-      "index_run_schedule",
-    ]);
-  });
-});
-
-describe("a lean layout frozen at an earlier format", () => {
-  it("is frozen for every format since lean objects exist", () => {
-    for (let v = LEAN_FORMAT; v <= ENGINE_FORMAT_VERSION; v++) {
-      expect(
-        FROZEN_LEAN_LAYOUTS[v],
-        `freeze the lean layout of format ${v} in test/fixtures/lean-layouts.ts`
-      ).toBeDefined();
-    }
-  });
-
-  it("migrates to exactly what a lean object of the same role is created as now, whichever lazy tables it has", async () => {
-    for (const [version, frozen] of Object.entries(FROZEN_LEAN_LAYOUTS)) {
-      // A run object climbs no rungs (see `RUN_KEY`).
-      for (const role of (Object.keys(frozen.roles) as DORole[]).filter((r) => r !== "run")) {
-        const { eager, lazy } = frozen.roles[role]!;
-        for (const present of lazySubsets(lazy)) {
-          const tables = ["_rm_meta", ...eager, ...present];
-          const old = await runInDurableObject(scratch(), async (_i, state) => {
-            const sql = state.storage.sql;
-            const statements = tables.map((t) => frozen.tables[t]!);
-            for (const s of statements) sql.exec(s[0]!);
-            for (const s of statements) for (const rest of s.slice(1)) sql.exec(rest);
-            sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, version);
-            writeStoredObject(sql, { layout: "lean", role, env: "frozen", key: "k" });
-            ensureFormat(formatMeta(sql), sql, DO_MIGRATIONS);
-            // The format row moved on, and still names the object.
-            expect(sql.exec(`SELECT * FROM _rm_meta WHERE key = 'format_version'`).one(), role).toMatchObject({
-              value: String(ENGINE_FORMAT_VERSION),
-              object: JSON.stringify({ layout: "lean", role, env: "frozen", key: "k" }),
-            });
-            return shapeOf(sql);
-          });
-          const now = await runInDurableObject(scratch(), async (_i, state) => {
-            const sql = state.storage.sql;
-            createLeanLayout(sql, role);
-            // A lazy table a later rung dropped or renamed is not one this
-            // engine makes, so the shapes judge what the rung left instead
-            // of this side failing to build it.
-            for (const t of present) if (ROLE_TABLES[role].lazy.includes(t as LeanTable)) createLeanTable(sql, t as LeanTable);
-            return shapeOf(sql);
-          });
-          expect(old, `${role} from format ${version} with lazy [${present.join(", ")}]`).toEqual(now);
-        }
-      }
-    }
-  });
-
-  it("is migrated by a rung that goes through ifTable, which touches the table only where it is", async () => {
-    // A rung after the current format, written the way `layout.ts` asks.
+describe("a rung", () => {
+  it("goes through ifTable, which touches the table only where it is", async () => {
+    // A rung after the current format, written the way `schema.ts` asks.
     const next = ENGINE_FORMAT_VERSION + 1;
     const rung = {
       to: next,
-      describe: "a column on the token result table",
-      up: (sql: SqlStorage) =>
-        ifTable(sql, "token_result", () => sql.exec(`ALTER TABLE token_result ADD COLUMN layout_test_rung TEXT`)),
+      describe: "a column on the idempotency table",
+      up: (sql: SqlStorage) => ifTable(sql, "idem", () => sql.exec(`ALTER TABLE idem ADD COLUMN layout_test_rung TEXT`)),
     };
-    const columnsAfter = (build: (sql: SqlStorage) => void) =>
+    const columnsAfter = (withIdem: boolean) =>
       runInDurableObject(scratch(), async (_i, state) => {
         const sql = state.storage.sql;
-        build(sql);
+        // A queue shard, whose idempotency table is lazy.
+        createLayout(sql, "queue");
+        if (withIdem) createTable(sql, "idem");
+        createStoredObject(sql, ENGINE_FORMAT_VERSION, { role: "queue" });
         ensureFormat(formatMeta(sql), sql, [...DO_MIGRATIONS, rung], next);
         const tables = Object.keys(shapeOf(sql).tables);
-        const results = tables.includes("token_result")
-          ? sql.exec(`PRAGMA table_info(token_result)`).toArray().map((c) => String(c.name))
+        const idem = tables.includes("idem")
+          ? sql.exec(`PRAGMA table_info(idem)`).toArray().map((c) => String(c.name))
           : undefined;
         const format = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value;
-        return { results, format };
+        return { idem, format };
       });
-    // A token object, whose result table is lazy.
-    const lean = (withResults: boolean) => (sql: SqlStorage) => {
-      createLeanLayout(sql, "token");
-      if (withResults) createLeanTable(sql, "token_result");
-      createStoredObject(sql, ENGINE_FORMAT_VERSION, { layout: "lean", role: "token" });
-    };
-    const without = await columnsAfter(lean(false));
-    expect(without).toEqual({ results: undefined, format: String(next) });
-    const withResults = await columnsAfter(lean(true));
-    expect(withResults.results).toContain("layout_test_rung");
-    const full = await columnsAfter((sql) => ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS));
-    expect(full.results).toContain("layout_test_rung");
-    expect(full.format).toBe(String(next));
+    expect(await columnsAfter(false)).toEqual({ idem: undefined, format: String(next) });
+    const withIdem = await columnsAfter(true);
+    expect(withIdem.idem).toContain("layout_test_rung");
+    expect(withIdem.format).toBe(String(next));
   });
 });
 
-describe("a run object frozen with its rows at an earlier format", () => {
-  type RunStub = {
-    getState(): Promise<RunSnapshot>;
-    logs(): Promise<unknown[]>;
-    resume(): Promise<unknown>;
-    advanceClock(ms: number): Promise<void>;
-  };
-
-  /** Retry a call that may land on an instance a reset just dropped. */
-  async function settledCall<T>(call: () => Promise<T>): Promise<T> {
-    let last: unknown;
-    for (let i = 0; i < 40; i++) {
-      try {
-        return await call();
-      } catch (err) {
-        last = err;
-        await new Promise((r) => setTimeout(r, 10));
-      }
-    }
-    throw last;
-  }
-
-  // A run object of every format is opened over its rows, not only over
-  // empty tables: an engine that reads a field or a row the format lacks,
-  // or renames one, shows here.
-  for (const [version, frozen] of Object.entries(FROZEN_RUNS)) {
-    it(`at format ${version} opens, reads and finishes on this engine`, async () => {
-      const name = `frozen-run-${version}-${++seq}`;
-      await runInDurableObject(raw(name), async (_i, state) => {
-        const sql = state.storage.sql;
-        const leanLayout = FROZEN_LEAN_LAYOUTS[Number(version)]!;
-        // The tables the rows are in, as a run object of that format made
-        // them; a lazy table it never wrote to is absent.
-        for (const table of Object.keys(frozen.rows)) for (const each of leanLayout.tables[table]!) sql.exec(each);
-        for (const [table, rows] of Object.entries(frozen.rows)) {
-          for (const row of rows) {
-            const cols = Object.keys(row);
-            sql.exec(
-              `INSERT OR REPLACE INTO "${table}" (${cols.map((c) => `"${c}"`).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
-              ...cols.map((c) => row[c]!)
-            );
-          }
-        }
-        for (const [key, value] of Object.entries(frozen.kv)) state.storage.kv.put(key, fromFrozenKv(value));
-      });
-      // A fresh instance, so the next call opens the object as a deploy would.
-      await runInDurableObject(raw(name), async (_i, state) => {
-        try {
-          state.abort("reset to open a frozen run");
-        } catch {
-          // abort() throws by design once it has scheduled the reset.
-        }
-      }).catch(() => {});
-
-      const run = () => stubOf<RunStub>(name);
-      const parked = await settledCall(() => run().getState());
-      expect(parked.status).toBe("waiting");
-      expect(parked.steps.map((e) => [e.kind, e.id, e.status])).toEqual([
-        ["token", "$token:$child:run_6p97yt3zvee1wrxt78q6vr0y18", "completed"],
-        ["step", "a", "completed"],
-        ["step", "$spawn", "completed"],
-        ["sleep", "$sleep", "pending"],
-      ]);
-      expect(parked.attempts?.map((a) => [a.attempt, a.error?.message])).toEqual([
-        [1, "first attempt fails"],
-        [2, undefined],
-      ]);
-      expect(parked.metadata).toEqual({ events: superjson.stringify(["child"]), stage: superjson.stringify("a") });
-      expect((await run().logs()).length).toBe(3);
-      const format = await runInDurableObject(raw(name), async (_i, state) => state.storage.kv.get<{ format: number }>("run")!.format);
-      expect(format).toBe(ENGINE_FORMAT_VERSION);
-
-      await run().advanceClock(3_600_000 + 1_000);
-      await settledCall(() => run().resume());
-      const deadline = Date.now() + 15_000;
-      let done = await run().getState();
-      while (done.status !== "completed" && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
-        done = await run().getState();
-      }
-      expect(done.status).toBe("completed");
-      expect(superjson.parse(done.output!)).toBe("ab8");
-      expect(await run().logs()).toHaveLength(5);
-    });
-  }
-});
-
-/** A frozen key-value entry as stored: `{ $utf8 }` is that text's bytes. */
-function fromFrozenKv(value: unknown): unknown {
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-    const entries = Object.entries(value);
-    if (entries.length === 1 && entries[0]![0] === "$utf8") return new TextEncoder().encode(String(entries[0]![1]));
-    return Object.fromEntries(entries.map(([k, v]) => [k, fromFrozenKv(v)]));
-  }
-  return Array.isArray(value) ? value.map(fromFrozenKv) : value;
-}
-
-/**
- * The lazy tables a lean object may hold: none, all, each alone, and all
- * but each. A rung guarded by one lazy table that touches another fails on
- * an object holding only the first, or leaves the second behind on an
- * object holding only that one; these are the objects that show it.
- */
-function lazySubsets(lazy: string[]): string[][] {
-  const subsets = [[], lazy, ...lazy.map((t) => [t]), ...lazy.map((t) => lazy.filter((u) => u !== t))];
-  const seen = new Set<string>();
-  return subsets.filter((sub) => {
-    const id = [...sub].sort().join(",");
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
-}
-
-describe("an order that came from rowid", () => {
+describe("the order of a run's child waits and metadata keys", () => {
   type RunStub = { start(a: unknown): Promise<RunSnapshot>; getState(): Promise<RunSnapshot> };
 
   async function settled(run: RunStub): Promise<RunSnapshot> {
@@ -1087,7 +590,7 @@ describe("an order that came from rowid", () => {
     }
   }
 
-  it("lists a run's child waits in the order the children were triggered, on either layout", async () => {
+  it("lists a run's child waits in the order the children were triggered", async () => {
     const e = `layout${++seq}order`;
     const runId = "run_orderchildren" as RunId;
     const run = stubOf<RunStub>(runDOName(e, runId));
@@ -1111,7 +614,7 @@ describe("an order that came from rowid", () => {
     expect(outputs).toEqual(rows.map((r) => r * 100));
   });
 
-  it("gives a run's metadata keys in sorted order, on either layout", async () => {
+  it("gives a run's metadata keys in sorted order", async () => {
     const e = `layout${++seq}meta`;
     const runId = "run_ordermeta" as RunId;
     const run = stubOf<RunStub>(runDOName(e, runId));

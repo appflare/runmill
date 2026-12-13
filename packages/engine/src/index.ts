@@ -64,8 +64,8 @@ export {
   setFormatRefusal,
   setRunRowCheck,
   formatRefusalEnv,
-  setLegacyLayout,
-  legacyLayoutFor,
+  setTestLadder,
+  testLadder,
   setChaosInjector,
   chaosFaults,
   chaosCallCount,
@@ -356,7 +356,7 @@ export {
   type RunsSeriesPoint,
   type TaskDurationStats,
 } from "./read/metrics-plane";
-export { DO_MIGRATIONS, bootstrapMeta } from "./do/schema";
+export { DO_MIGRATIONS } from "./do/schema";
 export { MAX_DRIFT_STEP_IDS, MAX_SPAWN_MISSES, UNORDERED_SEQ } from "./replay/types";
 export {
   appCodeVersion,
@@ -376,8 +376,8 @@ export {
 export {
   ENGINE_FORMAT_VERSION,
   RUN_FORMAT,
-  MIGRATIONS,
   ensureFormat,
+  refuseNewerFormat,
   type FormatMeta,
   type Migration,
 } from "./storage/format";

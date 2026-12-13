@@ -22,7 +22,6 @@ import {
   chaosFaults,
   runDOName,
   setChaosInjector,
-  setLegacyLayout,
   tokenDOName,
   type RunId,
   type RunSnapshot,
@@ -234,40 +233,6 @@ describe("who a taken completion belongs to", () => {
     expect(await complete(key, { note: "two" })).toBe(true);
     const done = await waitFor(() => runStub(runId).getState(), settled);
     expect(output(done)).toEqual([{ note: "one" }, { note: "two" }]);
-  });
-
-  it("is still found where older code held it", async () => {
-    // An object an older engine built holds its one completion in
-    // `token_result`, and who took it in `token_taken`.
-    setLegacyLayout(testEnv, true);
-    const key = "held-before";
-    const a = "run_held-before-a" as RunId;
-    const b = "run_held-before-b" as RunId;
-    expect(await register(key, b, "$token:held-before#0")).toEqual({});
-    await runInDurableObject(tokenObj(key) as unknown as DurableObjectStub, async (_i, state) => {
-      const at = Date.now();
-      state.storage.sql.exec(
-        `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
-        key,
-        superjson.stringify({ note: "held" }),
-        at,
-        at + 86_400_000
-      );
-      state.storage.sql.exec(
-        `INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('token_taken', ?)`,
-        JSON.stringify({ runId: a, waitKey: "$token:held-before#0" })
-      );
-    });
-    // The run that took it is handed it again; nobody else is.
-    expect(await register(key, b, "$token:held-before#1")).toEqual({});
-    // Moved over on that call, it has an alarm for its expiry.
-    expect(
-      await runInDurableObject(tokenObj(key) as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm())
-    ).not.toBeNull();
-    expect(await register(key, a, "$token:held-before#0")).toEqual({
-      buffered: superjson.stringify({ note: "held" }),
-    });
-    setLegacyLayout(testEnv, undefined);
   });
 
   it("is not handed to another run reusing the id", async () => {

@@ -6,7 +6,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, it } from "vitest";
 import { newRunId, queueDOName, runDOName, type RunId } from "../src/index";
-import { createLeanTable } from "../src/do/layout";
+import { createTable } from "../src/do/layout";
 import { fmt, instrument, seed, sizes, sleep, stub, take, topOf } from "./lib";
 
 /** The run finished and owes nothing: its record, in key-value storage (see `RUN_KEY`), says so. */
@@ -60,7 +60,7 @@ describe("queue shard cost", () => {
         // for the shard's first cleanup. A new shard's `idem` is created on
         // its first key (see `layout.ts`); here it is there from the start.
         await stub(name).stats();
-        await runInDurableObject(stub(name), async (_i, state) => createLeanTable(state.storage.sql, "idem"));
+        await runInDurableObject(stub(name), async (_i, state) => createTable(state.storage.sql, "idem"));
         const now = Date.now();
         await seed(name, IDEM, K, (i) => [
           `child:run_seed${i}`,

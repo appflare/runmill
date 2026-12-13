@@ -40,7 +40,7 @@ import {
   waitingWake,
   type Lane,
 } from "./admission";
-import { itemKeys, itemKeysText, nextSeq, queueShapeOf, type QueueShape } from "./queue-shape";
+import { itemKeys, itemKeysText, nextSeq } from "./queue-shape";
 import type {
   MemoEntry,
   MemoStore,
@@ -95,7 +95,7 @@ export {
   WAITPOINT_DIRECTORY_CAP,
   type RunStatus,
 };
-import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT, type FormatMeta } from "../storage/format";
+import { ensureFormat, refuseNewerFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT, type Migration } from "../storage/format";
 import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
   alarmDropped,
@@ -107,12 +107,12 @@ import {
   directStartIsOff,
   formatRefusalEnv,
   laneCheckFaultEnvName,
-  legacyLayoutFor,
   noteAlarmDropped,
   noteAlarmLive,
   runRowCheckOn,
   stepFailureInjector,
   testEnvName,
+  testLadder,
   testEnvOverride,
   type CoupledWriteSite,
 } from "../test-hooks";
@@ -238,7 +238,7 @@ import {
   type ScheduleDirRow,
   type ScheduleTick,
 } from "./schedule-dir";
-import { DO_MIGRATIONS, bootstrapMeta, formatMeta, metaGet, metaSet } from "./schema";
+import { DO_MIGRATIONS, formatMeta, metaGet, metaSet } from "./schema";
 import {
   isDirectoryToken,
   attemptRecord,
@@ -266,13 +266,13 @@ import {
 } from "./run-store";
 import {
   ROLE_TABLES,
-  createLeanLayout,
-  createLeanTable,
+  createLayout,
+  createTable,
   createStoredObject,
   presentTables,
   readStoredObject,
   writeStoredObject,
-  type LeanTable,
+  type TableName,
   type StoredObject,
 } from "./layout";
 import {
@@ -1062,13 +1062,12 @@ interface QueueRow {
   resumeAt?: number;
   /**
    * The lease number of the item's latest admission, re-dispatch, or granted
-   * slot. Unset on an item admitted before storage v28. See `release`.
+   * slot. See `release`.
    */
   dispatchLease?: number;
   /**
    * The stored idempotency key the item was admitted under, a caller's key
-   * before a derived `child:` one. Kept on a lean shard's item only (see
-   * `queue-shape.ts`); a full shard finds it through `idem_run`.
+   * before a derived `child:` one (see `itemKeys`).
    */
   idemKey?: string;
 }
@@ -1712,7 +1711,7 @@ const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease a
  * a readable engine is back.
  */
 const FORMAT_RETRY_MS = 60_000;
-/** The most idempotency keys a lean queue item holds (see `#addItemKeys`). */
+/** The most idempotency keys a queue item holds (see `#addItemKeys`). */
 const ITEM_KEYS_MAX = 16;
 /**
  * How many times the platform retries an alarm handler that throws before it
@@ -2045,14 +2044,14 @@ const READ_ROW_PRUNE_BATCH = 200;
 const READ_ROW_PRUNE_INTERVAL_MS = 60_000;
 
 /**
- * A lean index or tag object's retention walk starts a new lap over its old
+ * An index or tag object's retention walk starts a new lap over its old
  * rows at most once per this share of the shorter retention period (and no
  * sooner than the cleanup interval, or that period if shorter). A lap reads
  * again every row it kept last time, so laps are spaced out: the walk is a
  * backstop, since a run deletes its own rows when it expires.
  */
 const PRUNE_LAPS_PER_RETENTION = 24;
-/** A point in `(listed_at, run_id)` order: a lean index row's primary key. */
+/** A point in `(listed_at, run_id)` order: an index row's primary key. */
 type PrunePoint = [number, string];
 /** Where every lap starts: before any row. */
 const LAP_START: PrunePoint = [Number.MIN_SAFE_INTEGER, ""];
@@ -2706,10 +2705,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * stays empty.
      */
     #stored = false;
-    /** The `object` row: layout and identity, while `#stored`. */
+    /** What the format row says the object is: its role and its name, while `#stored`. */
     #object?: StoredObject;
     /**
-     * The tables a lean object has, read from its schema once per wake the
+     * The lazy tables an object has, read from its schema once per wake the
      * first time a lazy table is asked about (see `#has`).
      */
     #tables?: Set<string>;
@@ -2799,7 +2798,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     readonly #restarted = new Set<RunId>();
     /**
-     * How far a lean index or tag object's retention walk has got, as
+     * How far an index or tag object's retention walk has got, as
      * `(listed_at, run_id)`; read from `_rm_meta` once per wake. See
      * `#pruneByWalk`.
      */
@@ -2841,7 +2840,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a missing task back. See `#checkPendingVersion`.
      */
     #pendingVersionStartChecked = false;
-    /** The last `seq` this instance gave an item on a lean queue shard. */
+    /** The last `seq` this instance gave an item on a queue shard. */
     #seqLast = 0;
     /**
      * When this shard next tries to join the queue directory after a failed
@@ -2942,9 +2941,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           "engine object is not initialized. The first call must be start() or enqueue(), which supplies the object's name"
         );
       }
-      // A full object's rows are read as an engine before format 32 read
-      // them: its role names it, and a missing environment or key reads as
-      // undefined (and then mismatches whatever addresses it).
       const o = this.#object!;
       this.#name = { env: o.env!, role: o.role!, key: o.key! };
       return this.#name;
@@ -2957,11 +2953,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #named(): boolean {
       this.#ensure();
-      const o = this.#object;
-      if (o === undefined) return false;
-      // A full object is named by its `do_role` row, as before format 32. A
-      // lean one records its role when it is created, so its name is the rest.
-      return o.layout === "full" ? o.role !== undefined : o.env !== undefined;
+      // An object records its role when it is created, so its name is the rest.
+      return this.#object?.env !== undefined;
     }
 
     /**
@@ -3002,99 +2995,45 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         return;
       }
-      // Storage made for this role before anything named it. A lean one has
-      // only that role's tables, so it cannot become another role's object.
-      if (o.role !== undefined && o.role !== name.role) {
+      // Storage made for this role before anything named it. It has only
+      // that role's tables, so it cannot become another role's object.
+      if (o.role !== name.role) {
         throw new EngineError(
           `engine object identity mismatch: holds ${o.role} storage, addressed as ` +
             `${name.env}:${name.role}:${name.key}`
         );
       }
-      const named: StoredObject = { layout: o.layout, role: name.role, env: name.env, key: name.key };
-      this.#recordName(named);
+      const named: StoredObject = { role: name.role, env: name.env, key: name.key };
+      // A run object's name is on its run record, which the start that names
+      // it writes next; every other object's is on its format row.
+      if (named.role !== "run") writeStoredObject(this.#sql, named);
       this.#object = named;
       this.#name = name;
     }
 
     /**
-     * Write an object's name where its layout keeps it: a lean object on its
-     * format row, a full one in the three `do_*` rows an engine before
-     * format 32 reads (all three, which also repairs an object that lost its
-     * role row, as that engine did). A run object's name is on its run
-     * record, which the start that names it writes next.
-     */
-    #recordName(o: StoredObject): void {
-      if (o.role === "run") return;
-      if (o.layout === "lean") {
-        writeStoredObject(this.#sql, o);
-        return;
-      }
-      if (o.env === undefined || o.role === undefined || o.key === undefined) return;
-      metaSet(this.#sql, "do_env", o.env);
-      metaSet(this.#sql, "do_role", o.role);
-      metaSet(this.#sql, "do_key", o.key);
-    }
-
-    /**
-     * What an object's storage says about it, on every role but the run's
-     * (see `#ensure`). A lean object carries it on its format row; an object
-     * the ladder built does not, and its name, when it has one, is in the
-     * `do_*` rows.
-     */
-    #readObject(): StoredObject {
-      const lean = readStoredObject(this.#sql);
-      if (lean !== undefined) return lean;
-      const o: StoredObject = { layout: "full" };
-      const role = metaGet(this.#sql, "do_role");
-      const env = metaGet(this.#sql, "do_env");
-      const key = metaGet(this.#sql, "do_key");
-      if (role !== undefined) o.role = role as DORole;
-      if (env !== undefined) o.env = env;
-      if (key !== undefined) o.key = key;
-      return o;
-    }
-
-    /**
      * Create this object's storage, for `role`. The one place storage comes
-     * into being, so the layout always knows the role: the role's lean
-     * tables and its format row, which says what the object is, in one
-     * transaction.
-     * A test can ask for the full layout instead (`setLegacyLayout`), which
-     * runs the whole ladder the way an engine before format 32 created every
-     * object, followed by the rungs since, and names it in the `do_*` rows.
+     * into being, so the layout always knows the role: the role's tables and
+     * its format row, which says what the object is, in one transaction.
      *
-     * A run object is the exception, whatever the test asks: nothing is
-     * created for it here. Its storage comes into being with the first write
-     * of its `run` key (`#putRun`, `#putCancelRecord`), which carries its
-     * format and its name, and nothing is written before that (see
-     * `RUN_KEY`). Until then it is named in memory only.
-     *
-     * A lean schedule directory also gets a `do_role` row. An engine before
-     * format 32 lists a directory by reading that row ahead of its format
-     * check, and answers an empty page when it is missing; with the row there
-     * it goes on to the check and refuses, as it does on every other object.
+     * A run object is the exception: nothing is created for it here. Its
+     * storage comes into being with the first write of its `run` key
+     * (`#putRun`, `#putCancelRecord`), which carries its format and its name,
+     * and nothing is written before that (see `RUN_KEY`). Until then it is
+     * named in memory only.
      */
     #create(role: DORole, name?: ParsedDOName): void {
+      const o: StoredObject = { role, env: name?.env, key: name?.key };
       if (role === "run") {
-        this.#object = { layout: "lean", role, env: name?.env, key: name?.key };
+        this.#object = o;
         this.#runRecord = null;
         if (name) this.#name = name;
         return;
       }
-      const legacy = legacyLayoutFor(name?.env);
-      const o: StoredObject = { layout: legacy ? "full" : "lean", role, env: name?.env, key: name?.key };
       this.#tx(() => {
-        if (legacy) {
-          ensureFormat(bootstrapMeta(this.#sql), this.#sql, DO_MIGRATIONS);
-        } else {
-          createLeanLayout(this.#sql, role);
-          createStoredObject(this.#sql, ENGINE_FORMAT_VERSION, o);
-          if (role === "schedowner" || role === "schedshard") metaSet(this.#sql, "do_role", role);
-        }
-        if (legacy) this.#recordName(o);
+        createLayout(this.#sql, role);
+        createStoredObject(this.#sql, ENGINE_FORMAT_VERSION, o);
       });
-      // A full object nothing named yet records nothing: its role is in no row.
-      if (legacy && name === undefined) delete o.role;
       this.#stored = true;
       this.#object = o;
       this.#tables = undefined;
@@ -3107,7 +3046,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * (`#storedFormat`) has read already and which fills the cached run
      * record; it has no rungs, so a format other than this engine's is
      * refused (a newer one) or a fault (an older one, which no engine wrote).
-     * Every other object climbs the ladder and is read from its `_rm_meta`.
+     * Every other object climbs the rungs (`DO_MIGRATIONS`) and is read from
+     * its format row.
      */
     #ensure(): void {
       if (!this.#ready) {
@@ -3115,22 +3055,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (format !== undefined) {
           const held = this.#heldRun;
           if (held !== undefined) {
-            const fixed: FormatMeta = {
-              getFormatVersion: () => format,
-              setFormatVersion: () => {
-                throw new EngineError("a run object's format is written only with its run record");
-              },
-            };
-            ensureFormat(fixed, this.#sql, []);
-            this.#object = isCancelRecord(held)
-              ? { layout: "lean", role: "run" }
-              : { layout: "lean", role: "run", env: held.env, key: held.id };
+            refuseNewerFormat(format);
+            if (format !== ENGINE_FORMAT_VERSION) {
+              throw new EngineError(`this run object is at format ${format}, which no engine wrote`);
+            }
+            this.#object = isCancelRecord(held) ? { role: "run" } : { role: "run", env: held.env, key: held.id };
             this.#runRecord = isCancelRecord(held) ? null : unpackRun(held);
           } else {
-            ensureFormat(formatMeta(this.#sql), this.#sql, DO_MIGRATIONS, undefined, (apply) =>
-              this.#tx(apply)
-            );
-            this.#object = this.#readObject();
+            const { rungs, target } = this.#ladder();
+            ensureFormat(formatMeta(this.#sql), this.#sql, rungs, target, (apply) => this.#tx(apply));
+            const o = readStoredObject(this.#sql);
+            if (o === undefined) throw new EngineError("this object's format row does not say what it is");
+            this.#object = o;
           }
           this.#stored = true;
           this.#clockOffset = Number(this.#metaRead("clock_offset") ?? 0);
@@ -3143,13 +3079,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
+     * The rungs an object of any role but the run's climbs, and the format
+     * they reach: `DO_MIGRATIONS` to `ENGINE_FORMAT_VERSION`, or a test's
+     * (`setTestLadder`).
+     */
+    #ladder(): { rungs: Migration<SqlStorage>[]; target: number } {
+      return testLadder() ?? { rungs: DO_MIGRATIONS, target: ENGINE_FORMAT_VERSION };
+    }
+
+    /**
      * The stored format version, read without creating anything: undefined
      * on an object that has no storage. An object of any role but the run's
-     * keeps it in `_rm_meta`. (A `_rm_meta` with no version is what an engine
-     * before format 32 left when its first ladder rolled back, which held
-     * nothing either.) An object with no `_rm_meta` is a run object or holds
-     * nothing, and a run object keeps its format on its `run` key, which is
-     * kept for `#ensure` in `#heldRun`. Read once per wake.
+     * keeps it in `_rm_meta`. An object with no `_rm_meta` is a run object
+     * or holds nothing, and a run object keeps its format on its `run` key,
+     * which is kept for `#ensure` in `#heldRun`. Read once per wake.
      */
     #storedFormat(): number | undefined {
       if (!this.#probed) {
@@ -3221,15 +3164,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Whether this object has `table`. A full object has every table and a
-     * lean one its role's eager tables; a lazy table exists once something
-     * wrote to it. Answered from memory after one schema read per wake.
+     * Whether this object has `table`. An object has its role's eager
+     * tables; a lazy table exists once something wrote to it. Answered from
+     * memory after one schema read per wake.
      */
-    #has(table: LeanTable): boolean {
+    #has(table: TableName): boolean {
       if (!this.#ready) this.#ensure();
       if (!this.#stored) return false;
-      if (this.#object!.layout === "full") return true;
-      const tables = ROLE_TABLES[this.#object!.role!];
+      const tables = ROLE_TABLES[this.#object!.role];
       if (tables.eager.includes(table)) return true;
       if (!tables.lazy.includes(table)) return false;
       this.#tables ??= presentTables(this.#sql);
@@ -3247,13 +3189,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** Create a lazy table before the first write to it. */
-    #need(table: LeanTable): void {
+    #need(table: TableName): void {
       if (this.#has(table)) return;
-      const role = this.#object!.role!;
+      const role = this.#object!.role;
       if (!ROLE_TABLES[role].lazy.includes(table)) {
         throw new EngineError(`a ${role} object has no table "${table}"`);
       }
-      createLeanTable(this.#sql, table);
+      createTable(this.#sql, table);
       this.#tables!.add(table);
     }
 
@@ -3261,13 +3203,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The rows `query` reads from `table`, or none when this object does not
      * have the table: a lazy table nothing has written to reads as empty.
      */
-    #read(table: LeanTable, query: string, ...bindings: SqlStorageValue[]): Array<Record<string, SqlStorageValue>> {
+    #read(table: TableName, query: string, ...bindings: SqlStorageValue[]): Array<Record<string, SqlStorageValue>> {
       return this.#has(table) ? this.#sql.exec(query, ...bindings).toArray() : [];
     }
 
     /**
      * `transactionSync`, forgetting what this instance holds of what it rolls
-     * back: the lean table list (a lazy table created inside is gone again)
+     * back: the table list (a lazy table created inside is gone again)
      * and the run record. The one transaction a run object runs is its
      * status write (`#update`), which writes a record that is already there
      * and leaves the spans alone.
@@ -3519,7 +3461,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #openForAlarm(): Promise<boolean> {
       const stored = this.#ready ? undefined : this.#storedFormat();
-      const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
+      // A run object climbs no rungs (see `#ensure`).
+      const target = this.#heldRun === undefined ? this.#ladder().target : ENGINE_FORMAT_VERSION;
+      const migrating = stored !== undefined && stored < target;
       const refusals = migrating ? await this.#formatRefusals() : undefined;
       if (refusals !== undefined) {
         await this.#setAlarm(Date.now() + formatRetryDelay(refusals));
@@ -8948,7 +8892,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const runId = item.runId ?? newRunId();
       const score = now + (item.delay ?? 0) - (item.priority ?? 0);
-      const shape = this.#queueShape();
       // An item the dispatch that follows would start at once is stored
       // executing, under the lease that dispatch would have given it; see
       // `#startsAtOnce` for when that holds. The caller starts its run.
@@ -8984,22 +8927,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
         }
         if (keys.length > 0 && !this.#coupledWriteFault("queue-admit")) return;
-        // Arrival order among equal scores: a full shard's rowid, a lean
-        // shard's `seq` (see `queue-shape.ts`).
-        const seq = shape.lean ? nextSeq(this.#sql, this.#seqLast, score, Date.now()) : undefined;
+        // Arrival order among equal scores (see `queue-shape.ts`).
+        const seq = nextSeq(this.#sql, this.#seqLast, score, Date.now());
         // The key read back at dispatch and release: a caller's before a
-        // derived run's `child:` one, as `#idemKey` orders them.
-        const itemKey = shape.idemOnItem
-          ? (keys.find((k) => !k.startsWith(CHILD_KEY_PREFIX)) ?? keys[0] ?? null)
-          : undefined;
+        // derived run's `child:` one.
+        const itemKey = keys.find((k) => !k.startsWith(CHILD_KEY_PREFIX)) ?? keys[0] ?? null;
         // `OR IGNORE` makes a retried enqueue with the same run id a no-op.
         // An item started at once is written as the dispatch's own update
         // leaves one: executing, started, leased now under a lease that is
         // now (a new item has no lease to stay above), not yet acknowledged,
         // and holding the rate token it spends.
         const inserted = this.#sql.exec(
-          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack${shape.lean ? ", seq, idem_key" : ""})
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0${shape.lean ? ", ?, ?" : ""})`,
+          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack, seq, idem_key)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
           runId,
           item.taskId,
           item.payload,
@@ -9019,15 +8959,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           direct ? now : null,
           direct ? now : null,
           direct && rate ? now : null,
-          ...(shape.lean ? [seq!, itemKey!] : [])
+          seq,
+          itemKey
         );
         inserted.toArray();
-        if (seq !== undefined) this.#seqLast = seq;
+        this.#seqLast = seq;
         // The run id's item was already here: the keys above are bound to its
-        // run now, and a lean item keeps every key it holds, so its release
-        // frees what a full shard's would (see `itemKeys`).
+        // run now, and the item keeps every key it holds, so its release
+        // frees them all (see `itemKeys`).
         existed = inserted.rowsWritten === 0;
-        if (shape.idemOnItem && existed && keys.length > 0) this.#addItemKeys(runId, keys);
+        if (existed && keys.length > 0) this.#addItemKeys(runId, keys);
         if (direct && inserted.rowsWritten > 0) {
           if (rate && admitNow?.spendLater !== true) this.#rateSpend(now, 1, rate);
           lease = now;
@@ -9039,11 +8980,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           : { runId, deduplicated: false, lease };
       }
       return existed ? { runId, deduplicated: false, existed } : { runId, deduplicated: false };
-    }
-
-    /** This queue shard's storage shape (see `queue-shape.ts`). */
-    #queueShape(): QueueShape {
-      return queueShapeOf(this.#object!.layout);
     }
 
     /**
@@ -9094,7 +9030,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const limit = this.#concurrency();
       for (const { lane, n } of wanted.values()) {
-        if (laneExecuting(this.#sql, lane, this.#queueShape()) + n > limit) return false;
+        if (laneExecuting(this.#sql, lane) + n > limit) return false;
       }
       const rate = this.#rateLimit();
       return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
@@ -9121,30 +9057,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Deduplication key this shard holds for a run, whoever set it. Served by
-     * `idem_run`; before v26 this read every key the shard had ever stored.
-     * A derived run with a caller's own key holds its `child:` key as well,
-     * and the caller's key is the one read back.
-     */
-    #idemKey(runId: RunId): string | undefined {
-      const row = this.#sql
-        .exec(
-          `SELECT key FROM idem WHERE run_id = ?
-             ORDER BY substr(key, 1, ${CHILD_KEY_PREFIX.length}) = ? LIMIT 1`,
-          runId,
-          CHILD_KEY_PREFIX
-        )
-        .toArray()[0] as
-        | { key: string }
-        | undefined;
-      return row ? String(row.key) : undefined;
-    }
-
-    /**
-     * `#idemKey` on a lean shard, which has no index of keys by run. A run
-     * holds at most two keys, a caller's and a derived run's `child:` one,
-     * and its item names the one `#idemKey` puts first; the answer is that
-     * key while this shard still holds it for the run, else the `child:` key
+     * Deduplication key this shard holds for a run, whoever set it; `idem`
+     * has no index of keys by run. A run holds at most two keys, a caller's
+     * and a derived run's `child:` one, and its item names the caller's
+     * first; the answer is that key while this shard still holds it for the
+     * run, else the `child:` key
      * if it is held. A key purged at expiry, or taken over by a later run
      * after it, is not the run's any more, exactly as when it was read back
      * by run id. At most two reads by primary key, and none for an item
@@ -9161,7 +9078,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Add to a lean item the keys an enqueue just bound to its run that it
+     * Add to an item the keys an enqueue just bound to its run that it
      * does not hold yet. A write only when there is one: a retried enqueue
      * with the keys it was admitted under changes nothing.
      *
@@ -9262,7 +9179,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return lease;
       }
       // A resuming run competes only inside its own lane.
-      if (laneExecuting(this.#sql, row.concurrencyKey, this.#queueShape()) < this.#concurrency()) {
+      if (laneExecuting(this.#sql, row.concurrencyKey) < this.#concurrency()) {
         // The lease starts now. The stamp left from the item's last admission
         // can be hours old, and the next dispatch would read it as an expired
         // lease and send this run a start and a resume it does not need. The
@@ -9660,20 +9577,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Delete the keys a run holds, except the `child:` key of a derived run. */
     #releaseCallerKeys(runId: RunId): void {
-      if (this.#queueShape().idemOnItem) {
-        // The keys of its own a lean item can hold besides its `child:` key
-        // are the ones it keeps (see `#admit` and `itemKeys`); a key a later
-        // run took over after it expired is that run's now, and stays.
-        const keys = itemKeys(this.#loadItem(runId)?.idemKey).filter((k) => !k.startsWith(CHILD_KEY_PREFIX));
-        if (keys.length === 0 || !this.#has("idem")) return;
-        for (const key of keys) this.#sql.exec(`DELETE FROM idem WHERE key = ? AND run_id = ?`, key, runId);
-        return;
-      }
-      this.#sql.exec(
-        `DELETE FROM idem WHERE run_id = ? AND substr(key, 1, ${CHILD_KEY_PREFIX.length}) <> ?`,
-        runId,
-        CHILD_KEY_PREFIX
-      );
+      // The keys of its own an item can hold besides its `child:` key are
+      // the ones it keeps (see `#admit` and `itemKeys`); a key a later run
+      // took over after it expired is that run's now, and stays.
+      const keys = itemKeys(this.#loadItem(runId)?.idemKey).filter((k) => !k.startsWith(CHILD_KEY_PREFIX));
+      if (keys.length === 0 || !this.#has("idem")) return;
+      for (const key of keys) this.#sql.exec(`DELETE FROM idem WHERE key = ? AND run_id = ?`, key, runId);
     }
 
     /**
@@ -10135,7 +10044,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const budget = rate
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
-      return admitDue(this.#sql, now, { limit, budget }, this.#queueShape());
+      return admitDue(this.#sql, now, { limit, budget });
     }
 
     /**
@@ -10146,7 +10055,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #startArgs(runId: RunId, row: QueueRow, now: number) {
       // One read serves both stamps that come from the key.
-      const key = this.#queueShape().idemOnItem ? this.#heldItemKey(runId, row) : this.#idemKey(runId);
+      const key = this.#heldItemKey(runId, row);
       return {
         env: this.#who().env,
         runId,
@@ -10725,7 +10634,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let result: ReturnType<typeof checkLaneRange>;
       try {
         if (laneCheckFaultEnvName() === this.#who().env) throw new Error("lane check fault (test)");
-        result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS, this.#queueShape());
+        result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS);
       } catch (err) {
         console.error(`[runmill] queue ${this.#who().key}: lane record check failed`, err);
         return;
@@ -11099,19 +11008,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the write was kept.
      */
     #writeIndexRow(r: IndexRow): boolean {
-      // A lean row is keyed by when the run was first listed, which every
-      // write carries and which never changes (see `index_run` in `layout.ts`).
+      // A row is keyed by when the run was first listed, which every write
+      // carries and which never changes (see `index_run` in `layout.ts`).
       // A run's schedule never changes either, and is not written again: an
       // update that names a column of `index_run_schedule` rewrites the
       // row's entry there, a second row for every write of a scheduled run.
-      const key = this.#object!.layout === "lean" ? "listed_at, run_id" : "run_id";
       const cursor = this.#sql.exec(
         `INSERT INTO index_run
            (run_id, task_id, status, queue, error_name, created_at, listed_at, updated_at, started_at,
             finished_at, parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted,
             code_version, code_tag)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(${key}) DO UPDATE SET
+         ON CONFLICT(listed_at, run_id) DO UPDATE SET
            status = excluded.status,
            queue = excluded.queue,
            error_name = excluded.error_name,
@@ -11211,8 +11119,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Delete a run's row. `listedAt` is the run's, which finds a lean row by
-     * its key. A lean object refuses a call without it rather than look
+     * Delete a run's row. `listedAt` is the run's, which finds the row by
+     * its key. The object refuses a call without it rather than look
      * through every row for the id.
      */
     async deleteIndexRun(runId: RunId, listedAt: number): Promise<void> {
@@ -11221,26 +11129,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#deleteRow(runId, listedAt);
     }
 
-    /** Delete one index or tag row, by its key where the layout has one. */
+    /** Delete one index or tag row, by its key. */
     #deleteRow(runId: RunId, listedAt: number): void {
-      if (this.#object!.layout === "lean") {
-        if (typeof listedAt !== "number" || !Number.isFinite(listedAt)) {
-          throw new EngineError(
-            `deleting index row ${runId} needs the run's listing time, which keys a row here; without it the delete would read every row`
-          );
-        }
-        this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, listedAt, runId);
-      } else {
-        this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+      if (typeof listedAt !== "number" || !Number.isFinite(listedAt)) {
+        throw new EngineError(
+          `deleting index row ${runId} needs the run's listing time, which keys a row here; without it the delete would read every row`
+        );
       }
+      this.#sql.exec(`DELETE FROM index_run WHERE listed_at = ? AND run_id = ?`, listedAt, runId);
     }
 
-    /**
-     * Append the optional row filters, shared by the index and tag reads. A row
-     * an engine wrote before the column existed holds NULL, so it drops out of
-     * that filter rather than matching by accident: parentage, lane, and
-     * schedule origin arrived in v11 and the batch key in v14.
-     */
+    /** Append the optional row filters, shared by the index and tag reads. */
     #rowFilters(
       args: {
         rootOnly?: boolean;
@@ -11275,56 +11174,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Index and tag writes remove terminal rows past their retention period.
-     * Run objects normally delete these rows themselves. The write cleanup
-     * handles missed deletes and older data. Non-terminal rows do not expire.
-     *
-     * The cleanup used to delete every expired row on every write, with a
-     * predicate no index served, so each write read the whole table: a write
-     * cost grew with the rows the object held. Now it reads only expired rows,
-     * through `index_run_expiry`, at most `READ_ROW_PRUNE_BATCH` of them, and
-     * at most once per interval unless the last batch came back full. An
-     * expired row is gone within an interval of the next write after it
-     * expires, or after as many writes as it takes to drain a backlog. That
-     * is a full object's cleanup; a lean one walks instead (`#pruneByWalk`).
+     * Run objects normally delete these rows themselves; this cleanup handles
+     * missed deletes. Non-terminal rows do not expire. See `#pruneByWalk`.
      */
     #pruneReadRows(): void {
       const now = Date.now();
       if (now < this.#pruneAfter) return;
-      if (this.#object!.layout === "lean") return this.#pruneByWalk(now);
-      let left = READ_ROW_PRUNE_BATCH;
-      const cutoffs: Array<[RunStatus, number]> = [
-        ["completed", now - retention.completedMs],
-        ["canceled", now - retention.completedMs],
-        ["failed", now - retention.failedMs],
-      ];
-      for (const [status, before] of cutoffs) {
-        if (left === 0) break;
-        // The `IN` term repeats the index's own predicate word for word,
-        // which is how SQLite proves the partial index covers the query.
-        const expired = this.#sql
-          .exec(
-            `SELECT run_id FROM index_run INDEXED BY index_run_expiry
-               WHERE status IN ('completed', 'canceled', 'failed') AND status = ? AND updated_at < ?
-               ORDER BY updated_at LIMIT ?`,
-            status,
-            before,
-            left
-          )
-          .toArray();
-        for (const row of expired) {
-          this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, row.run_id);
-        }
-        left -= expired.length;
-      }
-      // A full batch may have left more behind, so the next write goes again.
-      this.#pruneAfter =
-        left === 0
-          ? 0
-          : now + Math.min(READ_ROW_PRUNE_INTERVAL_MS, retention.completedMs, retention.failedMs);
+      this.#pruneByWalk(now);
     }
 
     /**
-     * The retention cleanup of a lean index or tag object, which has no index
+     * The retention cleanup of an index or tag object, which has no index
      * of finished rows. It walks the rows in primary key order, by listing
      * and then run id, deleting each finished row whose retention has run out
      * since it finished (its last write, `updated_at`) and passing the rest.
@@ -11453,9 +11313,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The newest listed `limit` index rows matching `where`, newest first,
      * and rows listed in the same millisecond by run id, highest first, so a
      * page boundary inside one millisecond is a position the next page
-     * resumes from (`before`). That is the order of the lean primary key and
-     * of a full object's `index_run_listed`, read backwards, so the rows
-     * come off it as they are, and a page reads the rows it returns and the
+     * resumes from (`before`). That is the order of the primary key, read
+     * backwards, so the rows come off it as they are, and a page reads the rows it returns and the
      * ones its filters pass over, never the whole window.
      */
     #newestRows(
@@ -12056,7 +11915,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
           this.#owePayloadDrop(spec?.payloadJson);
           this.#sql.exec(
-            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_ticks', 'hub_owed', 'sched_tick_fail', 'sched_payload_missing')`
+            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'sched_ticks', 'hub_owed', 'sched_tick_fail', 'sched_payload_missing')`
           );
           // What is left is the version a later create must stay above, for as
           // long as a directory may hold this removal's tombstone. After that
@@ -12090,7 +11949,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (target.startsWith("spill:")) copies.add(target.slice("spill:".length));
       }
       this.#sql.exec(
-        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_ticks', 'sched_dir_owed', 'hub_lease', 'hub_owed', 'sched_tick_fail', 'sched_payload_missing')`
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'sched_ticks', 'sched_dir_owed', 'hub_lease', 'hub_owed', 'sched_tick_fail', 'sched_payload_missing')`
       );
       // Nothing is left to retry these, so they are sent once, as the
       // destroyer's own sweep of the environment's copies would be.
@@ -12244,13 +12103,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * The schedule's next or last tick as stored, a number in text. A full
-     * schedule object keeps them in two rows, `next_tick` and `last_tick`; a
-     * lean one in one, `sched_ticks`, so a tick that moves both writes one
+     * The schedule's next or last tick as stored, a number in text. Both are
+     * kept in one row, `sched_ticks`, so a tick that moves both writes one
      * row.
      */
     #tickMeta(which: "next" | "last"): string | undefined {
-      if (this.#object?.layout !== "lean") return this.#meta(which === "next" ? "next_tick" : "last_tick");
       const raw = this.#meta("sched_ticks");
       if (raw === undefined) return undefined;
       const at = (JSON.parse(raw) as { n?: number; l?: number })[which === "next" ? "n" : "l"];
@@ -12259,15 +12116,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Set (a number) or clear (null) the next and last tick; one left out stays. */
     #setTicks(change: { next?: number | null; last?: number | null }): void {
-      if (this.#object?.layout !== "lean") {
-        for (const [which, key] of [["next", "next_tick"], ["last", "last_tick"]] as const) {
-          const at = change[which];
-          if (at === undefined) continue;
-          if (at === null) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, key);
-          else this.#setMeta(key, String(at));
-        }
-        return;
-      }
       const pick = (which: "next" | "last") => {
         const at = change[which];
         if (at === null) return undefined;
@@ -13172,7 +13020,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #flushDigests(): Promise<void> {
       const envName = this.#who().env;
       const now = this.#now();
-      // Oldest due first, the same on either layout (the key breaks ties).
+      // Oldest due first (the key breaks ties).
       const due = this.#sql
         .exec(`SELECT * FROM alert_group WHERE digest_at <= ? ORDER BY digest_at, key`, now)
         .toArray();

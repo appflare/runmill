@@ -149,13 +149,11 @@ const holdsState = (name: string) =>
       (state.storage.sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
         .toArray().length > 0 &&
-        // The object's record: on a lean object, the `object` column of its
-        // format row; on a full one (and for engines before format 32), the
-        // `do_role` row.
+        // The object's record: the `object` column of its format row.
         state.storage.sql
-          .exec(`SELECT * FROM _rm_meta WHERE key IN ('format_version', 'do_role')`)
+          .exec(`SELECT * FROM _rm_meta WHERE key = 'format_version'`)
           .toArray()
-          .some((r) => r.key === "do_role" || (r.object !== undefined && r.object !== null)))
+          .some((r) => r.object !== undefined && r.object !== null))
   );
 
 describe("destroyEnvironment", () => {

@@ -88,12 +88,6 @@ const settled = (ns: DurableObjectNamespace, e: string, runId: RunId, ms?: numbe
     ms
   );
 
-/** Whether the shard is lean, read from its own storage. */
-const leanQueue = (ns: DurableObjectNamespace, name: string) =>
-  runInDurableObject(raw(ns, name), async (_i, state) =>
-    state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'seq'`).toArray().length > 0
-  );
-
 afterEach(() => expectTouchedQueuesInStep());
 afterEach(() => slotHold.release?.());
 
@@ -196,9 +190,9 @@ describe("a run started as it is enqueued", () => {
       runInDurableObject(raw(ns, name), async (_i, state) =>
         state.storage.sql.exec(`SELECT lane, executing FROM queue_lane`).toArray()
       );
-    // A lean shard keeps no record for a lane with one run executing; the
-    // slot is counted from the items.
-    if (await leanQueue(ns, name)) expect(await lanes()).toEqual([]);
+    // A shard keeps no record for a lane with one run executing; the slot
+    // is counted from the items.
+    expect(await lanes()).toEqual([]);
     await reset(raw(ns, name));
     const { runId } = await q().enqueue({ env: e, queue: "solo", taskId: "simple", payload: payload({ n: 1 }) });
     await sleep(300);
@@ -280,10 +274,6 @@ describe("runs enqueued together", () => {
     const held = newRunId();
     const keyed = (key: string, delay: number) => ({ taskId: "simple", payload: payload({ n: 1 }), runId: held, idempotencyKey: key, delay });
     await stub().enqueue({ env: e, queue: "throttled", ...keyed("k0", 3_600_000) });
-    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
-    );
-    if (!lean) return;
     for (let i = 1; i < 16; i++) await stub().enqueue({ env: e, queue: "throttled", ...keyed(`k${i}`, 3_600_000) });
     const before = await leftOn(ns, name);
     // Both items would start at once, and the second throws inside its own
@@ -309,10 +299,6 @@ describe("runs enqueued together", () => {
     const held = newRunId();
     const keyed = (key: string, delay: number) => ({ taskId: "simple", payload: payload({ n: 1 }), runId: held, idempotencyKey: key, delay });
     await stub().enqueue({ env: e, queue: "simple", ...keyed("k0", 3_600_000) });
-    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
-    );
-    if (!lean) return;
     for (let i = 1; i < 16; i++) await stub().enqueue({ env: e, queue: "simple", ...keyed(`k${i}`, 3_600_000) });
     // The first item is delayed a second, so the two are not started
     // together: each is stored as it is admitted, and the second throws.
@@ -430,8 +416,7 @@ describe("a run's idempotency key", () => {
     const runId = newRunId();
     const item = (key: string) => ({ env: e, queue: "simple", taskId: "boom", payload: payload(null), runId, idempotencyKey: key, delay: 400 });
     // The raw queue API can send a run id whose item is already here with
-    // another key; both keys then name the run, as a full shard's index of
-    // keys by run finds them.
+    // another key; both keys then name the run.
     expect(await q().enqueue(item("first"))).toEqual({ runId, deduplicated: false });
     expect(await q().enqueue(item("second"))).toEqual({ runId, deduplicated: false });
     for (const key of ["first", "second"]) {
@@ -453,7 +438,7 @@ describe("a run's idempotency key", () => {
     }
   });
 
-  it("refuses a key past the cap a lean item holds, and binds nothing of that call", { timeout: 60_000 }, async () => {
+  it("refuses a key past the cap an item holds, and binds nothing of that call", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;
     const e = fresh("keycap");
     const name = touchQueue(queueDOName(e, "simple"), ns);
@@ -461,10 +446,6 @@ describe("a run's idempotency key", () => {
     const runId = newRunId();
     const item = (key: string) => ({ env: e, queue: "simple", taskId: "simple", payload: payload({ n: 1 }), runId, idempotencyKey: key, delay: 60_000 });
     await q().enqueue(item("k0"));
-    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-      state.storage.sql.exec(`SELECT 1 FROM pragma_table_info('queue_item') WHERE name = 'idem_key'`).toArray().length > 0
-    );
-    if (!lean) return;
     for (let i = 1; i < 16; i++) expect(await q().enqueue(item(`k${i}`))).toEqual({ runId, deduplicated: false });
     await expect(q().enqueue(item("k16"))).rejects.toThrow(/at most 16 idempotency keys/);
     // The refused key names no run: a call with it alone makes a new one.
@@ -513,7 +494,7 @@ const indexRow = (runId: string, status: IndexRow["status"], at: number): IndexR
   attempts: 1,
 });
 
-describe("a lean index or tag object's retention walk", () => {
+describe("an index or tag object's retention walk", () => {
   for (const role of ["index", "tag"] as const) {
     it(`goes on from its stored place after a reset, and keeps a ${role} row created long ago until its retention from its finish runs out`, { timeout: 60_000 }, async () => {
       // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
@@ -527,9 +508,6 @@ describe("a lean index or tag object's retention walk", () => {
         role === "index" ? s().upsertIndexRun!({ env: e, key, row: r }) : s().upsertTagRun!({ env: e, key, row: r });
       const write = () => waitFor(() => upsert(indexRow(newRunId(), "running", Date.now())), () => true);
       await write();
-      const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-        state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
-      );
       // 300 live rows, then 300 expired ones, all created an hour ago.
       const old = Date.now() - 3_600_000;
       const id = (p: string, i: number) => `run_${p}${String(i).padStart(3, "0")}`;
@@ -557,14 +535,12 @@ describe("a lean index or tag object's retention walk", () => {
       // read it stores its place, since rows it kept are what a reset would
       // read again.
       await write();
-      if (lean) expect(await place()).toEqual([old, id("a", 199)]);
+      expect(await place()).toEqual([old, id("a", 199)]);
       await reset(raw(ns, name));
       // After the reset the walk goes on from that place, not the front.
       await write();
-      if (lean) {
-        expect(await count("run_b%")).toBe(200);
-        expect(await place()).toEqual([old, id("b", 99)]);
-      }
+      expect(await count("run_b%")).toBe(200);
+      expect(await place()).toEqual([old, id("b", 99)]);
       for (let i = 0; i < 8 && (await count("run_b%")) > 0; i++) await write();
       expect(await count("run_b%")).toBe(0);
       expect(await count("run_a%")).toBe(300);
@@ -586,7 +562,7 @@ describe("a lean index or tag object's retention walk", () => {
   }
 });
 
-describe("a lean index shard's retention walk across resets", () => {
+describe("an index shard's retention walk across resets", () => {
   // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
   const BATCH = 200;
   /** The stated bound: a row is gone within this many passes of expiring, with at most `rows` in range. */
@@ -603,9 +579,6 @@ describe("a lean index shard's retention walk across resets", () => {
         () => true
       );
     await write();
-    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-      state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
-    );
     // Old live rows, then expired failed rows created after them.
     const old = Date.now() - 3_600_000;
     const id = (p: string, i: number) => `run_${p}${String(i).padStart(4, "0")}`;
@@ -621,11 +594,11 @@ describe("a lean index shard's retention walk across resets", () => {
       );
     // Out of the interval the first write started.
     await sleep(700);
-    return { ns, name, write, lean, old, id, left };
+    return { ns, name, write, old, id, left };
   };
 
   it("prunes every expired row when each write lands in a fresh instance", { timeout: 90_000 }, async () => {
-    const { ns, name, write, lean, left } = await setup("walkcold", 300, 50);
+    const { ns, name, write, left } = await setup("walkcold", 300, 50);
     // The walk reads a batch past its stored place on every pass and stores
     // the place it reached, so the failed rows behind 300 live ones go on the
     // second pass, within the stated bound.
@@ -636,12 +609,11 @@ describe("a lean index shard's retention walk across resets", () => {
       writes++;
     }
     expect(await left("run_f%")).toBe(0);
-    if (lean) expect(writes).toBeLessThanOrEqual(Math.min(2, bound(300 + 50 + 1)));
+    expect(writes).toBeLessThanOrEqual(Math.min(2, bound(300 + 50 + 1)));
   });
 
   it("deletes a row that expired behind its place within the bound, with a reset before every write", { timeout: 90_000 }, async () => {
-    const { ns, name, write, lean, old, id, left } = await setup("walkbehind", 500, 0);
-    if (!lean) return;
+    const { ns, name, write, old, id, left } = await setup("walkbehind", 500, 0);
     // The walk is already past every live row, and a finished row lands among
     // them, behind it. Only a lap from the front reaches it, and the lap has
     // to survive the reset that follows its end.
@@ -664,7 +636,7 @@ describe("a lean index shard's retention walk across resets", () => {
   });
 });
 
-describe("a lean index shard's wait between retention laps", () => {
+describe("an index shard's wait between retention laps", () => {
   it("is kept across resets: once a lap ends, a fresh instance's write neither walks nor stores a place", { timeout: 90_000 }, async () => {
     // RUNMILL keeps the default retention, 14 days completed and 60 failed,
     // so the walk reads rows listed more than 14 days ago and waits 14 hours
@@ -680,10 +652,6 @@ describe("a lean index shard's wait between retention laps", () => {
         () => true
       );
     await write();
-    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-      state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
-    );
-    if (!lean) return;
     // 500 live runs created 20 days ago: kept, and more than one pass reads.
     const old = Date.now() - 20 * 86_400_000;
     await runInDurableObject(raw(ns, name), async (_i, state) => {
@@ -732,7 +700,7 @@ describe("a lean index shard's wait between retention laps", () => {
   });
 });
 
-describe("a lean index shard's retention walk under two retention periods", () => {
+describe("an index shard's retention walk under two retention periods", () => {
   it("reads to the shorter period's cutoff: a completed row listed between the two cutoffs goes, a failed one stays", { timeout: 60_000 }, async () => {
     // RUNMILL keeps completed runs 14 days and failed runs 60. A run listed
     // 20 days ago and finished 15 days ago is past the completed cutoff and
@@ -748,10 +716,6 @@ describe("a lean index shard's retention walk under two retention periods", () =
         () => true
       );
     await write();
-    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
-      state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
-    );
-    if (!lean) return;
     const day = 86_400_000;
     const created = Date.now() - 20 * day;
     const finished = Date.now() - 15 * day;
@@ -913,7 +877,7 @@ describe("an alarm storage reports that will never fire", () => {
   });
 });
 
-describe("a lean schedule's tick times", () => {
+describe("a schedule's tick times", () => {
   it("are one row, and read back after a reset as the next tick and the last", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;
     const e = fresh("ticks");
@@ -933,12 +897,11 @@ describe("a lean schedule's tick times", () => {
     expect(ticked.nextTick).toBe(before.nextTick! + 60_000);
     const rows = await runInDurableObject(raw(ns, scheduleDOName(e, key)), async (_i, state) =>
       state.storage.sql
-        .exec(`SELECT key FROM _rm_meta WHERE key IN ('next_tick', 'last_tick', 'sched_ticks') ORDER BY key`)
+        .exec(`SELECT key FROM _rm_meta WHERE key LIKE '%tick%' ORDER BY key`)
         .toArray()
         .map((r) => r.key)
     );
-    const lean = rows.includes("sched_ticks");
-    expect(rows).toEqual(lean ? ["sched_ticks"] : ["last_tick", "next_tick"]);
+    expect(rows).toEqual(["sched_ticks"]);
     await reset(raw(ns, scheduleDOName(e, key)));
     const after = await waitFor(() => s().scheduleState(), () => true);
     expect([after.nextTick, after.lastTick]).toEqual([ticked.nextTick, ticked.lastTick]);
