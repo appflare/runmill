@@ -175,8 +175,8 @@ export interface VersionRow {
  * is when the run was first listed, which keys the row there and orders it.
  */
 export interface IndexState {
-  at?: string;
-  listedAt?: number;
+  at: string;
+  listedAt: number;
 }
 
 export function attemptRecord(r: AttemptRow): RunAttemptRecord {

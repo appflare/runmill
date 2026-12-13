@@ -5712,12 +5712,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Where the run's index row is, and the time that keys it there, as its
-     * start recorded them. A run row without them, which only rung 32 of the
-     * ladder leaves, lists under its creation time.
+     * start recorded them on the run record.
      */
     #indexPlace(run: RunRow): { name: string; listedAt: number } {
-      const listedAt = run.indexState.listedAt ?? run.createdAt;
-      return { name: run.indexState.at ?? this.#indexTarget(run.id, listedAt).name, listedAt };
+      return { name: run.indexState.at, listedAt: run.indexState.listedAt };
     }
 
     /**
