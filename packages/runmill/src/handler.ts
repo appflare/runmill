@@ -49,6 +49,7 @@ import {
   MAX_TOKEN_ID_LENGTH,
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
+  validateRunLabels,
   type AppManifest,
   type BatchMemberSpec,
 } from "@runmill/engine";
@@ -476,6 +477,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         body = text.trim() === "" ? {} : JSON.parse(text);
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
+      }
+      // A tag, concurrency key or idempotency key the engine would refuse is
+      // the caller's to fix: say so with the engine's own words, before the
+      // queue object refuses it with an error this side cannot tell apart.
+      try {
+        validateRunLabels(body.tags, body.concurrencyKey, body.idempotencyKey);
+      } catch (err) {
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
       }
       const payload =
         body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;

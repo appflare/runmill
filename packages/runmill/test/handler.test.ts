@@ -383,6 +383,22 @@ describe("HTTP handler", () => {
     expect(unknown.status).toBe(404);
   });
 
+  it("answers a trigger with a label the engine refuses with a 400 and the engine's message", async () => {
+    const trigger = (extra: Record<string, unknown>) =>
+      api("/api/tasks/expense/trigger", {
+        method: "POST",
+        body: JSON.stringify({ payload: { key: "label-check", amount: 1 }, ...extra }),
+      });
+    const key = await trigger({ idempotencyKey: "k".repeat(513) });
+    expect(key.status).toBe(400);
+    expect(((await key.json()) as { error: string }).error).toBe(
+      "invalid idempotency key of 513 characters; expected at most 512"
+    );
+    const tag = await trigger({ tags: ["t".repeat(129)] });
+    expect(tag.status).toBe(400);
+    expect(((await tag.json()) as { error: string }).error).toMatch(/^invalid tag "t+"; expected 1 to 128 characters$/);
+  });
+
   it("refuses a waitpoint id longer than 512 characters with a 400", async () => {
     const res = await api(`/api/waitpoints/${"w".repeat(513)}/complete`, {
       method: "POST",
