@@ -141,7 +141,7 @@ export type BulkDoneDetail = "canceled-before-start";
  * the environment comes from the action's own object and there is no limit,
  * because a filter action takes every run that matches.
  *
- * `since` and `until` are inclusive `updatedAt` bounds in epoch milliseconds.
+ * `since` and `until` are inclusive `createdAt` bounds in epoch milliseconds.
  * Omitting them sweeps the last `BULK_DEFAULT_WINDOW_MS`, and whatever bounds
  * the action resolved are recorded on the record.
  */
@@ -182,7 +182,7 @@ export interface BulkRecord {
   failed: number;
   /** Members with no outcome yet: `matched - done - skipped - failed`. */
   pending: number;
-  /** Inclusive `updatedAt` bounds this action swept. Absent for a selection. */
+  /** Inclusive `createdAt` bounds this action swept. Absent for a selection. */
   resolvedSince?: number;
   resolvedUntil?: number;
   createdAt: number;

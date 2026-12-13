@@ -80,7 +80,7 @@ export interface BatchesListOptions {
 
 export interface BatchGetOptions {
   /**
-   * Member runs to return with the headline, newest activity first. Defaults
+   * Member runs to return with the headline, newest created first. Defaults
    * to 100, at most 1,000 (`MAX_LIST_LIMIT`), like a run listing. Page every
    * member with `runs.list({ batchKey })`.
    */
