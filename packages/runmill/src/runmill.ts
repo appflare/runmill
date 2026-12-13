@@ -104,9 +104,12 @@ export interface RunmillConfig {
    */
   batch?: RunmillOptions["batch"];
   /**
-   * Bulk action pacing: index targets scanned per resolve tick (8) and targets
-   * canceled or replayed per drain tick (100). Neither caps how many runs an
-   * action may cover; both decide how the work is spread out.
+   * Bulk action pacing: index targets scanned per resolve tick
+   * (`resolveSlice`, 8), targets canceled or replayed per drain tick
+   * (`actChunk`, 100), and how many of those are in flight at once
+   * (`actConcurrency`, 16). None caps how many runs an action may cover;
+   * they decide how the work is spread out. `actChunk` and `actConcurrency`
+   * are at most 166.
    */
   bulk?: RunmillOptions["bulk"];
   /**

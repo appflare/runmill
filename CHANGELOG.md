@@ -132,16 +132,15 @@ describes what this release does rather than what it changes.
 - **A bulk action acts on up to 16 targets at once**, set by
   `createRunmill({ bulk: { actConcurrency } })`, a whole number from 1 to 166;
   `bulk.actChunk` has the same ceiling, so a tick stays inside its 1,000
-  subrequests. A tick takes no new target after five seconds.
-  Outcomes are recorded as they arrive, every target still reaches exactly
-  one, and a target whose call fails for good is recorded as failed without
-  holding up the rest. An abort starts no target once it lands; the targets already in
-  flight finish and keep their outcome. A `bulk.kick`
-  (`POST /api/bulk/:id/kick`) that arrives while a tick is running waits for
-  that tick instead of starting a second one. Each member's outcome is
-  written as it arrives; the record's `done`, `skipped` and `failed` move once
-  a tick, so the action writes two rows per target to its own object rather
-  than three. See
+  subrequests. A tick takes no new target after five seconds. Outcomes are
+  recorded as they arrive, every target reaches exactly one, and a target
+  whose call fails for good is recorded as failed without holding up the
+  rest. An abort starts no target once it lands; the targets already in
+  flight finish and keep their outcome, and the action is not settled under
+  them. The record's `done`, `skipped` and `failed` move once a tick, so the
+  action writes two rows per target to its own object, and a tick reads its
+  chunk of members and a few rows besides, about 300 at the default chunk,
+  however large the action is. See
   [Limits: Batches and bulk actions](apps/web/content/docs/reference/limits.mdx).
 - **A failing callee slows a bulk action down instead of failing its
   targets.** A target whose call fails with a transient error stays pending,
@@ -153,7 +152,12 @@ describes what this release does rather than what it changes.
   from the action and the run it replays (`deriveBulkReplayRunId`), so a
   target the action acts on again, because its object restarted after the
   enqueue and before the outcome was written, names the replay it already
-  made instead of starting a second one.
+  made instead of starting a second one. This holds while the replay or its
+  queue item exists, on the same queue shard count.
+- **A bulk cancel the action repeats is `done`.** The action names itself in
+  the cancel and the run records it, so a cancel sent again after its answer
+  was lost finds the run canceled by this action and records the target
+  `done`, not `skipped` as already terminal.
 
 ### Waitpoints
 
