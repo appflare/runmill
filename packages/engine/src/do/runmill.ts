@@ -5469,6 +5469,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             regs,
           });
         }
+        // The record is in key-value storage and the rows below in SQL: one
+        // status write all the same, which a fault between them undoes whole.
+        if (!this.#coupledWriteFault("run-status")) return;
         if (terminal) {
           // A run stopped from outside may have an attempt open in the
           // history an engine before format 32 kept.

@@ -37,6 +37,9 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  * record written by an engine that had neither the transaction nor the recount,
  * which is the only way to reach the heal-on-read paths now that a live drift
  * is repaired the moment it appears.
+ *
+ * `run-status` is a run's status write: its record, in key-value storage,
+ * and the SQL rows the same change removes (see `#update`).
  */
 export type CoupledWriteSite =
   | "bulk-outcome"
@@ -45,7 +48,8 @@ export type CoupledWriteSite =
   | "batch-outcome"
   | "batch-create"
   | "batch-repair"
-  | "queue-admit";
+  | "queue-admit"
+  | "run-status";
 
 export interface CoupledWriteArgs {
   env: string;

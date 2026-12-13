@@ -24,7 +24,7 @@ import {
 } from "../src/index";
 import { MAX_ERROR_MESSAGE, MAX_ERROR_STACK } from "../src/serialize";
 import { MemoRows } from "../src/do/run-store";
-import { setAlarmFault } from "../src/test-hooks";
+import { setAlarmFault, setCoupledWriteInjector } from "../src/test-hooks";
 import { editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
@@ -41,7 +41,7 @@ interface RunStub {
   completeWaitpoint(
     tokenId: string,
     resultJson: string,
-    opts?: { delivery?: string }
+    opts?: { delivery?: string; keepIfEarly?: boolean }
   ): Promise<boolean | string>;
   destroy(): Promise<{ destroyed: boolean }>;
   recordChildren(args: {
@@ -113,6 +113,51 @@ describe("a write to both stores in one transaction", () => {
     expect(seen.thrown).toContain("between the writes");
     expect(seen.inside).toEqual({ kv: [], rows: 0 });
     expect(seen.outside).toEqual({ kv: ["first"], rows: 1 });
+  });
+});
+
+describe("a status write that fails between its two stores", () => {
+  // A cancel writes the run's record, in key-value storage, and removes the
+  // completions the run kept (`kept_completion`), in SQL: one change. A fault
+  // between the two keeps neither, and the object then answers from what is
+  // stored, not from the record it held in memory for the write.
+  it("keeps neither, and the next read sees the record as it was", async () => {
+    const envName = `kv-status-tx-${++seq}`;
+    const runId = `run_kvstatustx${seq}` as RunId;
+    const name = runDOName(envName, runId);
+    const stub = () => raw(env.RUNMILL, name) as unknown as RunStub;
+    const parked = await stub().start({
+      env: envName,
+      runId,
+      taskId: "gate-echo",
+      payload: superjson.stringify({ token: `tok-status-tx-${seq}` }),
+    });
+    expect(parked.status).toBe("waiting");
+    // A child's completion that came before the wait it is for is kept.
+    expect(
+      await stub().completeWaitpoint(`$child:run_early${seq}`, superjson.stringify(1), { keepIfEarly: true })
+    ).toBe(true);
+    const stored = () =>
+      runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => ({
+        status: readRun(state)?.status,
+        kept: state.storage.sql.exec(`SELECT COUNT(*) AS n FROM kept_completion`).one().n,
+      }));
+    expect(await stored()).toEqual({ status: "waiting", kept: 1 });
+
+    setCoupledWriteInjector((args) =>
+      args.env === envName && args.site === "run-status" ? new Error("between the stores") : undefined
+    );
+    try {
+      await expect(stub().cancel()).rejects.toThrow("between the stores");
+    } finally {
+      setCoupledWriteInjector(undefined);
+    }
+    expect(await stored()).toEqual({ status: "waiting", kept: 1 });
+    // The same instance, which held the canceled record while it wrote it.
+    expect((await stub().getState()).status).toBe("waiting");
+
+    expect(await stub().cancel()).toMatchObject({ canceled: true });
+    expect(await stored()).toEqual({ status: "canceled", kept: 0 });
   });
 });
 
