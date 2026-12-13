@@ -6117,16 +6117,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async destroy(): Promise<RunDestroyResult> {
       this.#ensure();
-      if (!this.#named()) {
+      if (this.#named()) this.#assertRole("run", "destroy");
+      const run = this.#named() ? this.#loadRun() : undefined;
+      if (run === undefined) {
         // A run canceled before dispatch holds only a cancellation record, and
-        // a name that was never used holds nothing at all.
+        // a name that was never used, or only named in memory by a call that
+        // wrote nothing, holds nothing at all.
         const held = this.#cancelRecord() !== undefined;
         await this.#clearStorage();
         return { destroyed: held, tags: [], tokenIds: [] };
       }
-      this.#assertRole("run", "destroy");
       const env = this.#who().env;
-      const run = this.#loadRun();
       const tokenIds = this.#memo()
         .all()
         .flatMap((entry) =>
@@ -6134,10 +6135,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             ? [entry.tokenId]
             : []
         );
-      const tags = run?.tags ?? [];
-      if (run) await this.#archiveRun(env, run);
+      await this.#archiveRun(env, run);
       await this.#wipeRun(env, run);
-      return { destroyed: true, tags, tokenIds };
+      return { destroyed: true, tags: run.tags, tokenIds };
     }
 
     /**

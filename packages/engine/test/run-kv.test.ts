@@ -264,6 +264,21 @@ describe("a run object's format", () => {
     expect(await holdings(env.RUNMILL, name)).toEqual({ schema: [], keys: [] });
   });
 
+  it("is what a destroy reports as held, on an object only named in memory", async () => {
+    const envName = `kv-destroy-named-${++seq}`;
+    const stub = (runId: RunId) => raw(env.RUNMILL, runDOName(envName, runId)) as unknown as RunStub;
+    // Nothing: named by a call that wrote nothing.
+    const bare = `run_kvbare${seq}` as RunId;
+    await stub(bare).recordChildren({ env: envName, runId: bare, children: [] });
+    expect(await stub(bare).destroy()).toMatchObject({ destroyed: false });
+    // A cancel stub, then the same naming call.
+    const held = `run_kvheld${seq}` as RunId;
+    await stub(held).cancel();
+    await stub(held).recordChildren({ env: envName, runId: held, children: [] });
+    expect(await stub(held).destroy()).toMatchObject({ destroyed: true });
+    expect(await holdings(env.RUNMILL, runDOName(envName, held))).toEqual({ schema: [], keys: [] });
+  });
+
   it("is not needed by a report of children that reaches no run: it writes nothing", async () => {
     const envName = `kv-fmt-${++seq}`;
     const child = { runId: "run_kvfmtchild" as RunId, taskId: "simple", createdAt: Date.now() };
