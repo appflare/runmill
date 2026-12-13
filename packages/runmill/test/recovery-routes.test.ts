@@ -161,24 +161,18 @@ describe("a deployment meeting storage a newer engine wrote", () => {
 
 describe("an unexpected failure", () => {
   it("answers 500 as JSON rather than an HTML error page", async () => {
-    // An over-long tag is validated by the queue object, not by the trigger
-    // route, so the error comes back from a Durable Object and matches none of
-    // the cases that route classifies by hand. That makes it a real example of
-    // the thing being tested: whatever reaches the handler unclassified, the
-    // caller still gets JSON. What is pinned here is the shape, not the status.
-    // (This particular error deserves a 400, since it is a caller mistake and
-    // not a fault. Classifying the engine's validation errors that way is worth
-    // doing and is not part of this change.)
+    // A `payloadSuperjson` that does not parse throws where the trigger route
+    // classifies nothing, so it reaches the handler's last resort, which is
+    // the thing being tested: whatever arrives there unclassified, the caller
+    // still gets JSON. What is pinned is the shape, not the status. (The
+    // over-long tag this used to send is now refused by the route with 400.)
     const res = await api("/api/tasks/signup/trigger", {
       method: "POST",
-      body: JSON.stringify({
-        payload: { email: "tags@example.com" },
-        tags: ["x".repeat(400)],
-      }),
+      body: JSON.stringify({ payloadSuperjson: "{not json" }),
     });
     expect(res.status).toBe(500);
     const body = await expectJson(res);
-    expect(String(body.error)).toMatch(/invalid tag/);
+    expect(String(body.error)).toMatch(/JSON/);
     // Not the version refusal, which has a status of its own.
     expect(String(body.error)).not.toMatch(/storage format is v/);
   });
