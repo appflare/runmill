@@ -7853,8 +7853,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         case "outcome": {
           const rewake = await this.#passHere(pass, async () => {
             this.#markSession(pass, { state: "ended", endedAt: now });
+            // A failure and a body retry both carry the app's error.
             const outcome =
-              frame.outcome.type === "failed" ? { ...frame.outcome, error: boundError(frame.outcome.error) } : frame.outcome;
+              frame.outcome.type === "failed" ||
+              (frame.outcome.type === "suspended" && frame.outcome.error !== undefined)
+                ? { ...frame.outcome, error: boundError(frame.outcome.error!) }
+                : frame.outcome;
             return this.#settlePass(run, attempt, outcome, pass);
           });
           await this.#afterPass(rewake);

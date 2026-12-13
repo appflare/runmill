@@ -1596,6 +1596,11 @@ export const appControl: {
   deploymentId?: string;
   /** Leave the clock off step frames, as an app on an SDK before it does. */
   stepsWithoutAt?: boolean;
+  /**
+   * Replace the name and message of every error the app sends with text of
+   * these lengths, as an app on an SDK that does not cut them would send.
+   */
+  inflateErrors?: { name: number; message: number };
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
@@ -1748,6 +1753,24 @@ export const appRegistry: TaskRegistry = {
       throw new Error("app task failed");
     },
   },
+  "app-step-fails": {
+    id: "app-step-fails",
+    retry: { maxAttempts: 1 },
+    run: async (_payload: unknown, { step }: TaskContext) => {
+      await step.do("fails", { retry: { maxAttempts: 1 } }, async () => {
+        throw new Error("app step failed");
+      });
+    },
+  },
+  /** Throw from the body on its first attempt, and finish on its second. */
+  "app-retries-once": {
+    id: "app-retries-once",
+    retry: { maxAttempts: 2, backoff: "fixed", minDelay: 10, maxDelay: 10 },
+    run: async (payload: { key: string }) => {
+      if (appBump(`retry:${payload.key}`) === 1) throw new Error("first attempt");
+      return "second";
+    },
+  },
 };
 
 interface PassRunStub {
@@ -1828,8 +1851,41 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
         }),
     },
   });
-  const sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  let sent = appControl.stepsWithoutAt ? frames.pipeThrough(withoutStepAt()) : frames;
+  if (appControl.inflateErrors) sent = sent.pipeThrough(withInflatedErrors(appControl.inflateErrors));
   return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+}
+
+/** Frames whose errors carry a name and a message of the given lengths. */
+function withInflatedErrors(size: { name: number; message: number }): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  const inflate = (v: unknown): void => {
+    if (v === null || typeof v !== "object") return;
+    for (const [k, child] of Object.entries(v as Record<string, unknown>)) {
+      if (k === "error" && child !== null && typeof child === "object" && "message" in child) {
+        Object.assign(child, { name: "N".repeat(size.name), message: "m".repeat(size.message) });
+      } else {
+        inflate(child);
+      }
+    }
+  };
+  return new TransformStream({
+    transform(chunk, c) {
+      buffered += decoder.decode(chunk, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop()!;
+      for (const line of lines) {
+        const frame = line ? (JSON.parse(line) as unknown) : undefined;
+        inflate(frame);
+        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
+      }
+    },
+    flush(c) {
+      if (buffered) c.enqueue(encoder.encode(buffered));
+    },
+  });
 }
 
 /** Frames as an older SDK sends them: a step frame without its clock. */
