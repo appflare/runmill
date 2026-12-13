@@ -815,6 +815,23 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /**
+   * Throw an error whose message is 400,000 characters with one outside
+   * Latin-1, from the body or (`inStep`) from a step: stored whole, it would
+   * be about 800 KB, twice that with its stack.
+   */
+  "huge-error": {
+    id: "huge-error",
+    retry: { maxAttempts: 1 },
+    run: async (payload: { inStep?: boolean }, { step }: TaskContext) => {
+      const fail = () => {
+        throw new Error(`${"x".repeat(399_999)}€`);
+      };
+      if (payload.inStep) await step.do("fails", { retry: { maxAttempts: 1 } }, fail);
+      fail();
+    },
+  },
+
   /** Return the payload's blob: an output as large as the payload. */
   "echo-blob": {
     id: "echo-blob",

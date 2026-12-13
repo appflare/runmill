@@ -110,6 +110,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Changed
 
+- A run keeps at most 256 characters of an error's name, 8,192 of its message
+  and 16,384 of its stack, and cuts longer text with a mark saying how much
+  was cut. An error large enough that the run could not store it left the
+  run running, with nothing stored, and ran its body again on every start.
 - Run objects, queue shards, index shards, tag objects, token objects and
   schedules created at format 32 write fewer rows, which is what Cloudflare
   bills SQLite storage by. Measured locally per warm run: a run object 7 fewer

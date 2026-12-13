@@ -28,6 +28,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Limit | Value | What happens at the limit |
 | --- | --- | --- |
 | Inline payload, output, or step result (no `payloads.spillTo`) | 1 MiB serialized | Trigger rejected, or the run fails with an `EngineError` naming the option |
+| Error name, message and stack a run keeps | 256, 8,192 and 16,384 characters | Longer text is cut and ends with `… [N more characters cut]`. This holds for a run's error, a step's and an attempt's, whether the engine or an app recorded it, so an error is never too large to store |
 | Spill threshold (with `payloads.spillTo`) | 128 KiB default, configurable | Larger values move to R2; see [Large payloads](/docs/guides/large-payloads) |
 | Queue shards | 1 to 64 | `createRunmill` rejects the config |
 | Queue concurrency | default 100, no upper cap | Applies per `concurrencyKey` lane, so it is a per-tenant limit, not a global one |

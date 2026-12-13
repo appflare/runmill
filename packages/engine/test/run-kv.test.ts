@@ -17,6 +17,7 @@ import {
   type RunId,
   type RunSnapshot,
 } from "../src/index";
+import { MAX_ERROR_MESSAGE, MAX_ERROR_STACK } from "../src/serialize";
 import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
@@ -258,6 +259,37 @@ describe("an error that is not text", () => {
     expect(done.status).toBe("failed");
     expect(done.error).toMatchObject({ name: "Error", message: expect.stringContaining("a function") });
   });
+});
+
+describe("an error too large to store whole", () => {
+  // 400,000 characters with one outside Latin-1: whole, the message and its
+  // stack would take about 1.6 MB of the run record, and the settle that
+  // wrote them was refused (SQLITE_TOOBIG), leaving the run running.
+  for (const inStep of [false, true]) {
+    it(`is cut to its limit, so the run settles failed with it, thrown ${inStep ? "in a step" : "by the body"}`, async () => {
+      const envName = `kv-huge-${++seq}`;
+      const runId = `run_kvhuge${seq}` as RunId;
+      const stub = raw(env.RUNMILL, runDOName(envName, runId)) as unknown as RunStub;
+      const done = await stub.start({ env: envName, runId, taskId: "huge-error", payload: superjson.stringify({ inStep }) });
+      expect(done.status).toBe("failed");
+      // The run's error, and in a step the step's, which the run's names.
+      const errors = [done.error!];
+      if (inStep) {
+        expect(done.error!.message).toMatch(/^step "fails" failed/);
+        const failed = done.steps.find((s) => s.id === "fails");
+        expect(failed?.status).toBe("failed");
+        errors.push(failed!.error!);
+        expect(failed!.error!.message).toMatch(/… \[391808 more characters cut\]$/);
+      } else {
+        expect(done.error!.message).toMatch(/… \[391808 more characters cut\]$/);
+      }
+      for (const error of errors) {
+        expect(error.message).toMatch(/x{1000}/);
+        expect(error.message.length).toBeLessThanOrEqual(MAX_ERROR_MESSAGE + 64);
+        expect(error.stack === undefined || error.stack.length <= MAX_ERROR_STACK + 64).toBe(true);
+      }
+    });
+  }
 });
 
 describe("a runtime without key-value storage", () => {

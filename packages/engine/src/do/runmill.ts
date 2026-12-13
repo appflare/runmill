@@ -70,7 +70,7 @@ import {
   type RunTrace,
   type SpanRow,
 } from "./trace";
-import { serializeError, type SerializedError } from "../serialize";
+import { boundError, serializeError, type SerializedError } from "../serialize";
 import {
   BATCH_TASK_SAMPLE,
   DEFAULT_CONCURRENCY,
@@ -7723,7 +7723,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
           return false;
         case "step": {
+          // An app's errors are cut as this engine cuts its own (see `boundError`).
           const entry: MemoEntry = { ...frame.entry };
+          if (entry.error !== undefined) entry.error = boundError(entry.error);
           // The app's view of an entry can be older than this object's: a
           // completion that landed while the pass ran settled the entry here
           // before the app reached the wait and reported it pending. The
@@ -7760,7 +7762,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return false;
         }
         case "span":
-          this.#spanLog().event(this.#appSpans(pass, attempt), frame.span);
+          this.#spanLog().event(
+            this.#appSpans(pass, attempt),
+            frame.span.error === undefined ? frame.span : { ...frame.span, error: boundError(frame.span.error) }
+          );
           return false;
         case "log":
           this.#logSink(pass, frame.level, frame.message, frame.data);
@@ -7802,7 +7807,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         case "outcome": {
           const rewake = await this.#passHere(pass, async () => {
             this.#markSession(pass, { state: "ended", endedAt: now });
-            return this.#settlePass(run, attempt, frame.outcome, pass);
+            const outcome =
+              frame.outcome.type === "failed" ? { ...frame.outcome, error: boundError(frame.outcome.error) } : frame.outcome;
+            return this.#settlePass(run, attempt, outcome, pass);
           });
           await this.#afterPass(rewake);
           return true;
