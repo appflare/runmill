@@ -475,8 +475,8 @@ four minutes, its next failure is recorded `failed` with the error, at about
 one target every four minutes. The clock is the target's own: a tick in which
 it goes through clears it, and a different target failing starts a new one. A
 kick while the action waits is one more attempt now and does not bring the
-give-up forward, and a confirm leaves the wait alone. An error that is not transient records the target
-`failed` at once.
+give-up forward, and a confirm leaves the wait alone. An error that is not
+transient records the target `failed` at once.
 
 The rescue for lost dispatches, described under
 [queues](/docs/concepts/queues), keeps a lost dispatch from holding a

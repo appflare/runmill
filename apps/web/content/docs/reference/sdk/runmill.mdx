@@ -1673,11 +1673,13 @@ Cancels every target. A run that had already reached a terminal state is skipped
 with the reason `already-terminal`, which is not a failure: the run is stopped,
 which is what was asked. A run this action canceled itself, on a call whose
 answer was lost and which it therefore sent again, is `done`: the run records
-which action canceled it. A run id with no object behind it is skipped as
-`run-not-found`, and a run that is still queued and has never been dispatched
-looks the same, because `runs.cancel` reaches those by sweeping every queue
-shard and that costs too much to repeat per target. Every run a filter resolves
-has started, so this only affects a hand-built selection.
+which action canceled it. A run id with no object behind it, which includes a
+run still queued and never dispatched, gets a cancellation record its first
+dispatch honours, and the target is `done` with `detail:
+"canceled-before-start"`: the cancel is committed, and the run reads as
+canceled once a dispatch reaches it. A run id nothing ever enqueues keeps the
+record until it expires. A replay of a run id with no object is skipped as
+`run-not-found`.
 
 ### BulkTarget
 
@@ -1789,6 +1791,8 @@ interface BulkMemberRow {
   state: "pending" | "done" | "skipped" | "failed";
   outcome?: "done" | "skipped" | "failed";
   reason?: "already-terminal" | "run-not-found" | "aborted";
+  /** On a done cancel of a run with no object yet: the record was planted. */
+  detail?: "canceled-before-start";
   error?: { name: string; message: string };
   /** Run a replay created for this target. */
   createdRunId?: RunId;
@@ -1819,8 +1823,9 @@ bulk.confirm(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | und
 ```
 
 Lets a filter action act on what it resolved. Confirming an action that is not
-awaiting confirmation returns its record unchanged, so a double call costs
-nothing.
+awaiting confirmation changes nothing and returns its record, so a double call
+costs nothing: on an action already acting it only restores the alarm if one
+was lost, and never brings forward a tick the action is waiting for.
 
 ### bulk.abort
 
@@ -1846,6 +1851,26 @@ The one exception is a restart of the action's object while targets are in
 flight. It loses what those calls came to, so the targets stay pending, and an
 abort before the next tick records them as `aborted` although their cancel or
 replay may have happened.
+
+### bulk.kick
+
+```ts
+bulk.kick(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | undefined>
+```
+
+Runs one tick of the action now, the tick its alarm would run, and returns the
+record as that tick left it; `undefined` when no action has the id. A tick
+resolves the next slice of a filter or acts on the next chunk of targets, then
+settles and re-arms the alarm.
+
+It is the recovery for an action whose alarm was lost, as a local
+`wrangler dev` restart loses every persisted alarm: the action keeps its place
+and reads as busy with nothing to move it, and one kick restarts it. It is safe
+at any time. A kick that arrives while a tick is running waits for that tick
+and returns its record instead of starting a second one. On an action waiting
+on a failing target (`retrying`) it is one more attempt now, and it cannot
+bring forward the point at which that target is given up on. On an action
+awaiting confirmation or finished it changes nothing.
 
 ### BulkId
 
