@@ -56,7 +56,7 @@ export {
   reservedKeyPrefix,
 } from "./keys";
 export { serializeError, deserializeError, type SerializedError } from "./serialize";
-export { retryDOCall, isRetryableDOError } from "./retry-call";
+export { retryDOCall, isOverloadedDOError, isRetryableDOError } from "./retry-call";
 export {
   setStepFailureInjector,
   stepFailureInjector,

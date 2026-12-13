@@ -81,9 +81,9 @@ export const BULK_ACT_MAX = 166;
 export const BULK_TICK_MS = 5_000;
 
 /**
- * How long one target's call may keep failing with a transient error (a reset,
- * an overloaded object, a lost connection) before the target is recorded
- * `failed`, measured from the first failure of that target.
+ * How long one target's call may keep failing with a transient error (one
+ * `isRetryableDOError` or `isOverloadedDOError` accepts) before the target is
+ * recorded `failed`, measured from the first failure of that target.
  *
  * A transient fault on the far side is not the target's outcome. The target
  * stays pending, the tick takes no new targets, and the action waits, so a

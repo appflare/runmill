@@ -1626,8 +1626,9 @@ request open for the work. A filter action then pauses at
 proceeds or `bulk.abort` discards it. A selection action skips that pause,
 because its caller already chose the runs.
 
-A target whose call fails with an error the engine treats as transient (an
-overloaded or reset object, a dropped connection) is not failed: it stays
+A target whose call fails with an error the engine treats as transient (one
+that says `retryable` or `overloaded`, a reset or invalidated object, storage
+no longer accessible, or `SQLITE_NOMEM`) is not failed: it stays
 pending, the record names it under `retrying`, and the action backs off,
 waiting as long as the target has been failing, from a second up to a minute.
 A target that has itself been failing for four minutes is recorded `failed` at

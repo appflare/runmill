@@ -240,8 +240,21 @@ export function alarmFaultEnvName(): string | undefined {
  * error without reaching the target: a call that hung and failed, so the
  * caller gives up on it while other calls it sent later are still out. No
  * campaign picks it either.
+ *
+ * `overloaded` throws without reaching the target, as an object with too many
+ * requests queued answers: an error that sets `overloaded` and not
+ * `retryable`, the case Cloudflare's documentation leaves open. No campaign
+ * picks it.
  */
-export type ChaosMode = "before" | "after" | "after-retry" | "delay" | "delay-after" | "unreached" | "timeout";
+export type ChaosMode =
+  | "before"
+  | "after"
+  | "after-retry"
+  | "delay"
+  | "delay-after"
+  | "unreached"
+  | "timeout"
+  | "overloaded";
 
 export interface ChaosFault {
   /** Seed of the campaign, so a log line replays on its own. */
@@ -488,6 +501,13 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
       function faulted(fault: ChaosFault, invoke: () => unknown): Promise<unknown> {
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
+        if (fault.mode === "overloaded") {
+          return Promise.reject(
+            Object.assign(new Error(`Durable Object is overloaded. Too many requests queued. (chaos: ${where})`), {
+              overloaded: true,
+            })
+          );
+        }
         if (fault.mode === "timeout") {
           return sleep(state.config.delayMs ?? 250).then(() => Promise.reject(permanentError(where)));
         }

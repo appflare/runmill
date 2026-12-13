@@ -148,8 +148,9 @@ describes what this release does rather than what it changes.
   action waits before its next tick as long as that target has been failing,
   from a second to a minute. A target that has itself been failing for four
   minutes is recorded `failed`; a kick or a confirm meanwhile is one more
-  attempt and does not hasten that. An error that is not transient records
-  `failed` at once.
+  attempt and does not hasten that. An overloaded callee counts as transient
+  and is not sent the call again within the tick. An error that is not
+  transient records `failed` at once.
 - **A bulk replay makes one run per target.** The replay's run id is derived
   from the action and the run it replays (`deriveBulkReplayRunId`), so a
   target the action acts on again, because its object restarted after the

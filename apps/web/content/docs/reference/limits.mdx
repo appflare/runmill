@@ -457,10 +457,14 @@ cancel or replay may have happened. Bound a bulk action to what you are willing 
 several narrow actions to one enormous one, since each reports progress
 independently and each drains on its own object.
 
-**When a target's call fails.** A call is tried three times within a tick. If
-it still fails with an error Cloudflare marks as transient (an overloaded or
-reset object, a dropped connection), the target stays pending and the tick
-takes no new targets. The action records which target is blocking it, since
+**When a target's call fails.** The engine treats a call's error as transient
+when the error says `retryable` or `overloaded`, or its message says the object
+was reset or invalidated, that its storage is no longer accessible, or that
+SQLite ran out of memory (`SQLITE_NOMEM`). Any other error, such as a run that
+refuses the replay, is the target's outcome. A transient call is tried three
+times within a tick, 25 and 50 ms apart, except an overload, which is not sent
+again at once. If it still fails, the target stays pending and the tick takes
+no new targets. The action records which target is blocking it, since
 when, and the last error, and shows them on its record as `retrying`. The wait
 before the next tick is how long that target has been failing, at least a
 second and at most a minute, so the attempts come at 0, 1, 2, 4, 8, 16, 32 and
@@ -470,8 +474,8 @@ four minutes, its next failure is recorded `failed` with the error, at about
 one target every four minutes. The clock is the target's own: a tick in which
 it goes through clears it, and a different target failing starts a new one. A
 kick or a confirm while the action waits is one more attempt now and does not
-bring the give-up forward. An error that is not transient, such as a run that
-refuses the replay, records the target `failed` at once.
+bring the give-up forward. An error that is not transient records the target
+`failed` at once.
 
 The rescue for lost dispatches, described under
 [queues](/docs/concepts/queues), keeps a lost dispatch from holding a

@@ -14,6 +14,8 @@ import {
   chaosFaults,
   chaosMethodCounts,
   chaosPeakInFlight,
+  isOverloadedDOError,
+  isRetryableDOError,
   newBulkId,
   BULK_ACT_MAX,
   BULK_GIVE_UP_MS,
@@ -296,6 +298,29 @@ describe("bulk targets acted on at once", () => {
     const aborted = await driven(wide, bulkId);
     expect(aborted.status).toBe("aborted");
     expect(aborted.retrying).toBeUndefined();
+  });
+
+  it("waits on an overloaded callee, without sending it the call again at once", { timeout: 90_000 }, async () => {
+    // Every cancel is refused as an overloaded object refuses it: an error
+    // that says overloaded and not retryable. That is the callee's trouble,
+    // not the targets' outcome, and Cloudflare advises against an immediate
+    // retry: each of the four calls out is sent once, and the action backs off.
+    const wide = env.RUNMILL_BULK_WIDE;
+    const ids = unstarted(12);
+    arm({ rate: 1, modes: ["overloaded"], roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", ids);
+    const record = (await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId }))!;
+    expect([record.done, record.skipped, record.failed]).toEqual([0, 0, 0]);
+    expect(record.retrying).toMatchObject({ runId: ids[0] });
+    expect(record.retrying!.error.message).toContain("overloaded");
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(4);
+    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(0);
+    await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
+    // Every other caller of retryDOCall sees such an error as it always has:
+    // not one to retry, so it throws at once.
+    const overload = Object.assign(new Error("Durable Object is overloaded."), { overloaded: true });
+    expect(isOverloadedDOError(overload)).toBe(true);
+    expect(isRetryableDOError(overload)).toBe(false);
   });
 
   it("gives up on a target only once it has itself been failing for four minutes", { timeout: 90_000 }, async () => {

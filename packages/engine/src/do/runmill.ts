@@ -84,7 +84,7 @@ import {
 } from "./model";
 
 import { ensureFormat, refuseNewerFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT, type Migration } from "../storage/format";
-import { isRetryableDOError, retryDOCall } from "../retry-call";
+import { isOverloadedDOError, isRetryableDOError, retryDOCall } from "../retry-call";
 import {
   alarmDropped,
   alarmFaultEnvName,
@@ -1549,6 +1549,22 @@ interface RunCancelStubApi {
  * and so does an abort.
  */
 const BULK_BLOCKED_KEY = "bulk_blocked";
+
+/**
+ * Whether a bulk target's call is worth another try within the tick: an error
+ * `retryDOCall` retries, unless it is an overload, which Cloudflare advises
+ * against sending again at once and which goes straight to the action's own
+ * backoff instead (see `isOverloadedDOError`).
+ */
+const bulkRetriesAtOnce = (err: unknown): boolean => isRetryableDOError(err) && !isOverloadedDOError(err);
+
+/**
+ * Whether a bulk target's failed call is trouble on the callee's side that the
+ * action waits out, rather than the target's outcome: an error `retryDOCall`
+ * retries (a reset, SQLite memory pressure, an error that says `retryable`), or
+ * an overload.
+ */
+const isBulkTransient = (err: unknown): boolean => isRetryableDOError(err) || isOverloadedDOError(err);
 
 /** What `BULK_BLOCKED_KEY` holds: the record's `retrying`, and the member's ordinal. */
 interface BulkBlocked extends BulkRetrying {
@@ -16249,7 +16265,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           name: err instanceof Error ? err.name : "Error",
           message: err instanceof Error ? err.message : String(err),
         };
-        if (isRetryableDOError(err) && !giveUp) {
+        if (isBulkTransient(err) && !giveUp) {
           console.warn(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} met a transient fault; waiting`, err);
           return { fault: error };
         }
@@ -16307,7 +16323,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // The cancel names this action, so a repeat of it, after a reset cut
         // off the outcome of the first, is told from a cancel by someone else.
         const bulkId = this.#who().key;
-        const result = await retryDOCall(() => runStub().cancel({ by: bulkId }));
+        const result = await retryDOCall(() => runStub().cancel({ by: bulkId }), 3, bulkRetriesAtOnce);
         if (result.pending) {
           // No object held this run, so the record is what was planted. The
           // target is done: the cancel is committed and the dispatch cannot
@@ -16324,7 +16340,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       let source: ReplaySource;
       try {
-        source = await retryDOCall(() => runStub().replaySource());
+        source = await retryDOCall(() => runStub().replaySource(), 3, bulkRetriesAtOnce);
       } catch (err) {
         if (!isMissingRunError(err)) throw err;
         return { outcome: "skipped", reason: "run-not-found" };
@@ -16354,7 +16370,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           replayOf: runId,
           scheduleTick: source.scheduleTick,
         });
-      });
+      }, 3, bulkRetriesAtOnce);
       return { outcome: "done", taskId: source.taskId, createdRunId: enqueued.runId };
     }
 

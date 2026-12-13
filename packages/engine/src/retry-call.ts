@@ -32,14 +32,39 @@ export function isRetryableDOError(err: unknown): boolean {
   );
 }
 
-export async function retryDOCall<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+/**
+ * An error a Durable Object answers with when it has too many requests queued.
+ * workerd marks it with `overloaded`, set by a test of its own rather than by
+ * the one that sets `retryable`, and Cloudflare's documentation does not say
+ * whether an overload carries both. Its guidance is not to send an overloaded
+ * object the request again at once, which a quick retry would.
+ *
+ * `isRetryableDOError` does not look at it, so `retryDOCall` retries an
+ * overloaded error only if it also carries `retryable`, and otherwise throws
+ * it at once. A caller with a backoff of its own (a bulk action) classes it as
+ * transient with this, and goes straight to that backoff.
+ */
+export function isOverloadedDOError(err: unknown): boolean {
+  return typeof err === "object" && err !== null && (err as { overloaded?: boolean }).overloaded === true;
+}
+
+/**
+ * Call `fn`, and call it again up to `attempts` times in all after an error
+ * `retryable` says is worth another try at once (by default
+ * `isRetryableDOError`), 25 ms and then 50 ms apart.
+ */
+export async function retryDOCall<T>(
+  fn: () => Promise<T>,
+  attempts = 3,
+  retryable: (err: unknown) => boolean = isRetryableDOError
+): Promise<T> {
   let lastErr: unknown;
   for (let i = 0; i < attempts; i++) {
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
-      if (!isRetryableDOError(err) || i === attempts - 1) throw err;
+      if (!retryable(err) || i === attempts - 1) throw err;
       await new Promise((r) => setTimeout(r, 25 * (i + 1)));
     }
   }
