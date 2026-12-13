@@ -371,7 +371,9 @@ async function scheduleTicks(): Promise<Measurement[]> {
     // A whole tick: a run whose identity and retention are both in this window.
     const whole = (rows: MeterRow[]) => {
       const born = new Set(
-        rows.filter((r) => r.role === "run" && (r.metaKey === "object" || r.metaKey === "do_role")).map((r) => r.obj)
+        rows
+          .filter((r) => r.role === "run" && (r.metaKey === "format_version" || r.metaKey === "do_role"))
+          .map((r) => r.obj)
       );
       return rows.some((r) => setsPruneAt(r) && born.has(r.obj));
     };
@@ -494,8 +496,8 @@ export async function pruneScenario(): Promise<Measurement[]> {
  *   everything after that commit in the same call is "duties". A pass that
  *   resumes a parked run is "resume" until its body sets a mark.
  */
-/** `_rm_meta` keys that hold an object's identity: one row from format 32, three before. */
-export const IDENTITY_KEYS = new Set(["object", "do_env", "do_role", "do_key"]);
+/** `_rm_meta` keys that hold an object's identity before format 32. From 32 it rides on the format row, counted with the schema. */
+export const IDENTITY_KEYS = new Set(["do_env", "do_role", "do_key"]);
 
 export function phaseOf(r: MeterRow, dutyEntered: Set<number>): string {
   if (r.schema) return "schema";

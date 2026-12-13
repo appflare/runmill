@@ -24,23 +24,23 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 28, or 29 when the run's dispatch opens a new queue depth bucket
+ * Measured 26, or 27 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 29;
+const WARM_BUDGET = 27;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 71, or 72 when the clock opens a second queue depth bucket while it runs.
+ * Measured 66, or 67 when the clock opens a second queue depth bucket while it runs.
  */
-const COLD_BUDGET = 72;
+const COLD_BUDGET = 67;
 
 /**
  * Rows the run object itself writes, schema and alarms included. Lower as
- * cuts land. A 5-step run: its schema and identity (6), the `memo` table its
- * first step creates (2), the start (1), the pass's opening (1), one row per
+ * cuts land. A 5-step run: its schema and identity (5), the `memo` table its
+ * first step creates (2), the start with its first pass open (1), one row per
  * step (5), the settle (1), the duty list's last write (1) and two alarms.
  */
-const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
+const RUN_OBJECT_BUDGET = { fiveSteps: 17, perStep: 1, trivial: 10 };
 
 /**
  * Rows the run object writes for a run that parks once and resumes, schema and
@@ -48,7 +48,7 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 19, perStep: 1, trivial: 12 };
  * token object holds it on the wait's own memo row, so it costs no more than
  * a sleep.
  */
-const PARKED_RUN_BUDGET = { sleep: 21, token: 21 };
+const PARKED_RUN_BUDGET = { sleep: 19, token: 17 };
 
 /**
  * Memo rows a parent writes for each further child it awaits in turn: the
@@ -71,7 +71,7 @@ const WAKE_RUN_ROW_READS = 12;
  * Lower as cuts land.
  */
 const SHARED_BUDGET: Record<string, Record<string, number>> = {
-  "trivial run": { queue: 5, index: 4 },
+  "trivial run": { queue: 4, index: 4 },
   "5 steps": { queue: 5, index: 4 },
   // Parked on the queue for the sleep, and back.
   "wait.for sleep": { queue: 10, index: 6 },
@@ -96,7 +96,7 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
   "waits for a slot": { queue: 21, index: 8 },
   // A parent and the three children it awaits, admitted as they are enqueued.
   batch: { queue: 32, index: 18 },
-  "bulk replay": { queue: 5, index: 4 },
+  "bulk replay": { queue: 4, index: 4 },
 };
 
 /**
@@ -111,23 +111,24 @@ const PARK_RESUME_BUDGET: Record<string, number> = {
 
 /**
  * Rows a new object of each role writes to create its storage and record its
- * identity: its eager tables and their indexes, the format row and the
- * object row. A lazy table, created when first written, is not part of it.
+ * identity: its eager tables and their indexes, and the format row, which
+ * carries the object's identity. A lazy table, created when first written, is
+ * not part of it.
  */
 const NEW_OBJECT_BUDGET: Record<string, number> = {
-  run: 6,
-  queue: 24,
-  index: 8,
-  queuedir: 6,
-  token: 4,
-  tokendir: 7,
-  tag: 8,
-  schedule: 4,
-  alert: 15,
+  run: 5,
+  queue: 23,
+  index: 7,
+  queuedir: 5,
+  token: 3,
+  tokendir: 5,
+  tag: 7,
+  schedule: 3,
+  alert: 14,
   // Each also writes a `do_role` row for engines before format 32 (see
   // `#create`).
-  schedowner: 10,
-  schedshard: 10,
+  schedowner: 9,
+  schedshard: 9,
 };
 
 // The run row check (see `setup-checks.ts`) reads the row again on every use,

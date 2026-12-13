@@ -150,6 +150,34 @@ describe("a reset at a run store write", () => {
     expect(done.interrupted?.map((p) => [p.pass, p.attempt])).toEqual([[1, 1]]);
   });
 
+  it("after the row was stored with its first pass open, runs that pass on a repeat of the start", async () => {
+    // A new run is stored with its first pass open, in one write, and its
+    // first index write goes out alongside the body. A reset before the body
+    // writes anything leaves that pass abandoned. The start again, which is
+    // what a caller retrying the start its reset failed sends, runs it: no
+    // resume is needed, and the lease watchdog is not waited for.
+    const runId: RunId = `run_store-reset-${uniq}`;
+    const key = `${testEnv}:${runId}`;
+    let reached!: () => void;
+    const there = new Promise<void>((r) => (reached = r));
+    resetHold.holds.set(key, { at: "pass open", reached });
+    const start = () =>
+      runStub(runId).start({ env: testEnv, runId, taskId: "reset-points", payload: superjson.stringify({ key }) });
+    void start().catch(() => {});
+    await there;
+    const held = await runStub(runId).getState();
+    expect(held.attempts?.map((a) => [a.attempt, a.endedAt])).toEqual([[1, undefined]]);
+    await reset(runDOName(testEnv, runId));
+    await settled(start);
+    const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
+    expect(superjson.parse(done.output!)).toBe(3);
+    expect(resetHold.bodies.get(`${key}:one`)).toBe(1);
+    expect(resetHold.bodies.get(`${key}:two`)).toBe(1);
+    // The pass the reset cut off, in the same body attempt as the one after it.
+    expect(done.attempts?.length).toBe(1);
+    expect(done.interrupted?.map((p) => [p.pass, p.attempt])).toEqual([[1, 1]]);
+  });
+
   it("inside a step, shows the step running while its pass lives, and the pass it cut off after", async () => {
     const { key, trace, done } = await resetAt("in step one", async (stub) => {
       // Nothing about the running step is stored, so the live pass is what
@@ -422,17 +450,24 @@ describe("a reset at a run store write", () => {
     await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the completion was never made");
     const memo = () =>
       runInDurableObject(object(name), async (_i, state) =>
-        state.storage.sql.exec(`SELECT key, status, took, token_reg FROM memo WHERE kind = 'token'`).one()
+        state.storage.sql.exec(`SELECT key, status, took, token_reg, span FROM memo WHERE kind = 'token'`).one()
       );
-    // The result, the delivery taken and the registration's end: one write.
+    // The result, the delivery taken, the registration's end and the end of
+    // the wait's span: one write.
     const written = await memo();
     expect(written.status).toBe("completed");
     expect(written.took).not.toBeNull();
     expect(written.token_reg).toBeNull();
+    expect(JSON.parse(String(written.span))).toMatchObject({ status: "completed", ended_at: expect.any(Number) });
     await reset(name);
     const done = await until(() => runStub(runId).getState(), (s) => s.status === "completed", "the run never finished");
     expect(superjson.parse(done.output!)).toBe("approved by reset");
+    // The pass that resumed the run found the wait settled and its span
+    // closed, and wrote nothing to the row.
     expect(await settled(memo)).toEqual(written);
+    const trace = await settled(() => runStub(runId).getTrace());
+    const wait = trace.spans.filter((sp) => sp.kind === "wait");
+    expect(wait.map((sp) => [sp.status, sp.endedAt])).toEqual([["completed", JSON.parse(String(written.span)).ended_at]]);
     // A retry of the same delivery is answered as taken, by the wait that took it.
     expect(
       await settled(() => runStub(runId).completeWaitpoint("tok-1", superjson.stringify({ ok: false }), { delivery: String(written.took) }))

@@ -107,8 +107,10 @@ const waiterRows = (key: string) =>
       .toArray()
       .map((r) => String(r.key).slice("token_waiter:".length))
   );
+// The delivery in progress is on the state row, `token_used`, which holds
+// `1` when there is none.
 const delivering = (key: string) =>
-  sql(key, (s) => s.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_delivery'`).toArray().length > 0);
+  sql(key, (s) => s.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_used' AND value <> '1'`).toArray().length > 0);
 // Completions the token object keeps for a run that registers later.
 const heldCount = (key: string) =>
   sql(key, (s) => s.exec(`SELECT key FROM _rm_meta WHERE key >= 'token_kept:' AND key < 'token_kept;'`).toArray().length);

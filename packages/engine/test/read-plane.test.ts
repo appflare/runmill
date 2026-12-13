@@ -47,6 +47,29 @@ interface RunStub {
   advanceClock(ms: number): Promise<void>;
   destroy(): Promise<unknown>;
   cancel(): Promise<unknown>;
+  resume(): Promise<unknown>;
+}
+
+/**
+ * Poll until the park of a run that has just parked has landed in `bucket`:
+ * the status is written before the park's index write is sent, so a fault
+ * set up after the status alone could catch that write.
+ */
+async function parkedIn(bucket: string, runId: RunId): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!(await rowsIn(bucket, runId)).includes("waiting")) {
+    if (Date.now() > deadline) throw new Error(`the park never landed in ${bucket}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/** Poll a run until its status is `status`. */
+async function statusOf(run: RunStub, status: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while ((await run.getState()).status !== status) {
+    if (Date.now() > deadline) throw new Error(`the run never reached ${status}`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
 }
 
 /** The statuses one index or tag object holds for `runId`. */
@@ -262,15 +285,16 @@ describe("index and tag rows under out-of-order writes", () => {
 });
 
 describe("index rows across a bucket move under a slow write", () => {
-  // `start` awaits its first index write. If that write is slow, a repeated
-  // start runs the pass meanwhile and settles the run, and when the clock has
-  // crossed a bucket by then, the settle writes into a newer bucket. The slow
+  // A new run's first index write goes out alongside its body. If that write
+  // is slow, the run can park, and when the clock has crossed a bucket by
+  // the time it settles, the settle writes into a newer bucket. The slow
   // `running` write then lands in the older bucket after the run moved on.
   // The index object orders writes inside one bucket; it cannot see across
   // buckets, so the run has to clean up behind it.
   it("leaves one finished row in the newer bucket and nothing in the older one", async () => {
     const runId = newRunId();
     const tag = `xb-${testEnv}`;
+    const token = `xb-${testEnv}`;
     const run = stub<RunStub>(runDOName(testEnv, runId));
     // Exactly the run's first index write, held back before it reaches the
     // index object.
@@ -279,22 +303,17 @@ describe("index rows across a bucket move under a slow write", () => {
       rate: 1,
       methods: ["upsertIndexRun"],
       modes: ["delay"],
-      delayMs: 1_500,
+      delayMs: 2_000,
       maxFaults: 1,
     });
-    const startArgs = { env: testEnv, runId, taskId: "simple", payload: payload({ n: 1 }), tags: [tag] };
+    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token }), tags: [tag] };
     const first = run.start(startArgs);
-    // Let the first start reach its index write.
-    const deadline = Date.now() + 5_000;
-    while (chaosFaults(testEnv).length === 0) {
-      if (Date.now() > deadline) throw new Error("the first index write was never sent");
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    const slowBucket = chaosFaults(testEnv)[0]!.target;
-    // Two buckets later, a repeated start runs the pass and settles the run.
+    const slowBucket = (await faults(1))[0]!.target;
+    await statusOf(run, "waiting");
+    // Two buckets later, the run settles while that write is still out.
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
-    await run.start(startArgs);
-    expect((await run.getState()).status).toBe("completed");
+    await run.completeWaitpoint(token, payload({ done: true }));
+    await statusOf(run, "completed");
     await first;
 
     const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
@@ -332,7 +351,7 @@ describe("index rows across a bucket move under a slow write", () => {
 describe("index rows the run must not lose or leave behind", () => {
   it("a failed write into a newer bucket leaves the older row standing for a slow write that returns after it", async () => {
     // Two writes overlap across a bucket boundary: the start's first write is
-    // slow, and a repeated start parks the run two buckets later, where every
+    // slow, and a pass two buckets later parks the run again, where every
     // write fails. When the slow write returns, the run must still have a row.
     const runId = newRunId();
     const run = stub<RunStub>(runDOName(testEnv, runId));
@@ -347,12 +366,16 @@ describe("index rows the run must not lose or leave behind", () => {
     const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `lost-${testEnv}` }) };
     const first = run.start(startArgs);
     const slowBucket = (await faults(1))[0]!.target;
-    // From here every index write fails, retries included.
-    setChaosInjector(testEnv, { seed: 2, rate: 1, methods: ["upsertIndexRun"], modes: ["before"] });
+    await parkedIn(slowBucket, runId);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
-    await run.start(startArgs);
+    // From here every index write fails, retries included: the pass's write
+    // into the newer bucket.
+    setChaosInjector(testEnv, { seed: 2, rate: 1, methods: ["upsertIndexRun"], modes: ["before"] });
+    await run.resume();
     expect((await run.getState()).status).toBe("waiting");
-    expect(chaosFaults(testEnv).length).toBeGreaterThan(0);
+    const failed = chaosFaults(testEnv);
+    expect(failed.length).toBeGreaterThan(0);
+    expect(failed.every((f) => f.target !== slowBucket)).toBe(true);
     setChaosInjector(testEnv, undefined);
     await first;
 
@@ -372,11 +395,11 @@ describe("index rows the run must not lose or leave behind", () => {
   });
 
   it("a failed move into a newer bucket does not undo a finished write to the same bucket still out", async () => {
-    // The start's first write is slow, so a repeated start runs the pass. Two
-    // buckets later the pass parks and its write moves the row to the newer
-    // bucket; that write hangs and fails. While it is out, a cancel sends the
-    // terminal write to the same bucket, which lands after the failure. The
-    // finished row must be the one listed.
+    // The start's first write is slow, and the pass parks meanwhile. Two
+    // buckets later a pass parks again and its write moves the row to the
+    // newer bucket; that write hangs and fails. While it is out, a cancel
+    // sends the terminal write to the same bucket, which lands after the
+    // failure. The finished row must be the one listed.
     const runId = newRunId();
     const run = stub<RunStub>(runDOName(testEnv, runId));
     setChaosInjector(testEnv, {
@@ -389,7 +412,7 @@ describe("index rows the run must not lose or leave behind", () => {
     });
     const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `undo-${testEnv}` }) };
     const first = run.start(startArgs);
-    await faults(1);
+    await parkedIn((await faults(1))[0]!.target, runId);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
     // The pass's `waiting` write into the newer bucket hangs and fails.
     setChaosInjector(testEnv, {
@@ -400,7 +423,7 @@ describe("index rows the run must not lose or leave behind", () => {
       delayMs: 800,
       maxFaults: 1,
     });
-    const second = run.start(startArgs).catch(() => undefined);
+    const second = run.resume().catch(() => undefined);
     const newBucket = (await faults(1))[0]!.target;
     // The cancel's write to that bucket is out when the failure returns.
     setChaosInjector(testEnv, {
@@ -424,10 +447,11 @@ describe("index rows the run must not lose or leave behind", () => {
   });
 
   it("an older write returning while the newer one is still out keeps its row until the newer one lands", async () => {
-    // The start's first write is slow; a repeated start two buckets later
-    // parks the run, and that write is slower still. When the older write
-    // returns, the newer one has not landed, so the older row is the only
-    // one the run has and has to stay; once the newer one lands it goes.
+    // The start's first write is slow and the run parks meanwhile; a pass two
+    // buckets later parks it again, and that write is slower still. When the
+    // older write returns, the newer one has not landed, so the older
+    // bucket's row is the only one the run has and has to stay; once the
+    // newer one lands it goes.
     const runId = newRunId();
     const run = stub<RunStub>(runDOName(testEnv, runId));
     setChaosInjector(testEnv, {
@@ -435,22 +459,23 @@ describe("index rows the run must not lose or leave behind", () => {
       rate: 1,
       methods: ["upsertIndexRun"],
       modes: ["delay"],
-      delayMs: 300,
+      delayMs: 1_000,
       maxFaults: 1,
     });
     const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `older-${testEnv}` }) };
     const first = run.start(startArgs);
     const oldBucket = (await faults(1))[0]!.target;
+    await parkedIn(oldBucket, runId);
     await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
     setChaosInjector(testEnv, {
       seed: 2,
       rate: 1,
       methods: ["upsertIndexRun"],
       modes: ["delay"],
-      delayMs: 1_500,
+      delayMs: 2_500,
       maxFaults: 1,
     });
-    const second = run.start(startArgs);
+    const second = run.resume();
     const newBucket = (await faults(1))[0]!.target;
     expect(newBucket).not.toBe(oldBucket);
     // The older write has returned and the newer one is still out.

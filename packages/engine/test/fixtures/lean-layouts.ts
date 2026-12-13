@@ -20,7 +20,7 @@ export interface FrozenLeanLayout {
 
 const V32_TABLES: Record<string, string[]> = {
   _rm_meta: [
-    "CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, object TEXT) WITHOUT ROWID",
   ],
   run: [
     "CREATE TABLE IF NOT EXISTS run ( id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL, output TEXT, error TEXT, run_attempts INTEGER NOT NULL DEFAULT 0, run_format INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tags TEXT, dequeued_at INTEGER, started_at INTEGER, finished_at INTEGER, info TEXT, pass INTEGER, pass_lease TEXT, dispatch_lease INTEGER, attempt TEXT, version TEXT, duties TEXT, prune_at INTEGER, index_state TEXT, pass_log TEXT ) WITHOUT ROWID",
@@ -99,7 +99,6 @@ const V32_TABLES: Record<string, string[]> = {
   ],
   token_directory: [
     "CREATE TABLE IF NOT EXISTS token_directory ( token_id TEXT PRIMARY KEY, run_id TEXT, task_id TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL, timeout_at INTEGER, updated_at INTEGER NOT NULL ) WITHOUT ROWID",
-    "CREATE INDEX IF NOT EXISTS token_directory_created ON token_directory (created_at)",
   ],
   alert_group: [
     "CREATE TABLE IF NOT EXISTS alert_group ( key TEXT PRIMARY KEY, rule_idx INTEGER NOT NULL, window_start INTEGER NOT NULL, suppressed INTEGER NOT NULL, last_event TEXT NOT NULL, digest_at INTEGER NOT NULL, acked INTEGER DEFAULT 0, snoozed_until INTEGER ) WITHOUT ROWID",

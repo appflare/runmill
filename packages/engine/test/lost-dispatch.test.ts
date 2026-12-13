@@ -61,7 +61,13 @@ interface QueueStub {
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
-  start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
+  start(opts: {
+    env: string;
+    runId: RunId;
+    taskId: string;
+    payload: string;
+    lease?: number;
+  }): Promise<RunSnapshot & { dispatchServed?: true }>;
 }
 
 interface TokenStub {
@@ -499,6 +505,188 @@ describe("a start whose run row landed without its first pass", () => {
     // A repeat once a pass has opened is the idempotent start it always was.
     await runStub(runId).start(args);
     expect((await runStub(runId).getState()).steps).toHaveLength(1);
+  });
+});
+
+describe("a new run's first pass, opened by the write that stores the run", () => {
+  /**
+   * A run whose task this Worker serves is stored with its first pass open,
+   * and its first index write goes out alongside the body. Each case here was
+   * recovered at the lost-dispatch check, or at once, while storing and
+   * opening were two writes; none may now wait for the lease watchdog.
+   */
+  const reset = (runId: RunId, reason: string) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort(reason);
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+  const holds = () => counters["hold-slot.runs"] ?? 0;
+
+  it("does not wait for a first index write that is slow", { timeout: 60_000 }, async () => {
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["upsertIndexRun"], modes: ["delay"], delayMs: 20_000, maxFaults: 1 });
+    const startedAt = Date.now();
+    const { runId } = await queue("solo").enqueue({ env: testEnv, queue: "solo", taskId: "simple", payload: payload({ n: 21 }) });
+    const snapshot = await waitFor(() => runStub(runId).getState(), (s) => s.status === "completed", LEASE_MS);
+    expect(snapshot.output).toBe(superjson.stringify(42));
+    const elapsed = Date.now() - startedAt;
+    console.log(`[first pass] slow index write: completed in ${elapsed}ms`);
+    expect(elapsed).toBeLessThan(LEASE_MS / 2);
+  });
+
+  for (const [what, reason, within] of [
+    // The queue's call fails for good, so its check of the dispatch is what
+    // finds the pass abandoned and resumes the run.
+    ["a reset the queue does not retry is rescued by its check of the dispatch", "deploy", LEASE_MS / 2],
+    // The queue's `retryDOCall` sends the start again, which runs the pass:
+    // sooner than the check could have.
+    ["a reset the queue retries is run by the repeated start", "Durable Object reset: first pass", RESCUE_MS],
+  ] as const) {
+    it(what, { timeout: 60_000 }, async () => {
+      const before = holds();
+      const startedAt = Date.now();
+      const { runId } = await queue("solo").enqueue({ env: testEnv, queue: "solo", taskId: "hold-slot", payload: payload({}) });
+      await waitFor(async () => holds(), (n) => n > before, 5_000);
+      await reset(runId, reason);
+      await waitFor(async () => holds(), (n) => n > before + 1, LEASE_MS);
+      const elapsed = Date.now() - startedAt;
+      console.log(`[first pass] ${what}: body again ${elapsed}ms after the trigger`);
+      expect(elapsed).toBeLessThan(within);
+      slotHold.release!();
+      const snapshot = await waitFor(() => runStub(runId).getState(), (s) => s.status === "completed", 10_000);
+      expect(snapshot.output).toBe(superjson.stringify("released"));
+      expect(snapshot.interrupted?.map((p) => p.pass)).toEqual([1]);
+    });
+  }
+
+  it("runs a first pass a reset cut off on a repeat of the start", { timeout: 30_000 }, async () => {
+    const runId = newRunId();
+    const args = { env: testEnv, runId, taskId: "hold-slot", payload: payload({}) };
+    const before = holds();
+    const first = runStub(runId).start(args).catch(() => undefined);
+    await waitFor(async () => holds(), (n) => n > before, 5_000);
+    await reset(runId, "deploy");
+    await first;
+    const again = runStub(runId).start(args);
+    await waitFor(async () => holds(), (n) => n > before + 1, 5_000);
+    slotHold.release!();
+    await again;
+    const snapshot = await runStub(runId).getState();
+    expect(snapshot.status).toBe("completed");
+    expect(snapshot.interrupted?.map((p) => p.pass)).toEqual([1]);
+    // A repeat once that pass settled is the idempotent start it always was.
+    await runStub(runId).start(args);
+    expect(holds()).toBe(before + 2);
+  });
+});
+
+describe("an abandoned pass, rescued only while that is safe", () => {
+  const reset = (runId: RunId, reason: string) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort(reason);
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+  const holds = () => counters["hold-slot.runs"] ?? 0;
+  const passOf = (runId: RunId) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
+      Number(state.storage.sql.exec(`SELECT pass FROM run`).toArray()[0]!.pass)
+    );
+  /** Leave the run's latest pass open and unsettled, as a reset inside it does, under `lease`. */
+  const abandonNextPass = (runId: RunId, lease: number, session?: string) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      const sql = state.storage.sql;
+      sql.exec(
+        `UPDATE run SET pass = pass + 1, pass_log = json_set(pass_log, '$.pass', pass + 1), dispatch_lease = ?`,
+        lease
+      );
+      if (session !== undefined) {
+        // An app's pass, by its own record: a session for the pass.
+        const pass = Number(sql.exec(`SELECT pass FROM run`).toArray()[0]!.pass);
+        sql.exec(`CREATE TABLE IF NOT EXISTS run_session (
+          pass INTEGER PRIMARY KEY, attempt INTEGER NOT NULL, ticket TEXT NOT NULL, app TEXT NOT NULL,
+          app_url TEXT NOT NULL, deployment_id TEXT, region TEXT, state TEXT NOT NULL,
+          dispatched_at INTEGER NOT NULL, attached_at INTEGER, last_seen_at INTEGER NOT NULL,
+          ended_at INTEGER, error TEXT, instance TEXT)`);
+        sql.exec(
+          `INSERT INTO run_session (pass, attempt, ticket, app, app_url, state, dispatched_at, attached_at, last_seen_at)
+           VALUES (?, 1, 't', 'app', 'https://app.invalid', ?, ?, ?, ?)`,
+          pass,
+          session,
+          Date.now(),
+          Date.now(),
+          Date.now()
+        );
+      }
+    });
+
+  it("rescues a body that dies as it starts once at the rescue interval, then a lease apart", { timeout: 60_000 }, async () => {
+    // Every pass is cut off as soon as its body starts, the way a body that
+    // runs its isolate out of memory is. The first is run again at the
+    // rescue interval; the run is then one that keeps dying, and each pass
+    // after waits a whole lease, as every cut-off pass once did.
+    const before = holds();
+    const startedAt = Date.now();
+    const { runId } = await queue("solo").enqueue({ env: testEnv, queue: "solo", taskId: "hold-slot", payload: payload({}) });
+    const bodies: number[] = [];
+    let seen = before;
+    while (Date.now() - startedAt < LEASE_MS - 1_500) {
+      try {
+        await waitFor(async () => holds(), (n) => n > seen, LEASE_MS - 1_500 - (Date.now() - startedAt));
+      } catch {
+        break;
+      }
+      seen = holds();
+      bodies.push(Date.now() - startedAt);
+      // "deploy" is not a reason the queue's transport retry repeats.
+      await reset(runId, "deploy");
+    }
+    console.log(`[abandoned] a body that keeps dying ran at ${bodies.join(", ")}ms inside one lease`);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]!).toBeLessThan(LEASE_MS / 2);
+    // The next is the lease watchdog's, a lease after the rescue took its own.
+    await waitFor(async () => holds(), (n) => n > seen, 2 * LEASE_MS);
+    expect(Date.now() - startedAt - bodies[1]!).toBeGreaterThan(LEASE_MS - RESCUE_MS);
+    slotHold.release!();
+    const done = await waitFor(() => runStub(runId).getState(), (s) => s.status === "completed", 10_000);
+    expect(done.interrupted?.map((p) => p.pass)).toEqual([1, 2]);
+  });
+
+  it("does not run an abandoned pass for a start older than the dispatch that opened it", { timeout: 30_000 }, async () => {
+    const runId = newRunId();
+    const args = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `late-${testEnv}` }) };
+    await runStub(runId).start({ ...args, lease: 5 });
+    expect(await passOf(runId)).toBe(1);
+    // A later dispatch, under lease 9, opened pass 2, and a reset cut it off.
+    await abandonNextPass(runId, 9);
+    await reset(runId, "deploy");
+    // A copy of a start sent under lease 7, delivered late, runs nothing.
+    const late = await runStub(runId)
+      .start({ ...args, lease: 7 })
+      .catch(() => runStub(runId).start({ ...args, lease: 7 }));
+    expect(late.dispatchServed).toBeUndefined();
+    expect(await passOf(runId)).toBe(2);
+    // The dispatch that holds the run runs it.
+    expect((await runStub(runId).start({ ...args, lease: 9 })).dispatchServed).toBe(true);
+    expect(await passOf(runId)).toBe(3);
+  });
+
+  it("knows an app's pass by its session, not by which tasks the Worker serves today", { timeout: 30_000 }, async () => {
+    // `gate` is served in-process, as a task moved from an app into the
+    // Worker by a deploy would be. A pass whose session is still live is
+    // the app's, wherever the task is served now, and is not run here.
+    const runId = newRunId();
+    const args = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `app-${testEnv}` }) };
+    await runStub(runId).start(args);
+    await abandonNextPass(runId, 9, "attached");
+    // A fresh instance, which reads the session table it now has.
+    await reset(runId, "deploy");
+    await runStub(runId).start(args).catch(() => runStub(runId).start(args));
+    expect(await passOf(runId)).toBe(2);
   });
 });
 

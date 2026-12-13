@@ -163,13 +163,16 @@ const catalogueShape = () =>
  * in place of the rowid and `idem_key`, the key it was admitted under, and has
  * its own indexes and lane triggers. Its `idem` table has no index by run id,
  * which the item's key replaces, and a lean `index_run` has no index of
- * finished rows, which the retention walk replaces. A full object keeps the
- * ladder's shape, and the engine reads both.
+ * finished rows, which the retention walk replaces, and a lean
+ * `token_directory` no index by creation, which a capped directory does
+ * without. A lean `_rm_meta` has an
+ * `object` column, which its format row carries the object's identity in. A
+ * full object keeps the ladder's shape, and the engine reads both.
  */
 const LEAN_ONLY = {
-  columns: { queue_item: ["seq", "idem_key"] } as Record<string, string[]>,
+  columns: { queue_item: ["seq", "idem_key"], _rm_meta: ["object"] } as Record<string, string[]>,
   /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
-  reshaped: ["queue_item", "idem", "index_run"],
+  reshaped: ["queue_item", "idem", "index_run", "token_directory"],
 };
 
 describe("the lean layout's shapes", () => {
@@ -212,6 +215,7 @@ describe("the lean layout's shapes", () => {
           .map(([n, i]) => [n, `(${i.columns.join(", ")})${i.where ? ` WHERE ${i.where}` : ""}`])
       );
     expect(indexesOf("idem")).toEqual({ idem_expiry: "(expires_at)" });
+    expect(indexesOf("token_directory")).toEqual({});
     expect(indexesOf("index_run")).toEqual({
       index_run_updated: "(updated_at)",
       index_run_schedule: "(schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
@@ -289,7 +293,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule", "index_run_updated"] },
   queuedir: { tables: ["_rm_meta", "queue_dir"] },
   token: { tables: ["_rm_meta"], lazy: ["token_result"] },
-  tokendir: { tables: ["_rm_meta", "token_directory"], indexes: ["token_directory_created"] },
+  tokendir: { tables: ["_rm_meta", "token_directory"] },
   schedule: { tables: ["_rm_meta"] },
   schedowner: { tables: ["_rm_meta", "sched_dir", "sched_dir_gone"], indexes: ["sched_dir_gone_at"] },
   schedshard: { tables: ["_rm_meta", "sched_dir", "sched_dir_gone"], indexes: ["sched_dir_gone_at"] },
@@ -315,10 +319,19 @@ const expectedNames = (role: DORole) => ({
 /** The names an object holds now. */
 const namesIn = (name: string) => runInDurableObject(raw(name), async (_i, state) => names(shapeOf(state.storage.sql)));
 
+/**
+ * An object's `_rm_meta` rows by key, and as `object` what its format row
+ * says the object is (a lean `_rm_meta` has that column, and no row has
+ * that key).
+ */
 const stored = (name: string) =>
   runInDurableObject(raw(name), async (_i, state) => {
-    const rows = state.storage.sql.exec(`SELECT key, value FROM _rm_meta`).toArray();
-    return Object.fromEntries(rows.map((r) => [String(r.key), String(r.value)]));
+    const rows = state.storage.sql.exec(`SELECT * FROM _rm_meta`).toArray();
+    const meta: Record<string, string> = Object.fromEntries(rows.map((r) => [String(r.key), String(r.value)]));
+    expect(meta.object).toBeUndefined();
+    const object = rows.find((r) => r.key === "format_version")?.object;
+    if (object !== undefined && object !== null) meta.object = String(object);
+    return meta;
   });
 
 describe("a new object of each role", () => {
@@ -333,7 +346,7 @@ describe("a new object of each role", () => {
     }
   });
 
-  it("is created lean by the first call that names it, with its format and identity in two rows", async () => {
+  it("is created lean by the first call that names it, with its format and identity in one row", async () => {
     const e = leanEnv("roles");
     const row = (runId: RunId): IndexRow => ({
       runId,
@@ -899,7 +912,6 @@ describe("a run object frozen with its rows at an earlier format", () => {
             const tables = frozen === undefined ? [] : ["_rm_meta", ...Object.keys(frozen.rows).filter((t) => t !== "_rm_meta")];
             const statements = tables.map((t) => FROZEN_LEAN_LAYOUTS[Number(version)]!.tables[t]!);
             for (const st of statements) for (const each of st) sql.exec(each);
-            writeStoredObject(sql, { layout: "lean", role: "run", env: frozen.env, key: frozen.runId });
           } else {
             // The ladder's object at that format, named by its three rows.
             ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, Number(version));
@@ -916,6 +928,8 @@ describe("a run object frozen with its rows at an earlier format", () => {
               );
             }
           }
+          // Named on the format row the frozen rows hold.
+          if (layout === "lean") writeStoredObject(sql, { layout: "lean", role: "run", env: frozen.env, key: frozen.runId });
         });
         // A fresh instance, so the next call climbs the ladder as a deploy would.
         await runInDurableObject(raw(name), async (_i, state) => {

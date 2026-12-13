@@ -241,6 +241,7 @@ import {
 } from "./schedule-dir";
 import { DO_MIGRATIONS, bootstrapMeta, formatMeta, metaGet, metaSet } from "./schema";
 import {
+  isDirectoryToken,
   attemptRecord,
   attemptRows,
   keepAttempt,
@@ -261,6 +262,7 @@ import {
   ROLE_TABLES,
   createLeanLayout,
   createLeanTable,
+  createStoredObject,
   presentTables,
   readStoredObject,
   writeStoredObject,
@@ -1161,19 +1163,6 @@ function tagsColumn(value: unknown): string[] | undefined {
   return JSON.parse(String(value)) as string[];
 }
 
-/**
- * True for a waitpoint id that has a token directory object. Child tokens,
- * batch tokens, and engine-generated ids stay inside the run that created
- * them: their completion comes from another engine object rather than from a
- * person, so listing them would only add rows nobody can act on.
- */
-function isDirectoryToken(tokenId: string): boolean {
-  return (
-    !tokenId.startsWith("$child:") &&
-    !tokenId.startsWith("$batch:") &&
-    !/^[0-9a-f]{8}#\d+$/.test(tokenId)
-  );
-}
 
 /**
  * True for the token ids the engine mints for a run awaiting a child or a
@@ -2135,16 +2124,33 @@ const TOKEN_DELIVERY_ALARM_OFFERS = 400;
  */
 const TOKEN_DELIVERY_BACKSTOP_MS = 5_000;
 /**
- * `_rm_meta` keys of the delivery in progress, of the result it carries, and
- * of the mark that its completing call has been answered, so it cannot be
- * refused now. The mark is a row of its own because a retried call writes it
- * while the delivery's own step may be writing the delivery.
+ * `_rm_meta` key of a token object's state row. The key is named for the
+ * mark it first held, that the id was used; the row now also holds the
+ * delivery in progress. It is there once a run's registration on the id has
+ * to be remembered past the run's own waiter row, and its value is
+ * `TOKEN_IDLE`, or, while a delivery is in progress, that delivery with the
+ * result it carries (see `#tokenDelivery`). One row, so a delivery costs one
+ * write to begin and one to end, and the id counts as used from the first
+ * delivery on without a write of its own. A run that registers and finds no
+ * state row is known by its waiter row (see `#tokenUsed`).
+ */
+const TOKEN_USED = "token_used";
+/** The state row's value when no delivery is in progress. */
+const TOKEN_IDLE = "1";
+/**
+ * Where an engine before this one kept the delivery in progress and its
+ * result, in two rows. Read until a step of the delivery moves it into the
+ * state row, and removed when it finishes.
  */
 const TOKEN_DELIVERY = "token_delivery";
 const TOKEN_DELIVERY_RESULT = "token_delivery_result";
+/**
+ * `_rm_meta` key of the mark that a delivery's completing call has been
+ * answered, so it cannot be refused now. The mark is a row of its own
+ * because a retried call writes it while the delivery's own step may be
+ * writing the delivery.
+ */
 const TOKEN_DELIVERY_ANSWERED = "token_delivery_answered";
-/** `_rm_meta` key a token object holds once any run has registered on it. */
-const TOKEN_USED = "token_used";
 /** `_rm_meta` key prefix of a delivery's result while a waiter row still owes it. */
 const TOKEN_OWED_PREFIX = "token_owed:";
 const TOKEN_OWED_END = `${TOKEN_OWED_PREFIX}\uffff`;
@@ -2909,8 +2915,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Write an object's name where its layout keeps it: a lean object in its
-     * `object` row, a full one in the three `do_*` rows an engine before
+     * Write an object's name where its layout keeps it: a lean object on its
+     * format row, a full one in the three `do_*` rows an engine before
      * format 32 reads (all three, which also repairs an object that lost its
      * role row, as that engine did).
      */
@@ -2926,9 +2932,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * What an object's storage says about it. A lean object has its `object`
-     * row; an object the ladder built has none, and its name, when it has
-     * one, is in the `do_*` rows.
+     * What an object's storage says about it. A lean object carries it on its
+     * format row; an object the ladder built does not, and its name, when it
+     * has one, is in the `do_*` rows.
      */
     #readObject(): StoredObject {
       const lean = readStoredObject(this.#sql);
@@ -2946,7 +2952,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Create this object's storage, for `role`. The one place storage comes
      * into being, so the layout always knows the role: the role's lean
-     * tables, its format version and its `object` row, in one transaction.
+     * tables and its format row, which says what the object is, in one
+     * transaction.
      * A test can ask for the full layout instead (`setLegacyLayout`), which
      * runs the whole ladder the way an engine before format 32 created every
      * object, followed by the rungs since, and names it in the `do_*` rows.
@@ -2964,10 +2971,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ensureFormat(bootstrapMeta(this.#sql), this.#sql, DO_MIGRATIONS);
         } else {
           createLeanLayout(this.#sql, role);
-          metaSet(this.#sql, "format_version", String(ENGINE_FORMAT_VERSION));
+          createStoredObject(this.#sql, ENGINE_FORMAT_VERSION, o);
           if (role === "schedowner" || role === "schedshard") metaSet(this.#sql, "do_role", role);
         }
-        this.#recordName(o);
+        if (legacy) this.#recordName(o);
       });
       // A full object nothing named yet records nothing: its role is in no row.
       if (legacy && name === undefined) delete o.role;
@@ -3564,16 +3571,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const existing = this.#loadRun();
       if (existing) {
         // Idempotent: the first start to land wins. A start whose row landed
-        // and whose pass never ran (the object reset in between, or the
-        // reply was lost and the retry arrived first) has nothing else that
-        // would run that pass, so a repeat runs it. A pass already in flight
-        // turns this one away in `#replayPass`, so a start that is merely
-        // slow is not run twice.
+        // without a pass (a task this Worker does not serve, whose pass
+        // opens once its app is found, and the object reset before that)
+        // has nothing else that would run that pass, so a repeat runs it. A
+        // pass already in flight turns this one away in `#replayPass`, so a
+        // start that is merely slow is not run twice. A row stored with its
+        // first pass open, whose pass a reset cut off, has nothing running
+        // it either, so a repeat runs that too: a caller that retries a start
+        // its reset failed (`retryDOCall`) gets the run at once, as it did
+        // when the reset left no pass at all.
         let served = false;
         if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
-          existing.pass === undefined
+          (existing.pass === undefined || this.#rescuesPass(existing, startOpts.lease))
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
         }
@@ -3620,10 +3631,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The row names the index bucket its first index write goes to, so
       // that write has nothing of its own to record (see `#indexWrite`).
       const indexState: IndexState = { at: this.#indexTarget(startOpts.runId, now).name };
+      // A run whose task this Worker serves opens its first pass in the
+      // write that stores it (see `#passOpening`). One that is born canceled
+      // runs nothing, and one whose task lives elsewhere opens its pass
+      // where that is found out, so both store the row alone.
+      const task = canceled ? undefined : registry[startOpts.taskId];
+      const version =
+        task === undefined ? undefined : workerCodeVersion(testEnvOverride(startOpts.env) ?? this.env, opts.versionBinding);
+      const first = task === undefined ? undefined : this.#passOpening(undefined, 0, startOpts.lease, { version }, now);
       this.#sql.exec(
         `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at,
-           updated_at, tags, dequeued_at, info, duties, prune_at, index_state)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           updated_at, tags, dequeued_at, info, duties, prune_at, index_state,
+           pass, pass_lease, dispatch_lease, started_at, attempt, version, pass_log)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         startOpts.runId,
         startOpts.taskId,
         canceled ? "canceled" : "running",
@@ -3637,8 +3657,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         JSON.stringify(info),
         canceled ? JSON.stringify({ p: [...DUTIES_CANCELED], a: 0 } satisfies DutyRecord) : null,
         cancelPruneAt === undefined ? null : Number(cancelPruneAt),
-        JSON.stringify(indexState)
+        JSON.stringify(indexState),
+        ...(first?.columns ?? [null, null, null, null, null, null, null])
       );
+      if (first !== undefined) {
+        // The pass is this call's from the write on: a repeat of this start,
+        // a resume or a read meanwhile finds it in flight. Its first index
+        // write goes out alongside the body rather than ahead of it, so an
+        // index object that is slow holds nothing back. The index keeps
+        // writes in order whichever lands first: every later write is
+        // stamped later (`updated_at` only rises), a live status never
+        // replaces a finished one, and a move to a newer bucket is cleaned up
+        // behind (see `#indexWrite`).
+        this.#spanLog().beginPass(1);
+        const indexed = this.#indexWrite();
+        await this.#holdLocalPass((signal) =>
+          this.#localPassRun(this.#loadRun()!, task!, signal, startOpts.lease, {
+            opened: { pass: first.pass, attempt: first.attempt, initialMetadata: {} },
+            version,
+          })
+        );
+        await indexed;
+        return this.#startReply(true, startOpts.lease);
+      }
       await this.#indexWrite();
       if (canceled) {
         await this.#driveDuties("wait");
@@ -3789,6 +3830,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#raisePassLease(args.lease);
         return true;
       }
+      // A pass that opened for this dispatch and was then abandoned (a reset
+      // cut it off) landed, but nothing runs it: answered as not landed, the
+      // queue resumes the run now rather than a lease later. A run that keeps
+      // dying is answered as landed and left to the lease (see `#rescuesPass`).
+      if (this.#rescuesPass(run, args.lease)) return false;
       return run.dispatchLease !== undefined && run.dispatchLease >= args.lease;
     }
 
@@ -3877,8 +3923,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const key = waits.find(
         (w) => w.status === "pending" && (completeOpts?.waitKey === undefined || w.key === completeOpts.waitKey)
       )?.key;
-      // One write: the result, the delivery taken, and the registration's end.
-      const ok = key !== undefined && store.complete(key, resultJson, delivery);
+      // One write: the result, the delivery taken, the registration's end,
+      // and the wait's span.
+      const ok = key !== undefined && store.complete(key, resultJson, delivery, this.#now());
       if (!ok) {
         return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
       }
@@ -5323,8 +5370,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * status. If the time bucket changed, delete the prior row so each run has
      * one global index row.
      *
-     * Two of these can be out at once: `start` awaits its first write while a
-     * repeated start or a rescue resume runs the pass and settles the run. The
+     * Two of these can be out at once: a new run's first pass runs alongside
+     * its first write, and can settle the run while that write is still out
+     * (see `start`). The
      * index object orders writes within one bucket, but it cannot see across
      * buckets, so a slow write into an older bucket can land after a newer one
      * moved the row on and deleted the old one. The run is the only party that
@@ -6068,20 +6116,123 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#noteDispatch(opts.lease);
         return true;
       }
+      await this.#holdLocalPass((signal) => this.#localPassRun(run, task, signal, opts.lease));
+      return true;
+    }
+
+    /**
+     * Run `body` as this object's local pass: while it runs, a second pass
+     * is a duplicate (see `#replayPass`), and a cancel aborts it. Then start
+     * the pass it owes.
+     */
+    async #holdLocalPass(body: (signal: AbortSignal) => Promise<boolean>): Promise<void> {
       this.#localPass = true;
       this.#passReleased = false;
       const abort = new AbortController();
       this.#passAbort = abort;
       let rewake = false;
       try {
-        rewake = await this.#localPassRun(run, task, abort.signal, opts.lease);
+        rewake = await body(abort.signal);
       } finally {
         this.#localPass = false;
         this.#passReleased = false;
         if (this.#passAbort === abort) this.#passAbort = undefined;
       }
       await this.#afterPass(rewake);
-      return true;
+    }
+
+    /**
+     * What opening a pass writes, for the run as it stands (`current`), or
+     * for a new run (undefined), whose insert opens its first pass: the
+     * pass and attempt numbers, and the columns in the order `#openPass` and
+     * `start` list them (`pass`, `pass_lease`, `dispatch_lease`,
+     * `started_at`, `attempt`, `version`, `pass_log`). A null keeps what the
+     * row holds. One computation for both, so they cannot drift apart.
+     *
+     * Storing a new run and opening its pass were two writes, with the index
+     * write between them. A reset there left a row with no pass, which a
+     * repeat of the start then ran. Now it leaves pass 1 open and never
+     * settled, as a reset inside the pass's body always has, and that is
+     * recovered as quickly: the queue's check of the dispatch is told the
+     * pass is abandoned and resumes the run, and a repeat of the start runs
+     * it (see `#rescuesPass`).
+     */
+    #passOpening(
+      current: RunRow | undefined,
+      runAttempts: number,
+      lease: number | undefined,
+      code: { version: CodeVersion | undefined } | undefined,
+      now: number
+    ): { pass: number; attempt: number; columns: SqlStorageValue[] } {
+      const pass = (current?.pass ?? 0) + 1;
+      // The attempt spans every pass it takes, so a run that parks and wakes
+      // stays inside the record opened here until the body settles or retries.
+      // A new one sends the one before it to `run_attempt`.
+      const attempt = runAttempts + 1;
+      let attemptRow = current?.attempt;
+      if (attemptRow === undefined || attemptRow.attempt !== attempt) {
+        if (attemptRow !== undefined) keepAttempt(this.#sql, this.#tableAccess(), attemptRow);
+        attemptRow = { attempt, started_at: now };
+      }
+      // A pass run here knows its code now; an app's says so in its first frame.
+      const version = code === undefined ? undefined : this.#versionChange(current, pass, code.version, now);
+      // The pass before this one either settled, which raised `end` to it, or
+      // was cut off: its object was reset while it ran, and what it was doing
+      // went with the instance. It is written down here, where it is found,
+      // so a reset costs nothing until then and a pass after a clean one pays
+      // nothing at all.
+      const log = current?.passLog;
+      const found = current === undefined ? undefined : this.#cutOff(current, now);
+      const kept = found === undefined || log === undefined ? log : this.#withCut(log, found);
+      const passLog: PassLog = { pass, at: now, end: log?.end, cut: kept?.cut, trimmed: kept?.trimmed };
+      return {
+        pass,
+        attempt,
+        columns: [
+          pass,
+          `${pass}:${lease ?? ""}`,
+          (current === undefined ? lease : this.#raisedDispatch(current, lease)) ?? null,
+          now,
+          JSON.stringify(attemptRow),
+          version === undefined ? null : JSON.stringify(version),
+          JSON.stringify(passLog),
+        ],
+      };
+    }
+
+    /**
+     * Whether a dispatch leased at `lease` (none from a direct start) should
+     * run the run's latest pass again now, because that pass is abandoned:
+     * over without having settled (`#passOver`, the rule `#cutOff` records
+     * by), on a run still live, with no pass running in this instance.
+     * `checkDispatch` answers such a dispatch as not landed, so the queue
+     * resumes the run at its rescue interval, and a repeated start runs it.
+     *
+     * Only the first in a row is rescued that fast. A pass that follows one
+     * that was cut off belongs to a run that keeps dying (a body that runs
+     * out of memory or CPU as it starts, say), and is left to the lease
+     * watchdog, a whole lease later, as every cut-off pass was before. The
+     * streak is the pass log's own record of cut-off passes, so it survives
+     * the resets that make it, needs no write of its own, and ends with the
+     * first pass that settles. And a dispatch older than the one the row
+     * holds is a late copy: running the pass under it would put the pass on
+     * a lease the queue has already moved past, and its release would be set
+     * aside as stale.
+     *
+     * And only a run whose task this Worker serves now. Whether the pass was
+     * an app's is the pass's own record (`#passOver`); whether a rescue can
+     * run it here is today's registry. A task a deploy removed would only
+     * park as `pending-version` on the rescue's resume, which takes the
+     * dispatch for one that ran no task code and hands back its rate token,
+     * though the cut-off pass may have spent it. The lease watchdog's
+     * re-dispatch keeps the token (see the stale-lease sweep in `#dispatch`).
+     */
+    #rescuesPass(run: RunRow, lease: number | undefined): boolean {
+      const log = run.passLog;
+      if (log === undefined || isTerminalStatus(run.status) || this.#localPass || !this.#passOver(run)) return false;
+      if (registry[run.taskId] === undefined) return false;
+      if (log.cut?.some((c) => c.pass === log.pass - 1)) return false;
+      return lease === undefined || run.dispatchLease === undefined || lease >= run.dispatchLease;
     }
 
     /**
@@ -6099,13 +6250,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       run: RunRow,
       task: TaskDefinition<any, any>,
       signal: AbortSignal,
-      lease: number | undefined
+      lease: number | undefined,
+      /**
+       * A pass already open: a new run's first, which `start` opened with
+       * the row (see `#passOpening`).
+       */
+      first?: {
+        opened: { pass: number; attempt: number; initialMetadata: Record<string, string> };
+        version: CodeVersion | undefined;
+      }
     ): Promise<boolean> {
       const who = this.#who();
       const env = testEnvOverride(who.env) ?? this.env;
       // The body runs in this object, so the code it runs is this Worker's.
-      const version = workerCodeVersion(env, opts.versionBinding);
-      const { pass, attempt, initialMetadata } = this.#openPass(run, lease, { version });
+      const version = first === undefined ? workerCodeVersion(env, opts.versionBinding) : first.version;
+      const { pass, attempt, initialMetadata } = first?.opened ?? this.#openPass(run, lease, { version });
       const spans: PassSpans = {
         log: this.#spanLog(),
         pass,
@@ -6195,43 +6354,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       lease: number | undefined,
       code?: { version: CodeVersion | undefined }
     ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
-      const now = this.#now();
       // Read again: the caller's copy can be older than an await.
       const current = this.#loadRun() ?? run;
-      const pass = (current.pass ?? 0) + 1;
-      // The attempt spans every pass it takes, so a run that parks and wakes
-      // stays inside the record opened here until the body settles or retries.
-      // A new one sends the one before it to `run_attempt`.
-      const attempt = run.runAttempts + 1;
-      let attemptRow = current.attempt;
-      if (attemptRow === undefined || attemptRow.attempt !== attempt) {
-        if (attemptRow !== undefined) keepAttempt(this.#sql, this.#tableAccess(), attemptRow);
-        attemptRow = { attempt, started_at: now };
-      }
-      // A pass run here knows its code now; an app's says so in its first frame.
-      const version = code === undefined ? undefined : this.#versionChange(current, pass, code.version, now);
-      // The pass before this one either settled, which raised `end` to it, or
-      // was cut off: its object was reset while it ran, and what it was doing
-      // went with the instance. It is written down here, where it is found,
-      // so a reset costs nothing until then and a pass after a clean one pays
-      // nothing at all.
-      const log = current.passLog;
-      const found = this.#cutOff(current, now);
-      const kept = found === undefined || log === undefined ? log : this.#withCut(log, found);
-      const passLog: PassLog = { pass, at: now, end: log?.end, cut: kept?.cut, trimmed: kept?.trimmed };
+      const { pass, attempt, columns } = this.#passOpening(current, run.runAttempts, lease, code, this.#now());
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, and the
       // pass log.
       this.#sql.exec(
         `UPDATE run SET pass = ?, pass_lease = ?, dispatch_lease = COALESCE(?, dispatch_lease),
            started_at = COALESCE(started_at, ?), attempt = ?, version = COALESCE(?, version), pass_log = ?`,
-        pass,
-        `${pass}:${lease ?? ""}`,
-        this.#raisedDispatch(current, lease) ?? null,
-        now,
-        JSON.stringify(attemptRow),
-        version === undefined ? null : JSON.stringify(version),
-        JSON.stringify(passLog)
+        ...columns
       );
       this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
@@ -6260,14 +6392,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #cutOff(run: RunRow, found: number): CutPass | undefined {
       const log = run.passLog;
-      if (log === undefined || (log.end ?? 0) >= log.pass || this.#passesHere.has(log.pass)) return undefined;
+      if (log === undefined || !this.#passOver(run)) return undefined;
       // Written down already, by a read or a status write.
       if (log.cut?.at(-1)?.pass === log.pass) return undefined;
-      const session = this.#sessionRow(log.pass);
-      if (session !== undefined && (session.attachedAt === undefined || isLiveSessionState(session.state))) {
-        return undefined;
-      }
       return { pass: log.pass, attempt: run.attempt?.attempt ?? run.runAttempts + 1, at: log.at, found };
+    }
+
+    /**
+     * Whether the run's latest pass is over without having settled, by the
+     * pass's own record: the rule for `#cutOff`, and for whether a dispatch
+     * runs the pass again (`#rescuesPass`). See `#cutOff` for what it says
+     * of local and app passes.
+     */
+    #passOver(run: RunRow): boolean {
+      const log = run.passLog;
+      if (log === undefined || (log.end ?? 0) >= log.pass || this.#passesHere.has(log.pass)) return false;
+      const session = this.#sessionRow(log.pass);
+      return !(session !== undefined && (session.attachedAt === undefined || isLiveSessionState(session.state)));
     }
 
     /** `log` with `found` added to its cut-off passes, at most the latest `MAX_INTERRUPTED_PASSES`. */
@@ -6329,12 +6470,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Undefined when nothing changes.
      */
     #versionChange(
-      run: RunRow,
+      run: RunRow | undefined,
       pass: number,
       version: CodeVersion | undefined,
       now: number
     ): VersionRow | undefined {
-      const last = run.version;
+      const last = run?.version;
       if (last !== undefined) {
         // A hello repeated for the same pass, or one from a pass already
         // replaced, says nothing about the code the run runs now.
@@ -10530,7 +10671,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: chain + 1 });
           if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply, chain);
-          await this.#finishSettled(runId, await stub.resume({ lease, chain: chain + 1 }), chain);
+          // A start that ran a pass for this lease (it found the run's latest
+          // pass abandoned) has done what the resume would do, and a second
+          // pass straight after it would skip whatever backoff the first one
+          // parked on.
+          if (reply?.dispatchServed !== true) {
+            await this.#finishSettled(runId, await stub.resume({ lease, chain: chain + 1 }), chain);
+          }
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -10752,9 +10899,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Shared by the index and tag roles, which store the same row shape.
      *
-     * A run's writes can arrive out of order: `start` awaits its first write
-     * while a repeated start or a rescue resume runs the pass and settles the
-     * run, and a retried `running` write can then land after `completed`. So
+     * A run's writes can arrive out of order: a new run's first pass runs
+     * alongside its first write and can settle the run before that write
+     * lands, and a retried `running` write can land after `completed`. So
      * a write older than the stored row is dropped, and so is a live status
      * over a finished one, which no run ever goes back from. Returns whether
      * the write was kept.
@@ -13460,10 +13607,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A completion moved over from older code's hold expires on this
       // object's alarm, which nothing else on this call sets.
       if (this.#adoptLegacyHeldResult(args.key) && this.#tokenDelivery() === undefined) await this.#armTokenAlarm();
-      const used = this.#meta(TOKEN_USED) !== undefined;
-      if (!used) this.#setMeta(TOKEN_USED, "1");
+      const used = this.#tokenUsed();
       const buffered = this.#takeKept(args.runId, args.waitKey, used ? args.createdAt : undefined);
-      if (buffered !== undefined) return { buffered };
+      if (buffered !== undefined) {
+        // A run handed a result leaves no waiter row to say it registered.
+        if (!used) this.#setMeta(TOKEN_USED, TOKEN_IDLE);
+        return { buffered };
+      }
+      // Its waiter row says the id is used from here on (`#tokenUsed`).
       const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
       // The same wait registering again (a retried call, a later pass) keeps
       // what its row already says; a new wait of the run starts clean.
@@ -13517,7 +13668,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // caller retrying after a reset or a lost reply: the delivery is its
         // completion, and the alarm carries it on. Any other result is a
         // later completion, which the first one beats.
-        if (this.#meta(TOKEN_DELIVERY_RESULT) !== args.resultJson) return false;
+        if (current.result !== args.resultJson) return false;
         this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
         await this.#setAlarm(Date.now());
         return true;
@@ -13542,8 +13693,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         cursor: TOKEN_WAITER_PREFIX,
         accepted: false,
       };
-      this.#setMeta(TOKEN_DELIVERY_RESULT, args.resultJson);
-      this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
+      this.#writeTokenDelivery(delivery, args.resultJson);
       // Nothing resumes a delivery its caller abandoned but this alarm. One
       // due sooner (an owed offer's retry) does that as well, and stays.
       await this.#armAlarmAt(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
@@ -13566,6 +13716,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // does not speak for.
       if (this.#waiterRow(metaKey)?.w !== args.waitKey) return;
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, metaKey);
+      // The id stays used once its last waiter row goes (see `#tokenUsed`).
+      if (!this.#tokenUsed()) this.#setMeta(TOKEN_USED, TOKEN_IDLE);
     }
 
     /**
@@ -13620,9 +13772,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
     }
 
-    #tokenDelivery(): TokenDelivery | undefined {
+    /**
+     * The delivery in progress and the result it carries: in the state row
+     * (`TOKEN_USED`, as `<delivery JSON>\n<result>`), or in the two rows an
+     * engine before this one kept them in.
+     */
+    #tokenDelivery(): (TokenDelivery & { result: string }) | undefined {
+      const state = this.#meta(TOKEN_USED);
+      if (state !== undefined && state !== TOKEN_IDLE) {
+        const cut = state.indexOf("\n");
+        return { ...(JSON.parse(state.slice(0, cut)) as TokenDelivery), result: state.slice(cut + 1) };
+      }
       const raw = this.#meta(TOKEN_DELIVERY);
-      return raw === undefined ? undefined : (JSON.parse(raw) as TokenDelivery);
+      if (raw === undefined) return undefined;
+      return { ...(JSON.parse(raw) as TokenDelivery), result: this.#meta(TOKEN_DELIVERY_RESULT)! };
+    }
+
+    /** Write the delivery in progress, with its result, to the state row: one row. */
+    #writeTokenDelivery(delivery: TokenDelivery, result: string): void {
+      const { id, at, cursor, accepted } = delivery;
+      this.#setMeta(TOKEN_USED, `${JSON.stringify({ id, at, cursor, accepted } satisfies TokenDelivery)}\n${result}`);
+    }
+
+    /**
+     * Whether a run has registered on this id: the state row, written once
+     * a delivery begins, a waiter row goes with no delivery to follow, or a
+     * run is handed a kept result, or else a waiter row, which a registering
+     * run writes. Every waiter row's removal is one of those cases or happens
+     * while a delivery holds the state row, so the answer never turns false.
+     */
+    #tokenUsed(): boolean {
+      if (this.#meta(TOKEN_USED) !== undefined) return true;
+      return (
+        this.#sql
+          .exec(`SELECT 1 FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_WAITER_PREFIX, TOKEN_WAITER_END)
+          .toArray().length > 0
+      );
     }
 
     #waiterRow(metaKey: string): TokenWaiterRow | undefined {
@@ -13672,11 +13857,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * lost by repeating a wave.
      */
     async #deliveryStepOnce(budget: number): Promise<DeliveryStep> {
-      const stored = this.#tokenDelivery();
-      if (stored === undefined) return { finished: true, answer: true };
-      const delivery = { ...stored };
+      const found = this.#tokenDelivery();
+      if (found === undefined) return { finished: true, answer: true };
+      const { result, ...stored } = found;
+      const delivery: TokenDelivery = { ...stored };
       const { key } = this.#who();
-      const result = this.#meta(TOKEN_DELIVERY_RESULT)!;
       const owes = (row: TokenWaiterRow) => row.done !== delivery.id && row.owe === undefined;
       let offered = 0;
       // The last page was short, so the sweep is through without reading on.
@@ -13715,7 +13900,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }))
           .filter((w) => owes(w.row));
         if (waiters.length > 0 && JSON.stringify(delivery) !== JSON.stringify(stored)) {
-          this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
+          this.#writeTokenDelivery(delivery, result);
         }
         delivery.cursor = String(rows[rows.length - 1]!.key);
         if (waiters.length === 0) continue;
@@ -13752,7 +13937,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         });
         offered += waiters.length;
       }
-      this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
+      this.#writeTokenDelivery(delivery, result);
       return { finished: false };
     }
 
@@ -13762,6 +13947,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #finishDelivery(key: string, delivery: TokenDelivery, result: string): Promise<DeliveryStep> {
       const answered = this.#meta(TOKEN_DELIVERY_ANSWERED) !== undefined;
+      // The state row stays, as the mark that the id is used. The other rows
+      // are there only when the call was answered meanwhile, or when an
+      // engine before this one began the delivery.
+      this.#setMeta(TOKEN_USED, TOKEN_IDLE);
       this.#sql.exec(
         `DELETE FROM _rm_meta WHERE key IN (?, ?, ?)`,
         TOKEN_DELIVERY,
@@ -13910,14 +14099,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Turn the single `token_run` an object written by older code holds into
      * a waiter row, so a run that registered before the upgrade is still
-     * reached by the completion, and count the id as used.
+     * reached by the completion. The row counts the id as used (`#tokenUsed`).
      */
     #adoptLegacyTokenRun(): void {
       const legacy = this.#meta("token_run");
       if (legacy === undefined) return;
       const metaKey = `${TOKEN_WAITER_PREFIX}${legacy}`;
       if (this.#meta(metaKey) === undefined) this.#setMeta(metaKey, "{}");
-      this.#setMeta(TOKEN_USED, "1");
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_run'`);
     }
 

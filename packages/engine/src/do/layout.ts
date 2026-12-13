@@ -1,5 +1,6 @@
 import type { DORole } from "./naming";
 import { LEAN_LANE_TRIGGERS } from "./lanes";
+import { EngineError } from "../errors";
 
 /**
  * Storage layouts.
@@ -17,8 +18,9 @@ import { LEAN_LANE_TRIGGERS } from "./lanes";
  * rows as they were: nothing is rebuilt, and their name stays in the `do_*`
  * rows an engine before format 32 reads. Rung 32 only moves their format
  * number, so such an engine refuses them. A lean object records `lean`, its
- * role and its name in the `_rm_meta` row `object` when it is created (see
- * `StoredObject`); an object without that row is full. The engine never
+ * role and its name on its format row when it is created, in the `object`
+ * column only a lean `_rm_meta` has (see `StoredObject`); an object whose
+ * format row has no such column, or none set, is full. The engine never
  * infers a layout from the tables it finds.
  *
  * This module imports nothing from the ladder (`schema.ts`), so rungs can
@@ -44,12 +46,18 @@ export type StorageLayout = "full" | "lean";
 
 /**
  * What an object is: its layout, and its name once something named it. A
- * lean object records this in its `_rm_meta` row `object` when it is created,
- * with its role; it may lack a name when it was created by a call that knows
- * the role but not the name (a cancel before the run's first start, a pause
- * of a queue nothing has enqueued on yet). An object the ladder built has no
- * `object` row: it is full, and its name is in the `do_env`, `do_role` and
- * `do_key` rows, where an engine before format 32 reads it.
+ * lean object records this on its format row (`_rm_meta` key
+ * `format_version`, column `object`) when it is created, with its role, so
+ * a new object writes one row of bookkeeping, not two. It may lack a name
+ * when it was created by a call that knows the role but not the name (a
+ * cancel before the run's first start, a pause of a queue nothing has
+ * enqueued on yet). An object the ladder built has no `object` column: it
+ * is full, and its name is in the `do_env`, `do_role` and `do_key` rows,
+ * where an engine before format 32 reads it.
+ *
+ * An engine before format 32 reads the format row by `SELECT value ... WHERE
+ * key = 'format_version'`, which the extra column does not change, so it
+ * still finds format 32 there and refuses the object without writing.
  */
 export interface StoredObject {
   layout: StorageLayout;
@@ -58,26 +66,49 @@ export interface StoredObject {
   key?: string;
 }
 
-export const OBJECT_META_KEY = "object";
+/** The `_rm_meta` key of the format row, which a lean object's identity rides on. */
+export const FORMAT_META_KEY = "format_version";
 
-export function readStoredObject(sql: SqlStorage): StoredObject | undefined {
-  const row = sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, OBJECT_META_KEY).toArray()[0];
-  if (row === undefined) return undefined;
-  return JSON.parse(String(row.value)) as StoredObject;
+/**
+ * The object a format row read with `SELECT *` describes: undefined for a
+ * full object (no `object` column) and for an object with no format row.
+ */
+export function storedObjectOf(formatRow: Record<string, SqlStorageValue> | undefined): StoredObject | undefined {
+  const raw = formatRow?.object;
+  if (raw === undefined || raw === null) return undefined;
+  return JSON.parse(String(raw)) as StoredObject;
 }
 
-export function writeStoredObject(sql: SqlStorage, o: StoredObject): void {
-  // Only the fields that are set, in a fixed order, so the row stays short.
+export function readStoredObject(sql: SqlStorage): StoredObject | undefined {
+  return storedObjectOf(sql.exec(`SELECT * FROM _rm_meta WHERE key = ?`, FORMAT_META_KEY).toArray()[0]);
+}
+
+/** Only the fields that are set, in a fixed order, so the value stays short. */
+function storedObjectJson(o: StoredObject): string {
   const value: StoredObject = { layout: o.layout };
   if (o.role !== undefined) value.role = o.role;
   if (o.env !== undefined) value.env = o.env;
   if (o.key !== undefined) value.key = o.key;
+  return JSON.stringify(value);
+}
+
+/** A new lean object's format row, with what it is: one row. */
+export function createStoredObject(sql: SqlStorage, format: number, o: StoredObject): void {
   sql.exec(
-    `INSERT INTO _rm_meta (key, value) VALUES (?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    OBJECT_META_KEY,
-    JSON.stringify(value)
+    `INSERT INTO _rm_meta (key, value, object) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, object = excluded.object`,
+    FORMAT_META_KEY,
+    String(format),
+    storedObjectJson(o)
   );
+}
+
+/** Record a lean object's name on the format row it was created with. */
+export function writeStoredObject(sql: SqlStorage, o: StoredObject): void {
+  const changed = sql
+    .exec(`UPDATE _rm_meta SET object = ? WHERE key = ? RETURNING key`, storedObjectJson(o), FORMAT_META_KEY)
+    .toArray().length;
+  if (changed === 0) throw new EngineError("a lean object is named on its format row, and this object has none");
 }
 
 interface TableDef {
@@ -109,8 +140,9 @@ interface TableDef {
  * the role that owns its table (see the rung that created it).
  */
 export const LEAN_TABLES = {
+  // `object` is set on the format row only: see `StoredObject`.
   _rm_meta: {
-    table: `CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`,
+    table: `CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, object TEXT) WITHOUT ROWID`,
   },
 
   // Run objects.
@@ -422,7 +454,11 @@ export const LEAN_TABLES = {
     ) WITHOUT ROWID`,
   },
 
-  // Waitpoint tokens and their directory.
+  // Waitpoint tokens and their directory. The directory has no index by
+  // `created_at`, which the ladder's has: it holds at most
+  // `WAITPOINT_DIRECTORY_CAP` (2,000) rows, so a listing or a trim sorts at
+  // most that many rows read, and an index would cost a row written for
+  // every token that parks a run.
   token_result: {
     table: `CREATE TABLE IF NOT EXISTS token_result (
       key TEXT PRIMARY KEY,
@@ -441,7 +477,6 @@ export const LEAN_TABLES = {
       timeout_at INTEGER,
       updated_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
-    indexes: [`CREATE INDEX IF NOT EXISTS token_directory_created ON token_directory (created_at)`],
   },
 
   // The alert hub.
@@ -791,7 +826,7 @@ export function createLeanTable(sql: SqlStorage, table: LeanTable): void {
 
 /**
  * Create a new object's lean layout for `role`: `_rm_meta` and the role's
- * eager tables. The caller writes the format version and the object row.
+ * eager tables. The caller writes the format row (`createStoredObject`).
  */
 export function createLeanLayout(sql: SqlStorage, role: DORole): void {
   createLeanTable(sql, "_rm_meta");
