@@ -490,7 +490,7 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `streams` | `{ keep?: number }` | `{ keep: 10_000 }` | Chunks each stream keeps, counted from the first. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `trace` | `{ keep?: number }` | `{ keep: 20_000 }` | Newest span rows each run keeps; older rows drop as new ones arrive and the trace reports `truncated: true`. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `batch` | `{ appendChunk?: number; createChunk?: number }` | `{ appendChunk: 1_000, createChunk: 100 }` | Batch pacing. Neither number caps how many members a batch may hold; both decide how the work is spread out. `appendChunk` is the members one append RPC carries, and the SDK splits a larger list itself. `createChunk` is the members one alarm tick enqueues. A value that is not a whole number of at least 1 throws `EngineError`. |
-| `bulk` | `{ resolveSlice?: number; actChunk?: number }` | `{ resolveSlice: 8, actChunk: 100 }` | Bulk action pacing. Neither number caps how many runs an action may cover. `resolveSlice` is the index bucket-shard targets one resolve tick scans, so a wider filter costs more ticks rather than a bigger tick. `actChunk` is the targets one tick cancels or replays. A value that is not a whole number of at least 1 throws `EngineError`. |
+| `bulk` | `{ resolveSlice?: number; actChunk?: number; actConcurrency?: number }` | `{ resolveSlice: 8, actChunk: 100, actConcurrency: 16 }` | Bulk action pacing. None of these numbers caps how many runs an action may cover. `resolveSlice` is the index bucket-shard targets one resolve tick scans, so a wider filter costs more ticks rather than a bigger tick. `actChunk` is the targets one tick cancels or replays. `actConcurrency` is how many of those targets the tick has in flight at once, which sets the acting rate and the burst a replay puts on its queue shards; a value above `actChunk` acts like `actChunk`. A value that is not a whole number of at least 1 throws `EngineError`, and so does an `actChunk` above 166, the most targets a tick can act on and stay inside the Workers Free plan's 1,000 calls to internal services per invocation when every call is retried. |
 
 ### Changing the index layout
 
@@ -1630,6 +1630,15 @@ request open for the work. A filter action then pauses at
 proceeds or `bulk.abort` discards it. A selection action skips that pause,
 because its caller already chose the runs.
 
+A target whose call fails with an error the engine treats as transient (one
+that says `retryable` or `overloaded`, a reset or invalidated object, storage
+no longer accessible, or `SQLITE_NOMEM`) is not failed: it stays
+pending, the record names it under `retrying`, and the action backs off,
+waiting as long as the target has been failing, from a second up to a minute.
+A target that has itself been failing for four minutes is recorded `failed` at
+its next failure. Any other error records the target `failed` at once. See
+[Limits: Batches and bulk actions](/docs/reference/limits#batches-and-bulk-actions).
+
 ### bulk.replay
 
 ```ts
@@ -1639,6 +1648,13 @@ bulk.replay(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResul
 Replays every target: each one starts a new run of the same task with the same
 payload and tags, recording the source in `RunSnapshot.replayOf`. The created
 run id is recorded on the member, so `bulk.get` links source to replay.
+
+The replay's run id is derived from the action and the run it replays, so an
+action that acts on a target again, after its object restarted between the
+enqueue and recording the outcome, finds the replay it made rather than making
+a second. That holds while the replay run or its queue item still exists, and
+as long as the task's queue and its shard count are unchanged in between. Two
+actions replaying the same run make two runs.
 
 ```ts
 // A filter: unbounded, and gated on confirmation.
@@ -1659,11 +1675,15 @@ bulk.cancel(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResul
 
 Cancels every target. A run that had already reached a terminal state is skipped
 with the reason `already-terminal`, which is not a failure: the run is stopped,
-which is what was asked. A run id with no object behind it is skipped as
-`run-not-found`, and a run that is still queued and has never been dispatched
-looks the same, because `runs.cancel` reaches those by sweeping every queue
-shard and that costs too much to repeat per target. Every run a filter resolves
-has started, so this only affects a hand-built selection.
+which is what was asked. A run this action canceled itself, on a call whose
+answer was lost and which it therefore sent again, is `done`: the run records
+which action canceled it. A run id with no object behind it, which includes a
+run still queued and never dispatched, gets a cancellation record its first
+dispatch honours, and the target is `done` with `detail:
+"canceled-before-start"`: the cancel is committed, and the run reads as
+canceled once a dispatch reaches it. A run id nothing ever enqueues keeps the
+record until it expires. A replay of a run id with no object is skipped as
+`run-not-found`.
 
 ### BulkTarget
 
@@ -1751,6 +1771,12 @@ interface BulkRecord {
   updatedAt: number;
   /** First time the action reached `completed` or `aborted`. */
   finishedAt?: number;
+  /**
+   * The target the action is waiting on while its call keeps failing with a
+   * transient error: since when, and the last error. Absent when nothing is
+   * blocking it.
+   */
+  retrying?: { runId: RunId; since: number; error: { name: string; message: string } };
 }
 ```
 
@@ -1769,6 +1795,8 @@ interface BulkMemberRow {
   state: "pending" | "done" | "skipped" | "failed";
   outcome?: "done" | "skipped" | "failed";
   reason?: "already-terminal" | "run-not-found" | "aborted";
+  /** On a done cancel of a run with no object yet: the record was planted. */
+  detail?: "canceled-before-start";
   error?: { name: string; message: string };
   /** Run a replay created for this target. */
   createdRunId?: RunId;
@@ -1799,8 +1827,9 @@ bulk.confirm(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | und
 ```
 
 Lets a filter action act on what it resolved. Confirming an action that is not
-awaiting confirmation returns its record unchanged, so a double call costs
-nothing.
+awaiting confirmation changes nothing and returns its record, so a double call
+costs nothing: on an action already acting it only restores the alarm if one
+was lost, and never brings forward a tick the action is waiting for.
 
 ### bulk.abort
 
@@ -1813,12 +1842,39 @@ Stops an action.
 Before it acts, this discards it outright: nothing has been touched, so every
 target it resolved is recorded as skipped for the reason `aborted`.
 
-While acting, abort stops the action from issuing new cancels or replays at the
-next target boundary. Operations already issued are not undone: a run that was
+While acting, abort stops the action from issuing new cancels or replays as
+soon as it lands: no target is started after it, and the targets already in
+flight, at most `bulk.actConcurrency`, finish and keep their outcome. Operations
+already issued are not undone: a run that was
 canceled stays canceled and a replay that was enqueued keeps running, because a
 bulk action drives ordinary runs and there is nothing to roll back. Whatever was
 never reached is recorded as skipped, so `done + skipped + failed` still equals
 `matched` however the action ended.
+
+The one exception is a restart of the action's object while targets are in
+flight. It loses what those calls came to, so the targets stay pending, and an
+abort before the next tick records them as `aborted` although their cancel or
+replay may have happened.
+
+### bulk.kick
+
+```ts
+bulk.kick(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | undefined>
+```
+
+Runs one tick of the action now, the tick its alarm would run, and returns the
+record as that tick left it; `undefined` when no action has the id. A tick
+resolves the next slice of a filter or acts on the next chunk of targets, then
+settles and re-arms the alarm.
+
+It is the recovery for an action whose alarm was lost, as a local
+`wrangler dev` restart loses every persisted alarm: the action keeps its place
+and reads as busy with nothing to move it, and one kick restarts it. It is safe
+at any time. A kick that arrives while a tick is running waits for that tick
+and returns its record instead of starting a second one. On an action waiting
+on a failing target (`retrying`) it is one more attempt now, and it cannot
+bring forward the point at which that target is given up on. On an action
+awaiting confirmation or finished it changes nothing.
 
 ### BulkId
 

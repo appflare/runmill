@@ -35,6 +35,97 @@ export const BULK_SCAN_PAGE = 500;
 export const BULK_ACT_CHUNK = 100;
 
 /**
+ * Targets one act tick has out at once. A target is one call (a cancel) or
+ * two in a row (a replay's read of its source and its enqueue), and on
+ * Cloudflare each took about a quarter of a second end to end, so one at a
+ * time held an action to about four targets a second however fast the
+ * objects it called were.
+ *
+ * The bound sets the rate, and three things set the bound:
+ *
+ * - **The tick's subrequests do not depend on it.** A tick makes at most
+ *   `BULK_ACT_CHUNK` targets' calls, each in the three-attempt retry, so a
+ *   replay tick's worst case is 600 calls whatever the bound, inside the
+ *   1,000 an invocation may make on the Free plan (see `BULK_ACT_MAX`).
+ * - **The tick's length does.** At a quarter of a second a target, 100
+ *   targets one at a time held the object in one alarm for 25 seconds. At 16
+ *   it is seven rounds, about two seconds, inside the five a tick is allowed
+ *   (`BULK_TICK_MS`).
+ * - **The objects it calls take the burst.** A replay's targets mostly land
+ *   on one task's queue shards, and a shard is single threaded: 16 enqueues
+ *   at once is 16 short admissions in a row on a shard measured to accept
+ *   250 to 300 triggers a second, which leaves it room for the runs it is
+ *   already serving. A cancel's calls go to run objects, one each.
+ *
+ * At the measured latency that is about 60 targets a second: 10,000 in
+ * under three minutes.
+ */
+export const BULK_ACT_CONCURRENCY = 16;
+
+/**
+ * The most `actChunk` may be. A replay target is up to two Durable Object
+ * calls, each in the three-attempt retry, so six subrequests at worst, and the
+ * tick's directory write can take three more. The limit it is sized for is the
+ * Workers Free plan's 1,000 calls to internal services per invocation (the
+ * Paid plan's default is 10,000): 166 targets is the most a tick can act on
+ * and stay inside it when every call is retried. `actConcurrency` needs no
+ * bound of its own, since a tick never has more targets out than its chunk.
+ */
+export const BULK_ACT_MAX = 166;
+
+/**
+ * Wall clock a tick may spend before it stops taking new targets. Those
+ * already out finish, and the rest wait for the next tick, which follows at
+ * once. The environment destroyer holds its ticks to the same five seconds,
+ * for the reason it gives (`DESTROY_TICK_MS`): an invocation held open for
+ * tens of seconds was reset out from under itself on Cloudflare.
+ */
+export const BULK_TICK_MS = 5_000;
+
+/**
+ * How long one target's call may keep failing with a transient error (one
+ * `isRetryableDOError` or `isOverloadedDOError` accepts) before the target is
+ * recorded `failed`, measured from the first failure of that target.
+ *
+ * A transient fault on the far side is not the target's outcome. The target
+ * stays pending, the tick takes no new targets, and the action waits, so a
+ * callee in trouble sees the action slow down instead of having the action's
+ * list burned against it. The action keeps which target is blocking it and
+ * since when (see `BulkRetrying`), and nothing else: the wait before the next
+ * tick is the time it has been blocked, held between `BULK_RETRY_WAIT_MIN_MS`
+ * and `BULK_RETRY_WAIT_MAX_MS`, which doubles it from a second up to a minute.
+ * A tick in which that target goes through, or in which a different target is
+ * the one failing, starts the clock again. So a target is given up on only
+ * once it has itself been failing for four minutes, about eleven attempts
+ * (at 0, 1, 2, 4, 8, 16, 32, 64, 124, 184 and 244 seconds), and an extra
+ * tick, a kick or a confirm, is one more attempt now that cannot bring the
+ * give-up forward. A callee that is down for good costs the action one target
+ * per four minutes.
+ */
+export const BULK_GIVE_UP_MS = 240_000;
+
+/** Shortest wait before the tick after a transient fault (see `BULK_GIVE_UP_MS`). */
+export const BULK_RETRY_WAIT_MIN_MS = 1_000;
+
+/** Longest wait before the tick after a transient fault (see `BULK_GIVE_UP_MS`). */
+export const BULK_RETRY_WAIT_MAX_MS = 60_000;
+
+/**
+ * The target a bulk action is waiting on: its call failed with a transient
+ * error on the last tick, as it had on every tick since `since`. It is the
+ * lowest pending member whose call failed, so the action cannot get past it
+ * without either the call going through or the target being given up on.
+ */
+export interface BulkRetrying {
+  /** The target's run. */
+  runId: RunId;
+  /** When its call first failed, in this run of failures, as epoch ms. */
+  since: number;
+  /** The error its last call failed with. */
+  error: { name: string; message: string };
+}
+
+/**
  * Run ids a single `POST /api/bulk` body may carry. This bounds request
  * parsing and nothing else: an action has no size limit, a filter action has
  * no bound at all, and a caller with more ids than this posts several actions.
@@ -189,6 +280,13 @@ export interface BulkRecord {
   updatedAt: number;
   /** First time the action reached `completed` or `aborted`. */
   finishedAt?: number;
+  /**
+   * The target the action is waiting on while a callee fails transiently, and
+   * since when. Absent when nothing is blocking it. While it is set the
+   * action is backing off, not stuck: its alarm is armed for the next attempt
+   * (see `BULK_GIVE_UP_MS`).
+   */
+  retrying?: BulkRetrying;
 }
 
 /** One target and what the action did to it. */

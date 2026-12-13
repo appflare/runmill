@@ -33,6 +33,7 @@ export {
   deriveBatchId,
   deriveChildRunId,
   deriveTriggeredRunId,
+  deriveBulkReplayRunId,
   newBulkId,
   newSpillSuffix,
   isRunId,
@@ -58,7 +59,7 @@ export {
   reservedKeyPrefix,
 } from "./keys";
 export { serializeError, deserializeError, type SerializedError } from "./serialize";
-export { retryDOCall, isRetryableDOError } from "./retry-call";
+export { retryDOCall, isOverloadedDOError, isRetryableDOError } from "./retry-call";
 export {
   setStepFailureInjector,
   stepFailureInjector,
@@ -77,6 +78,7 @@ export {
   chaosFaults,
   chaosCallCount,
   chaosMethodCounts,
+  chaosPeakInFlight,
   chaosArmed,
   chaosWrap,
   mulberry32,
@@ -142,6 +144,8 @@ export {
   bulkListLimit,
   bulkMemberLimit,
   BULK_ACT_CHUNK,
+  BULK_ACT_CONCURRENCY,
+  BULK_ACT_MAX,
   BULK_CLOCK_SLACK_MS,
   BULK_DEFAULT_WINDOW_MS,
   BULK_DIRECTORY_CAP,
@@ -151,7 +155,11 @@ export {
   BULK_MEMBER_PAGE,
   BULK_MEMBER_PAGE_MAX,
   BULK_RESOLVE_SLICE,
+  BULK_GIVE_UP_MS,
+  BULK_RETRY_WAIT_MAX_MS,
+  BULK_RETRY_WAIT_MIN_MS,
   BULK_SCAN_PAGE,
+  BULK_TICK_MS,
   type BulkDetail,
   type BulkDirectoryRow,
   type BulkFilter,
@@ -162,6 +170,7 @@ export {
   type BulkMemberState,
   type BulkOutcome,
   type BulkRecord,
+  type BulkRetrying,
   type BulkDoneDetail,
   type BulkSkipReason,
   type BulkSource,

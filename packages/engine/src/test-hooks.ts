@@ -35,6 +35,12 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  *
  * `run-status` is a run's status write: its record, in key-value storage,
  * and the SQL rows the same change removes (see `#update`).
+ *
+ * `bulk-outcome` sits in front of a bulk member's outcome write. What
+ * depends on it is the count the member adds to its tick's one counter write,
+ * which the tick makes when it ends (see `#recordBulkOutcome`): a throw writes
+ * nothing and leaves the member pending, and a skip writes the member and
+ * leaves it uncounted.
  */
 export type CoupledWriteSite =
   | "bulk-outcome"
@@ -291,8 +297,21 @@ export function alarmFaultEnvName(): string | undefined {
  * error without reaching the target: a call that hung and failed, so the
  * caller gives up on it while other calls it sent later are still out. No
  * campaign picks it either.
+ *
+ * `overloaded` throws without reaching the target, as an object with too many
+ * requests queued answers: an error that sets `overloaded` and not
+ * `retryable`, the case Cloudflare's documentation leaves open. No campaign
+ * picks it.
  */
-export type ChaosMode = "before" | "after" | "after-retry" | "delay" | "delay-after" | "unreached" | "timeout";
+export type ChaosMode =
+  | "before"
+  | "after"
+  | "after-retry"
+  | "delay"
+  | "delay-after"
+  | "unreached"
+  | "timeout"
+  | "overloaded";
 
 export interface ChaosFault {
   /** Seed of the campaign, so a log line replays on its own. */
@@ -346,6 +365,10 @@ interface ChaosState {
   faults: ChaosFault[];
   /** Calls seen per `role.method`, whether or not a filter let them fault. */
   seen: Map<string, number>;
+  /** Faulted calls per `role.method` that have not answered yet. */
+  inFlight: Map<string, number>;
+  /** The most of those there have been at once. */
+  peak: Map<string, number>;
 }
 
 const chaosByEnv = new Map<string, ChaosState>();
@@ -383,6 +406,8 @@ export function setChaosInjector(env: string, config: ChaosConfig | undefined): 
       calls: 0,
       faults: [],
       seen: new Map(),
+      inFlight: new Map(),
+      peak: new Map(),
     });
   }
   armed = chaosByEnv.size > 0;
@@ -405,6 +430,16 @@ export function chaosCallCount(env: string): number {
  */
 export function chaosMethodCounts(env: string): Record<string, number> {
   return Object.fromEntries(chaosByEnv.get(env)?.seen ?? []);
+}
+
+/**
+ * The most faulted calls per `role.method` that were out at once: made and
+ * not yet answered. With a `delay` fault on every call of one method, that is
+ * how many of those calls the caller had in flight together, which is what a
+ * test of a concurrency bound reads.
+ */
+export function chaosPeakInFlight(env: string): Record<string, number> {
+  return Object.fromEntries(chaosByEnv.get(env)?.peak ?? []);
 }
 
 /** True when any environment has chaos armed. The production fast path. */
@@ -475,8 +510,9 @@ const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
  * the wrapper needs nothing from the object making the call.
  */
 export function chaosWrap<T extends object>(name: string, stub: T, env: string, role: string): T {
-  const state = chaosByEnv.get(env);
-  if (state === undefined) return stub;
+  const armedState = chaosByEnv.get(env);
+  if (armedState === undefined) return stub;
+  const state: ChaosState = armedState;
   return new Proxy(stub, {
     get(target, prop) {
       // The receiver is deliberately the stub and not the proxy. A Durable
@@ -512,8 +548,23 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
                 return value;
               });
         if (fault === undefined) return invoke();
+        const key = `${role}.${method}`;
+        const out = (state.inFlight.get(key) ?? 0) + 1;
+        state.inFlight.set(key, out);
+        state.peak.set(key, Math.max(state.peak.get(key) ?? 0, out));
+        const answered = () => state.inFlight.set(key, (state.inFlight.get(key) ?? 1) - 1);
+        return faulted(fault, invoke).finally(answered);
+      };
+      function faulted(fault: ChaosFault, invoke: () => unknown): Promise<unknown> {
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
+        if (fault.mode === "overloaded") {
+          return Promise.reject(
+            Object.assign(new Error(`Durable Object is overloaded. Too many requests queued. (chaos: ${where})`), {
+              overloaded: true,
+            })
+          );
+        }
         if (fault.mode === "timeout") {
           return sleep(state.config.delayMs ?? 250).then(() => Promise.reject(permanentError(where)));
         }
@@ -542,7 +593,7 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
             throw err;
           }
         );
-      };
+      }
     },
   });
 }

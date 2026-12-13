@@ -1838,6 +1838,7 @@ Response `200`:
 | `resolvedSince` | number? | Inclusive `listedAt` lower bound the action actually swept. Absent for a selection |
 | `resolvedUntil` | number? | Inclusive `listedAt` upper bound the action actually swept. Absent for a selection |
 | `finishedAt` | number? | Epoch ms the action first reached `completed` or `aborted` |
+| `retrying` | object? | `{ runId, since, error }`: the target the action is waiting on because its call keeps failing with a transient error, since when (epoch ms) and the last `{ name, message }`. The action is backing off, not stuck, and records the target `failed` once it has been failing for four minutes. Absent when nothing is blocking it |
 
 Each `members` entry:
 
@@ -1849,6 +1850,7 @@ Each `members` entry:
 | `state` | string | `pending` \| `done` \| `skipped` \| `failed` |
 | `outcome` | string? | `done` \| `skipped` \| `failed`. Absent while the target is `pending` |
 | `reason` | string? | `already-terminal` \| `run-not-found` \| `aborted` |
+| `detail` | string? | `canceled-before-start` on a done cancel of a run that had no object yet: a cancellation record was planted, which its first dispatch honours |
 | `error` | object? | `{ name, message }` of a target whose operation failed after its retries |
 | `createdRunId` | string? | Run a replay created for this target |
 | `updatedAt` | number | Epoch ms |
@@ -1857,7 +1859,8 @@ Each `members` entry:
 Skipping is not failure. A cancel of a run that had already settled did what was
 asked of it (`already-terminal`), and a run id no object holds cannot be acted
 on at all (`run-not-found`). `aborted` marks a target the action never reached
-because a human stopped it.
+because a human stopped it, or one it had acted on when its object restarted
+(see [abort](#post-apibulkidabort)).
 
 A malformed id returns `400` and an unknown one `404`:
 
@@ -1885,8 +1888,9 @@ Response `200` is the action's fresh record, in the `bulk` shape above:
 { "bulk": { "bulkId": "bulk_01k9w4p9y1g3bc8de0fhi5klno", "status": "acting", "matched": 3241, "...": "..." } }
 ```
 
-Confirming an action that is not awaiting confirmation is a no-op that returns
-its record unchanged, so a double click costs nothing. A malformed id returns
+Confirming an action that is not awaiting confirmation changes nothing and
+returns its record, so a double click costs nothing: on an action already
+acting it only restores the alarm if one was lost. A malformed id returns
 `400` and an unknown one `404`.
 
 ## POST /api/bulk/:id/abort
@@ -1897,12 +1901,17 @@ While resolving or awaiting confirmation this discards the action outright:
 nothing has been acted on, so every target it had resolved is recorded as
 skipped for the reason `aborted` and the action finishes as `aborted`.
 
-While acting, abort stops the action from issuing new cancels or replays at the
-next target boundary, and no later than the next tick. Operations already issued
-are not undone: a run that was canceled stays canceled and a replay that was
+While acting, abort stops the action from issuing new cancels or replays as
+soon as it lands: no target is started after it, and the targets already in
+flight, at most `bulk.actConcurrency` (16 by default), finish and keep their
+outcome. Operations already issued are not undone: a run that was canceled stays canceled and a replay that was
 enqueued keeps running, because a bulk action drives ordinary runs and there is
 nothing to roll back. Whatever was never reached is recorded as skipped, so the
 counters still add up to `matched`.
+
+A restart of the action's object while targets are in flight loses what those
+calls came to, so the targets stay pending; an abort before the next tick
+records them as `aborted` although their cancel or replay may have happened.
 
 ```bash
 curl -X POST "https://example.com/admin/runmill/api/bulk/bulk_01k9w4p9y1g3bc8de0fhi5klno/abort" \
@@ -1912,6 +1921,29 @@ curl -X POST "https://example.com/admin/runmill/api/bulk/bulk_01k9w4p9y1g3bc8de0
 Response `200` is the action's fresh record. Aborting a finished action changes
 nothing and returns it as it stands. A malformed id returns `400` and an unknown
 one `404`.
+
+## POST /api/bulk/:id/kick
+
+Runs one tick of the action now, the tick its alarm would run, and answers with
+the record as that tick left it. Authentication requires admin credentials.
+
+A tick resolves the next slice of a filter or acts on the next chunk of
+targets, then settles and re-arms the alarm. The route is the recovery for an
+action whose alarm was lost, which a local `wrangler dev` restart does to every
+persisted alarm: the action keeps its place and reads as busy with nothing to
+move it. It is safe at any time, so it takes no confirmation. A kick that
+arrives while a tick is running waits for that tick and answers with its
+record. On an action waiting on a failing target (`retrying`) it is one more
+attempt now and cannot bring forward the point at which the target is given up
+on. On an action awaiting confirmation or finished it changes nothing.
+
+```bash
+curl -X POST "https://example.com/admin/runmill/api/bulk/bulk_01k9w4p9y1g3bc8de0fhi5klno/kick" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200` is the action's fresh record, as `{ "bulk": BulkRecord }`. A
+malformed id returns `400` and an unknown one `404`.
 
 ## GET /api/schedules
 

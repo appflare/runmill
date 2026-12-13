@@ -11,16 +11,19 @@
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   bulkDirDOName,
   bulkDOName,
+  chaosFaults,
+  chaosMethodCounts,
   isBulkId,
   newBulkId,
   newRunId,
   parseDOName,
   queueDOName,
   runDOName,
+  setChaosInjector,
   type BulkDirectoryRow,
   type BulkFilter,
   type BulkId,
@@ -81,6 +84,7 @@ let testEnv = "";
 beforeEach(() => {
   testEnv = `blk${++uniq}`;
 });
+afterEach(() => setChaosInjector(testEnv, undefined));
 
 const stub = <T>(name: string, ns: DurableObjectNamespace = env.RUNMILL) =>
   ns.get(ns.idFromName(name)) as unknown as T;
@@ -304,7 +308,16 @@ describe("bulk selection actions", () => {
 
   it("deduplicates a selection that names the same run twice", { timeout: 30_000 }, async () => {
     const runId = await parked("dedupe");
-    const bulkId = await startBulk("cancel", { runIds: [runId, runId, runId] });
+    const bulkId = newBulkId();
+    // The record the creation returns counts one, before any tick has had a
+    // chance to recount it.
+    const created = await stub<BulkStub>(bulkDOName(testEnv, bulkId)).createBulk({
+      env: testEnv,
+      bulkId,
+      kind: "cancel",
+      runIds: [runId, runId, runId],
+    });
+    expect(created.matched).toBe(1);
     const record = await finished(bulkId);
     // Three ids, one run: the action acts once and counts once.
     expect(record.matched).toBe(1);
@@ -312,6 +325,75 @@ describe("bulk selection actions", () => {
     const { members } = await membersOf(bulkId);
     expect(members).toHaveLength(1);
     expect((await snapshotOf(runId)).status).toBe("canceled");
+  });
+
+  it("counts a cancel it repeated because the first reply was lost as done", { timeout: 30_000 }, async () => {
+    // Each run's first cancel stops the run and then loses its reply, so the
+    // retry finds the run already canceled. The run says this action is
+    // what canceled it, so the target is done, not skipped as terminal.
+    const runIds = [await parked("lost-0"), await parked("lost-1"), await parked("lost-2")];
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      modes: ["after-retry"],
+      roles: ["run"],
+      methods: ["cancel"],
+      maxFaults: 3,
+    });
+    const bulkId = await startBulk("cancel", { runIds });
+    const record = await finished(bulkId);
+    expect(chaosFaults(testEnv)).toHaveLength(3);
+    expect([record.done, record.skipped, record.failed]).toEqual([3, 0, 0]);
+    for (const runId of runIds) expect((await snapshotOf(runId)).status).toBe("canceled");
+  });
+
+  it("skips a run someone else canceled first as already terminal", { timeout: 30_000 }, async () => {
+    const runId = await parked("theirs");
+    await stub<RunStub>(runDOName(testEnv, runId)).cancel();
+    const record = await finished(await startBulk("cancel", { runIds: [runId] }));
+    expect([record.done, record.skipped]).toEqual([0, 1]);
+    const { members } = await membersOf(record.bulkId);
+    expect(members[0]!.reason).toBe("already-terminal");
+  });
+
+  it("keeps who planted a cancel on the record, and on the run born canceled from it", { timeout: 30_000 }, async () => {
+    // A cancel before the run exists plants a record naming its sender. A
+    // second cancel finds the record and answers with the first sender; the
+    // run the first dispatch makes is born canceled and keeps the name, so a
+    // bulk action's repeat after that still knows the cancel was its own.
+    type CancelStub = { cancel(args?: { by?: string }): Promise<Record<string, unknown>> };
+    const runId = newRunId();
+    const run = () => stub<CancelStub>(runDOName(testEnv, runId));
+    expect(await run().cancel({ by: "bulk_a" })).toMatchObject({ canceled: true, pending: true, by: "bulk_a" });
+    expect(await run().cancel({ by: "bulk_b" })).toMatchObject({ canceled: false, pending: true, by: "bulk_a" });
+    const queue = stub<{
+      enqueue(item: { env: string; queue: string; taskId: string; payload: string; runId: RunId }): Promise<{ runId: RunId }>;
+    }>(queueDOName(testEnv, "simple"));
+    await queue.enqueue({ env: testEnv, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 1 }), runId });
+    await settled(runId);
+    expect((await snapshotOf(runId)).status).toBe("canceled");
+    expect(await run().cancel({ by: "bulk_b" })).toMatchObject({ canceled: false, status: "canceled", by: "bulk_a" });
+  });
+
+  it("makes a run for each action that replays the same run", { timeout: 45_000 }, async () => {
+    // The replay's run id is derived from the action as well as the run, so
+    // a second action replaying the same run is a second replay, not a
+    // repeat of the first.
+    const source = await start("simple", { n: 3 });
+    await settled(source);
+    const created: RunId[] = [];
+    for (let i = 0; i < 2; i++) {
+      const bulkId = await startBulk("replay", { runIds: [source] });
+      expect((await finished(bulkId)).done).toBe(1);
+      const { members } = await membersOf(bulkId);
+      created.push(members[0]!.createdRunId!);
+    }
+    expect(new Set(created).size).toBe(2);
+    for (const runId of created) {
+      const replayed = await settled(runId);
+      expect(replayed.status).toBe("completed");
+      expect(replayed.replayOf).toBe(source);
+    }
   });
 
   it("plants a record on an unknown id without stalling the targets behind it", { timeout: 30_000 }, async () => {
@@ -487,22 +569,23 @@ describe("bulk pacing and abort while acting", () => {
   it("stops issuing new operations when aborted mid-drain", { timeout: 60_000 }, async () => {
     const runIds: RunId[] = [];
     for (let i = 0; i < 8; i++) runIds.push(await parked(`mid-${i}`, ns()));
+    // Each cancel is held a second and a half on its way, so the abort
+    // lands while the first tick's two are out and before anything else is.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
     const bulkId = await startBulk("cancel", { runIds }, ns());
-    // Two targets per tick, so waiting for the first outcome puts the action
-    // squarely mid-drain with most of its targets still untouched.
     await waitFor(
-      () => recordOf(bulkId, ns()),
-      (r) => r !== undefined && r.done >= 1
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 2
     );
     await stub<BulkStub>(bulkDOName(testEnv, bulkId), ns()).abortBulk({ env: testEnv, bulkId });
 
     const record = await finished(bulkId, ns());
     expect(record.status).toBe("aborted");
-    // Every target is accounted for however the action ended.
+    // The two already out finish and keep their outcome; the other six are
+    // never called.
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(2);
+    expect([record.done, record.skipped, record.failed]).toEqual([2, 6, 0]);
     expect(record.done + record.skipped + record.failed).toBe(record.matched);
-    expect(record.done).toBeGreaterThanOrEqual(1);
-    expect(record.skipped).toBeGreaterThanOrEqual(1);
-    expect(record.failed).toBe(0);
 
     const { members } = await membersOf(bulkId, ns());
     const stopped = members.filter((m) => m.reason === "aborted");

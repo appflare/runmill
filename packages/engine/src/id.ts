@@ -199,6 +199,43 @@ export async function deriveTriggeredRunId(
   return `run_${await derivedSuffix(`runmill/trigger/v2\n${parentRunId}\n${taskId}\n${childKey}`)}`;
 }
 
+/**
+ * Derive the run id a bulk replay gives the replay of one target, from the
+ * action and the run it replays.
+ *
+ * A bulk action records a target's outcome after the replay's enqueue
+ * answers. A reset of the action's object between the two leaves the target
+ * pending, and the next tick acts on it again. A minted id made that a second
+ * replay of the same run. A derived id makes the repeat name the run that
+ * already exists: its queue item is ignored as a repeat while the shard still
+ * holds it (`INSERT OR IGNORE` on the run id), and once the run has settled
+ * a repeated start is answered by the run object that holds it, which starts
+ * nothing. So one target makes one run however often it is acted on, with no
+ * deduplication key and no write beyond the repeat itself.
+ *
+ * An action holds each run at most once, so the pair names one target. Two
+ * actions replaying the same run derive different ids and make two runs,
+ * which is what two actions ask for.
+ *
+ * The protection is the queue item and the run object, and it lasts as long
+ * as one of them does. Once retention has pruned the replay run and its item
+ * is gone, a repeat finds nothing under the id and starts it again. A repeat
+ * follows the reset that caused it by a tick, or by the backoff of a callee
+ * in trouble (minutes), so this needs a retention shorter than that. It also
+ * assumes the task's queue and its shard count are the same on both
+ * attempts, since the shard is computed from them: a change in between sends
+ * the repeat to a shard that holds no item for the id, which admits it as a
+ * second item for the same run. Neither is guarded by a row of its own, which
+ * would cost a write per replay to cover a reset inside a tick.
+ *
+ * The prefix differs from the other derivations', so no other call derives
+ * the same id. The suffix is shaped as theirs are, and gives up the same
+ * creation-time ordering, which nothing reads (see `deriveChildRunId`).
+ */
+export async function deriveBulkReplayRunId(bulkId: string, sourceRunId: string): Promise<RunId> {
+  return `run_${await derivedSuffix(`runmill/bulk-replay/v1\n${bulkId}\n${sourceRunId}`)}`;
+}
+
 /** 128 bits of SHA-256 over `input`, shaped as a TypeID suffix. */
 async function derivedSuffix(input: string): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)));

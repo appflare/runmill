@@ -5,7 +5,7 @@
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
-import { queueDOName, runDOName, type QueueStats, type RunSnapshot } from "@runmill/engine";
+import { newRunId, queueDOName, runDOName, type QueueStats, type RunSnapshot } from "@runmill/engine";
 import { editRun } from "../../engine/test/fixtures/run-record";
 import { ReplayPayloadUnavailableError, runs } from "../src/index";
 import { sendReceipt } from "./fixtures/worker";
@@ -93,6 +93,23 @@ describe("cancel and replay", () => {
       status: "canceled",
       error: { name: "RunCanceled" },
     });
+  });
+
+  it("does not answer with the engine object that canceled the run", async () => {
+    // A bulk action names itself in its cancels, and the run keeps the name
+    // so the action can tell its own repeat. That is between the action and
+    // the run: runs.cancel answers with what this call did, not with it.
+    const envName = `cancelby-${crypto.randomUUID().slice(0, 8)}`;
+    const vars = { ...(env as unknown as Record<string, unknown>), RUNMILL_ENV: envName };
+    const runId = newRunId();
+    const ns = env.RUNMILL;
+    const object = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as {
+      cancel(args?: { by?: string }): Promise<{ by?: string }>;
+    };
+    expect(await object.cancel({ by: "bulk_x" })).toMatchObject({ by: "bulk_x" });
+    const answer = await runs.cancel(runId, { env: vars });
+    expect(answer).toMatchObject({ canceled: false, pending: true });
+    expect(answer).not.toHaveProperty("by");
   });
 
   it("replays a finished run as a new run that records its source", async () => {

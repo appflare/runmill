@@ -461,8 +461,8 @@ bulk.abort(bulkId: BulkId): Promise<BulkRecord>
 ```
 
 Stops an action, and returns its fresh record. Before it acts this discards it;
-while it is acting it stops issuing new operations at the next target and
-records the rest as skipped. Operations already issued are not undone: a run
+while it is acting it starts no new operation, lets the ones already in flight
+finish, and records the rest as skipped. Operations already issued are not undone: a run
 that was canceled stays canceled and a replay that was enqueued keeps running.
 Requires the admin API key.
 

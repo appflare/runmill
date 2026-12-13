@@ -160,6 +160,42 @@ describes what this release does rather than what it changes.
 - `batches.get` takes `runs` (default 100, at most 1,000) and reads members
   under the listing read budget.
 
+### Bulk actions
+
+- **A bulk action acts on up to 16 targets at once**, set by
+  `createRunmill({ bulk: { actConcurrency } })`, a whole number of at least
+  1. `bulk.actChunk` is at most 166, so a tick stays inside the Workers Free
+  plan's 1,000 calls to internal services. A tick takes no new target after
+  five seconds. Outcomes are
+  recorded as they arrive, every target reaches exactly one, and a target
+  whose call fails for good is recorded as failed without holding up the
+  rest. An abort starts no target once it lands; the targets already in
+  flight finish and keep their outcome, and the action is not settled under
+  them. The record's `done`, `skipped` and `failed` move once a tick, so the
+  action writes two rows per target to its own object, and a tick reads its
+  chunk of members and a few rows besides, about 300 at the default chunk,
+  however large the action is. See
+  [Limits: Batches and bulk actions](apps/web/content/docs/reference/limits.mdx).
+- **A failing callee slows a bulk action down instead of failing its
+  targets.** A target whose call fails with a transient error stays pending,
+  the record shows it as `retrying` (`runId`, `since`, `error`), and the
+  action waits before its next tick as long as that target has been failing,
+  from a second to a minute. A target that has itself been failing for four
+  minutes is recorded `failed`; a kick meanwhile is one more attempt and
+  does not hasten that. An overloaded callee counts as transient
+  and is not sent the call again within the tick. An error that is not
+  transient records `failed` at once.
+- **A bulk replay makes one run per target.** The replay's run id is derived
+  from the action and the run it replays (`deriveBulkReplayRunId`), so a
+  target the action acts on again, because its object restarted after the
+  enqueue and before the outcome was written, names the replay it already
+  made instead of starting a second one. This holds while the replay or its
+  queue item exists, on the same queue shard count.
+- **A bulk cancel the action repeats is `done`.** The action names itself in
+  the cancel and the run records it, so a cancel sent again after its answer
+  was lost finds the run canceled by this action and records the target
+  `done`, not `skipped` as already terminal.
+
 ### Waitpoints
 
 - **Completing a waitpoint answers whether the completion was accepted.**

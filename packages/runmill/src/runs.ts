@@ -324,7 +324,7 @@ export const runs = {
    * run first, as this used to, answered a moment earlier than the cancel
    * landed and cost a round trip to learn something the cancel already knew.
    */
-  async cancel(runId: RunId, opts: { env?: unknown } = {}): Promise<RunCancelResult> {
+  async cancel(runId: RunId, opts: { env?: unknown } = {}): Promise<Omit<RunCancelResult, "by">> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
     const result = await retryDOCall(() => {
       const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
@@ -344,7 +344,10 @@ export const runs = {
         if (removed) break;
       }
     }
-    return result;
+    // `by` names the engine object that canceled the run, which a bulk action
+    // uses to tell its own repeated cancel; it is not this call's answer.
+    const { by: _by, ...answer } = result;
+    return answer;
   },
 
   /**

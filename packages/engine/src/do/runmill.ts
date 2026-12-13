@@ -20,7 +20,7 @@ import {
   REPLAY_PAYLOAD_UNAVAILABLE_CODE,
   ReplayPayloadUnavailableError,
 } from "../errors";
-import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
+import { deriveBulkReplayRunId, newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import {
   CHILD_KEY_PREFIX,
   ReservedIdempotencyKeyError,
@@ -100,7 +100,7 @@ import {
 } from "./model";
 
 import { ensureFormat, refuseNewerFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT, type Migration } from "../storage/format";
-import { isRetryableDOError, retryDOCall } from "../retry-call";
+import { isOverloadedDOError, isRetryableDOError, retryDOCall } from "../retry-call";
 import {
   alarmDropped,
   alarmFaultEnvName,
@@ -146,12 +146,18 @@ import {
   bulkListLimit,
   bulkMemberLimit,
   BULK_ACT_CHUNK,
+  BULK_ACT_CONCURRENCY,
+  BULK_ACT_MAX,
+  BULK_GIVE_UP_MS,
+  BULK_RETRY_WAIT_MAX_MS,
+  BULK_RETRY_WAIT_MIN_MS,
   BULK_CLOCK_SLACK_MS,
   BULK_DEFAULT_WINDOW_MS,
   BULK_DIRECTORY_CAP,
   BULK_LIST_LIMIT_MAX,
   BULK_RESOLVE_SLICE,
   BULK_SCAN_PAGE,
+  BULK_TICK_MS,
   type BulkDirectoryRow,
   type BulkFilter,
   type BulkKind,
@@ -159,6 +165,7 @@ import {
   type BulkMemberRow,
   type BulkOutcome,
   type BulkRecord,
+  type BulkRetrying,
   type BulkDoneDetail,
   type BulkSkipReason,
   type BulkSource,
@@ -463,14 +470,18 @@ export interface RunmillOptions {
     notifyCeilMs?: number;
   };
   /**
-   * Bulk action pacing. Neither number caps how many runs an action may cover;
-   * both decide how the work is spread out. `resolveSlice` is the index
-   * bucket-shard targets one resolve tick scans (8 by default) and `actChunk`
-   * the members one tick cancels or replays (100 by default). Lowering them is
-   * how a test exercises several resolve and drain ticks without thousands of
-   * runs.
+   * Bulk action pacing. None of these numbers caps how many runs an action
+   * may cover; they decide how the work is spread out. `resolveSlice` is the
+   * index bucket-shard targets one resolve tick scans (8 by default),
+   * `actChunk` the members one tick cancels or replays (100 by default), and
+   * `actConcurrency` how many of those targets the tick has out at once (16
+   * by default, see `BULK_ACT_CONCURRENCY`). `actChunk` is at most
+   * `BULK_ACT_MAX`, 166, so a tick stays inside the subrequests an invocation
+   * may make; `actConcurrency` above `actChunk` acts like `actChunk`.
+   * Lowering them is how a test exercises several resolve and drain ticks
+   * without thousands of runs.
    */
-  bulk?: { resolveSlice?: number; actChunk?: number };
+  bulk?: { resolveSlice?: number; actChunk?: number; actConcurrency?: number };
   /**
    * How passes reach apps that serve task code over HTTP. `fetch` replaces
    * the global one, which is how tests run the app half in the same isolate.
@@ -707,6 +718,12 @@ export interface RunCancelResult {
   taskId?: string;
   /** Status the run held when the call arrived, when the object held one. */
   status?: RunStatus;
+  /**
+   * The `by` of the cancel that stopped the run or planted the record, when
+   * that cancel named one. A caller that names itself tells its own cancel,
+   * repeated because the first reply was lost, from someone else's.
+   */
+  by?: string;
 }
 
 /** Task, payload, and routing needed to start the same work again. */
@@ -942,6 +959,8 @@ function canonicalJson(value: unknown): string {
 interface CancelRecord {
   format: number;
   pruneAt: number;
+  /** Who planted it, when the cancel named itself; the run takes it as `canceledBy`. */
+  by?: string;
 }
 
 /** What a run object's `run` key holds: its run, or a cancel that came first. */
@@ -1022,6 +1041,12 @@ interface RunRow {
   indexState: IndexState;
   /** The run's passes: which settled and which were cut off (see `#openPass`). */
   passLog?: PassLog;
+  /**
+   * The `by` the cancel that ended this run named, if it named one. It rides
+   * on the run record the cancel writes anyway, so telling a repeated cancel
+   * from someone else's costs no row of its own.
+   */
+  canceledBy?: string;
   /**
    * The waits on a directory token this run parked on whose token object may
    * hold a row for them, as memo key to token id: what a status write looks
@@ -1587,9 +1612,50 @@ interface BatchStubApi {
 
 /** A run object seen from a batch object, which cancels members through it. */
 interface RunCancelStubApi {
-  cancel(): Promise<RunCancelResult>;
+  cancel(args?: { by?: string }): Promise<RunCancelResult>;
   getState(): Promise<RunSnapshot>;
 }
+
+/**
+ * The `_rm_meta` key holding the target a bulk action is waiting on, as JSON
+ * (`BulkBlocked`): the lowest pending member whose call failed transiently on
+ * the last tick, when it first failed, and its last error (see
+ * `BULK_GIVE_UP_MS`). Absent while nothing is blocking the action: a tick
+ * with no transient fault removes it, which an action that completes has had,
+ * and so does an abort.
+ */
+const BULK_BLOCKED_KEY = "bulk_blocked";
+
+/**
+ * Whether a bulk target's call is worth another try within the tick: an error
+ * `retryDOCall` retries, unless it is an overload, which Cloudflare advises
+ * against sending again at once and which goes straight to the action's own
+ * backoff instead (see `isOverloadedDOError`).
+ */
+const bulkRetriesAtOnce = (err: unknown): boolean => isRetryableDOError(err) && !isOverloadedDOError(err);
+
+/**
+ * Whether a bulk target's failed call is trouble on the callee's side that the
+ * action waits out, rather than the target's outcome: an error `retryDOCall`
+ * retries (a reset, SQLite memory pressure, an error that says `retryable`), or
+ * an overload.
+ */
+const isBulkTransient = (err: unknown): boolean => isRetryableDOError(err) || isOverloadedDOError(err);
+
+/** What `BULK_BLOCKED_KEY` holds: the record's `retrying`, and the member's ordinal. */
+interface BulkBlocked extends BulkRetrying {
+  ordinal: number;
+}
+
+/** What one bulk target came to, as its member row records it. */
+type BulkTargetResult = {
+  outcome: BulkOutcome;
+  taskId?: string;
+  reason?: BulkSkipReason;
+  detail?: BulkDoneDetail;
+  error?: { name: string; message: string };
+  createdRunId?: RunId;
+};
 
 /**
  * A run object seen from a bulk action, which reads its state, cancels it, or
@@ -2639,12 +2705,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   const bulkResolveSlice = opts.bulk?.resolveSlice ?? BULK_RESOLVE_SLICE;
   const bulkActChunk = opts.bulk?.actChunk ?? BULK_ACT_CHUNK;
+  const bulkActConcurrency = opts.bulk?.actConcurrency ?? BULK_ACT_CONCURRENCY;
   for (const [name, value] of [
     ["resolveSlice", bulkResolveSlice],
     ["actChunk", bulkActChunk],
+    ["actConcurrency", bulkActConcurrency],
   ] as const) {
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
+    }
+    if (name === "actChunk" && value > BULK_ACT_MAX) {
+      throw new EngineError(
+        `bulk.actChunk must be at most ${BULK_ACT_MAX} (got ${value}): a replay target is up to two ` +
+          `Durable Object calls of three attempts each, and one tick may make 1,000 calls to internal services ` +
+          `on the Workers Free plan`
+      );
     }
   }
   const pvFirstCheck = opts.pendingVersion?.firstCheck;
@@ -3860,6 +3935,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         info,
         duties: canceled ? { p: [...DUTIES_CANCELED], a: 0 } : undefined,
         pruneAt: cancelRecord?.pruneAt,
+        canceledBy: cancelRecord?.by,
         indexState,
         ...first?.fields,
       });
@@ -3920,31 +3996,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * has to reimplement cancel-before-start or decide for itself what a
      * missing object means.
      */
-    async cancel(): Promise<RunCancelResult> {
+    async cancel(args?: { by?: string }): Promise<RunCancelResult> {
       this.#ensure();
       if (this.#named()) this.#assertRole("run", "cancel");
+      const by = args?.by;
       const run = this.#loadRun();
       if (!run) {
-        if (this.#cancelRecord() !== undefined) {
+        const held = this.#cancelRecord();
+        if (held !== undefined) {
           // The record is already there, so this call changed nothing. The
           // cancel still stands: whoever planted it gets the credit.
-          return { canceled: false, pending: true };
+          return { canceled: false, pending: true, by: held.by };
         }
         // Only a run is ever canceled, so the record is kept as a run
         // object's `run` key, which the first start then replaces with the
         // run (see `CancelRecord`).
         if (!this.#hasStorage()) this.#create("run");
-        await this.#keepCancelRecord();
-        return { canceled: true, pending: true };
+        await this.#keepCancelRecord(by);
+        return { canceled: true, pending: true, by };
       }
       if (isTerminalStatus(run.status)) {
-        return { canceled: false, pending: false, taskId: run.taskId, status: run.status };
+        return { canceled: false, pending: false, taskId: run.taskId, status: run.status, by: run.canceledBy };
       }
       this.#update({
         status: "canceled",
         error: CANCEL_ERROR,
         duties: DUTIES_CANCELED,
         closeAttempt: { error: CANCEL_ERROR },
+        canceledBy: by,
       });
       // A pass in flight learns of the cancel through its signal. For an app
       // pass that is the request closing, which is how the app sees it too.
@@ -3958,7 +4037,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // queue release, the parent notify, and retention, as it always did.
       await this.#deleteAlarm();
       await this.#driveDuties("wait");
-      return { canceled: true, pending: false, taskId: run.taskId, status: "canceled" };
+      return { canceled: true, pending: false, taskId: run.taskId, status: "canceled", by };
     }
 
     /**
@@ -5445,6 +5524,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       tokenWait?: { key: string; tokenId: string };
       /** The pass whose settle this is, raised into the pass log's `end`. */
       closesPass?: number;
+      /** The `by` of the cancel this write records, kept as `canceledBy`. */
+      canceledBy?: string;
     }): void {
       // A terminal status is final, so this write refuses to leave one. Every
       // caller already checks, but every one of those checks is separated from
@@ -5513,6 +5594,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             duties: duties ?? before.duties,
             passLog: passLog ?? before.passLog,
             regs,
+            canceledBy: fields.canceledBy ?? before.canceledBy,
           });
         }
         // The record is in key-value storage and the rows below in SQL: one
@@ -5956,9 +6038,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * of the same id finds the record already there, returns early, and
      * never reaches this.
      */
-    async #keepCancelRecord(): Promise<void> {
+    async #keepCancelRecord(by?: string): Promise<void> {
       const at = Date.now() + cancelRecordTtlMs;
-      this.#putCancelRecord({ pruneAt: at });
+      this.#putCancelRecord(by === undefined ? { pruneAt: at } : { pruneAt: at, by });
       await this.#armAlarmAt(at);
     }
 
@@ -16123,20 +16205,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (meta === undefined) return undefined;
       // Nothing outside these two states has a confirmation to give: a
       // resolving action has not finished asking, and a finished one is
-      // finished. An action already `acting` falls through instead, because the
-      // status flip is the guard on this method: if it landed and the settle or
-      // the alarm below then threw, an early return on the retry would leave
-      // the action acting with pending members and nothing armed to drain them.
+      // finished.
       if (meta.status !== "awaiting-confirmation" && meta.status !== "acting") {
         return this.#bulkView();
       }
-      if (meta.status === "awaiting-confirmation") {
-        this.#sql.exec(
-          `UPDATE bulk_meta SET status = 'acting', updated_at = ?`,
-          this.#now()
-        );
-        await this.#publishBulk();
+      // An action already acting needs only its alarm, which a confirm whose
+      // status flip landed and whose settle or arm below then threw may have
+      // left unset: the tick it wakes settles and re-arms. Nothing else is
+      // done here, so a confirm cannot settle an action under a tick that has
+      // calls out, nor bring forward a tick a backoff is waiting for.
+      if (meta.status === "acting") {
+        if ((await this.ctx.storage.getAlarm()) === null) await this.#setAlarm(Date.now() + 1);
+        return this.#bulkView();
       }
+      this.#sql.exec(
+        `UPDATE bulk_meta SET status = 'acting', updated_at = ?`,
+        this.#now()
+      );
+      await this.#publishBulk();
       await this.#settleBulkIfDone(); // An action that matched nothing is done.
       await this.#armBulkAlarm();
       return this.#bulkView();
@@ -16150,12 +16236,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * skipped for the reason `aborted` and the action finishes as `aborted`.
      *
      * While acting, abort stops the action from issuing NEW cancels or replays
-     * at the next member boundary, and no later than the next tick. Operations
-     * already issued are not undone: a run that was canceled stays canceled and
-     * a replay that was enqueued keeps running, because a bulk action drives
-     * ordinary runs and there is nothing to roll back. Whatever was never
-     * reached is recorded as skipped for the reason `aborted`, so the counters
-     * still add up to the matched total.
+     * as soon as the tick in flight sees it: no target is started after that,
+     * and the targets already out, at most `bulk.actConcurrency`, finish and
+     * keep the outcome they reach. Operations already issued are not undone:
+     * a run that was canceled stays canceled and a replay that was enqueued
+     * keeps running, because a bulk action drives ordinary runs and there is
+     * nothing to roll back. Whatever was never reached is recorded as skipped
+     * for the reason `aborted`, so the counters still add up to the matched
+     * total.
+     *
+     * Nothing settles an action under a tick that is running: while acting,
+     * abort only raises the flag, and the sweep is the settle of a tick, which
+     * runs once that tick's calls have answered, so a target whose call is
+     * out keeps the outcome it reaches. A reset of the object is the
+     * exception. It loses the tick, and
+     * with it whatever the calls it had out came to, so a member the sweep
+     * then records as aborted may have been canceled or replayed.
      */
     async abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
       this.#ensure();
@@ -16178,17 +16274,47 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.#bulkView();
     }
 
-    /** One drain tick: resolve or act, then settle and re-arm. */
+    /** The bulk tick this instance is running, which a second caller joins. */
+    #bulkTick: Promise<void> | undefined;
+
+    /**
+     * Whether this instance has recounted the action's counters, or moved them
+     * only by adds that landed since it did. A reset clears it with the rest
+     * of the instance, and a failed add clears it (see `#settleBulkIfDone`).
+     */
+    #bulkCountsChecked = false;
+
+    /**
+     * One drain tick: resolve or act, then settle and re-arm.
+     *
+     * A kick (`kickBulk`, `advanceClock`) can arrive while the alarm's tick is
+     * awaiting its calls. It joins that tick rather than starting a second one
+     * beside it, which would read the same pending members and act on each of
+     * them twice at once, and would have twice the calls the bound allows out.
+     * The tick it joins settles and re-arms, which is all a kick asks for.
+     */
     async #bulkAlarm(): Promise<void> {
+      if (this.#bulkTick !== undefined) return this.#bulkTick;
+      const tick = this.#runBulkTick();
+      this.#bulkTick = tick;
+      try {
+        await tick;
+      } finally {
+        if (this.#bulkTick === tick) this.#bulkTick = undefined;
+      }
+    }
+
+    async #runBulkTick(): Promise<void> {
       this.#assertRole("bulk", "bulkAlarm");
       const meta = this.#bulkRow();
       if (meta === undefined) return;
+      let wait: number | undefined;
       if (!meta.aborting) {
         if (meta.status === "resolving") await this.#drainBulkResolve();
-        else if (meta.status === "acting") await this.#drainBulkAct();
+        else if (meta.status === "acting") wait = await this.#drainBulkAct();
       }
       await this.#settleBulkIfDone();
-      await this.#armBulkAlarm();
+      await this.#armBulkAlarm(wait);
     }
 
     /**
@@ -16285,41 +16411,175 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Cancel or replay the next chunk of members. Every target reaches an
+     * Cancel or replay the next chunk of members, up to `actConcurrency` of
+     * them at once (see `BULK_ACT_CONCURRENCY`). Every target reaches an
      * outcome: a run that cannot be found or is already terminal is skipped
      * with a reason rather than failing the action, and a target whose call
      * fails after its retries is recorded as failed with the error. Neither
-     * stalls the members behind it.
+     * stalls the members behind it: the worker that had it takes the next one.
+     *
+     * Each worker takes the next member from the chunk in ordinal order, so
+     * every member of the chunk is taken once, and records each outcome as it
+     * arrives, in whatever order the calls answer. An outcome is its own write,
+     * guarded on the member still being pending, so a reset loses at most the
+     * outcomes of the targets in flight: those members are still pending, and
+     * the next tick acts on them again. Acting again is safe for both kinds: a
+     * cancel is idempotent on the run, and a replay derives its run id from
+     * the target (`deriveBulkReplayRunId`), so it names the run it already made.
+     *
+     * An abort is checked before each target is taken, so once it lands no
+     * worker starts another one. The targets already out, at most
+     * `actConcurrency`, finish and keep the outcome they reached, and the
+     * settle that follows records the rest as aborted.
+     *
+     * A call that fails with a transient error, after its own retries, is a
+     * fault on the far side and not the target's outcome: the target stays
+     * pending, no worker takes another target, and the action waits before
+     * its next tick. The lowest member whose call failed that way is stored as
+     * what is blocking the action (`BULK_BLOCKED_KEY`), with when it first
+     * failed if it was already the one blocking it, or now if not. The wait is
+     * the time it has been blocking, held from a second to a minute, and once
+     * it has been failing for `BULK_GIVE_UP_MS` its next transient failure is
+     * recorded as failed with the error, so an object that stays broken cannot
+     * hold the action for ever. A tick with no transient fault removes the
+     * value. Any other error is the target's outcome at once. Returns the wait
+     * before the next tick when one is owed.
+     *
+     * A tick takes no new target once it has run for `BULK_TICK_MS`; the
+     * targets already out finish, and the next tick follows at once.
+     *
+     * Acting on a target never throws (`#bulkTargetOutcome`); what can throw
+     * is this object's own storage, reading the abort flag or writing an
+     * outcome. A throw stops every worker from taking another target, and
+     * once the calls still out have answered it is thrown out of the tick, so
+     * the platform retries the tick and nothing acts on in the background.
+     * The member whose write threw is still pending, and the retried tick acts
+     * on it again: a fault in this object's storage is not the target's
+     * outcome.
      */
-    async #drainBulkAct(): Promise<void> {
+    async #drainBulkAct(): Promise<number | undefined> {
       const meta = this.#bulkRow()!;
-      const rows = this.#sql
+      const blocked = this.#bulkBlocked();
+      const targets = this.#sql
         .exec(
           `SELECT ordinal, run_id FROM bulk_member WHERE state = 'pending'
              ORDER BY ordinal ASC LIMIT ?`,
           bulkActChunk
         )
         .toArray()
-        .map((raw) => raw as Record<string, unknown>);
-      for (const raw of rows) {
-        // Checked per member rather than per tick, so an abort that lands mid
-        // tick stops the action at the next target instead of the next chunk.
-        if (this.#bulkRow()!.aborting) return;
-        const ordinal = Number(raw.ordinal);
-        const runId = String(raw.run_id) as RunId;
+        .map((raw) => ({ ordinal: Number(raw.ordinal), runId: String(raw.run_id) as RunId }));
+      // Outcomes this tick wrote, added to the record's counters once when the
+      // tick ends rather than once per target (see `#recordBulkOutcome`).
+      const counted: Record<BulkOutcome, number> = { done: 0, skipped: 0, failed: 0 };
+      const until = Date.now() + BULK_TICK_MS;
+      let next = 0;
+      let stopped = false;
+      // The lowest member whose call failed transiently this tick.
+      let fault: { ordinal: number; runId: RunId; error: BulkRetrying["error"] } | undefined;
+      const worker = async (): Promise<void> => {
         try {
-          this.#recordBulkOutcome(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
+          while (!stopped && next < targets.length && Date.now() < until && !this.#bulkAborting()) {
+            const { ordinal, runId } = targets[next++]!;
+            // Given up on only when this member is the one that has been
+            // blocking the action, for long enough.
+            const giveUp =
+              blocked !== undefined && blocked.ordinal === ordinal && this.#now() - blocked.since >= BULK_GIVE_UP_MS;
+            const acted = await this.#bulkTargetOutcome(meta, runId, giveUp);
+            if (acted.fault !== undefined) {
+              stopped = true;
+              if (fault === undefined || ordinal < fault.ordinal) fault = { ordinal, runId, error: acted.fault };
+            }
+            if (acted.result !== undefined && this.#recordBulkOutcome(ordinal, acted.result)) {
+              counted[acted.result.outcome]++;
+            }
+          }
         } catch (err) {
-          console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
-          this.#recordBulkOutcome(ordinal, {
-            outcome: "failed",
-            error: {
-              name: err instanceof Error ? err.name : "Error",
-              message: err instanceof Error ? err.message : String(err),
-            },
-          });
+          stopped = true;
+          throw err;
+        }
+      };
+      const workers = Array.from({ length: Math.min(bulkActConcurrency, targets.length) }, worker);
+      let ended: PromiseSettledResult<void>[];
+      try {
+        ended = await Promise.allSettled(workers);
+      } finally {
+        try {
+          this.#addBulkCounts(counted);
+        } catch (err) {
+          // The outcomes are written and the counters are behind them: the
+          // next settle recounts.
+          this.#bulkCountsChecked = false;
+          throw err;
         }
       }
+      const thrown = ended.find((end): end is PromiseRejectedResult => end.status === "rejected");
+      if (thrown !== undefined) throw thrown.reason;
+      if (fault === undefined) {
+        if (blocked !== undefined) this.#dropMeta(BULK_BLOCKED_KEY);
+        return undefined;
+      }
+      // The clock keeps running only while the same member is the one
+      // failing; a different one starts it again.
+      const now = this.#now();
+      const since = blocked?.ordinal === fault.ordinal ? blocked.since : now;
+      this.#setMeta(BULK_BLOCKED_KEY, JSON.stringify({ ...fault, since } satisfies BulkBlocked));
+      return Math.min(BULK_RETRY_WAIT_MAX_MS, Math.max(BULK_RETRY_WAIT_MIN_MS, now - since));
+    }
+
+    /** The target this action is waiting on, if any (see `BULK_BLOCKED_KEY`). */
+    #bulkBlocked(): BulkBlocked | undefined {
+      const raw = this.#meta(BULK_BLOCKED_KEY);
+      return raw === undefined ? undefined : (JSON.parse(raw) as BulkBlocked);
+    }
+
+    /**
+     * Act on one target and say what it came to, without throwing. A call that
+     * fails after its retries with a transient error has no outcome and
+     * reports the error as its `fault`, unless the tick gives up on this
+     * target, when it is `failed` with the error as any other failed call is.
+     */
+    async #bulkTargetOutcome(
+      meta: BulkMetaRow,
+      runId: RunId,
+      giveUp: boolean
+    ): Promise<{ result?: BulkTargetResult; fault?: BulkRetrying["error"] }> {
+      try {
+        return { result: await this.#actOnBulkTarget(meta.kind, runId) };
+      } catch (err) {
+        const error = {
+          name: err instanceof Error ? err.name : "Error",
+          message: err instanceof Error ? err.message : String(err),
+        };
+        if (isBulkTransient(err) && !giveUp) {
+          console.warn(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} met a transient fault; waiting`, err);
+          return { fault: error };
+        }
+        console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
+        return { result: { outcome: "failed", error } };
+      }
+    }
+
+    /**
+     * Add one tick's outcomes to the record's counters, in one write. The add
+     * is relative, so it composes with whatever else moved them. A tick cut
+     * off before this write leaves its members recorded and the counters
+     * behind them, which the recount at the next settle repairs.
+     */
+    #addBulkCounts(counted: Record<BulkOutcome, number>): void {
+      if (counted.done + counted.skipped + counted.failed === 0) return;
+      this.#sql.exec(
+        `UPDATE bulk_meta SET done = done + ?, skipped = skipped + ?, failed = failed + ?, updated_at = ?`,
+        counted.done,
+        counted.skipped,
+        counted.failed,
+        this.#now()
+      );
+    }
+
+    /** Whether an abort has landed on this action, read on its own. */
+    #bulkAborting(): boolean {
+      const row = this.#sql.exec(`SELECT aborting FROM bulk_meta LIMIT 1`).toArray()[0];
+      return row !== undefined && !!row.aborting;
     }
 
     /**
@@ -16329,16 +16589,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * bulk action reaches them from an alarm instead of from a request, and
      * adds no semantics of its own.
      */
-    async #actOnBulkTarget(
-      kind: BulkKind,
-      runId: RunId
-    ): Promise<{
-      outcome: BulkOutcome;
-      taskId?: string;
-      reason?: BulkSkipReason;
-      detail?: BulkDoneDetail;
-      createdRunId?: RunId;
-    }> {
+    async #actOnBulkTarget(kind: BulkKind, runId: RunId): Promise<BulkTargetResult> {
       const env = this.#who().env;
       const runStub = () => this.#stubFor(runDOName(env, runId)) as RunBulkStubApi;
       if (kind === "cancel") {
@@ -16354,7 +16605,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         //
         // Dropping the read also halves the calls a cancel target costs, which
         // is why a cancel action no longer drains slower than a replay one.
-        const result = await retryDOCall(() => runStub().cancel());
+        // The cancel names this action, so a repeat of it, after a reset cut
+        // off the outcome of the first, is told from a cancel by someone else.
+        const bulkId = this.#who().key;
+        const result = await retryDOCall(() => runStub().cancel({ by: bulkId }), 3, bulkRetriesAtOnce);
         if (result.pending) {
           // No object held this run, so the record is what was planted. The
           // target is done: the cancel is committed and the dispatch cannot
@@ -16363,13 +16617,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // The run object marks itself terminal before it answers, so a run
         // that settled on its own reports that it was not canceled.
-        return result.canceled
+        // A run this action canceled already, on a call whose reply was
+        // lost, reports the action as its canceler: the target is done.
+        return result.canceled || (result.status === "canceled" && result.by === bulkId)
           ? { outcome: "done", taskId: result.taskId }
           : { outcome: "skipped", reason: "already-terminal", taskId: result.taskId };
       }
       let source: ReplaySource;
       try {
-        source = await retryDOCall(() => runStub().replaySource());
+        source = await retryDOCall(() => runStub().replaySource(), 3, bulkRetriesAtOnce);
       } catch (err) {
         if (!isMissingRunError(err)) throw err;
         return { outcome: "skipped", reason: "run-not-found" };
@@ -16378,7 +16634,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // exactly as a single-run replay does.
       const task = registry[source.taskId];
       const queue = task?.queue ?? source.queue ?? source.taskId;
-      const replayRunId = newRunId();
+      // Derived rather than minted, so acting on this target again after a
+      // reset cut off its outcome names the replay it already made instead of
+      // making a second one (see `deriveBulkReplayRunId`). The shard follows
+      // from the id, so the repeat reaches the shard holding the first item,
+      // provided the task's queue and shard count did not change in between;
+      // and it finds the replay only while the replay run or its item is
+      // still there, not once retention has pruned it.
+      const replayRunId = await deriveBulkReplayRunId(this.#who().key, runId);
       const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, shardsOf(queue)));
       const enqueued = await retryDOCall(() => {
         const stub = this.#stubFor(queueDOName(env, shardKey)) as QueueEnqueueStubApi;
@@ -16392,7 +16655,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           replayOf: runId,
           scheduleTick: source.scheduleTick,
         });
-      });
+      }, 3, bulkRetriesAtOnce);
       return { outcome: "done", taskId: source.taskId, createdRunId: enqueued.runId };
     }
 
@@ -16402,14 +16665,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * failed` equals `matched` however the action ended.
      */
     async #settleBulkIfDone(): Promise<void> {
-      // Counters are never load-bearing for correctness. Before an action is
-      // finalized its meta row is checked against the members themselves, so a
-      // bump that never landed cannot finish an action with totals that do not
-      // add up.
-      this.#repairBulkCounters();
       const meta = this.#bulkRow();
       if (meta === undefined) return;
       if (meta.status === "completed" || meta.status === "aborted") return;
+      // Counters are never load-bearing for correctness, and they are
+      // recounted from the members only when they may be wrong, since a
+      // recount reads every member: before the action is finalized, so a
+      // count a tick lost cannot finish it with totals that do not add up; on
+      // the first settle an instance runs, which covers a tick a reset cut
+      // off before it added up what it wrote; and after a tick whose add
+      // failed (`#drainBulkAct`). Between them a tick reads its chunk and a
+      // handful of rows besides. Until a recount the counters can only lag
+      // the members, since an add counts only writes that decided a pending
+      // member, so the progress they show never moves backwards.
+      const finalizing = meta.aborting || (meta.status === "acting" && !this.#bulkHasPending());
+      if (finalizing || !this.#bulkCountsChecked) this.#repairBulkCounters();
+      this.#bulkCountsChecked = true;
       const now = this.#now();
       if (meta.aborting) {
         // One transaction, because the three statements are coupled: the sweep
@@ -16440,11 +16711,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             now,
             now
           );
+          // An aborted action waits on nothing. One that completes has had a
+          // tick with no transient fault, which removed the value already.
+          this.#dropMeta(BULK_BLOCKED_KEY);
         });
         await this.#publishBulk();
         return;
       }
-      if (meta.status !== "acting" || this.#pendingBulkMembers() > 0) return;
+      if (!finalizing) return;
       this.#sql.exec(
         `UPDATE bulk_meta SET status = 'completed', finished_at = ?, updated_at = ?`,
         now,
@@ -16455,16 +16729,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Wake this action again while it has a window left to sweep or members
-     * left to act on. An action waiting for confirmation arms nothing, which is
-     * the point: it costs storage and no wakes until a human decides.
+     * left to act on, `waitMs` from now: at once, or after the wait a tick
+     * that met a transient fault earned. An action waiting for confirmation
+     * arms nothing, which is the point: it costs storage and no wakes until a
+     * human decides.
      */
-    async #armBulkAlarm(): Promise<void> {
+    async #armBulkAlarm(waitMs = 1): Promise<void> {
       const meta = this.#bulkRow();
       if (meta === undefined) return;
       const more =
         meta.status === "resolving" ||
-        (meta.status === "acting" && this.#pendingBulkMembers() > 0);
-      if (more) await this.#setAlarm(Date.now() + 1);
+        (meta.status === "acting" && this.#bulkHasPending());
+      if (more) await this.#setAlarm(Date.now() + waitMs);
     }
 
     /**
@@ -16481,8 +16757,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .exec(`SELECT COALESCE(MAX(ordinal), -1) + 1 AS n FROM bulk_member`)
           .toArray()[0]!.n
       );
+      let added = 0;
       for (const target of targets) {
-        this.#sql.exec(
+        const insert = this.#sql.exec(
           `INSERT OR IGNORE INTO bulk_member (ordinal, run_id, task_id, state, updated_at)
            VALUES (?, ?, ?, 'pending', ?)`,
           ordinal,
@@ -16490,60 +16767,53 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           target.taskId ?? null,
           now
         );
+        insert.toArray();
+        if (insert.rowsWritten > 0) added++;
         ordinal++;
       }
-      this.#sql.exec(
-        `UPDATE bulk_meta SET matched = (SELECT COUNT(*) FROM bulk_member), updated_at = ?`,
-        now
-      );
+      // Added to rather than counted, which would read every member on every
+      // slice a filter resolves.
+      this.#sql.exec(`UPDATE bulk_meta SET matched = matched + ?, updated_at = ?`, added, now);
     }
 
     /**
-     * Write one target's outcome and move the counters with it. The counter
-     * update is relative, so it composes with whatever else touched the row.
+     * Write one target's outcome. Returns whether it is to be counted: the
+     * member was still pending, so this write is the one that gave it an
+     * outcome. A write that found the member already decided changes nothing
+     * and counts nothing.
      *
-     * The two statements are one transaction because they are coupled in a way
-     * that a retry cannot repair. The member write is guarded on
-     * `state = 'pending'`, so once it lands the guard no longer matches: if the
-     * counter bump then threw, the alarm's retried tick would not even see this
-     * member, and the bump would be lost permanently. A throw inside
-     * `transactionSync` rolls both statements back, which leaves the member
-     * pending and lets the retried tick act on it again.
+     * The counters are not moved here. The tick adds up what its writes
+     * returned and moves them once when it ends (`#addBulkCounts`), which
+     * costs one row a tick instead of one a target.
+     *
+     * The coupled-write seam sits in front of the write: a fault there writes
+     * nothing, as a storage fault on the write itself would, and leaves the
+     * member pending for the retried tick. A count the seam drops (`"skip"`)
+     * is a count the tick loses, which the recount repairs.
      */
-    #recordBulkOutcome(
-      ordinal: number,
-      result: {
-        outcome: BulkOutcome;
-        taskId?: string;
-        reason?: BulkSkipReason;
-        detail?: BulkDoneDetail;
-        error?: { name: string; message: string };
-        createdRunId?: RunId;
-      }
-    ): void {
-      const now = this.#now();
-      this.#tx(() => {
-        this.#sql.exec(
-          `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
-             reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
-           WHERE ordinal = ? AND state = 'pending'`,
-          result.outcome,
-          result.outcome,
-          result.taskId ?? null,
-          result.reason ?? null,
-          result.detail ?? null,
-          result.error ? JSON.stringify(result.error) : null,
-          result.createdRunId ?? null,
-          now,
-          ordinal
-        );
-        if (this.#coupledWriteFault("bulk-outcome", ordinal)) {
-          this.#sql.exec(
-            `UPDATE bulk_meta SET ${result.outcome} = ${result.outcome} + 1, updated_at = ?`,
-            now
-          );
-        }
-      });
+    #recordBulkOutcome(ordinal: number, result: BulkTargetResult): boolean {
+      const counts = this.#coupledWriteFault("bulk-outcome", ordinal);
+      const write = this.#sql.exec(
+        `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
+           reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
+         WHERE ordinal = ? AND state = 'pending'`,
+        result.outcome,
+        result.outcome,
+        result.taskId ?? null,
+        result.reason ?? null,
+        result.detail ?? null,
+        result.error ? JSON.stringify(result.error) : null,
+        result.createdRunId ?? null,
+        this.#now(),
+        ordinal
+      );
+      write.toArray();
+      return write.rowsWritten > 0 && counts;
+    }
+
+    /** Whether any member is still pending: one row read, not a count. */
+    #bulkHasPending(): boolean {
+      return this.#sql.exec(`SELECT 1 FROM bulk_member WHERE state = 'pending' LIMIT 1`).toArray().length > 0;
     }
 
     #pendingBulkMembers(): number {
@@ -16561,8 +16831,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * A member's `state` is its outcome, so the whole recount is one
      * `GROUP BY state` covered by `bulk_member_state`, plus the row count for
-     * `matched`. That is cheap enough to run on every settle: it reads an index, never a member payload, and returns at
-     * most four rows however many targets the action holds.
+     * `matched`. It reads an index, never a member payload, but it reads one
+     * index row per member, so it runs only when the counters may be wrong
+     * (`#settleBulkIfDone`).
      *
      * Returns true when it changed anything, so callers can republish.
      */
@@ -16638,6 +16909,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #bulkView(): BulkRecord {
       const meta = this.#bulkRow()!;
+      const retrying = this.#bulkBlocked();
       return {
         bulkId: meta.bulkId,
         kind: meta.kind,
@@ -16656,6 +16928,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         createdAt: meta.createdAt,
         updatedAt: meta.updatedAt,
         finishedAt: meta.finishedAt,
+        retrying: retrying === undefined ? undefined : { runId: retrying.runId, since: retrying.since, error: retrying.error },
       };
     }
 

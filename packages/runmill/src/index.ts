@@ -79,6 +79,7 @@ export {
   type BulkMemberState,
   type BulkOutcome,
   type BulkRecord,
+  type BulkRetrying,
   type BulkSkipReason,
   type BulkSource,
   type BulkStartResult,
