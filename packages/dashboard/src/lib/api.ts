@@ -105,6 +105,12 @@ export interface RunListRow {
   errorName?: string;
   createdAt: number;
   updatedAt: number;
+  /**
+   * Start of the index bucket that holds the row, on a row an engine before
+   * storage format 32 left in the bucket of a later update. The listing puts
+   * it with that bucket, and a cursor after it names it. Absent otherwise.
+   */
+  bucketAt?: number;
   /** First replay pass. Absent for a run that never executed. */
   startedAt?: number;
   /** First terminal status. Absent while the run is still live. */

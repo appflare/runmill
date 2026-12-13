@@ -3,7 +3,9 @@
  *
  * A listing is sorted by `createdAt`, newest first, and a run's row stays
  * where it was created: a run that changes changes in place. So the rows a
- * poll has not seen are new runs, at the top of the listing. The window is
+ * poll has not seen are new runs, at the top of the listing. (A row an engine
+ * before format 32 left in the bucket of a later update lists with that
+ * bucket and says so, `bucketAt`; `listedAt` is where a row lists.) The window is
  * therefore read once, a page at a time from where it stopped (`loadTail`),
  * and kept live by reading the first page again (`refreshWindow`), not the
  * whole loaded range: a window scrolled 2,000 rows deep costs a poll what a
@@ -35,8 +37,22 @@
 export interface WindowRow {
   runId: string;
   createdAt: number;
+  /** Start of the index bucket that holds the row, when not the one of `createdAt`. */
+  bucketAt?: number;
   finishedAt?: number;
 }
+
+/**
+ * Where a row lists: at its creation time, or for a row an older engine left
+ * in a later bucket, at that bucket's start, after the bucket's own rows.
+ */
+const listedAt = (row: WindowRow) => row.bucketAt ?? row.createdAt;
+
+/** Listing order: newest first, a row at its bucket's start after the ones created there. */
+const byListing = (a: WindowRow, b: WindowRow) => listedAt(b) - listedAt(a) || b.createdAt - a.createdAt;
+
+/** The cursor after `row`, as `GET /api/runs` takes it. */
+const cursorAfter = (row: WindowRow) => `${row.createdAt}:${row.runId}:${row.bucketAt ?? ""}`;
 
 /** One listing request: the rows after `after`, up to `limit`. */
 export type FetchPage<R extends WindowRow> = (opts: {
@@ -82,12 +98,12 @@ interface Covered {
  */
 function readDownTo(page: { next?: string }): { lo: number; loInclusive: boolean } {
   if (page.next === undefined) return { lo: Number.NEGATIVE_INFINITY, loInclusive: true };
-  const [at, runId] = page.next.split(":");
-  return { lo: Number(at), loInclusive: runId === undefined };
+  const [at, runId, bucketAt] = page.next.split(":");
+  return { lo: Number(bucketAt ? bucketAt : at), loInclusive: runId === undefined };
 }
 
 const covers = (c: Covered, row: WindowRow) =>
-  row.createdAt <= c.hi && (row.createdAt > c.lo || (c.loInclusive && row.createdAt === c.lo));
+  listedAt(row) <= c.hi && (listedAt(row) > c.lo || (c.loInclusive && listedAt(row) === c.lo));
 
 /**
  * Put a fresh read of part of the listing in place of what the window held
@@ -99,7 +115,7 @@ export function mergeRead<R extends WindowRow>(rows: R[], read: R[], covered: Co
   const fresh = new Set(read.map((r) => r.runId));
   const kept = rows.filter((r) => !fresh.has(r.runId) && !covers(covered, r));
   // Stable: rows sharing a time keep the read's order, then the window's.
-  return [...read, ...kept].sort((a, b) => b.createdAt - a.createdAt);
+  return [...read, ...kept].sort(byListing);
 }
 
 /** A window of at most `size` rows: past it, the oldest go and the tail resumes after the last kept. */
@@ -107,7 +123,7 @@ function bounded<R extends WindowRow>(win: RunsWindow<R>): RunsWindow<R> {
   if (win.runs.length <= win.size) return win;
   const runs = win.runs.slice(0, win.size);
   const last = runs[runs.length - 1]!;
-  return { runs, next: `${last.createdAt}:${last.runId}`, tail: "full", size: win.size };
+  return { runs, next: cursorAfter(last), tail: "full", size: win.size };
 }
 
 /**
@@ -159,8 +175,8 @@ export async function refreshWindow<R extends WindowRow>(
   // stops above that row may have missed some of them.
   const reached = () =>
     newest === undefined ||
-    covered.lo < newest.createdAt ||
-    (covered.lo === newest.createdAt && covered.loInclusive);
+    covered.lo < listedAt(newest) ||
+    (covered.lo === listedAt(newest) && covered.loInclusive);
   for (let gapReads = 0; !reached() && page.next !== undefined && gapReads < GAP_READS; gapReads++) {
     limit = firstLimit * 3;
     page = await fetchPage({ after: page.next, limit });

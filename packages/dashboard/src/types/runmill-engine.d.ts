@@ -204,6 +204,8 @@ export interface IndexRow {
   codeVersion?: string;
   /** Tag of that version. Absent when the deploy set none and pre-v24. */
   codeTag?: string;
+  /** Bucket that holds a row an engine before format 32 left in a later bucket. */
+  bucketAt?: number;
 }
 
 export type MetricsRange = "6h" | "12h" | "24h";
