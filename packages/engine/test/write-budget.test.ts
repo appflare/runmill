@@ -7,6 +7,7 @@
  * lower each one to the new measurement as cuts land, so a change that adds
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
  */
+import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setRunRowCheck } from "../src/index";
 import {
@@ -19,7 +20,7 @@ import {
   total,
   wakeOfSteps,
 } from "./meter-scenarios";
-import type { MeterRow } from "./meter";
+import { meter, type MeterRow } from "./meter";
 import { ROLE_TABLES } from "../src/do/layout";
 
 /**
@@ -269,5 +270,29 @@ describe("row-write budget", () => {
     }
     // Printed so a cut can lower the budgets to what it measures.
     console.log(`new object schema + identity rows: ${JSON.stringify(Object.fromEntries(worst))}`);
+  });
+});
+
+describe("the meter", () => {
+  // The engine keeps a few counters with the asynchronous `put` and
+  // `delete` (the alarm's refusal backoff, see `FORMAT_RETRY_KEY`), and a
+  // budget that missed them would pass a change that adds such writes.
+  it("counts an asynchronous key-value write as a row a key", async () => {
+    const id = env.RUNMILL_METER.idFromName("meter-async-kv");
+    await runInDurableObject(env.RUNMILL_METER.get(id), async (_i, state) => {
+      await state.storage.put("one", 1);
+      await state.storage.put({ two: 2, three: 3 });
+      await state.storage.delete(["one", "two"]);
+      await state.storage.delete("three");
+    });
+    const rows = meter.events.filter((e) => e.obj === id.toString() && e.sql.startsWith("async "));
+    expect(rows.map((e) => [e.sql, e.kv?.written])).toEqual([
+      ["async put one", 1],
+      ["async put two", 1],
+      ["async put three", 1],
+      ["async delete one", 1],
+      ["async delete two", 1],
+      ["async delete three", 1],
+    ]);
   });
 });
