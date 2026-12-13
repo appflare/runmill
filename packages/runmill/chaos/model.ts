@@ -34,6 +34,10 @@ export interface ModelRun {
   idempotencyKey?: string;
   /** Token the run parks on, when its task waits on one. */
   tokenId?: string;
+  /** Concurrency key the run was triggered with, when it had one. */
+  concurrencyKey?: string;
+  /** Delay the run was triggered with, in milliseconds. */
+  delayMs?: number;
   wait?: WaitDisposition;
   /** The campaign asked for this run to be canceled, directly or in bulk. */
   canceled: boolean;

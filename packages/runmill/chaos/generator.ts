@@ -45,6 +45,8 @@ import {
   cxNoop,
   cxPausedNoop,
   cxSpreadNoop,
+  cxLaneNoop,
+  cxLaneSteps,
   cxSteps,
   cxTimed,
   cxBeat,
@@ -71,6 +73,8 @@ export const ACTION_NAMES = [
   "trigger-idempotent",
   "trigger-steps",
   "trigger-sharded",
+  "trigger-keyed",
+  "trigger-delayed",
   "trigger-gate",
   "trigger-timed-wait",
   "trigger-chain",
@@ -279,6 +283,61 @@ const ACTIONS: Action[] = [
         taskId: "cx-spread-noop",
         queue: "cx-spread",
         tags: [tag],
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
+    // Runs on a handful of keyed lanes and the default lane beside them, two
+    // slots a lane: lanes fill, runs wait in them, and some park and take
+    // their slot back. Some are delayed, so they wait in the line before
+    // they can be admitted.
+    name: "trigger-keyed",
+    weight: 8,
+    async go(ctx) {
+      const tag = label(ctx, "k");
+      const key = pick(ctx.rand, ["lane-a", "lane-b", "lane-c", "lane-d", undefined] as const);
+      const steps = ctx.rand() < 0.3;
+      const delayMs = ctx.rand() < 0.3 ? between(ctx.rand, 200, 3_000) : undefined;
+      const task = steps ? cxLaneSteps : cxLaneNoop;
+      const run = await attempt(ctx, `trigger ${task.id}`, () =>
+        ctx.engine.trigger(task, { tag }, {
+          tags: [tag],
+          ...(key === undefined ? {} : { concurrencyKey: key }),
+          ...(delayMs === undefined ? {} : { delay: delayMs }),
+        })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: task.id,
+        queue: "cx-lanes",
+        tags: [tag],
+        ...(key === undefined ? {} : { concurrencyKey: key }),
+        ...(delayMs === undefined ? {} : { delayMs }),
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
+    // A plain run that waits in the line until its delay passes.
+    name: "trigger-delayed",
+    weight: 4,
+    async go(ctx) {
+      const tag = label(ctx, "d");
+      const delayMs = between(ctx.rand, 200, 3_000);
+      const run = await attempt(ctx, "trigger cx-noop delayed", () =>
+        ctx.engine.trigger(cxNoop, { tag }, { tags: [tag], delay: delayMs })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-noop",
+        queue: "cx-main",
+        tags: [tag],
+        delayMs,
         canceled: false,
       });
       ctx.live.push(run.runId as RunId);

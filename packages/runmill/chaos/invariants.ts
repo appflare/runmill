@@ -1041,7 +1041,11 @@ async function laneRecords(
           head: r.head === null ? null : Number(r.head),
           rhead: r.rhead === null ? null : Number(r.rhead),
         }));
-      return { stored: stored.sort(byLane), expected: [...expected.values()].sort(byLane) };
+      // The engine keeps a record for a keyed lane only, and only while it
+      // has a waiting item or two or more executing (`LANE_TRIGGERS`); the
+      // default lane never has one.
+      const kept = [...expected.values()].filter((r) => r.lane !== "" && (r.head !== null || r.executing >= 2));
+      return { stored: stored.sort(byLane), expected: kept.sort(byLane) };
       });
     });
   } catch (err) {
