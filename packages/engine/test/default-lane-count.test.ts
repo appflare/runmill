@@ -10,10 +10,13 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { queueDOName, type QueueStats, type RunId } from "../src/index";
-import { setDefaultLaneRecount } from "../src/test-hooks";
+import { setCoupledWriteInjector, setDefaultLaneRecount } from "../src/test-hooks";
+import { meterHolds } from "./fixtures/worker";
 
 interface QueueStub {
   enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }>;
+  enqueueMany(args: { env: string; queue: string; items: Array<Record<string, unknown>> }): Promise<{ runIds: RunId[] }>;
+  destroySelf(): Promise<{ destroyed: boolean }>;
   configureQueue(args: unknown): Promise<void>;
   stats(): Promise<QueueStats>;
 }
@@ -43,8 +46,40 @@ async function shard(queue: string, concurrency: number) {
   return { e, q, name };
 }
 
+const drifts = (errors: { mock: { calls: unknown[][] } }) =>
+  errors.mock.calls.filter((c) => c.some((a) => typeof a === "string" && DRIFT.test(a)));
+
+/** The shard's items by state and lane, read from storage. */
+async function items(name: string): Promise<Record<string, number>> {
+  return runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) => {
+    const out: Record<string, number> = {};
+    for (const r of state.storage.sql
+      .exec(`SELECT state, COALESCE(concurrency_key, '') AS k, COUNT(*) AS n FROM queue_item GROUP BY 1, 2`)
+      .toArray()) {
+      out[`${String(r.state)}${r.k === "" ? "" : `:${String(r.k)}`}`] = Number(r.n);
+    }
+    return out;
+  });
+}
+
+/** Wait until `n` runs hold their slot behind `gate`. */
+async function held(gate: string, n: number): Promise<void> {
+  await waitFor(
+    async () => meterHolds.get(gate)?.length ?? 0,
+    (k) => k >= n
+  );
+}
+
+function open(gate: string): void {
+  for (const resolve of meterHolds.get(gate) ?? []) resolve();
+  meterHolds.delete(gate);
+}
+
+const hold = (gate: string) => ({ taskId: "meter-busy", payload: superjson.stringify({ hold: gate }) });
+
 afterEach(() => {
   vi.restoreAllMocks();
+  setCoupledWriteInjector(undefined);
 });
 
 describe("the default lane's executing count", () => {
@@ -59,6 +94,12 @@ describe("the default lane's executing count", () => {
     for (let i = 0; i < 4; i++) runs.push({ taskId: "meter-sleep", payload: superjson.stringify({ ms: 200 }) });
     for (let i = 0; i < 6; i++) runs.push({ taskId: "meter-busy", payload: superjson.stringify(null) });
     for (let i = 0; i < 2; i++) runs.push({ taskId: "meter-steps", payload: superjson.stringify({ n: 2 }) });
+    // Keyed runs beside them: a count that took a keyed lane's moves for the
+    // default lane's would disagree too.
+    for (const key of ["k1", "k2"]) {
+      runs.push({ taskId: "meter-sleep", payload: superjson.stringify({ ms: 200 }), concurrencyKey: key });
+      for (let i = 0; i < 3; i++) runs.push({ taskId: "meter-busy", payload: superjson.stringify(null), concurrencyKey: key });
+    }
     for (const run of runs) await q.enqueue({ env: e, queue: "dl-mixed", ...run });
     await waitFor(
       () => q.stats(),
@@ -97,5 +138,56 @@ describe("the default lane's executing count", () => {
     expect(state).toBe("pending");
     const drift = errors.mock.calls.filter((c) => c.some((a) => typeof a === "string" && DRIFT.test(a)));
     expect(drift.length).toBe(1);
+  });
+  it("is forgotten when the transaction that moved it rolls back", { timeout: 60_000 }, async () => {
+    const errors = vi.spyOn(console, "error");
+    const { e, q, name } = await shard("dl-rollback", 3);
+    const gate = `rollback-${e}`;
+    // Two items that all start at once are stored in one transaction. The
+    // first is stored executing, which moves the count; the second throws
+    // as it is stored, and the transaction takes the first back with it.
+    setCoupledWriteInjector((args) =>
+      args.env === e && args.site === "queue-admit" ? new Error("injected: storing the second item") : undefined
+    );
+    await expect(
+      q.enqueueMany({ env: e, queue: "dl-rollback", items: [hold(gate), { ...hold(gate), idempotencyKey: "second" }] })
+    ).rejects.toThrow(/injected/);
+    setCoupledWriteInjector(undefined);
+    expect(await items(name)).toEqual({});
+    // Three slots and three runs: a count still holding the rolled-back
+    // item would start two and leave one waiting.
+    for (let i = 0; i < 3; i++) await q.enqueue({ env: e, queue: "dl-rollback", ...hold(gate) });
+    expect(await items(name)).toEqual({ executing: 3 });
+    await held(gate, 3);
+    open(gate);
+    await waitFor(
+      () => q.stats(),
+      (s) => s.pending + s.executing + s.parked === 0
+    );
+    expect(drifts(errors)).toEqual([]);
+  });
+
+  it("is forgotten when the shard's storage is cleared", { timeout: 60_000 }, async () => {
+    const errors = vi.spyOn(console, "error");
+    const { e, q, name } = await shard("dl-destroy", 1);
+    const gate = `destroy-${e}`;
+    await q.enqueue({ env: e, queue: "dl-destroy", ...hold(gate) });
+    await held(gate, 1);
+    expect(await items(name)).toEqual({ executing: 1 });
+    // The item holding the one slot goes with the storage; a count that
+    // kept it would hold the lane shut for the next run.
+    expect(await q.destroySelf()).toEqual({ destroyed: true });
+    await q.configureQueue({ env: e, queue: "dl-destroy", config: { concurrency: 1 } });
+    const gate2 = `${gate}-after`;
+    await q.enqueue({ env: e, queue: "dl-destroy", ...hold(gate2) });
+    expect(await items(name)).toEqual({ executing: 1 });
+    await held(gate2, 1);
+    open(gate2);
+    open(gate);
+    await waitFor(
+      () => q.stats(),
+      (s) => s.pending + s.executing + s.parked === 0
+    );
+    expect(drifts(errors)).toEqual([]);
   });
 });
