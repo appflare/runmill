@@ -32,7 +32,7 @@ rather than the engine's.
 | Error name, message and stack a run keeps | 256, 8,192 and 16,384 characters | Longer text is cut and ends with `… [N more characters cut]`. This holds for a run's error, a step's and an attempt's, whether the engine or an app recorded it, so an error is never too large to store |
 | Spill threshold (with `payloads.spillTo`) | 128 KiB default, configurable from 1 byte to 1 MiB | Larger values move to R2; see [Large payloads](/docs/guides/large-payloads). A threshold above 1 MiB is refused when the Worker starts, as a value under it would stay in the run's record, which holds at most 1 MiB of one |
 | Queue shards | 1 to 64 | `createRunmill` rejects the config |
-| Queue concurrency | default 100, a whole number of at least 1, no upper cap | Applies per `concurrencyKey` lane, so it is a per-tenant limit, not a global one. `createRunmill` rejects any other value, `Infinity` included |
+| Queue concurrency | default 100, a whole number of at least 1, no upper cap | Applies per `concurrencyKey` lane, so it is a per-tenant limit, not a global one. `createRunmill` rejects any other value, `Infinity` included, and so does the engine for a queue an app's manifest declares (`registerApp` refuses the manifest) or a direct configuration call |
 | `concurrencyKey` length | 1 to 128 characters | Trigger rejected |
 | `idempotencyKey` length | at most 512 characters | Trigger rejected with an `EngineError` |
 | Waitpoint token id length | at most 512 characters | `wait.forToken` fails the run with an `EngineError`; `wait.createToken` and `wait.complete` throw one; `POST /api/waitpoints/:id/complete` answers `400` |

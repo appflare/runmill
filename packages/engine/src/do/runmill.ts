@@ -329,6 +329,25 @@ export interface QueueConfig {
   shards?: number;
 }
 
+/**
+ * Refuse a queue configuration whose concurrency is not a whole number of at
+ * least 1. A shard divides the limit by its shard count and admits while a
+ * lane holds fewer than its share, so zero, a negative number or NaN would
+ * hold every lane shut for good, and a fraction would round up to a limit
+ * nobody set. The SDK checks the same where a queue is declared; this is
+ * the check for every other way a configuration reaches storage, such as an
+ * app's manifest or a direct call.
+ */
+export function checkQueueConfig(queue: string, config: QueueConfig | undefined): void {
+  const concurrency = config?.concurrency;
+  if (concurrency === undefined) return;
+  if (typeof concurrency !== "number" || !Number.isInteger(concurrency) || concurrency < 1) {
+    throw new EngineError(
+      `queue "${queue}": concurrency must be a whole number of at least 1 (got ${typeof concurrency === "number" ? String(concurrency) : JSON.stringify(concurrency)})`
+    );
+  }
+}
+
 export interface RunmillOptions {
   /** Durable Object namespace binding. Defaults to `RUNMILL`. */
   binding?: string;
@@ -8137,6 +8156,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("apps", "registerApp");
       const manifest = args.manifest;
       if (!manifest.app || !manifest.url) throw new EngineError("app manifest needs a name and a url");
+      // Refused before anything is stored, so the queues are not configured
+      // with a limit their shards would then refuse one by one.
+      for (const [queue, config] of Object.entries(manifest.queues ?? {})) checkQueueConfig(queue, config);
       for (const row of this.#appRows()) {
         if (row.app === manifest.app) continue;
         for (const task of row.tasks) {
@@ -8312,6 +8334,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "configureQueue");
+      checkQueueConfig(args.queue, args.config);
       this.#setMeta("queue_config", JSON.stringify(args.config));
     }
 
