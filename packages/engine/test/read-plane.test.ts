@@ -602,6 +602,8 @@ describe("the time a run is listed under", () => {
     expect(await rowsIn(home, runId)).toEqual([]);
     setChaosInjector(testEnv, undefined);
     const listedAt = await storedListedAt(runId);
+    expect(listedAt).toBeTypeOf("number");
+    expect(home).toBe(indexDOName(testEnv, Math.floor(listedAt! / HOUR), shardOf(runId, DEFAULT_INDEX_SHARDS)));
 
     // Two buckets on, the run finishes: its first row lands then.
     await run.advanceClock(2 * HOUR);
