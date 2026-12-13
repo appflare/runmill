@@ -364,12 +364,19 @@ describe("index rows the run must not lose or leave behind", () => {
     }
   });
 
-  it("a run an older engine indexed by its last update moves its row to its creation bucket once", async () => {
-    // An engine before format 32 kept a run's row in the bucket of its last
-    // update, and recorded that bucket on the run. The run's next write goes
-    // to the bucket it was created in and removes the row it left behind.
+  /**
+   * A run parked on `token`, its index row and state set up as an engine
+   * before format 32 left them: the row in `held`, the bucket after its
+   * creation's, and `index_state` as `state(home, held)` says. The run
+   * object is then reset, so it reads its state from storage, as after an
+   * upgrade.
+   */
+  async function legacyRun(
+    token: string,
+    rowIn: "home" | "held",
+    state: (home: string, held: string) => { at: string; old?: string[] }
+  ) {
     const runId = newRunId();
-    const token = `legacy-${testEnv}`;
     const run = stub<RunStub>(runDOName(testEnv, runId));
     await run.start({ env: testEnv, runId, taskId: "gate", payload: payload({ token }) });
     const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
@@ -379,35 +386,71 @@ describe("index rows the run must not lose or leave behind", () => {
     ).filter((r) => r.runId === runId);
     const createdBucket = Math.floor(parked!.createdAt / DEFAULT_INDEX_BUCKET_MS);
     const home = indexDOName(testEnv, createdBucket, shard);
-    const legacy = indexDOName(testEnv, createdBucket + 1, shard);
-    // As the older engine left it: the row in the later bucket only, and
-    // that bucket on the run.
+    const held = indexDOName(testEnv, createdBucket + 1, shard);
     type IndexStub = {
       upsertIndexRun(a: { env: string; key: string; row: IndexRow }): Promise<void>;
-      deleteIndexRun(runId: RunId, createdAt?: number): Promise<void>;
+      deleteIndexRun(runId: RunId, createdAt: number): Promise<void>;
     };
-    await stub<IndexStub>(legacy).upsertIndexRun({ env: testEnv, key: `${createdBucket + 1}:${shard}`, row: parked! });
-    await stub<IndexStub>(home).deleteIndexRun(runId, parked!.createdAt);
-    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: legacy }));
+    if (rowIn === "held") {
+      await stub<IndexStub>(held).upsertIndexRun({ env: testEnv, key: `${createdBucket + 1}:${shard}`, row: parked! });
+      await stub<IndexStub>(home).deleteIndexRun(runId, parked!.createdAt);
+    } else {
+      // Both: the older engine's move left the row in `held` undeleted.
+      await stub<IndexStub>(held).upsertIndexRun({ env: testEnv, key: `${createdBucket + 1}:${shard}`, row: parked! });
+    }
+    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, s) => {
+      s.storage.sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify(state(home, held)));
     });
-    // A new instance reads the run from storage, as after an upgrade.
-    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, state) => {
+    await runInDurableObject(stub<DurableObjectStub>(runDOName(testEnv, runId)), async (_i, s) => {
       try {
-        state.abort("reset");
+        s.abort("reset");
       } catch {
         // abort() throws once it has scheduled the reset.
       }
     }).catch(() => {});
-    expect(await rowsIn(legacy, runId)).toEqual(["waiting"]);
-    expect(await rowsIn(home, runId)).toEqual([]);
+    return { runId, run: stub<RunStub>(runDOName(testEnv, runId)), home, held, win };
+  }
 
-    await stub<RunStub>(runDOName(testEnv, runId)).completeWaitpoint(token, payload({ done: true }));
-    await statusOf(stub<RunStub>(runDOName(testEnv, runId)), "completed");
+  it("a run an older engine indexed by its last update keeps its row there, listed once before and after it writes again", async () => {
+    // That engine kept a run's row in the bucket of its last update and
+    // recorded that bucket on the run. The run keeps writing to it, and the
+    // listing puts the row with that bucket.
+    const token = `legacy-${testEnv}`;
+    const { runId, run, home, held, win } = await legacyRun(token, "held", (_home, held) => ({ at: held }));
+    const listed = async () =>
+      (await queryRuns(env.RUNMILL, { env: testEnv, ...win, limit: 1_000 })).filter((r) => r.runId === runId);
+    expect((await listed()).map((r) => r.status)).toEqual(["waiting"]);
+
+    await run.completeWaitpoint(token, payload({ done: true }));
+    await statusOf(run, "completed");
     const deadline = Date.now() + 10_000;
-    while ((await rowsIn(legacy, runId)).length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    while ((await rowsIn(held, runId))[0] !== "completed" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    expect(await rowsIn(held, runId)).toEqual(["completed"]);
+    expect(await rowsIn(home, runId)).toEqual([]);
+    const after = await listed();
+    expect(after.map((r) => r.status)).toEqual(["completed"]);
+    expect(after[0]!.bucketAt).toBe((Math.floor(after[0]!.createdAt / DEFAULT_INDEX_BUCKET_MS) + 1) * DEFAULT_INDEX_BUCKET_MS);
+  });
+
+  it("a row an older engine's move left behind is deleted only once a write to the current bucket lands", async () => {
+    const token = `left-${testEnv}`;
+    const { runId, run, home, held } = await legacyRun(token, "home", (home, held) => ({ at: home, old: [held] }));
+    // Every index write fails, retries included: the row left behind stays.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["upsertIndexRun"], modes: ["before"] });
+    await run.advanceClock(1);
+    await run.resume();
+    expect(chaosFaults(testEnv).length).toBeGreaterThan(0);
+    expect(chaosFaults(testEnv).every((f) => f.method === "upsertIndexRun")).toBe(true);
+    expect(await rowsIn(held, runId)).toEqual(["waiting"]);
+    setChaosInjector(testEnv, undefined);
+
+    // The next write lands, and then the row left behind goes.
+    await run.completeWaitpoint(token, payload({ done: true }));
+    await statusOf(run, "completed");
+    const deadline = Date.now() + 10_000;
+    while ((await rowsIn(held, runId)).length > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    expect(await rowsIn(held, runId)).toEqual([]);
     expect(await rowsIn(home, runId)).toEqual(["completed"]);
-    expect(await rowsIn(legacy, runId)).toEqual([]);
   });
 
   it("a clock that steps back does not leave a finished run listed as live", async () => {

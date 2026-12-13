@@ -5385,33 +5385,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Write the run status to the current environment, time bucket, and shard.
-     * Await and retry the write so a Durable Object reset cannot lose a final
-     * status. The bucket is the one the run was created in, so every write of
-     * a run goes to the same object and replaces the row the last one left.
-     * A run an engine before format 32 indexed may hold a row in the bucket of
-     * its last update instead; its first write since moves the row to its
-     * creation bucket, and deletes the prior row so each run has one global
-     * index row. That move is the only one a run ever makes.
+     * Write the run status to its index row. Await and retry the write so a
+     * Durable Object reset cannot lose a final status. The row lives in one
+     * index object for the run's whole life, the one `index_state.at` names,
+     * so every write replaces the row the last one left: the bucket the run
+     * was created in, recorded at start. A run an engine before format 32
+     * indexed recorded the bucket of its last update instead, and keeps
+     * writing there; a listing finds the row in that bucket (see
+     * `queryRunsPage`).
      *
-     * Two of these can be out at once: a new run's first pass runs alongside
-     * its first write, and can settle the run while that write is still out
-     * (see `start`). The
-     * index object orders writes within one bucket, but it cannot see across
-     * buckets, so a slow write into an older bucket can land after a newer one
-     * moved the row on and deleted the old one. The run is the only party that
-     * knows which bucket is current, so it records the target before sending
-     * (`index_state.at`, with every bucket it leaves on `index_state.old`) and
-     * checks again once the write returns. A write to the current bucket that
-     * lands with buckets left behind records so (`index_state.landed`) and
-     * removes their rows; a write whose
-     * bucket is no longer current removes the row it put there, but only once
-     * a write to the current bucket has landed, because until then that row
-     * may be the only one the run has. Only a landed write deletes, so a
-     * failed write, which can fail while another to the same bucket is still
-     * out, never removes anything. Recording first also covers a write that
-     * landed while its caller saw a failure, which would otherwise leave a row
-     * no one knows about.
+     * That older engine moved a run's row on every update, and a move whose
+     * old rows were not deleted yet left them on `index_state.old`. They are
+     * deleted once a write to the current bucket has landed, never before,
+     * since until then one of them may be the only row the run has. A run
+     * deleted while its write was out (`#indexGone`) removes the row that
+     * write put there, which no one else knows about.
      *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
@@ -5428,12 +5416,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // objects keep a row only against a write stamped at or after it, so a
       // write stamped earlier (a clock that stepped back) would be dropped
       // there, the duty would count it as landed, and a finished run would
-      // list as live for good, because live rows never expire. The bucket
-      // follows from the run's creation time, so a row sits in the bucket of
-      // its own `createdAt`, which the listing relies on (see `queryRuns`).
+      // list as live for good, because live rows never expire.
       const updatedAt = run.updatedAt;
       const env = this.#who().env;
-      const { name, bucket, shard } = this.#indexTarget(run.id, run.createdAt);
+      const state = run.indexState;
+      // Recorded before the write goes out, so a write that lands while its
+      // caller sees a failure is still a row the run knows about.
+      const name = state.at ?? this.#indexTarget(run.id, run.createdAt).name;
+      if (state.at === undefined) this.#setIndexState({ ...state, at: name });
+      // The object's key, `<bucket>:<shard>`, ends its name.
+      const key = name.split(":").slice(-2).join(":");
       const latestVersion = this.#versionAt(Number.MAX_SAFE_INTEGER);
       const row: IndexRow = {
         runId: run.id,
@@ -5466,54 +5458,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         codeVersion: latestVersion?.id,
         codeTag: latestVersion?.tag,
       };
-      const state = run.indexState;
-      if (state.at !== name) {
-        const old = [...(state.old ?? []), ...(state.at === undefined ? [] : [state.at])];
-        this.#setIndexState({ ...state, at: name, old: old.filter((n) => n !== name) });
-      }
       let landed = true;
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
-          return stub.upsertIndexRun({ env, key: `${bucket}:${shard}`, row });
+          return stub.upsertIndexRun({ env, key, row });
         });
       } catch (err) {
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
       }
-      // The run may have moved on while the write was out. A run that was
-      // deleted meanwhile has no current bucket at all.
       const gone = this.#indexGone();
-      const latest = gone ? undefined : this.#loadRun()?.indexState;
-      const current = latest?.at;
       try {
-        if (latest !== undefined && current === name) {
-          const left = latest.old ?? [];
+        if (gone) {
+          // Deleted while the write was out: the row it put there is no one's.
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
+        } else {
+          const left = this.#loadRun()?.indexState.old ?? [];
           if (landed && left.length > 0) {
-            // This is the current row, so every bucket the run left can go,
-            // and a write returning to one of them later removes its own row.
-            // That write learns so from `landed`, which goes down before any
-            // row is deleted: a write that lands in an old bucket after its
-            // delete must still find it. A run that never left a bucket has
-            // no such write out, so it never records one.
-            if (latest.landed !== name) this.#setIndexState({ ...latest, landed: name });
+            // The current row has landed, so the rows an older engine's move
+            // left behind can go.
             for (const old of left) {
               await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
             }
             this.#indexOldDrop(left);
           }
-        } else if (current === undefined || latest?.landed === current) {
-          // A newer write landed in a newer bucket (or the run is gone), so
-          // the row this one put here is abandoned. Whatever it carried is
-          // older than that write's.
-          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, run.createdAt));
-          if (!gone) this.#indexOldDrop([name]);
         }
-        // Otherwise no write to the current bucket has landed yet, and it may
-        // never: this row can be the only one the run has, so it stays on the
-        // list of buckets left behind, and the first current write to land
-        // clears it.
       } catch (err) {
         // A bucket left on the list is retried by the next write, and the
         // terminal duty retries a false.
@@ -5544,7 +5515,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return landed;
     }
 
-    /** The index object the row of a run created at `createdAt` belongs in. */
+    /** The index object the row of a run created at `createdAt` is written to, from its start. */
     #indexTarget(runId: RunId, createdAt: number): { name: string; bucket: number; shard: number } {
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
       const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
@@ -5556,7 +5527,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #setIndexState(state: IndexState): void {
       const next: IndexState = { at: state.at };
       if (state.old && state.old.length > 0) next.old = [...new Set(state.old)];
-      if (state.landed !== undefined) next.landed = state.landed;
       this.#sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify(next));
     }
 

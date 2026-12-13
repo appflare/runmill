@@ -106,10 +106,14 @@ export interface VersionRow {
  * still be there, and `landed` the bucket whose write landed, recorded only
  * while there are old buckets to clean (see `#indexWrite`).
  */
+/**
+ * Where a run's index row is. `at` is the index object that holds it, for
+ * good; `old` lists objects an engine before format 32 moved the row away
+ * from whose rows are not deleted yet (see `#indexWrite`).
+ */
 export interface IndexState {
   at?: string;
   old?: string[];
-  landed?: string;
 }
 
 export function attemptRecord(r: AttemptRow): RunAttemptRecord {

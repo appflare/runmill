@@ -393,11 +393,11 @@ describe("a reset at a run store write", () => {
     });
   });
 
-  it("while it removes the row an older engine left in another index bucket, finishes the removal after", async () => {
-    // An engine before format 32 kept a run's row in the bucket of its last
-    // update. This one writes to the bucket the run was created in, records
-    // that the write landed (`landed`), then deletes the row in the other
-    // bucket; the delete is held, and the object reset under it.
+  it("while it removes the row an older engine's move left in another index bucket, finishes the removal after", async () => {
+    // An engine before format 32 moved a run's row on each update, and a
+    // move whose old row was not deleted yet left it on `index_state.old`.
+    // The run's next write lands in its current bucket, then deletes that
+    // row; the delete is held, and the object reset under it.
     const runId: RunId = `run_bucket-${uniq}`;
     const key = `${testEnv}:${runId}`;
     deployedShape.set(key, "v1");
@@ -409,7 +409,6 @@ describe("a reset at a run store write", () => {
         JSON.parse(String(state.storage.sql.exec(`SELECT index_state FROM run`).one().index_state)) as {
           at: string;
           old?: string[];
-          landed?: string;
         }
       );
     const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
@@ -423,15 +422,12 @@ describe("a reset at a run store write", () => {
     const window = { since: bucket * DEFAULT_INDEX_BUCKET_MS, until: (bucket + 1) * DEFAULT_INDEX_BUCKET_MS, limit: 10 };
     const [row] = await (object(home) as unknown as IndexStub).indexQuery({ env: testEnv, key: `${bucket}:${shard}`, ...window });
     expect(row?.runId).toBe(runId);
-    // As the older engine left it: the row in a later bucket only, and that
-    // bucket on the run.
-    const legacy = indexDOName(testEnv, bucket + 1, shard);
-    await (object(legacy) as unknown as IndexStub).upsertIndexRun({ env: testEnv, key: `${bucket + 1}:${shard}`, row: row! });
-    await runInDurableObject(object(home), async (_i, state) => {
-      state.storage.sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
-    });
+    // As the older engine left it: a copy of the row in another bucket, on
+    // the run's list of rows to delete.
+    const left = indexDOName(testEnv, bucket - 1, shard);
+    await (object(left) as unknown as IndexStub).upsertIndexRun({ env: testEnv, key: `${bucket - 1}:${shard}`, row: row! });
     await runInDurableObject(object(name), async (_i, state) => {
-      state.storage.sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: legacy }));
+      state.storage.sql.exec(`UPDATE run SET index_state = ?`, JSON.stringify({ at: home, old: [left] }));
     });
     // A new instance reads the run from storage, as after an upgrade.
     await reset(name);
@@ -447,10 +443,8 @@ describe("a reset at a run store write", () => {
     });
     void runStub(runId).advanceClock(2 * 3_600_000).catch(() => {});
     await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the old row's delete was never held");
-    const moving = await settled(indexState);
-    expect(moving.at).toBe(home);
-    expect(moving.old).toEqual([legacy]);
-    expect(moving.landed).toBe(home);
+    expect(chaosFaults(testEnv)[0]!.target).toBe(left);
+    expect((await settled(indexState)).old).toEqual([left]);
     await reset(name);
 
     // The duty pass comes back on its retry alarm, writes the current row
@@ -462,7 +456,7 @@ describe("a reset at a run store write", () => {
       runInDurableObject(object(index), async (_i, state) =>
         state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
       );
-    expect(await rowIn(legacy)).toEqual([]);
+    expect(await rowIn(left)).toEqual([]);
     expect(await rowIn(home)).toEqual([{ status: "completed" }]);
   });
 

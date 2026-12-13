@@ -11,6 +11,13 @@ import type { RunStatus } from "../do/model";
  * row lives in the bucket of its creation time, and stays there as the run
  * changes. Run objects write the rows, and queries merge results from every
  * matching bucket and shard. This path does not use D1.
+ *
+ * An engine before storage format 32 kept a run's row in the bucket of the
+ * run's last update instead. Such a row stays where it is: its run keeps
+ * writing to that bucket (`index_state.at`), and a run that finished never
+ * writes again. A listing therefore orders by bucket first, and a row in a
+ * bucket other than its creation time's lists with the bucket that holds it,
+ * after that bucket's own rows (see `queryRunsPage`).
  */
 
 export const DEFAULT_INDEX_SHARDS = 4;
@@ -149,6 +156,15 @@ export interface IndexRow {
    * than storage v24 wrote.
    */
   codeTag?: string;
+  /**
+   * Start of the index bucket that holds the row, on a row a listing
+   * returns from a bucket other than the one of its `createdAt`: a row an
+   * engine before storage format 32 wrote, which sits in the bucket of its
+   * run's last update then. The listing puts it with that bucket, and a
+   * cursor at it names that bucket (`RunsCursor.bucketAt`). Absent on every
+   * other row.
+   */
+  bucketAt?: number;
 }
 
 export interface IndexConfig {
@@ -197,23 +213,29 @@ export interface RunsQuery {
   /**
    * Where the previous page ended (its `next`): this page holds the rows after
    * it in listing order. A run keeps its place in that order as it changes,
-   * so paging neither skips a run nor shows one twice; a run created while
-   * the caller paged is newer than the cursor and is not on later pages.
+   * so paging neither skips a run nor shows one twice.
    */
   after?: RunsCursor;
 }
 
 /**
- * A position in a run listing. The listing is ordered newest `createdAt`
- * first; rows that share one are ordered by index shard, then run id from
- * highest. With `runId`, the position is that row, and the rows after it in
- * that order follow. Without it, the position is a time, and the rows created
- * before `createdAt` follow: where a page that spent its read budget before
- * it filled stopped, at a bucket boundary.
+ * A position in a run listing. The listing is ordered by index bucket, newest
+ * first, and within a bucket newest `createdAt` first; rows that share one
+ * are ordered by index shard, then run id from highest. A row sits in the
+ * bucket of its `createdAt`, except one an engine before format 32 wrote (see
+ * `IndexRow.bucketAt`), so this is newest created first but for those.
+ *
+ * With `runId`, the position is that row, and the rows after it in that
+ * order follow; `bucketAt` names the bucket that holds it when that is not
+ * the bucket of `createdAt`, as on the row itself. Without `runId`, the
+ * position is a bucket boundary, `createdAt`: every bucket that starts at or
+ * after it has been read, and the rows of the buckets before it follow. A
+ * page that spent its read budget before it filled stops at one.
  */
 export interface RunsCursor {
   createdAt: number;
   runId?: RunId;
+  bucketAt?: number;
 }
 
 /**
@@ -264,7 +286,11 @@ const WAVE_ROW_BUDGET = 20_000;
 /** Index objects read at once, at most. */
 const MAX_WAVE_TARGETS = 128;
 
-/** Whether `row` comes after `cursor` in listing order (see `RunsCursor`). */
+/**
+ * Whether `row`, read from the bucket the cursor's row is in, comes after
+ * `cursor` in listing order (see `RunsCursor`). Every row of an older bucket
+ * does; a row of a newer one never does.
+ */
 export function afterCursor(row: { createdAt: number; runId: RunId }, cursor: RunsCursor, shards: number): boolean {
   if (cursor.runId === undefined || row.createdAt !== cursor.createdAt) return row.createdAt < cursor.createdAt;
   const rowShard = shardOf(row.runId, shards);
@@ -347,20 +373,28 @@ interface IndexQueryStub {
  * the budget. Between waves the listing keeps only the `limit` rows the page
  * can still use, so what it holds is bounded by the wave, not by the window.
  *
- * It stops once those rows fill the page: a run's row sits in the bucket of
- * its own `createdAt` (see the run's index write), so every row in an older
- * bucket sorts after every row already kept and cannot reach the page. `next` is then the last row. It also stops
- * when the budget is spent first, with the rows found so far (possibly none)
- * and `next` at the boundary of the oldest bucket it read: every row before
- * that boundary is still to come, and every row at or after it is on this
- * page. Paged to the end, the rows are the ones reading every object at once
- * gave, in the same order; the differential test in `listing-waves.test.ts`
- * holds the two side by side.
+ * The order is by bucket first, newest first, then by `createdAt` within a
+ * bucket. A row sits in the bucket of its own `createdAt`, so this is newest
+ * created first, except for a row an older engine left in the bucket of its
+ * run's last update: that row lists with the bucket that holds it, after the
+ * bucket's own rows, and carries `bucketAt`. Ordering by bucket is what lets
+ * the listing stop: once the kept rows fill the page, every row in an older
+ * bucket sorts after all of them and cannot reach it. `next` is then the
+ * last row. It also stops when the budget is spent first, with the rows found
+ * so far (possibly none) and `next` at the boundary of the oldest bucket it
+ * read: every bucket before that boundary is still to come, and every row of
+ * the buckets at or after it is on this page. Paged to the end, the rows are
+ * the ones reading every object at once gave, in the same order; the
+ * differential test in `listing-waves.test.ts` holds the two side by side.
  *
- * Rows that share a `createdAt` share a bucket, and keep the order reading
- * every object in (bucket, shard) order gave them: by shard, then as each
- * object returns them (by run id, highest first). `after` resumes from a row
- * in that order, or from a bucket boundary.
+ * Within a bucket, rows that share a `createdAt` keep the order reading every
+ * object in (bucket, shard) order gave them: by shard, then as each object
+ * returns them (by run id, highest first). `after` resumes from a row in that
+ * order, inside the bucket that holds it, or from a bucket boundary.
+ *
+ * The window bounds `createdAt`, and only the buckets it covers are read, so
+ * a row an older engine left in the bucket of a later update is found only by
+ * a window that covers both its creation and that update.
  */
 export async function queryRunsPage(
   ns: DurableObjectNamespace,
@@ -374,16 +408,18 @@ export async function queryRunsPage(
   const limit = query.limit ?? 100;
   const cursor = query.after;
   const since = Math.max(query.since, query.until - MAX_LIST_SPAN_MS);
-  // A page after a row reads nothing newer than that row, and a page after a
-  // time nothing at or after it.
-  const until =
-    cursor === undefined
-      ? query.until
-      : Math.min(query.until, cursor.runId === undefined ? cursor.createdAt - 1 : cursor.createdAt);
+  // A page after a bucket boundary reads nothing created at or after it. A
+  // page after a row reads no bucket newer than the one holding that row,
+  // and in that bucket only the rows after it (`before`); an older bucket can
+  // hold a row an older engine left there that was created after the cursor's
+  // row, so the window itself is not narrowed.
+  const atRow = cursor?.runId !== undefined;
+  const until = cursor === undefined || atRow ? query.until : Math.min(query.until, cursor.createdAt - 1);
   if (until < since) return { runs: [] };
+  const cursorBucket = atRow ? Math.floor((cursor!.bucketAt ?? cursor!.createdAt) / bucketMs) : undefined;
   const firstBucket = Math.floor(since / bucketMs);
-  const lastBucket = Math.floor(until / bucketMs);
-  const cursorShard = cursor?.runId === undefined ? undefined : shardOf(cursor.runId, shards);
+  const lastBucket = Math.min(Math.floor(until / bucketMs), cursorBucket ?? Number.POSITIVE_INFINITY);
+  const cursorShard = atRow ? shardOf(cursor!.runId!, shards) : undefined;
 
   const read = ({ bucket, shard }: IndexTarget) =>
     retryDOCall(() => {
@@ -403,10 +439,11 @@ export async function queryRunsPage(
         batchKey: query.batchKey,
         drifted: query.drifted,
         codeVersion: query.codeVersion,
-        // A shard before the cursor's takes no row at its stamp, the cursor's
-        // own takes the ones after it by run id, a later shard takes them all.
+        // In the cursor's bucket, a shard before the cursor's takes no row at
+        // its stamp, the cursor's own takes the ones after it by run id, a
+        // later shard takes them all. An older bucket takes every row.
         before:
-          cursorShard === undefined
+          cursorShard === undefined || bucket !== cursorBucket
             ? undefined
             : shard < cursorShard
               ? { at: cursor!.createdAt, runId: "" }
@@ -439,14 +476,19 @@ export async function queryRunsPage(
       const t = (bucket - firstBucket) * shards + shard;
       rows.forEach((row, p) => {
         // An index object on older code ignores `before`.
-        if (cursor !== undefined && !afterCursor(row, cursor, shards)) return;
-        ranked.push({ row, t, p });
+        if (bucket === cursorBucket && !afterCursor(row, cursor!, shards)) return;
+        // A row an older engine left in the bucket of a later update says
+        // which bucket holds it, so a cursor at it can name that bucket.
+        const listed = Math.floor(row.createdAt / bucketMs) === bucket ? row : { ...row, bucketAt: bucket * bucketMs };
+        ranked.push({ row: listed, bucket, t, p });
       });
     });
     kept = topRows(kept.concat(ranked), limit);
     if (kept.length >= limit) {
       const last = kept[kept.length - 1]!.row;
-      return { runs: kept.map((r) => r.row), next: { createdAt: last.createdAt, runId: last.runId } };
+      const next: RunsCursor = { createdAt: last.createdAt, runId: last.runId };
+      if (last.bucketAt !== undefined) next.bucketAt = last.bucketAt;
+      return { runs: kept.map((r) => r.row), next };
     }
     hi = lo - 1;
     buckets *= 2;
@@ -477,15 +519,20 @@ export async function queryRuns(
 /** A row with the place it held when every object was read in (bucket, shard) order. */
 interface Ranked {
   row: IndexRow;
+  /** The bucket that holds it. */
+  bucket: number;
   /** Target position. */
   t: number;
   /** Position in that target's reply. */
   p: number;
 }
 
-/** Newest first, ties as the all-at-once read left them; one row per run, at most `limit`. */
+/**
+ * Newest bucket first, newest created first within it, ties as the
+ * all-at-once read left them; one row per run, at most `limit`.
+ */
 function topRows(rows: Ranked[], limit: number): Ranked[] {
-  rows.sort((a, b) => b.row.createdAt - a.row.createdAt || a.t - b.t || a.p - b.p);
+  rows.sort((a, b) => b.bucket - a.bucket || b.row.createdAt - a.row.createdAt || a.t - b.t || a.p - b.p);
   const seen = new Set<string>();
   const out: Ranked[] = [];
   for (const r of rows) {
