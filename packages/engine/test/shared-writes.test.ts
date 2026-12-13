@@ -647,15 +647,86 @@ describe("a lean index shard's retention walk across resets", () => {
       state.storage.sql.exec(`INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('prune_from', ?)`, JSON.stringify([old, id("a", 499)]));
       state.storage.sql.exec(INDEX_ROW, `${id("a", 250)}x`, "failed", old, old, old, old);
     });
+    // Each write waits out the time between laps (300 ms here), which a
+    // reset no longer cuts short, so each is a pass: the bound counts passes.
     let writes = 0;
     while ((await left("run_a0250x")) > 0 && writes < 20) {
       await reset(raw(ns, name));
+      await sleep(350);
       await write();
       writes++;
     }
     expect(await left("run_a0250x")).toBe(0);
     expect(writes).toBeLessThanOrEqual(bound(500 + 1 + writes));
     expect(await left("run_a%")).toBe(500);
+  });
+});
+
+describe("a lean index shard's wait between retention laps", () => {
+  it("is kept across resets: once a lap ends, a fresh instance's write neither walks nor stores a place", { timeout: 90_000 }, async () => {
+    // RUNMILL keeps the default retention, 14 days completed and 60 failed,
+    // so the walk reads rows created more than 14 days ago and waits 14 hours
+    // between laps.
+    const ns = env.RUNMILL;
+    const e = fresh("lapwait");
+    const key = "1:0";
+    const name = indexDOName(e, 1, 0);
+    type Stub = Record<string, (a: unknown) => Promise<unknown>>;
+    const write = () =>
+      waitFor(
+        () => stubIn<Stub>(ns, name).upsertIndexRun!({ env: e, key, row: indexRow(newRunId(), "running", Date.now()) }),
+        () => true
+      );
+    await write();
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
+    );
+    if (!lean) return;
+    // 500 live runs created 20 days ago: kept, and more than one pass reads.
+    const old = Date.now() - 20 * 86_400_000;
+    await runInDurableObject(raw(ns, name), async (_i, state) => {
+      state.storage.transactionSync(() => {
+        for (let i = 0; i < 500; i++) {
+          state.storage.sql.exec(INDEX_ROW, `run_live${String(i).padStart(3, "0")}`, "running", old + i, old, old, null);
+        }
+      });
+    });
+    const stored = () =>
+      runInDurableObject(raw(ns, name), async (_i, state) =>
+        state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'prune_from'`).toArray()[0]?.value as string | undefined
+      );
+    /** Rows the walk's statement reads in the instance's next write. */
+    const walked = async () => {
+      await runInDurableObject(raw(ns, name), async (_i, state) => {
+        const sql = state.storage.sql as any;
+        if (sql.__orig) return;
+        sql.__orig = sql.exec;
+        sql.__walk = [];
+        sql.exec = function (...args: unknown[]) {
+          const cursor = sql.__orig.apply(sql, args);
+          if (String(args[0]).includes("SELECT created_at, run_id, status, updated_at FROM index_run")) sql.__walk.push(cursor);
+          return cursor;
+        };
+      });
+      await write();
+      return runInDurableObject(raw(ns, name), async (_i, state) =>
+        ((state.storage.sql as any).__walk as Array<{ rowsRead: number }>).reduce((n, c) => n + c.rowsRead, 0)
+      );
+    };
+    // The first write's lap read nothing and ended; a fresh instance starts
+    // the lap over the 500 rows: 200, 200, then 100 and the lap's end.
+    await reset(raw(ns, name));
+    for (let i = 0; i < 3; i++) await write();
+    const end = await stored();
+    for (let i = 0; i < 4; i++) {
+      await reset(raw(ns, name));
+      expect(await walked()).toBe(0);
+      expect(await stored()).toBe(end);
+    }
+    // What is stored: the front, and when the next lap may start.
+    const value = JSON.parse(end!) as unknown[];
+    expect(value.slice(0, 2)).toEqual([Number.MIN_SAFE_INTEGER, ""]);
+    expect(Number(value[2])).toBeGreaterThan(Date.now() + 13 * 3_600_000);
   });
 });
 

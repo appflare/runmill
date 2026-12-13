@@ -1994,12 +1994,15 @@ const LAP_START: PrunePoint = [Number.MIN_SAFE_INTEGER, ""];
 const samePoint = (a: PrunePoint, b: PrunePoint) => a[0] === b[0] && a[1] === b[1];
 /**
  * A retention walk's place: where it has got (`at`), the place stored in
- * `_rm_meta` (`saved`), and how many rows it kept between the two.
+ * `_rm_meta` (`saved`), how many rows it kept between the two, and, after a
+ * lap, the real time before which the next does not start (`lapAt`, 0 when
+ * none is set).
  */
 interface PruneCursor {
   at: PrunePoint;
   saved: PrunePoint;
   kept: number;
+  lapAt: number;
 }
 /**
  * A shard walk's place (see `indexScan`) as its row stores it: the last row
@@ -10954,18 +10957,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return cursor.rowsWritten > 0;
     }
 
+    /**
+     * The walk's place, from `_rm_meta` once per wake: JSON `[createdAt,
+     * runId]`, and at the end of a lap `[createdAt, runId, lapAt]`.
+     */
     #pruneCursor(): PruneCursor {
       if (this.#pruneFrom === undefined) {
         const raw = this.#meta("prune_from");
-        const saved = raw === undefined ? LAP_START : (JSON.parse(raw) as PrunePoint);
-        this.#pruneFrom = { at: saved, saved, kept: 0 };
+        const stored = raw === undefined ? undefined : (JSON.parse(raw) as [number, string, number?]);
+        const saved: PrunePoint = stored === undefined ? LAP_START : [stored[0], stored[1]];
+        this.#pruneFrom = { at: saved, saved, kept: 0, lapAt: stored?.[2] ?? 0 };
       }
       return this.#pruneFrom;
     }
 
-    #savePruneCursor(at: PrunePoint): void {
-      this.#setMeta("prune_from", JSON.stringify(at));
-      this.#pruneFrom = { at, saved: at, kept: 0 };
+    #savePruneCursor(at: PrunePoint, lapAt = 0): void {
+      this.#setMeta("prune_from", JSON.stringify(lapAt > 0 ? [...at, lapAt] : at));
+      this.#pruneFrom = { at, saved: at, kept: 0, lapAt };
     }
 
     /** Read one stored index or tag row back into its wire shape. */
@@ -11132,7 +11140,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * still to read, if the walk kept a row since it was last stored (rows it
      * deleted need no second read), and at the end of a lap, as the front,
      * if it was stored anywhere else. So no pass is undone by a reset, and a
-     * shard whose rows all expire in their turn stores nothing.
+     * shard whose rows all expire in their turn stores nothing. The front
+     * stored at a lap's end carries when the next lap may start, so a wake
+     * after a reset waits it out too, at no row of its own; a lap that never
+     * stored a place (one pass, or nothing kept) stores no wait either, and a
+     * wake after a reset reads that one pass again.
      *
      * The bound, for any pattern of resets: with at most `L` rows created
      * before `end`, a row is gone within `2 * (floor(L / READ_ROW_PRUNE_BATCH)
@@ -11145,6 +11157,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const failedBefore = now - retention.failedMs;
       const end = Math.max(doneBefore, failedBefore);
       const cursor = this.#pruneCursor();
+      if (now < cursor.lapAt) {
+        this.#pruneAfter = cursor.lapAt;
+        return;
+      }
       const [at, id] = cursor.at;
       const rows = this.#sql
         .exec(
@@ -11175,15 +11191,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#pruneAfter = 0;
         return;
       }
-      // The lap is over. The next starts at the front, after a reset too.
-      if (samePoint(cursor.saved, LAP_START)) {
-        this.#pruneFrom = { at: LAP_START, saved: LAP_START, kept: 0 };
-      } else {
-        this.#savePruneCursor(LAP_START);
-      }
+      // The lap is over. The next starts at the front, after a reset too, and
+      // not before the wait between laps.
       const shorter = Math.min(retention.completedMs, retention.failedMs);
-      this.#pruneAfter =
-        now + Math.max(Math.min(READ_ROW_PRUNE_INTERVAL_MS, shorter), shorter / PRUNE_LAPS_PER_RETENTION);
+      const lapAt = now + Math.max(Math.min(READ_ROW_PRUNE_INTERVAL_MS, shorter), shorter / PRUNE_LAPS_PER_RETENTION);
+      if (samePoint(cursor.saved, LAP_START)) {
+        this.#pruneFrom = { at: LAP_START, saved: LAP_START, kept: 0, lapAt };
+      } else {
+        this.#savePruneCursor(LAP_START, lapAt);
+      }
+      this.#pruneAfter = lapAt;
     }
 
     async indexQuery(args: {
