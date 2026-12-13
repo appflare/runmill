@@ -47,7 +47,7 @@ export interface DestroyEnvironmentOptions {
   /**
    * How far back to walk run index buckets: a duration window ending now, or
    * an absolute start as a `Date` or datetime string. Defaults to `"90d"`.
-   * Runs that last changed before this point are not found.
+   * Runs created before this point are not found.
    *
    * A wide window is no longer expensive to ask for. It used to decide whether
    * the call returned at all, because the walk had to reach the end of the

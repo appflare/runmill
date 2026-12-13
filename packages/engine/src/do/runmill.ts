@@ -2426,8 +2426,9 @@ const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
  *
  * Every one of them is idempotent, which is what lets the list be retried:
  *
- *   `index` upserts by run id (`ON CONFLICT(run_id) DO UPDATE`) and deletes the
- *      previous bucket's row by run id;
+ *   `index` upserts the run's one row (`ON CONFLICT ... DO UPDATE`), keeping
+ *      the newer of two writes, and deletes any row an older engine's move
+ *      left behind;
  *   `finish` deletes the queue item and the dedup key by run id, so a repeat
  *      finds nothing and deletes nothing;
  *   `notify` goes to `completeWaitpoint`, which reports false for a token that
@@ -16103,10 +16104,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Scan the next slice of index objects into the member snapshot.
      *
      * The walk goes oldest bucket to newest, shard by shard inside each bucket,
-     * and run id order inside each shard. Buckets give the members a roughly
-     * chronological order; run id order inside a shard is not creation order,
-     * because a derived child's id is a hash, but it never changes, which is
-     * what gives the walk a cursor that survives a reset. Like a run listing
+     * and in creation order, `(created_at, run_id)`, inside each shard
+     * (`indexScan`). A row's place in that order never changes, which is what
+     * gives the walk a cursor that survives a reset: the last row read. Like a run listing
      * (`queryRunsPage`), it takes an arbitrary time range by reading a bounded
      * number of targets per step, here per tick, as many ticks as the range
      * needs.
@@ -17043,11 +17043,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Read run ids from index bucket-shard targets and destroy the runs they
      * name, resuming exactly where the last tick stopped.
      *
-     * The cursor is a bucket, a shard, and the last run id read, which is what
-     * lets a reset land mid-bucket without re-reading the bucket from the top.
-     * Paging by run id rather than re-querying the same window is also what
-     * makes the walk independent of its own deletions: a page does not shift
-     * under it when the rows it just read disappear.
+     * The cursor is a bucket, a shard, and the last row read, as
+     * `(created_at, run_id)`, which is what lets a reset land mid-bucket
+     * without re-reading the bucket from the top. Paging after that row
+     * rather than re-querying the same window is also what makes the walk
+     * independent of its own deletions: a page does not shift under it when
+     * the rows it just read disappear.
      */
     async #destroyRunsSlice(budget: DestroyBudget): Promise<boolean> {
       const meta = this.#destroyRow()!;

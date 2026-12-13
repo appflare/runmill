@@ -171,9 +171,9 @@ describe("query plans and rows read, lean against full", () => {
         }
         out.push(
           ...(await explain(name, [
-            ["listing", `SELECT * FROM index_run WHERE updated_at >= ? AND updated_at <= ? ORDER BY updated_at DESC LIMIT 100`, [now - 3_600_000, now + 1000]],
+            ["listing", `SELECT * FROM index_run WHERE created_at >= ? AND created_at <= ? ORDER BY created_at DESC, run_id DESC LIMIT 100`, [now - 3_600_000, now + 1000]],
             ...(layout === "lean"
-              ? ([["retention walk", `SELECT run_id, status, updated_at FROM index_run INDEXED BY index_run_updated WHERE (updated_at, run_id) > (?, ?) AND updated_at < ? ORDER BY updated_at, run_id LIMIT 200`, [0, "", now - 30 * 86_400_000]]] as Array<[string, string, unknown[]]>)
+              ? ([["retention walk", `SELECT created_at, run_id, status, updated_at FROM index_run WHERE (created_at, run_id) > (?, ?) AND created_at < ? ORDER BY created_at, run_id LIMIT 200`, [Number.MIN_SAFE_INTEGER, "", now - 30 * 86_400_000]]] as Array<[string, string, unknown[]]>)
               : ([["retention (expiry index)", `SELECT run_id FROM index_run INDEXED BY index_run_expiry WHERE status IN ('completed', 'canceled', 'failed') AND status = ? AND updated_at < ? ORDER BY updated_at LIMIT 200`, ["completed", now - 30 * 86_400_000]]] as Array<[string, string, unknown[]]>)),
           ]))
         );
