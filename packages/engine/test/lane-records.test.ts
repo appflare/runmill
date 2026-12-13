@@ -99,6 +99,56 @@ describe("lane records on a live queue shard", () => {
     expect(await records()).toEqual([]);
   });
 
+  it("run no check on a shard whose work is all on the default lane", async () => {
+    // The check reads keyed lanes only, and each share writes its schedule,
+    // so a shard with nothing keyed never pays for one.
+    const e = `lr${++uniq}`;
+    const name = queueDOName(e, "solo");
+    const q = stub<QueueStub>(name);
+    for (let i = 0; i < 3; i++) {
+      await q.enqueue({ env: e, queue: "solo", taskId: "simple", payload: payload({ n: i }), delay: 3_600_000 });
+    }
+    const scheduled = () =>
+      runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) =>
+        state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'lane_check_at'`).toArray()
+      );
+    expect(await scheduled()).toEqual([]);
+    // A keyed item makes the next dispatch run one.
+    await q.enqueue({ env: e, queue: "solo", taskId: "simple", payload: payload({ n: 9 }), delay: 3_600_000, concurrencyKey: "k" });
+    expect((await scheduled()).length).toBe(1);
+  });
+
+  it("set no alarm for now on a shard whose default lane is full with work due", async () => {
+    // Something due and nothing admitted wakes the shard for the lane
+    // check; a shard with no keyed work runs none, and waking it for one
+    // would wake it at once, for good.
+    const e = `lr${++uniq}`;
+    const name = queueDOName(e, "solo");
+    const q = stub<QueueStub>(name);
+    slotHold.release = undefined;
+    await q.enqueue({ env: e, queue: "solo", taskId: "hold-slot", payload: payload(null) });
+    await waitFor(async () => slotHold.release, (r) => r !== undefined);
+    for (let i = 0; i < 2; i++) await q.enqueue({ env: e, queue: "solo", taskId: "simple", payload: payload({ n: i }) });
+    // The fixture's lease is a second long, so the shard wakes once a lease
+    // for its watchdog; it must not wake sooner than that, time after time.
+    const read = () =>
+      runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) => {
+        const lease = state.storage.sql
+          .exec(`SELECT leased_at, dispatch_ack FROM queue_item WHERE state = 'executing'`)
+          .toArray()[0]!;
+        return { alarm: await state.storage.getAlarm(), leased: Number(lease.leased_at), acked: Number(lease.dispatch_ack) };
+      });
+    await waitFor(read, (r) => r.acked === 1);
+    for (let i = 0; i < 4; i++) {
+      const r = await read();
+      expect(r.alarm, JSON.stringify(r)).not.toBeNull();
+      expect(r.alarm!, JSON.stringify(r)).toBeGreaterThanOrEqual(r.leased + 900);
+      await new Promise((res) => setTimeout(res, 250));
+    }
+    slotHold.release!();
+    await waitFor(() => q.stats(), (s) => s.executing === 0 && s.pending === 0);
+  });
+
   it("puts right a record that drifted, and the lane it held back runs", async () => {
     const warnings: string[] = [];
     vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {

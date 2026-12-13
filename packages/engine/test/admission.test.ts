@@ -398,4 +398,27 @@ describe("lane records kept by the triggers", () => {
     expect(outcome.rowsRead).toBeGreaterThan(0);
     expect(outcome.stored).toEqual(outcome.expected);
   });
+
+  it("offers the default lane once, whatever a record for it says", async () => {
+    // Nothing writes a record for the default lane; one left in storage
+    // must not make admission take its items twice.
+    const ns = env.RUNMILL;
+    const stub = ns.get(ns.idFromName(`admission-default-record-${++seq}`));
+    const admitted = await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      for (const [runId, score] of [["run_p1", 10], ["run_p2", 20]] as const) {
+        sql.exec(
+          `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, dispatch_ack, seq)
+             VALUES (?, 'simple', 'null', ?, 'pending', 0, 0, 0, ?)`,
+          runId,
+          score,
+          score
+        );
+      }
+      sql.exec(`INSERT INTO queue_lane (lane, executing, head, rhead) VALUES ('', 0, 10, NULL)`);
+      return admitDue(sql, 100, { limit: 5, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0 });
+    });
+    expect(admitted.map((a) => a.runId)).toEqual(["run_p1", "run_p2"]);
+  });
 });

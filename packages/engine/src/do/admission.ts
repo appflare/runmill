@@ -195,8 +195,10 @@ function roomyLanes(
     .toArray()
     .map((r) => Number(r.e));
   const out: RoomyLane[] = [];
+  // A record for the default lane (`''`) is never written (see
+  // `LANE_TRIGGERS`), and one found would offer its lane a second time.
   const range = `SELECT lane, ${head} AS h FROM queue_lane INDEXED BY ${index}
-                  WHERE ${head} IS NOT NULL AND executing = ?`;
+                  WHERE ${head} IS NOT NULL AND executing = ? AND lane <> ''`;
   for (const executing of counts) {
     let rows =
       first === undefined
@@ -623,7 +625,7 @@ export const LEASES = `state = 'executing'`;
  * Check the lane records in key order from just past `after` against
  * `queue_item`, correct the ones that disagree, and stop once `budget` rows
  * have been read. `after` is the lane key of the last lane a previous call
- * checked, or undefined to start a new pass with the default lane. Returns
+ * checked, or undefined to start a new pass with the first keyed lane. Returns
  * where to go on from, or undefined once the pass reached the last lane.
  *
  * The triggers keep the records in step, so this finds nothing unless
@@ -654,15 +656,9 @@ export function checkLaneRange(
     return rows;
   };
   const fixed: LaneFix[] = [];
-  let cursor = after;
-  if (cursor === undefined) {
-    // The default lane never has a record (see `LANE_TRIGGERS`): one found
-    // here goes.
-    const row = exec(`SELECT executing, head, rhead FROM queue_lane WHERE lane = ''`)[0];
-    const held = row === undefined ? undefined : record(row.executing ?? 0, row.head ?? null, row.rhead ?? null);
-    repair(sql, "", held, undefined, fixed);
-    cursor = "";
-  }
+  // The default lane has no record (see `LANE_TRIGGERS`), and admission
+  // reads none for it, so the check starts past it.
+  let cursor = after ?? "";
   while (rowsRead < budget) {
     const step = laneStep(exec, cursor);
     for (const [key, { held, want }] of step.lanes) repair(sql, key, held, want, fixed);

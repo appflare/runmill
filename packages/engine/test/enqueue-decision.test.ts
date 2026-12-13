@@ -122,9 +122,13 @@ function randomCase(seed: number): Case {
     more() < 0.35
       ? Array.from({ length: 1 + Math.floor(more() * 2) }, (_, i) => [`run_late${seed}x${i}`, used[Math.floor(more() * used.length)]!])
       : [];
-  // A lane the new items use that is full: a record saying it is empty is
-  // the one that would let them start where the dispatch starts none.
-  const full = used.filter((lane) => rows.filter(([, l, st]) => l === lane && st === "executing").length >= concurrency);
+  // A keyed lane the new items use that is full: a record saying it is
+  // empty is the one that would let them start where the dispatch starts
+  // none. The default lane has no record to drift (its count is the shard's
+  // own, see `default-lane-count.test.ts`).
+  const full = used.filter(
+    (lane) => lane !== null && rows.filter(([, l, st]) => l === lane && st === "executing").length >= concurrency
+  );
   const drift = full.length > 0 && more() < 0.4 ? full[Math.floor(more() * full.length)]! : undefined;
   return { ...shared, late, ...(drift === undefined ? {} : { drift }) };
 }

@@ -273,7 +273,8 @@ describe("the lane record check on a live queue shard", () => {
     const name = queueDOName(e, "solo");
     const stub = () => env.RUNMILL.get(env.RUNMILL.idFromName(name));
     const q = () => stub() as unknown as QueueStub;
-    await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR });
+    // Keyed work, which is what the check reads: a shard with none runs no check.
+    await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR, concurrencyKey: "k" });
     // From here the check throws, as a storage fault inside it would.
     setLaneCheckFault(e);
     onTestFinished(() => setLaneCheckFault(undefined));
@@ -285,7 +286,7 @@ describe("the lane record check on a live queue shard", () => {
     const before = Date.now();
     // The first dispatch after the reset runs the check, which throws. The
     // enqueue still goes through, once, and its run is dispatched.
-    const { runId } = await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "goes" }) });
+    const { runId } = await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "goes" }), concurrencyKey: "k" });
     const done = await waitFor(
       () => (env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(e, runId))) as unknown as { getState(): Promise<RunSnapshot> }).getState(),
       (s) => s.status === "completed"

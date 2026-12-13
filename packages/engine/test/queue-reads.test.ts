@@ -52,7 +52,12 @@ async function shard(queue: string, concurrency: number, fill: Fill) {
   const id = ns().idFromName(name);
   const q = ns().get(id) as unknown as QueueStub;
   await q.configureQueue({ env: e, queue, config: { concurrency } });
-  await q.enqueue({ env: e, queue, taskId: "simple", payload: superjson.stringify({ n: 0 }), delay: 86_400_000 });
+  // Keyed, so this first dispatch runs the shard's first lane check, which
+  // reads keyed lanes only, and the next is minutes away; two days out, so
+  // it is never among the items a test reads at one score.
+  await q.enqueue({
+    env: e, queue, taskId: "simple", payload: superjson.stringify({ n: 0 }), delay: 2 * 86_400_000, concurrencyKey: "warm",
+  });
   meter.paused = true;
   try {
     await runInDurableObject(ns().get(id), async (_i, state) => {

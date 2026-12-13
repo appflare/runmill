@@ -10477,13 +10477,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // to join again. Both are on this queue's clock.
       const pvCheck = this.#meta("pv_check_at");
       // Something is due and nothing went: a full lane, a spent rate budget,
-      // or a lane record that is wrong. Only the lane check can tell the last
-      // from the others, and on a shard with nothing else going on it would
-      // wait for unrelated traffic, so its next share is a wake as well. The
-      // check's time is real time, and this list is on the queue's clock.
+      // or a lane count that is wrong. Only the lane check can tell a wrong
+      // record from the others, and on a shard with nothing else going on it
+      // would wait for unrelated traffic, so its next share is a wake as
+      // well; so is the next recount of the default lane, the one count
+      // without a record (see `#checkDefaultExecuting`). A shard with no
+      // keyed work runs no check (see `#laneCheckDue`), and waking it for
+      // one would wake it for nothing, at once and for good. Both times are
+      // real time, and this list is on the queue's clock.
+      const stuck = waiting.anyDue && due.length === 0 && !paused;
       const laneCheck =
-        waiting.anyDue && due.length === 0 && !paused && this.#laneCheckAt !== undefined
+        stuck && this.#laneCheckAt !== undefined && this.#laneCheckHolds()
           ? this.#laneCheckAt + this.#clockOffset
+          : undefined;
+      // A recount already due was not asked for by this pass's admission,
+      // so the default lane is not what is stuck, and it is no wake.
+      const defaultRecount =
+        stuck && this.#defaultExecuting !== undefined && this.#defaultCheckAt > Date.now()
+          ? this.#defaultCheckAt + this.#clockOffset
           : undefined;
       // Items a pass was too deep to start are due now: this pass's own, or
       // those of a deep pass that came and went while this one was out on a
@@ -10499,6 +10510,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         pvCheck === undefined ? undefined : Number(pvCheck),
         this.#queueDirRetryAt,
         laneCheck,
+        defaultRecount,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         await this.#armQueueAlarm(Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset));
@@ -10650,23 +10662,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Whether a share of the lane record check is due. A shard holding no
-     * record and no item waiting or executing has nothing a share could read
-     * or correct (parked items belong to no lane), so its share waits, and
-     * writes nothing, until it holds something: three seeks. A probe that
+     * Whether a share of the lane record check is due. The check reads and
+     * corrects keyed lanes only (the default lane has no record), so a shard
+     * holding no record and no keyed item waiting or executing has nothing a
+     * share could read or correct (parked items belong to no lane), and its
+     * share waits, and writes nothing, until it holds something: three
+     * seeks. A shard whose work is all on the default lane never runs one. A probe that
      * throws reads as due, so the share runs and its own failure path (see
      * `#checkLanes`) puts it off an interval.
      */
     #laneCheckDue(): boolean {
       this.#laneCheckAt ??= Number(this.#meta("lane_check_at") ?? 0);
       if (Date.now() < this.#laneCheckAt) return false;
+      return this.#laneCheckHolds();
+    }
+
+    /** Whether the shard holds anything the lane check reads: see `#laneCheckDue`. */
+    #laneCheckHolds(): boolean {
       try {
         return (
           this.#sql
             .exec(
-              `SELECT EXISTS (SELECT 1 FROM queue_lane)
-                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_lane WHERE state = 'pending')
-                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_lease WHERE ${LEASES}) AS held`
+              `SELECT EXISTS (SELECT 1 FROM queue_lane WHERE lane > '')
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_due
+                                WHERE state = 'pending' AND concurrency_key IS NOT NULL)
+                   OR EXISTS (SELECT 1 FROM queue_item INDEXED BY queue_item_executing
+                                WHERE state = 'executing' AND concurrency_key IS NOT NULL) AS held`
             )
             .toArray()[0]?.held === 1
         );
