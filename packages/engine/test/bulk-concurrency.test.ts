@@ -127,6 +127,30 @@ async function reset(ns: DurableObjectNamespace, bulkId: BulkId): Promise<void> 
   }).catch(() => {});
 }
 
+/**
+ * Make the action's next statement that starts with `prefix` throw a storage
+ * fault, once. The engine keeps the object's `sql` handle, so the statement
+ * is replaced on that handle.
+ */
+async function faultOnce(ns: DurableObjectNamespace, bulkId: BulkId, prefix: string): Promise<void> {
+  const object = ns.get(ns.idFromName(bulkDOName(testEnv, bulkId)));
+  await runInDurableObject(object, async (_instance, state) => {
+    const sql = state.storage.sql as unknown as Record<string, unknown>;
+    const exec = (sql.exec as (...a: unknown[]) => unknown).bind(sql);
+    let thrown = false;
+    Object.defineProperty(sql, "exec", {
+      configurable: true,
+      value: (query: string, ...bindings: unknown[]) => {
+        if (!thrown && query.startsWith(prefix)) {
+          thrown = true;
+          throw new Error("out of memory: SQLITE_NOMEM");
+        }
+        return exec(query, ...bindings);
+      },
+    });
+  });
+}
+
 /** Runs of `simple` this test's environment has listed. */
 async function simpleRuns(ns: DurableObjectNamespace): Promise<RunId[]> {
   const now = Date.now();
@@ -226,6 +250,35 @@ describe("bulk targets acted on at once", () => {
     const members = await membersOf(wide, bulkId);
     expect(members.filter((m) => m.reason === "aborted")).toHaveLength(8);
     expect(members.filter((m) => m.state === "done")).toHaveLength(4);
+  });
+
+  it("stops every worker when its own storage throws, and throws out of the tick", { timeout: 90_000 }, async () => {
+    // The first read of the abort flag after the first round of calls is
+    // out meets a storage fault. That worker stops; so must the other three,
+    // once their calls answer, and the tick must throw so the platform
+    // retries it. The retried tick acts on the eight targets nobody took.
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 1_500, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(12));
+    await waitFor(
+      async () => chaosMethodCounts(testEnv)["run.cancel"] ?? 0,
+      (n) => n >= 4
+    );
+    await faultOnce(wide, bulkId, "SELECT aborting FROM bulk_meta");
+    // The kick joins the tick in flight, so it answers with that tick's throw.
+    const joined = await bulkOf(wide, bulkId)
+      .kickBulk({ env: testEnv, bulkId })
+      .then(
+        () => "resolved",
+        (err: unknown) => (err instanceof Error ? err.message : String(err))
+      );
+    expect(joined).toContain("SQLITE_NOMEM");
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(4);
+
+    const record = await driven(wide, bulkId);
+    expect(record.done).toBe(12);
+    expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(12);
+    expect(chaosPeakInFlight(testEnv)["run.cancel"]).toBe(4);
   });
 
   it("keeps its counters equal to its members as outcomes arrive out of order", { timeout: 90_000 }, async () => {

@@ -16046,14 +16046,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `actConcurrency`, finish and keep the outcome they reached, and the
      * settle that follows records the rest as aborted.
      *
-     * A write that throws out of a worker (both its outcome and the failure it
-     * then tried to record) stops every worker from taking another target and
-     * is thrown out of the tick once the calls still out have answered, so the
-     * platform retries the tick and nothing acts on in the background.
+     * Acting on a target never throws (`#bulkTargetOutcome`); what can throw
+     * is this object's own storage, reading the abort flag or writing an
+     * outcome. A throw stops every worker from taking another target, and
+     * once the calls still out have answered it is thrown out of the tick, so
+     * the platform retries the tick and nothing acts on in the background.
+     * The member whose write threw is still pending, and the retried tick acts
+     * on it again: a fault in this object's storage is not the target's
+     * outcome.
      */
     async #drainBulkAct(): Promise<void> {
       const meta = this.#bulkRow()!;
-      const rows = this.#sql
+      const targets = this.#sql
         .exec(
           `SELECT ordinal, run_id FROM bulk_member WHERE state = 'pending'
              ORDER BY ordinal ASC LIMIT ?`,
@@ -16061,42 +16065,52 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         )
         .toArray()
         .map((raw) => ({ ordinal: Number(raw.ordinal), runId: String(raw.run_id) as RunId }));
-      let next = 0;
-      let thrown: { err: unknown } | undefined;
       // Outcomes this tick wrote, added to the record's counters once when the
       // tick ends rather than once per target (see `#recordBulkOutcome`).
       const counted: Record<BulkOutcome, number> = { done: 0, skipped: 0, failed: 0 };
-      const record = (ordinal: number, result: BulkTargetResult) => {
-        if (this.#recordBulkOutcome(ordinal, result)) counted[result.outcome]++;
-      };
+      let next = 0;
+      let stopped = false;
       const worker = async (): Promise<void> => {
-        while (next < rows.length && thrown === undefined) {
-          if (this.#bulkAborting()) return;
-          const { ordinal, runId } = rows[next++]!;
-          try {
-            try {
-              record(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
-            } catch (err) {
-              console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
-              record(ordinal, {
-                outcome: "failed",
-                error: {
-                  name: err instanceof Error ? err.name : "Error",
-                  message: err instanceof Error ? err.message : String(err),
-                },
-              });
-            }
-          } catch (err) {
-            thrown ??= { err };
+        try {
+          while (!stopped && next < targets.length && !this.#bulkAborting()) {
+            const { ordinal, runId } = targets[next++]!;
+            const result = await this.#bulkTargetOutcome(meta, runId);
+            if (this.#recordBulkOutcome(ordinal, result)) counted[result.outcome]++;
           }
+        } catch (err) {
+          stopped = true;
+          throw err;
         }
       };
+      const workers = Array.from({ length: Math.min(bulkActConcurrency, targets.length) }, worker);
+      let ended: PromiseSettledResult<void>[];
       try {
-        await Promise.all(Array.from({ length: Math.min(bulkActConcurrency, rows.length) }, worker));
+        ended = await Promise.allSettled(workers);
       } finally {
         this.#addBulkCounts(counted);
       }
-      if (thrown !== undefined) throw thrown.err;
+      const thrown = ended.find((end): end is PromiseRejectedResult => end.status === "rejected");
+      if (thrown !== undefined) throw thrown.reason;
+    }
+
+    /**
+     * Act on one target and say what it came to. A call that fails after its
+     * retries is the target's outcome, `failed` with the error, so this never
+     * throws.
+     */
+    async #bulkTargetOutcome(meta: BulkMetaRow, runId: RunId): Promise<BulkTargetResult> {
+      try {
+        return await this.#actOnBulkTarget(meta.kind, runId);
+      } catch (err) {
+        console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
+        return {
+          outcome: "failed",
+          error: {
+            name: err instanceof Error ? err.name : "Error",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
     }
 
     /**
@@ -16296,43 +16310,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Write one target's outcome. Returns whether it is to be counted: the
      * member was still pending, so this write is the one that gave it an
-     * outcome, and the coupled-write seam let the count go ahead.
+     * outcome. A write that found the member already decided changes nothing
+     * and counts nothing.
      *
      * The counters are not moved here. The tick adds up what its writes
      * returned and moves them once when it ends (`#addBulkCounts`), which
-     * costs one row a tick instead of one a target. The two were a
-     * transaction when they were written together, because a lost bump could
-     * not be repaired: the member's guard no longer matched, so a retried tick
-     * never saw it again. The recount every settle makes from the members now
-     * repairs any count a tick lost, so the counters stay a cache of the
-     * members, as `#repairBulkCounters` treats them.
+     * costs one row a tick instead of one a target.
      *
-     * The write is still a transaction with the seam inside it, so a fault
-     * there rolls the member back to pending, as a storage fault on the write
-     * itself would, and the retried tick acts on it again. A count the seam
-     * drops (`"skip"`) is the lost count the recount repairs.
+     * The coupled-write seam sits in front of the write: a fault there writes
+     * nothing, as a storage fault on the write itself would, and leaves the
+     * member pending for the retried tick. A count the seam drops (`"skip"`)
+     * is a count the tick loses, which the recount repairs.
      */
     #recordBulkOutcome(ordinal: number, result: BulkTargetResult): boolean {
-      const now = this.#now();
-      return this.#tx(() => {
-        const write = this.#sql.exec(
-          `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
-             reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
-           WHERE ordinal = ? AND state = 'pending'`,
-          result.outcome,
-          result.outcome,
-          result.taskId ?? null,
-          result.reason ?? null,
-          result.detail ?? null,
-          result.error ? JSON.stringify(result.error) : null,
-          result.createdRunId ?? null,
-          now,
-          ordinal
-        );
-        write.toArray();
-        if (write.rowsWritten === 0) return false;
-        return this.#coupledWriteFault("bulk-outcome", ordinal);
-      });
+      const counts = this.#coupledWriteFault("bulk-outcome", ordinal);
+      const write = this.#sql.exec(
+        `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
+           reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
+         WHERE ordinal = ? AND state = 'pending'`,
+        result.outcome,
+        result.outcome,
+        result.taskId ?? null,
+        result.reason ?? null,
+        result.detail ?? null,
+        result.error ? JSON.stringify(result.error) : null,
+        result.createdRunId ?? null,
+        this.#now(),
+        ordinal
+      );
+      write.toArray();
+      return write.rowsWritten > 0 && counts;
     }
 
     #pendingBulkMembers(): number {
