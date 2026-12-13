@@ -11,6 +11,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setRunRowCheck } from "../src/index";
 import {
+  bulkCancelOf,
   tokenWaitEnds,
   appResidentTokenWait,
   appSteps,
@@ -115,6 +116,14 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
   batch: { queue: 32, index: 9 },
   "bulk replay": { queue: 4, index: 2 },
 };
+
+/**
+ * Rows a bulk action writes to its own object while it acts: two a target (its
+ * member row and that row's entry in the state index) and, per tick, the one
+ * write that adds the tick's outcomes to the counters and the alarm that
+ * brings the next tick, plus the status write that completes it.
+ */
+const BULK_ACT_BUDGET = { perTarget: 2, perTick: 2, completion: 1 };
 
 /**
  * Rows a run's park and resume write to its queue shard, warm: the parked
@@ -267,6 +276,18 @@ describe("row-write budget", () => {
     }
     // Printed so a cut can lower the budgets to what it measures.
     console.log(`warm rows on shared objects: ${JSON.stringify(seen)}`);
+  });
+
+  it("a bulk action writes two rows per target it acts on, and a few per tick", { timeout: 60_000 }, async () => {
+    // 150 targets at the default 100 a tick is two ticks.
+    const targets = 150;
+    const ticks = 2;
+    const rows = (await bulkCancelOf(targets)).filter((r) => r.role === "bulk" && r.entry === "alarm");
+    const written = total(rows).written;
+    const report = JSON.stringify(Object.fromEntries(groupBy(rows)));
+    expect(written, `acting on ${targets} targets wrote ${written} rows to the action: ${report}`).toBeLessThanOrEqual(
+      BULK_ACT_BUDGET.perTarget * targets + BULK_ACT_BUDGET.perTick * ticks + BULK_ACT_BUDGET.completion
+    );
   });
 
   it("a park and resume write to the queue within budget", async () => {

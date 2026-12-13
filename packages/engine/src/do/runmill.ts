@@ -1518,6 +1518,16 @@ interface RunCancelStubApi {
   getState(): Promise<RunSnapshot>;
 }
 
+/** What one bulk target came to, as its member row records it. */
+type BulkTargetResult = {
+  outcome: BulkOutcome;
+  taskId?: string;
+  reason?: BulkSkipReason;
+  detail?: BulkDoneDetail;
+  error?: { name: string; message: string };
+  createdRunId?: RunId;
+};
+
 /**
  * A run object seen from a bulk action, which reads its state, cancels it, or
  * asks it for what a replay needs. These are the same run methods the cancel
@@ -16052,16 +16062,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .map((raw) => ({ ordinal: Number(raw.ordinal), runId: String(raw.run_id) as RunId }));
       let next = 0;
       let thrown: { err: unknown } | undefined;
+      // Outcomes this tick wrote, added to the record's counters once when the
+      // tick ends rather than once per target (see `#recordBulkOutcome`).
+      const counted: Record<BulkOutcome, number> = { done: 0, skipped: 0, failed: 0 };
+      const record = (ordinal: number, result: BulkTargetResult) => {
+        if (this.#recordBulkOutcome(ordinal, result)) counted[result.outcome]++;
+      };
       const worker = async (): Promise<void> => {
         while (next < rows.length && thrown === undefined) {
           if (this.#bulkAborting()) return;
           const { ordinal, runId } = rows[next++]!;
           try {
             try {
-              this.#recordBulkOutcome(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
+              record(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
             } catch (err) {
               console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
-              this.#recordBulkOutcome(ordinal, {
+              record(ordinal, {
                 outcome: "failed",
                 error: {
                   name: err instanceof Error ? err.name : "Error",
@@ -16074,8 +16090,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(bulkActConcurrency, rows.length) }, worker));
+      try {
+        await Promise.all(Array.from({ length: Math.min(bulkActConcurrency, rows.length) }, worker));
+      } finally {
+        this.#addBulkCounts(counted);
+      }
       if (thrown !== undefined) throw thrown.err;
+    }
+
+    /**
+     * Add one tick's outcomes to the record's counters, in one write. The add
+     * is relative, so it composes with whatever else moved them. A tick cut
+     * off before this write leaves its members recorded and the counters
+     * behind them, which the recount at the next settle repairs.
+     */
+    #addBulkCounts(counted: Record<BulkOutcome, number>): void {
+      if (counted.done + counted.skipped + counted.failed === 0) return;
+      this.#sql.exec(
+        `UPDATE bulk_meta SET done = done + ?, skipped = skipped + ?, failed = failed + ?, updated_at = ?`,
+        counted.done,
+        counted.skipped,
+        counted.failed,
+        this.#now()
+      );
     }
 
     /** Whether an abort has landed on this action, read on its own. */
@@ -16091,16 +16128,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * bulk action reaches them from an alarm instead of from a request, and
      * adds no semantics of its own.
      */
-    async #actOnBulkTarget(
-      kind: BulkKind,
-      runId: RunId
-    ): Promise<{
-      outcome: BulkOutcome;
-      taskId?: string;
-      reason?: BulkSkipReason;
-      detail?: BulkDoneDetail;
-      createdRunId?: RunId;
-    }> {
+    async #actOnBulkTarget(kind: BulkKind, runId: RunId): Promise<BulkTargetResult> {
       const env = this.#who().env;
       const runStub = () => this.#stubFor(runDOName(env, runId)) as RunBulkStubApi;
       if (kind === "cancel") {
@@ -16265,31 +16293,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Write one target's outcome and move the counters with it. The counter
-     * update is relative, so it composes with whatever else touched the row.
+     * Write one target's outcome. Returns whether it is to be counted: the
+     * member was still pending, so this write is the one that gave it an
+     * outcome, and the coupled-write seam let the count go ahead.
      *
-     * The two statements are one transaction because they are coupled in a way
-     * that a retry cannot repair. The member write is guarded on
-     * `state = 'pending'`, so once it lands the guard no longer matches: if the
-     * counter bump then threw, the alarm's retried tick would not even see this
-     * member, and the bump would be lost permanently. A throw inside
-     * `transactionSync` rolls both statements back, which leaves the member
-     * pending and lets the retried tick act on it again.
+     * The counters are not moved here. The tick adds up what its writes
+     * returned and moves them once when it ends (`#addBulkCounts`), which
+     * costs one row a tick instead of one a target. The two were a
+     * transaction when they were written together, because a lost bump could
+     * not be repaired: the member's guard no longer matched, so a retried tick
+     * never saw it again. The recount every settle makes from the members now
+     * repairs any count a tick lost, so the counters stay a cache of the
+     * members, as `#repairBulkCounters` treats them.
+     *
+     * The write is still a transaction with the seam inside it, so a fault
+     * there rolls the member back to pending, as a storage fault on the write
+     * itself would, and the retried tick acts on it again. A count the seam
+     * drops (`"skip"`) is the lost count the recount repairs.
      */
-    #recordBulkOutcome(
-      ordinal: number,
-      result: {
-        outcome: BulkOutcome;
-        taskId?: string;
-        reason?: BulkSkipReason;
-        detail?: BulkDoneDetail;
-        error?: { name: string; message: string };
-        createdRunId?: RunId;
-      }
-    ): void {
+    #recordBulkOutcome(ordinal: number, result: BulkTargetResult): boolean {
       const now = this.#now();
-      this.#tx(() => {
-        this.#sql.exec(
+      return this.#tx(() => {
+        const write = this.#sql.exec(
           `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
              reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
            WHERE ordinal = ? AND state = 'pending'`,
@@ -16303,12 +16328,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           now,
           ordinal
         );
-        if (this.#coupledWriteFault("bulk-outcome", ordinal)) {
-          this.#sql.exec(
-            `UPDATE bulk_meta SET ${result.outcome} = ${result.outcome} + 1, updated_at = ?`,
-            now
-          );
-        }
+        write.toArray();
+        if (write.rowsWritten === 0) return false;
+        return this.#coupledWriteFault("bulk-outcome", ordinal);
       });
     }
 

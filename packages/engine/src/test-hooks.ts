@@ -35,6 +35,12 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  *
  * `run-status` is a run's status write: its record, in key-value storage,
  * and the SQL rows the same change removes (see `#update`).
+ *
+ * `bulk-outcome` sits after a bulk member's outcome write, in its own
+ * transaction. What depends on it is the count the member adds to its tick's
+ * one counter write, which the tick makes when it ends (see
+ * `#recordBulkOutcome`): a throw rolls the member back to pending, and a skip
+ * leaves it recorded and uncounted.
  */
 export type CoupledWriteSite =
   | "bulk-outcome"

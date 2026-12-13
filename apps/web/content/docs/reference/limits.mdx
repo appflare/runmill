@@ -432,7 +432,10 @@ replay competes with live traffic on a busy queue; raising it past the chunk
 does nothing.
 
 Every target still reaches exactly one outcome, in whatever order the calls
-answer. An abort starts no target once it lands; the ones already in flight,
+answer. Each member's outcome is written as it arrives, and the record's
+counters (`done`, `skipped`, `failed`) move once a tick, when the tick adds up
+what it wrote, so a large action's progress steps by up to `bulk.actChunk` at a
+time. An abort starts no target once it lands; the ones already in flight,
 at most `bulk.actConcurrency`, finish and keep their outcome. A reset of the
 action's object loses only the outcomes of the targets in flight, which the
 next tick acts on again: a cancel is idempotent, and a replay's run id is

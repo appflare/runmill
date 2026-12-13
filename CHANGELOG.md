@@ -136,7 +136,10 @@ describes what this release does rather than what it changes.
   the rest. An abort starts no target once it lands; the targets already in
   flight finish and keep their outcome. A `bulk.kick`
   (`POST /api/bulk/:id/kick`) that arrives while a tick is running waits for
-  that tick instead of starting a second one. See
+  that tick instead of starting a second one. Each member's outcome is
+  written as it arrives; the record's `done`, `skipped` and `failed` move once
+  a tick, so the action writes two rows per target to its own object rather
+  than three. See
   [Limits: Batches and bulk actions](apps/web/content/docs/reference/limits.mdx).
 - **A bulk replay makes one run per target.** The replay's run id is derived
   from the action and the run it replays (`deriveBulkReplayRunId`), so a

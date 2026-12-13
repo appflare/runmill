@@ -8,7 +8,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   bulkDOName,
   chaosMethodCounts,
@@ -234,6 +234,9 @@ describe("bulk targets acted on at once", () => {
     // particular order. The record is read throughout: its counts only ever
     // grow, and at the end they are the members' own.
     const wide = env.RUNMILL_BULK_WIDE;
+    // The counts each tick adds are right on their own: the recount every
+    // settle makes from the members never has to repair them.
+    const warn = vi.spyOn(console, "warn");
     arm({ rate: 1, modes: ["delay", "before"], delayMs: 200, roles: ["run"], methods: ["cancel"] });
     const bulkId = await startBulk(wide, "cancel", unstarted(36));
     const seen: number[] = [];
@@ -247,6 +250,9 @@ describe("bulk targets acted on at once", () => {
     }
     expect(record!.status).toBe("completed");
     for (let i = 1; i < seen.length; i++) expect(seen[i]).toBeGreaterThanOrEqual(seen[i - 1]!);
+    const repairs = warn.mock.calls.filter((args) => String(args[0]).includes(`bulk ${bulkId}: counter drift`));
+    warn.mockRestore();
+    expect(repairs).toEqual([]);
 
     const members = await membersOf(wide, bulkId);
     const counts = histogram(members);
