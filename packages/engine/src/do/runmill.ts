@@ -149,6 +149,7 @@ import {
   DESTROY_FAIL_ATTEMPTS,
   DESTROY_FAIL_BACKOFF_MS,
   DESTROY_FANOUT,
+  DESTROY_ROWS_PER_CALL,
   DESTROY_SCAN_PAGE,
   DESTROY_TICK_CALLS,
   DESTROY_TICK_MS,
@@ -640,7 +641,6 @@ function parseVersionJson(raw: unknown): CodeVersion | undefined {
 export interface RunDestroyResult {
   /** False when the name held no state, which is how an unknown run reads. */
   destroyed: boolean;
-  tags: string[];
   /** Waitpoint ids that have a token directory object. */
   tokenIds: string[];
 }
@@ -1618,9 +1618,9 @@ interface DestroySelfStubApi {
   destroySelf(): Promise<{ destroyed: boolean }>;
 }
 
-/** An index or tag object, as an environment destroy with a window reaches it. */
+/** An index or tag object, as an environment destroy reaches it. */
 interface DestroyRowsStubApi {
-  deleteListedRows(args: { since: number; until: number }): Promise<{ destroyed: boolean }>;
+  deleteListedRows(args: { since: number; until: number }): Promise<{ destroyed: boolean; more: boolean }>;
 }
 
 interface QueueDirStubApi {
@@ -6028,8 +6028,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Delete this run now, whatever its status and retention period, for an
-     * environment destroy. The returned tags and token ids name objects the
-     * run wrote to but cannot reach once it is gone.
+     * environment destroy. The returned token ids name objects the run wrote
+     * to but cannot reach once it is gone; its tags are on its index row.
      *
      * A configured `retention.archiveTo` still receives the run summary; a
      * refused archive is logged and does not stop the deletion, because the
@@ -6049,7 +6049,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // wrote nothing, holds nothing at all.
         const held = this.#cancelRecord() !== undefined;
         await this.#clearStorage();
-        return { destroyed: held, tags: [], tokenIds: [] };
+        return { destroyed: held, tokenIds: [] };
       }
       const env = this.#who().env;
       const tokenIds = this.#memo()
@@ -6066,7 +6066,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
       }
       await this.#clearStorage();
-      return { destroyed: true, tags: run.tags, tokenIds };
+      return { destroyed: true, tokenIds };
     }
 
     /**
@@ -11036,22 +11036,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * For an environment destroy: delete this index or tag object's rows
+     * For an environment destroy: remove this index or tag object's rows
      * listed between `since` and `until`, both inclusive, which are the rows
-     * of the runs the destroy deleted, and the whole object when no row is
-     * left. A row listed outside the window is a run the destroy did not
-     * reach, which is kept and keeps its row.
+     * of the runs the destroy deleted. A row listed outside the window is a
+     * run the destroy did not reach, which is kept and keeps its row.
+     *
+     * An object with no row outside the window is wiped whole, which deletes
+     * no row one by one: two probes on the key find that out. Otherwise at
+     * most `DESTROY_ROWS_PER_CALL` rows go per call, each a billed write, and
+     * `more` says the caller has to come back for the rest.
      */
-    async deleteListedRows(args: { since: number; until: number }): Promise<{ destroyed: boolean }> {
-      if (!this.#hasStorage()) return { destroyed: false };
+    async deleteListedRows(args: { since: number; until: number }): Promise<{ destroyed: boolean; more: boolean }> {
+      if (!this.#hasStorage()) return { destroyed: false, more: false };
       const role = this.#who().role;
       if (role !== "index" && role !== "tag") {
         throw new EngineError(`deleteListedRows() called on a ${role} DO`);
       }
-      this.#sql.exec(`DELETE FROM index_run WHERE listed_at >= ? AND listed_at <= ?`, args.since, args.until);
-      if (this.#sql.exec(`SELECT 1 FROM index_run LIMIT 1`).toArray().length > 0) return { destroyed: false };
-      await this.#clearStorage();
-      return { destroyed: true };
+      const any = (where: string, ...at: number[]) =>
+        this.#sql.exec(`SELECT 1 FROM index_run WHERE ${where} LIMIT 1`, ...at).toArray().length > 0;
+      if (!any(`listed_at < ?`, args.since) && !any(`listed_at > ?`, args.until)) {
+        await this.#clearStorage();
+        return { destroyed: true, more: false };
+      }
+      this.#sql.exec(
+        `DELETE FROM index_run WHERE (listed_at, run_id) IN (
+           SELECT listed_at, run_id FROM index_run WHERE listed_at >= ? AND listed_at <= ?
+           ORDER BY listed_at, run_id LIMIT ?
+         )`,
+        args.since,
+        args.until,
+        DESTROY_ROWS_PER_CALL
+      );
+      return { destroyed: false, more: any(`listed_at >= ? AND listed_at <= ?`, args.since, args.until) };
     }
 
     /** Append the optional row filters, shared by the index and tag reads. */
@@ -16785,14 +16801,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         case "tags":
           return this.#drainDestroyTargets("tag", budget, async (key) => {
             const meta = this.#destroyRow()!;
-            const { destroyed } = await retryDOCall(() =>
-              (this.#stubFor(tagDOName(env, key)) as DestroyRowsStubApi).deleteListedRows({
-                since: meta.since,
-                until: meta.until,
-              })
-            );
-            if (destroyed) this.#sql.exec(`UPDATE destroy_meta SET tags = tags + 1 WHERE id = 1`);
-            return destroyed;
+            for (;;) {
+              const { destroyed, more } = await retryDOCall(() =>
+                (this.#stubFor(tagDOName(env, key)) as DestroyRowsStubApi).deleteListedRows({
+                  since: meta.since,
+                  until: meta.until,
+                })
+              );
+              if (destroyed) this.#sql.exec(`UPDATE destroy_meta SET tags = tags + 1 WHERE id = 1`);
+              if (!more) return true;
+              if (budget.calls < 1 || !destroyBudgetLeft(budget)) return "more";
+              budget.calls -= 1;
+            }
           });
         // 5. Deactivate schedules before wiping them, so a tick that is already
         //    due cannot enqueue work into the queues wiped next.
@@ -16873,12 +16893,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               result.destroyed ? 1 : 0
             );
             // The tag objects holding the run's rows, from the index row the
-            // run was found by: a run destroyed once already, whose reply was
-            // lost, names none the second time.
-            for (const tag of [...(wave[i]!.tags ?? []), ...result.tags]) this.#addDestroyTarget("tag", tag);
+            // run was found by.
+            for (const tag of wave[i]!.tags ?? []) this.#addDestroyTarget("tag", tag);
             // Only the run knew about these, and it does not know any more.
             for (const tokenId of result.tokenIds) this.#addDestroyTarget("token", tokenId);
           });
+          // The cursor moves with the counters. A rows phase leaves the rows
+          // the walk read in place, so a tick that fails after this wave
+          // would otherwise read them again and count their runs twice.
+          this.#saveRunCursor(bucket, shard, cursor);
         }
         // The budget ran out inside this page. Stop on this target with the
         // cursor at the last run actually destroyed, so the next tick reads
@@ -16897,12 +16920,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
         }
       }
-      this.#sql.exec(
-        `UPDATE destroy_meta SET cursor_bucket = ?, cursor_shard = ?, cursor_run = ? WHERE id = 1`,
-        bucket,
-        shard,
-        scanCursorText(cursor)
-      );
+      this.#saveRunCursor(bucket, shard, cursor);
       if (bucket > meta.lastBucket) {
         // The next phase to use the cursor is the index wipe, which starts at
         // the front of the same window.
@@ -16915,28 +16933,37 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return false;
     }
 
+    /** Where the run walk has got to, written as it goes (see `#destroyRunsSlice`). */
+    #saveRunCursor(bucket: number, shard: number, cursor: IndexScanCursor | undefined): void {
+      this.#sql.exec(
+        `UPDATE destroy_meta SET cursor_bucket = ?, cursor_shard = ?, cursor_run = ? WHERE id = 1`,
+        bucket,
+        shard,
+        scanCursorText(cursor)
+      );
+    }
+
     /**
-     * Remove the index rows of the window the run walk read. An index object
-     * whose whole hour lies in the window is wiped; one the window's edge
-     * falls in also holds runs the walk did not reach, and loses only the
-     * rows in the window.
+     * Remove the index rows of the window the run walk read, from every index
+     * object in it (see `deleteListedRows`). An object a window edge falls in
+     * also holds runs the walk did not reach, and loses only the window's
+     * rows, a bounded number per call: the walk stops on the first object of
+     * a wave that has more, and the next tick starts there.
      */
     async #destroyIndexSlice(budget: DestroyBudget): Promise<boolean> {
       const meta = this.#destroyRow()!;
       const env = this.#who().env;
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
-      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
       let bucket = meta.cursorBucket;
       let shard = meta.cursorShard;
       while (bucket <= meta.lastBucket && destroyBudgetLeft(budget)) {
         // A wave of index objects, for the same reason the run walk uses one:
         // a wide window is thousands of these and they do not order against
         // each other.
-        const wave: Array<{ name: string; whole: boolean }> = [];
+        const wave: Array<{ name: string; bucket: number; shard: number }> = [];
         while (bucket <= meta.lastBucket && wave.length < DESTROY_FANOUT && budget.calls > 0) {
           budget.calls -= 1;
-          const whole = meta.since <= bucket * bucketMs && meta.until >= (bucket + 1) * bucketMs - 1;
-          wave.push({ name: indexDOName(env, bucket, shard), whole });
+          wave.push({ name: indexDOName(env, bucket, shard), bucket, shard });
           shard += 1;
           if (shard >= shards) {
             shard = 0;
@@ -16944,17 +16971,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
         }
         const wiped = await Promise.all(
-          wave.map(({ name, whole }) =>
+          wave.map(({ name }) =>
             retryDOCall(() =>
-              whole
-                ? (this.#stubFor(name) as DestroySelfStubApi).destroySelf()
-                : (this.#stubFor(name) as DestroyRowsStubApi).deleteListedRows({
-                    since: meta.since,
-                    until: meta.until,
-                  })
+              (this.#stubFor(name) as DestroyRowsStubApi).deleteListedRows({
+                since: meta.since,
+                until: meta.until,
+              })
             )
           )
         );
+        const unfinished = wiped.findIndex((r) => r.more);
+        if (unfinished >= 0) {
+          // Objects after it in the wave are asked again next time, which
+          // finds them done.
+          bucket = wave[unfinished]!.bucket;
+          shard = wave[unfinished]!.shard;
+        }
         const held = wiped.filter((r) => r.destroyed).length;
         if (held > 0) {
           this.#sql.exec(
@@ -17187,7 +17219,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #drainDestroyTargets(
       kind: string,
       budget: DestroyBudget,
-      act: (key: string) => Promise<boolean>,
+      act: (key: string) => Promise<boolean | "more">,
       perTarget = 1
     ): Promise<boolean> {
       for (;;) {
@@ -17197,7 +17229,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .toArray()[0] as { key: string } | undefined;
         if (row === undefined) return true;
         budget.calls -= perTarget;
-        await act(String(row.key));
+        // An act that ran out of calls with work left keeps its target.
+        if ((await act(String(row.key))) === "more") return false;
         this.#sql.exec(
           `UPDATE destroy_target SET done = 1 WHERE kind = ? AND key = ?`,
           kind,

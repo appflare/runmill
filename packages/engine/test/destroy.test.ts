@@ -102,7 +102,7 @@ describe("destroy", () => {
     expect(await queue.destroySelf()).toEqual({ destroyed: false });
   });
 
-  it("destroys a run with its spilled objects, and names the tags whose rows it leaves", async () => {
+  it("destroys a run with its spilled objects, and leaves its rows", async () => {
     const envName = "destroy-spill";
     const ns = env.RUNMILL_SPILL;
     const { runId } = await queueStub(ns, envName, "sq").enqueue({
@@ -117,8 +117,15 @@ describe("destroy", () => {
       (await env.R2_PAYLOADS.list({ prefix: spillPrefix(envName, runId) })).objects.length
     ).toBeGreaterThan(0);
 
+    // Its settle's listing writes have landed.
+    const tag = ns.get(ns.idFromName(tagDOName(envName, "destroy-me"))) as unknown as TagStub;
+    for (let i = 0; i < 200; i++) {
+      const rows = await tag.tagQuery({ env: envName, key: "destroy-me" });
+      if (rows.some((r) => r.runId === runId && r.status === "completed")) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const result = await runStub(ns, envName, runId).destroy();
-    expect(result).toEqual({ destroyed: true, tags: ["destroy-me"], tokenIds: [] });
+    expect(result).toEqual({ destroyed: true, tokenIds: [] });
     expect(
       (await env.R2_PAYLOADS.list({ prefix: spillPrefix(envName, runId) })).objects
     ).toHaveLength(0);
@@ -126,13 +133,11 @@ describe("destroy", () => {
       /not initialized|run not started/
     );
     // The rows stay for the environment destroyer, which finds the run by them.
-    const tag = ns.get(ns.idFromName(tagDOName(envName, "destroy-me"))) as unknown as TagStub;
     expect((await tag.tagQuery({ env: envName, key: "destroy-me" })).map((r) => r.runId)).toEqual([runId]);
 
     // Destroying an unknown run is not an error.
     expect(await runStub(ns, envName, runId).destroy()).toEqual({
       destroyed: false,
-      tags: [],
       tokenIds: [],
     });
   });

@@ -18,9 +18,11 @@ import {
   DEFAULT_INDEX_BUCKET_MS,
   destroyerDOName,
   indexDOName,
+  newRunId,
   queueDOName,
   runDOName,
   setChaosInjector,
+  shardOf as indexShardOf,
   tagDOName,
   type DestroyProgress,
   type IndexRow,
@@ -387,9 +389,9 @@ describe("an environment destroy", () => {
     startDestroy(a: { env: string; since: number; until: number; queueKeys: string[]; scheduleKeys: string[] }): Promise<unknown>;
     kickDestroy(a: { env: string }): Promise<DestroyProgress | undefined>;
   }
-  async function destroyEnv(envName: string, since: number): Promise<DestroyProgress> {
+  async function destroyEnv(envName: string, since: number, until = Date.now() + DEFAULT_INDEX_BUCKET_MS): Promise<DestroyProgress> {
     const d = named(destroyerDOName(envName), ns()) as unknown as Destroyer;
-    await d.startDestroy({ env: envName, since, until: Date.now() + DEFAULT_INDEX_BUCKET_MS, queueKeys: ["pq"], scheduleKeys: [] });
+    await d.startDestroy({ env: envName, since, until, queueKeys: ["pq"], scheduleKeys: [] });
     return (await waitFor(
       () => d.kickDestroy({ env: envName }),
       (p) => p !== undefined && p.status !== "running",
@@ -477,6 +479,144 @@ describe("an environment destroy", () => {
       expect(await rowsOn(tagDOName(envName, tag), ns())).not.toContain(runId);
     } finally {
       warnings.mockRestore();
+    }
+  });
+
+  /** A row as an index or tag object stores it, for a run that need not exist. */
+  const rowAt = (runId: RunId, listedAt: number, tags?: string[]): IndexRow => ({
+    runId,
+    taskId: "simple",
+    status: "completed",
+    createdAt: listedAt,
+    listedAt,
+    updatedAt: listedAt,
+    tags,
+  });
+
+  it("counts each run once when a tick fails after some of its runs were destroyed", async () => {
+    const envName = `rows-destroy-count-${++seq}`;
+    // Two runs in this hour, on its first two index shards.
+    const pick = (shard: number) => {
+      for (;;) {
+        const id = newRunId();
+        if (indexShardOf(id, 4) === shard) return id;
+      }
+    };
+    const first = pick(0);
+    const second = pick(1);
+    await settled(envName, first, []);
+    await settled(envName, second, []);
+    // The second run's destroy fails through one call's retries, after the
+    // first run's wave is counted in the same tick.
+    chaosEnvs.push(envName);
+    setChaosInjector(envName, {
+      seed: 1,
+      rate: 1,
+      modes: ["before"],
+      methods: ["destroy"],
+      targets: [runDOName(envName, second)],
+      maxFaults: 3,
+    });
+    const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const hour = Math.floor(Date.now() / DEFAULT_INDEX_BUCKET_MS) * DEFAULT_INDEX_BUCKET_MS;
+      const progress = await destroyEnv(envName, hour);
+      expect(chaosFaults(envName).length).toBe(3);
+      expect(progress.status).toBe("completed");
+      expect({ matched: progress.matched, runs: progress.destroyed.runs }).toEqual({ matched: 2, runs: 2 });
+    } finally {
+      warnings.mockRestore();
+    }
+  });
+
+  it("takes rows listed at both edges of its window, and none past them", async () => {
+    const envName = `rows-destroy-edges-${++seq}`;
+    const tag = "edges";
+    const hour = Math.floor(Date.now() / DEFAULT_INDEX_BUCKET_MS) * DEFAULT_INDEX_BUCKET_MS;
+    const since = hour + 1_000;
+    const until = since + 10_000;
+    const key = `${Math.floor(since / DEFAULT_INDEX_BUCKET_MS)}:0`;
+    const ids = {
+      before: `run_01rowsedgebefore${seq}`.padEnd(30, "0") as RunId,
+      since: `run_01rowsedgesince${seq}`.padEnd(30, "0") as RunId,
+      until: `run_01rowsedgeuntil${seq}`.padEnd(30, "0") as RunId,
+      after: `run_01rowsedgeafter${seq}`.padEnd(30, "0") as RunId,
+    };
+    const at = { before: since - 1, since, until, after: until + 1 };
+    const index = named(indexDOName(envName, Math.floor(since / DEFAULT_INDEX_BUCKET_MS), 0), ns()) as unknown as {
+      upsertIndexRun(a: { env: string; key: string; row: IndexRow }): Promise<void>;
+    };
+    const tagged = named(tagDOName(envName, tag), ns()) as unknown as {
+      upsertTagRun(a: { env: string; key: string; row: IndexRow }): Promise<void>;
+    };
+    for (const which of ["before", "since", "until", "after"] as const) {
+      await index.upsertIndexRun({ env: envName, key, row: rowAt(ids[which], at[which], [tag]) });
+      await tagged.upsertTagRun({ env: envName, key: tag, row: rowAt(ids[which], at[which], [tag]) });
+    }
+    const progress = await destroyEnv(envName, since, until);
+    expect(progress.status).toBe("completed");
+    expect(progress.matched).toBe(2);
+    const kept = [ids.before, ids.after].sort();
+    expect((await rowsOn(indexDOName(envName, Math.floor(since / DEFAULT_INDEX_BUCKET_MS), 0), ns())).sort()).toEqual(kept);
+    expect((await rowsOn(tagDOName(envName, tag), ns())).sort()).toEqual(kept);
+  });
+
+  it("deletes the window's rows from a large tag object a bounded number at a time, over several ticks", async () => {
+    const envName = `rows-destroy-many-${++seq}`;
+    const runId = `run_01rowsdestroymany${seq}`.padEnd(30, "0") as RunId;
+    const tag = "crowded";
+    await settled(envName, runId, [tag]);
+    const since = Date.now() - 3_600_000;
+    const outside = `run_01rowsmanyoutside${seq}`.padEnd(30, "0") as RunId;
+    // 2,500 rows in the window and one before it, on the tag the run carries.
+    await runInDurableObject(named(tagDOName(envName, tag), ns()), async (instance) => {
+      const tagObject = instance as unknown as {
+        upsertTagRun(a: { env: string; key: string; row: IndexRow }): Promise<void>;
+      };
+      for (let i = 0; i < 2_500; i++) {
+        const id = `run_01rowsmany${seq}x${i}`.padEnd(30, "0") as RunId;
+        await tagObject.upsertTagRun({ env: envName, key: tag, row: rowAt(id, since + 1 + i) });
+      }
+      await tagObject.upsertTagRun({ env: envName, key: tag, row: rowAt(outside, since - 1) });
+    });
+    const progress = await destroyEnv(envName, since);
+    expect(progress.status).toBe("completed");
+    expect(await rowsOn(tagDOName(envName, tag), ns())).toEqual([outside]);
+  });
+
+  it("leaves no alarm behind when it deletes a run whose duty pass is out", async () => {
+    const envName = `rows-destroy-duty-${++seq}`;
+    const runId = `run_01rowsdestroyduty${seq}`.padEnd(30, "0") as RunId;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // Every index write hangs and then fails, so the run's duty pass is out
+      // for a while and ends still owing its index write.
+      chaosEnvs.push(envName);
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["timeout"], delayMs: 1_500, methods: ["upsertIndexRun"] });
+      const run = named(runDOName(envName, runId), ns()) as unknown as {
+        start(a: { env: string; runId: RunId; taskId: string; payload: string }): Promise<unknown>;
+        destroy(): Promise<{ destroyed: boolean }>;
+      };
+      // Started with no queue, so nothing dispatches it again.
+      const started = run.start({ env: envName, runId, taskId: "simple", payload: superjson.stringify({ n: 1 }) }).catch(() => undefined);
+      await waitFor(() => recordOf(envName, runId, ns()), (r) => r?.status === "completed" && (r.duties?.p.length ?? 0) > 0);
+      // The run is deleted while that duty is out.
+      expect(await run.destroy()).toMatchObject({ destroyed: true });
+      // A pass that went on to arm its retry would leave an alarm due a few
+      // hundred milliseconds out, which then fires on the empty object and is
+      // gone. So the alarm is watched the whole time the pass can still end,
+      // not read once afterwards.
+      const alarms: number[] = [];
+      const until = Date.now() + 3_000;
+      while (Date.now() < until) {
+        const at = await runInDurableObject(named(runDOName(envName, runId), ns()), async (_i, state) => state.storage.getAlarm());
+        if (at !== null) alarms.push(at);
+        await sleep(20);
+      }
+      await started;
+      expect(alarms).toEqual([]);
+    } finally {
+      errors.mockRestore();
     }
   });
 });

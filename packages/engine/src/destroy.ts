@@ -38,6 +38,14 @@ export const DESTROY_SCAN_PAGE = 200;
 export const DESTROY_FANOUT = 10;
 
 /**
+ * Rows an environment destroy deletes from one index or tag object per call,
+ * when the object also holds rows outside the window and cannot be wiped
+ * whole. Each deleted row is a billed write, so one call stays bounded and the
+ * walk comes back for the rest, on the next tick if this one's calls are spent.
+ */
+export const DESTROY_ROWS_PER_CALL = 1_000;
+
+/**
  * Durable Object calls one tick may make.
  *
  * This is the number that makes the whole restructure work, so it is worth
@@ -110,7 +118,8 @@ export const DESTROY_DEFAULT_WINDOW = "90d";
  * - `queues` wipes the queue shards, after the runs, so nothing re-dispatched a
  *   run mid-deletion.
  * - `index` wipes the bucket-shard objects whose hour the window covers, and
- *   deletes the window's rows from the one or two the window's edges fall in.
+ *   deletes the window's rows from those of the one or two hours the window's
+ *   edges fall in, up to eight objects with four shards.
  * - `objects` wipes the alert hub last, because it holds the only enumeration
  *   of the environment's schedules, together with the waitpoint, batch, and
  *   bulk directories and the objects they list.
