@@ -90,27 +90,23 @@ async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: stri
 }
 
 /**
- * A write that starts a run's retention: `prune_at` set on the run row (from
- * format 32), or the `_rm_meta` key an older engine kept it in.
+ * A write that starts a run's retention: the run record's first with
+ * `pruneAt` (from format 32), or the `_rm_meta` key an older engine kept it
+ * in.
  */
 export const setsPruneAt = (r: MeterRow): boolean =>
   r.metaKey === "prune_at" ||
-  (r.table === "run" &&
-    r.kind === "UPDATE" &&
-    /\bprune_at = /.test(r.sql) &&
-    typeof r.bindings?.[r.bindings.length - 1] === "number");
+  (r.table === "run" && r.kind === "put" && r.after?.pruneAt !== undefined && r.before?.pruneAt === undefined);
 
 /**
- * A write that commits a settled run's duty list: the terminal status flip on
- * the run row (from format 32), or the `_rm_meta` key an older engine kept it
- * in.
+ * A write that commits a settled run's duty list: the terminal status flip,
+ * the first write of a stored run record with duties (from format 32), or
+ * the `_rm_meta` key an older engine kept it in. A run born canceled stores
+ * its duties with the record itself, which is its start.
  */
 export const commitsDuties = (r: MeterRow): boolean =>
   (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") ||
-  (r.table === "run" &&
-    r.kind === "UPDATE" &&
-    /\bduties = COALESCE/.test(r.sql) &&
-    (r.bindings ?? []).some((b) => typeof b === "string" && b.startsWith('{"p":[')));
+  (r.table === "run" && r.kind === "put" && r.before !== undefined && r.before.duties === undefined && r.after?.duties !== undefined);
 
 /** Runs whose retention alarm is armed, which is the last duty of a settled run. */
 const retained = (rows: MeterRow[]) =>
