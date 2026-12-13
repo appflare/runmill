@@ -193,7 +193,7 @@ function LiveStrip({
   live: { running: number; waiting: number } | undefined;
 }) {
   const busiest = metrics?.tasks[0];
-  const probeNote = `Runs still in this status among the last 24 hours of index rows, up to ${PROBE_LIMIT}.`;
+  const probeNote = `Runs in this status among those created in the last 24 hours, up to ${PROBE_LIMIT}.`;
 
   // The cells keep their width and the strip scrolls sideways rather than
   // crushing six numbers into a phone. Nothing changes above the width where
@@ -217,7 +217,7 @@ function LiveStrip({
       <StripCell
         label={`Failed ${range}`}
         value={metrics === undefined ? "0" : metrics.totals.failed.toLocaleString()}
-        title={`Runs whose last status change in the last ${range} was a failure.`}
+        title={`Runs created in the last ${range} that failed.`}
         tone={metrics !== undefined && metrics.totals.failed > 0 ? "error" : undefined}
         pending={metrics === undefined}
       />
@@ -236,7 +236,7 @@ function LiveStrip({
       <StripCell
         label={`Runs ${range}`}
         value={metrics === undefined ? "0" : totalRuns(metrics).toLocaleString()}
-        title={`Runs counted in the last ${range}, each in the bucket of its last status change.`}
+        title={`Runs created in the last ${range}, each in the bucket it was created in, by its status now.`}
         pending={metrics === undefined}
       />
       <StripCell
@@ -656,7 +656,7 @@ export function MetricsPage() {
             />
           )}
           <p className="mt-2 text-[11px] text-muted-foreground">
-            Each run counts once, in the bucket holding its last status change.
+            Each run counts once, in the bucket it was created in, by its status now.
           </p>
         </section>
 
