@@ -6218,10 +6218,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * holds is a late copy: running the pass under it would put the pass on
      * a lease the queue has already moved past, and its release would be set
      * aside as stale.
+     *
+     * And only a run whose task this Worker serves now. Whether the pass was
+     * an app's is the pass's own record (`#passOver`); whether a rescue can
+     * run it here is today's registry. A task a deploy removed would only
+     * park as `pending-version` on the rescue's resume, which takes the
+     * dispatch for one that ran no task code and hands back its rate token,
+     * though the cut-off pass may have spent it. The lease watchdog's
+     * re-dispatch keeps the token (see the stale-lease sweep in `#dispatch`).
      */
     #rescuesPass(run: RunRow, lease: number | undefined): boolean {
       const log = run.passLog;
       if (log === undefined || isTerminalStatus(run.status) || this.#localPass || !this.#passOver(run)) return false;
+      if (registry[run.taskId] === undefined) return false;
       if (log.cut?.some((c) => c.pass === log.pass - 1)) return false;
       return lease === undefined || run.dispatchLease === undefined || lease >= run.dispatchLease;
     }
