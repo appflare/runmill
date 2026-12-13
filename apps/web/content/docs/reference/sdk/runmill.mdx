@@ -596,7 +596,7 @@ The handler serves these routes relative to its mount path:
 | `POST /api/alerts/groups/:key/snooze` | key only | Silences a group until `{ until }` epoch ms or for `{ for: "2h" }`. An invalid body returns `400`. |
 | `GET /api/alerts/channels` | key only | Returns configured channel names and types. It never returns secrets. |
 | `GET /api/tasks` | key only | Returns the deployment registry as `{ id, queue, kind: "task" \| "schedule" }`. |
-| `GET /api/environment` | key only | Returns `{ name, isProduction, storageFormat }` for the environment this deployment serves. `storageFormat` is the storage format the engine migrates objects to. |
+| `GET /api/environment` | key only | Returns `{ name, isProduction, storageFormat }` for the environment this deployment serves. `storageFormat` is the storage format the engine writes. |
 | `GET /api/queues` | key only | Returns every known queue with its depth, lanes, paused flag, and configured limits. |
 | `POST /api/queues/:name/pause` and `/resume` | key only | Stops or restarts admissions and returns `{ queue }` with fresh stats. An unknown queue returns `404`. |
 | `GET /api/metrics/runs` | key only | Returns `{ metrics }`: runs by status over `range`, plus per-task duration percentiles. A `range` outside `6h`, `12h`, `24h` returns `400`. |
@@ -1537,7 +1537,7 @@ available:
 | --- | --- |
 | `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
 | `directory` | Retention has pruned the object. The directory row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. The member runs still list while their own retention keeps them. |
-| `index` | Neither the object nor a directory row is left: the object was pruned and none of the batch's directory writes landed. The headline is counted from the member index rows inside `since`. |
+| `index` | Neither the object nor a directory row answered: the object was pruned and its row was never written or was trimmed from the directory, which keeps the newest 2,000, or a read of either failed. The headline is counted from the member index rows inside `since`. |
 
 ### BatchProgress
 
@@ -1837,9 +1837,7 @@ or `opts.env` and throw if neither exists. See
 model and an example.
 
 `get`, `pause`, `resume` and `delete` take a task handle or a task id
-string. A call in the shape this API had before `id` existed (`create`
-without `id`, or any of these given only `{ externalId }`) throws an
-`EngineError` that names the rename.
+string. A call without `id` throws an `EngineError` that asks for it.
 
 ### schedules.create
 

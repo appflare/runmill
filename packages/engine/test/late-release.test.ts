@@ -844,3 +844,46 @@ describe("a release with no lease", () => {
     );
   });
 });
+
+describe("a lease number", () => {
+  const complete = (token: string) =>
+    stub<TokenStub>(tokenDOName(testEnv, token)).completeTokenById({
+      env: testEnv,
+      key: token,
+      resultJson: payload({ ok: true }),
+    });
+
+  it("only moves forward: a new lease is above the one the item holds, though the clock is behind it", { timeout: 60_000 }, async () => {
+    // A run takes a dispatch whose lease is below the one it noted as lost, so
+    // a lease taken from the clock alone, after the clock stepped back or
+    // within the same millisecond, would read as a dispatch it already served.
+    const token = `tok-${testEnv}`;
+    const { runId } = await queue().enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "gate",
+      payload: payload({ token }),
+    });
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
+    // The item's last lease is an hour ahead of the queue's clock.
+    const ahead = Date.now() + 60 * 60_000;
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE queue_item SET dispatch_lease = ? WHERE run_id = ?`, ahead, runId);
+    });
+    const first = await queue().acquire(runId);
+    expect(first).toBe(ahead + 1);
+    await queue().release(runId, undefined, false, NO_PASS, first as number);
+    // The clock has not caught up: the next lease is the one after.
+    const second = await queue().acquire(runId);
+    expect(second).toBe(ahead + 2);
+    await queue().release(runId, undefined, false, NO_PASS, second as number);
+    expect(await queue().stats()).toMatchObject({ parked: 1, executing: 0 });
+
+    await complete(token);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    await waitFor(
+      async () => await queue().stats(),
+      (s) => s.executing === 0 && s.pending === 0 && s.parked === 0
+    );
+  });
+});

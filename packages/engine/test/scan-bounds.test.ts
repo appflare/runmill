@@ -413,8 +413,8 @@ async function waitSettled(envName: string, runId: RunId): Promise<void> {
 }
 
 const IDEM = `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`;
-const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at)
-  VALUES (?, 'simple', 'null', ?, ?, ?, ?, ?, 1, ?)`;
+const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at, seq)
+  VALUES (?, 'simple', 'null', ?, ?, ?, ?, ?, 1, ?, 0)`;
 
 describe("queue shards", () => {
   it("a run's dispatch reads the same few rows with 5,000 idempotency keys stored", async () => {

@@ -276,3 +276,39 @@ describe("an alarm on storage this engine cannot open", () => {
     }
   });
 });
+
+describe("a format row that is not a format", () => {
+  it("is refused on every call, without a write, whatever it holds", async () => {
+    await delayedItem();
+    const q = () => queue() as unknown as QueueStub;
+    const contents = () =>
+      reopened(() =>
+        runInDurableObject(queue(), async (_i, state) => ({
+          meta: state.storage.sql.exec(`SELECT key, value FROM _rm_meta ORDER BY key`).toArray(),
+          items: state.storage.sql.exec(`SELECT * FROM queue_item ORDER BY run_id`).toArray(),
+          alarm: await state.storage.getAlarm(),
+        }))
+      );
+    // Each a damaged row: none is how an engine writes a format. `1.5` was
+    // refused as newer, `1e0` and ` 1 ` opened as format 1, and the rest
+    // failed as an incomplete migration.
+    for (const value of ["0", "-1", "", "abc", "1.5", "1e0", " 1 ", "01"]) {
+      await rewrite((sql) => sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'format_version'`, value));
+      const before = await contents();
+      const refused = `holds ${JSON.stringify(value)}, which is not a format`;
+      // The same instance answers each of these in turn.
+      await expect(reopened(() => q().stats()), value).rejects.toThrow(refused);
+      await expect(reopened(() => q().stats()), value).rejects.toThrow(refused);
+      await expect(
+        reopened(() => q().enqueue({ env: testEnv, queue: QUEUE, taskId: "simple", payload: "null" })),
+        value
+      ).rejects.toThrow(refused);
+      expect(await contents(), value).toEqual(before);
+    }
+    // Put back, the queue opens.
+    await rewrite((sql) =>
+      sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'format_version'`, String(ENGINE_FORMAT_VERSION))
+    );
+    expect((await reopened(() => q().stats())).pending).toBe(1);
+  });
+});

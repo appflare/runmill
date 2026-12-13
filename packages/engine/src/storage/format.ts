@@ -95,23 +95,7 @@ export function ensureFormat<DB>(
   const stored = meta.getFormatVersion();
   if (stored === null) throw new EngineError("this object holds no storage format version");
   refuseNewerFormat(stored, target);
-  return climb(stored, db, migrations, target, (up, to) =>
-    transaction(() => {
-      up();
-      meta.setFormatVersion(to);
-    })
-  );
-}
-
-/** Apply the rungs from `from` to `target` in order, each through `step`. */
-function climb<DB>(
-  from: number,
-  db: DB,
-  migrations: Migration<DB>[],
-  target: number,
-  step: (up: () => void, to: number) => void
-): number {
-  let version = from;
+  let version = stored;
   for (const m of migrations) {
     if (m.to <= version) continue;
     if (m.to > target) break;
@@ -120,7 +104,10 @@ function climb<DB>(
         `migration sequence is broken: at v${version}, next migration produces v${m.to}`
       );
     }
-    step(() => m.up(db), m.to);
+    transaction(() => {
+      m.up(db);
+      meta.setFormatVersion(m.to);
+    });
     version = m.to;
   }
   if (version !== target) {

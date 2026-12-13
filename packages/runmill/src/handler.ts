@@ -933,10 +933,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     //   holds the final counters; the member outcomes are gone, so
     //   `/outcomes` answers an empty page. The member runs still list while
     //   their own retention keeps them.
-    // - `index`: a batch with neither: its object was pruned and none of its
-    //   directory writes landed. Its headline is counted from the member
-    //   index rows inside `since`,
-    //   which defaults to 24 hours and is ignored for the other two.
+    // - `index`: neither the object nor a directory row answered (pruned,
+    //   never written or trimmed from the directory, or a failed read). Its
+    //   headline is counted from the member index rows inside `since`, which
+    //   defaults to 24 hours and is ignored for the other two.
     if ((m = /^\/api\/batches\/([^/]+)$/.exec(rest)) && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const batchId = decodeURIComponent(m[1]!);

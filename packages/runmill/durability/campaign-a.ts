@@ -17,6 +17,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { Api } from "./lib/api";
 import { driveRecovery, formatSweep, sweep, waitForConvergence } from "./lib/invariants";
 import { DriverModel } from "./lib/model";
+import { APP, SCRATCH, WRANGLER } from "./lib/paths";
 import { killAndWait, startDev, type DevServer } from "./lib/proc";
 import { PHASES, settle, startPhase, steady, tokenOf, trigger, type Phase } from "./lib/workload";
 
@@ -25,14 +26,11 @@ const arg = (name: string, fallback: string): string => {
   return hit === undefined ? fallback : hit.slice(name.length + 3);
 };
 
-const REPO = "/home/mendy/runmill";
-const APP = `${REPO}/packages/runmill/durability/app`;
-const WRANGLER = `${REPO}/node_modules/.bin/wrangler`;
 
 const CYCLES = Number(arg("cycles", "5"));
 const PORT = Number(arg("port", "8830"));
-const STATE = arg("state", "/tmp/runmill-dur/campaign-a/state");
-const OUT = arg("out", "/tmp/runmill-dur/campaign-a");
+const STATE = arg("state", `${SCRATCH}/campaign-a/state`);
+const OUT = arg("out", `${SCRATCH}/campaign-a`);
 const SEED = Number(arg("seed", "20260830"));
 const FRESH = process.argv.includes("--fresh");
 
@@ -69,8 +67,9 @@ interface CycleResult {
 }
 
 async function countTicks(api: Api): Promise<number> {
-  const res = await api.runs("limit=5000&since=24h&task=dur-tick");
-  return res.ok ? res.body.runs.length : -1;
+  const res = await api.allRuns("since=24h&task=dur-tick");
+  if (!res.ok) throw new Error(`schedule ticks could not be listed: ${res.error}`);
+  return res.body.runs.length;
 }
 
 async function main(): Promise<void> {

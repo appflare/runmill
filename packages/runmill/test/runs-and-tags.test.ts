@@ -236,7 +236,7 @@ describe("runs API and tags", () => {
       };
       const row = body.runs.find((r) => r.runId === runId && r.status === "completed");
       if (row !== undefined) {
-        // The v12 index columns travel over the route untouched.
+        // The index row's tags and attempt count travel over the route untouched.
         expect(row.tags).toEqual([tag]);
         expect(row.attempts).toBe(1);
         break;

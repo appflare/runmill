@@ -893,7 +893,7 @@ export function RunPage() {
             {rows.length === 0 && (
               <p className="px-4 py-6 text-center text-xs text-muted-foreground">
                 {TERMINAL.includes(trace.run.status)
-                  ? "This run recorded no spans. It ran before the engine stored them."
+                  ? "This run recorded no spans."
                   : "This run has not started yet, so it has no spans."}
               </p>
             )}

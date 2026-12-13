@@ -74,7 +74,7 @@ export interface MeterEvent {
   label?: string;
   /** Mark the task body set last in this entry, see `meterMark`. */
   mark?: string;
-  /** True while the object's schema ladder is running. */
+  /** True while the object is creating its schema. */
   schema: boolean;
   kind: StatementKind;
   /** Table written, index name for `CREATE INDEX`, or `(alarm)`/`(storage)`. */
@@ -122,7 +122,7 @@ export interface ObjectInfo {
 class Meter {
   events: MeterEvent[] = [];
   objects = new Map<string, ObjectInfo>();
-  /** Objects mid-ladder: between their first DDL and their `format_version` write. */
+  /** Objects creating their schema: between their first DDL and their `format_version` write. */
   schemaOpen = new Set<string>();
   #seq = 0;
   /** True while the meter itself reads storage, which is not counted. */

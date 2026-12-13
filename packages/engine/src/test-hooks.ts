@@ -54,8 +54,10 @@ export interface CoupledWriteArgs {
 /**
  * What the engine should do at this site. An `Error` is thrown, which is the
  * transient storage fault the transaction exists to absorb. `"skip"` drops the
- * dependent write and lets the tick carry on, which the settle-time recounts
- * must repair. Anything else proceeds normally.
+ * dependent write and lets the tick carry on. The settle-time recounts repair
+ * a skipped counter bump at `batch-outcome` and `bulk-outcome`; a skip at
+ * `bulk-abort` lands after the last recount and is not repaired. Anything else
+ * proceeds normally.
  */
 export type CoupledWriteVerdict = Error | "skip" | undefined;
 

@@ -21,11 +21,11 @@
  */
 import { execSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { SCRATCH, WRANGLER } from "./lib/paths";
 import { killGroup, probe, startDev } from "./lib/proc";
 
-const DIR = "/tmp/runmill-dur/alarm-control";
+const DIR = `${SCRATCH}/alarm-control`;
 const PORT = 8871;
-const WRANGLER = "/home/mendy/runmill/node_modules/.bin/wrangler";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const WORKER = `import { DurableObject } from "cloudflare:workers";

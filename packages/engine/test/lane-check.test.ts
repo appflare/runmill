@@ -70,8 +70,8 @@ function rng(seed: number): () => number {
   };
 }
 
-const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at)
-  VALUES (?, 't', 'null', ?, ?, ?, 0, ?, ?, 1, 0)`;
+const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, metered, dispatch_ack, leased_at, seq)
+  VALUES (?, 't', 'null', ?, ?, ?, 0, ?, ?, 1, 0, 0)`;
 
 /**
  * Fill a fresh object's queue with `keys` lanes of random depth, through the
@@ -272,9 +272,7 @@ describe("the lane record check on a live queue shard", () => {
     const stub = () => env.RUNMILL.get(env.RUNMILL.idFromName(name));
     const q = () => stub() as unknown as QueueStub;
     await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR });
-    // From here the check throws, as a storage fault inside it would. (It
-    // once dropped an index only the check read; on a lean shard admission
-    // and the lane triggers read every index the check does.)
+    // From here the check throws, as a storage fault inside it would.
     setLaneCheckFault(e);
     onTestFinished(() => setLaneCheckFault(undefined));
     await checkDueNow(stub());

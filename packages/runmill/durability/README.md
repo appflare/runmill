@@ -48,6 +48,7 @@ lib/
   workload.ts               phases that steer where the kill lands
   invariants.ts             convergence waiting, the sweep, and recovery levers
   state.ts                  reads the .sqlite files directly
+  paths.ts                  the repository root and the scratch directory
 control-alarm.ts            does the kill kill workerd; do alarms survive
 control-touch.ts            which call revives which stuck object
 campaign-a.ts               kill and restart convergence
@@ -55,8 +56,10 @@ campaign-c.ts               retention vacuum under restart pressure
 ```
 
 The fixture app runs in open mode (`RUNMILL_ENV=dev`, no `RUNMILL_API_KEY`), so
-the driver sends no credentials. State always lives under `/tmp`, never in the
-repo, via `--persist-to`.
+the driver sends no credentials. State always lives in a scratch directory,
+never in the repo, via `--persist-to`: `RUNMILL_DUR_DIR`, or `/tmp/runmill-dur`
+without it. The tools find the repository from their own location, so they run
+from any checkout.
 
 ## Running
 
@@ -64,7 +67,8 @@ Run one at a time. Each drives `workerd`, and two at once will fight over CPU
 and produce timing artifacts that look like findings.
 
 ```bash
-cd /home/mendy/runmill
+# From the repository root. Scratch state goes to $RUNMILL_DUR_DIR
+# (default /tmp/runmill-dur), shown below as $DUR.
 
 # Controls. Run these first; they decide how to read everything else.
 bun packages/runmill/durability/control-alarm.ts     # ~2 min
@@ -73,12 +77,12 @@ bun packages/runmill/durability/control-touch.ts     # ~6 min
 # A: kill and restart convergence, 5 cycles at varied kill points.
 bun packages/runmill/durability/campaign-a.ts --cycles=5 --port=8830 --fresh
 #   --cycles=N  --port=N  --state=DIR  --out=DIR  --seed=N  --fresh
-#   Artifacts: /tmp/runmill-dur/campaign-a/{results.json,driver.log,wrangler.log}
+#   Artifacts: $DUR/campaign-a/{results.json,driver.log,wrangler.log}
 #   Exit code is non-zero when any HARD violation fired.
 
 # C: retention vacuum under restart pressure.
 bun packages/runmill/durability/campaign-c.ts
-#   Artifacts: /tmp/runmill-dur/campaign-c/{results.json,driver.log,w.log}
+#   Artifacts: $DUR/campaign-c/{results.json,driver.log,w.log}
 ```
 
 ## Campaign A
@@ -144,8 +148,17 @@ both directions:
 - the index row gone but storage remains, an orphan nothing can find, which is
   why the campaign reads the SQLite files instead of trusting the API.
 
-A late group of runs seeded after the kills must survive, which is what
-separates "retention works" from "everything vanished".
+A late group of runs seeded after the kills must still be readable once it has
+finished and before its retention is due, which is what separates "retention
+works" from "everything vanished". After the vacuum, with the process alive
+throughout, the same group should be gone.
+
+Whether the early runs were pruned (`retention-pruned-early`) is **not
+meaningful locally**, and the campaign says so in the finding. The kills drop
+their prune alarms (see above), and touching a run does not re-arm retention
+once its duty list is empty: `#reDriveDuties` returns early on a run that owes
+nothing. So under local dev an early run may be pruned or not for reasons that
+say nothing about the engine.
 
 ## Adding a phase or an invariant
 

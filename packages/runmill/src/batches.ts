@@ -13,9 +13,10 @@
  * batches hold, and it says nothing about a time window: the newest batches are
  * the newest batches. Two consequences are worth stating plainly.
  *
- * - A batch whose directory writes all failed does not appear in the listing.
- *   Opening it by id still works: the detail read asks its object, and once
- *   that is pruned too, falls back to counting its member index rows.
+ * - A batch whose directory writes all failed, or whose row was trimmed past
+ *   the newest `BATCH_DIRECTORY_CAP`, does not appear in the listing. Opening
+ *   it by id still works: the detail read asks its object, and once that is
+ *   pruned too, falls back to counting its member index rows.
  * - A settled batch object is pruned on the `retention.completedRuns` period.
  *   Its directory row is not, so the batch keeps listing and keeps opening; what
  *   is gone after the prune is the per-member outcomes.
@@ -86,9 +87,8 @@ export interface BatchGetOptions {
    */
   runs?: number;
   /**
-   * How far back to look for member runs when the batch has neither an object
-   * nor a directory row: its object was pruned and its directory writes all
-   * failed. Defaults to `"24h"`; also accepts an absolute start as a `Date` or a
+   * How far back to look for member runs when neither the batch's object nor a
+   * directory row answers (see `BatchDetailSource`). Defaults to `"24h"`; also accepts an absolute start as a `Date` or a
    * datetime string. Ignored for every other batch, because a batch that
    * registered carries its own stamps and the window comes from those.
    */
@@ -111,9 +111,11 @@ export interface BatchOutcomesOptions {
  *
  * `object` is the batch's own object, which is live. `directory` is the row the
  * batch left behind: its object has been pruned by retention, so the counters
- * are final and the member outcomes are gone. `index` is a batch with neither
- * (its object was pruned and none of its directory writes landed), and the
- * headline was counted from the member index rows in the window.
+ * are final and the member outcomes are gone. `index` is a batch for which
+ * neither answered: its object was pruned and its row was never written or was
+ * trimmed from the directory (which keeps the newest `BATCH_DIRECTORY_CAP`),
+ * or a read of either failed. The headline was counted from the member index
+ * rows in the window.
  */
 export type BatchDetailSource = "object" | "directory" | "index";
 

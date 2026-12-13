@@ -64,6 +64,8 @@ beforeEach(() => {
   appControl.deadlineAlways = false;
   appControl.residentMs = 5_000;
   appControl.calls = [];
+  appControl.stepClockShift = undefined;
+  appControl.stepStamps = [];
   appControl.ns = env.RUNMILL_APPS;
   appHold.release = undefined;
   appHold.reached = undefined;
@@ -230,6 +232,9 @@ describe("a pass that runs in an app", () => {
   it("closes each step's and wait's span, at the clock the app stamps on its step frames", async () => {
     await registerApp();
     appControl.residentMs = 0;
+    // The app's clock runs ten minutes ahead of the engine's, so a span
+    // closed at the engine's own time would show it.
+    appControl.stepClockShift = 600_000;
     const runId = await trigger("app-sleeper", { n: 1 });
     await waitFor(runId, (s) => s.status === "waiting", "waiting");
     await run(runId).advanceClock(2_000);
@@ -240,7 +245,13 @@ describe("a pass that runs in an app", () => {
       ["wait", "$sleep", "completed"],
       ["step", "second", "completed"],
     ]);
-    for (const s of spans) expect(s.endedAt, s.name).toBeGreaterThanOrEqual(s.startedAt);
+    // Each span ends at the stamp on the frame that settled its entry.
+    const settledAt = (key: unknown) =>
+      appControl.stepStamps.find((f) => f.key === key && f.status === "completed")?.at;
+    for (const s of spans) {
+      expect(s.endedAt, s.name).toBe(settledAt(s.meta?.memoKey));
+      expect(s.endedAt, s.name).toBeGreaterThanOrEqual(s.startedAt);
+    }
   });
 
   it("shows a pass cut off between its session ending and its settle", async () => {

@@ -93,38 +93,41 @@ export default {
 
 Every Durable Object records the storage format it was written in, and this
 engine writes and reads format 1. `GET /api/environment` reports
-`storageFormat`, the format this engine migrates objects to, and
-`runmill preflight` prints it for the deployed Worker.
+`storageFormat`, the format this engine writes, and `runmill preflight` prints
+it for the deployed Worker.
 
-When a later release changes the format, each object migrates itself the next
-time Runmill accesses it; there is no separate migration job. Each step runs
-in its own transaction together with the version it produces, so a step that
-fails leaves the object at the last version it completed and the next access
-resumes from there. A step that runs out of CPU is rolled back the same way,
-and every call to that object fails until it can finish, so for a release
-that rewrites large tables, raise `limits.cpu_ms` in your Wrangler
-configuration (up to 300,000 on the Workers Paid plan) for that deploy.
+An engine refuses an object whose format is newer than its own, whether a
+newer engine created the object or moved it to that format: every call fails
+with an error that names both versions (`409` over HTTP), and nothing in
+storage changes.
+
+Format 1 is the only format so far, so no deploy migrates anything. For a
+later one, every object but a run object applies the steps it lacks on its
+next access, each in its own transaction together with the version it
+produces, so a step that fails leaves the object at the last version it
+completed. Run objects have no such path yet; one that needs a format change
+will come with one.
 
 Compare `storageFormat` before and after a deploy: a deploy that raises it is
 the one-way kind (see [Rolling back](#rolling-back)).
 
 ### Rolling back
 
-Code older than the storage format refuses to touch it: every call to an
-object a newer engine migrated fails with an error that names both versions
-(`409` over HTTP), and nothing in storage changes. Rolling back past a storage
-format is therefore an outage for every object the newer code already woke,
-which keeps all its data but cannot be read until a newer engine is deployed
-again.
+Rolling back past a storage format is an outage for every object the newer
+code created or moved to its format: each keeps all its data but cannot be
+read until a newer engine is deployed again.
 
-The objects' timers survive it. An alarm that finds storage it cannot open
-logs the error, puts itself back and does nothing else: a minute out the first
-time, then twice as far each time, up to 15 minutes. So a sleeping run's wake,
-a schedule's next tick and a finished run's retention all run on the first
+The objects' timers survive it. An alarm that cannot open its object's
+storage, because the format is newer or a migration step failed, logs the
+error, puts itself back and does nothing else: a minute out the first time,
+then twice as far each time, up to 15 minutes. So a sleeping run's wake, a
+schedule's next tick and a finished run's retention all run on the first
 firing after the newer package is deployed again, at most 15 minutes after
 it. The count of refusals is kept under a key of the object's key-value
 storage that no engine version uses for anything else, so what the newer
-engine stored is left exactly as it was.
+engine stored is left exactly as it was. A step that runs out of CPU ends
+before it can be counted, so its alarm comes back every minute rather than
+backing off.
 
 Runs are not pinned to the code they started on. A run parked on a wait when
 you deploy resumes on the new code. See the next section.

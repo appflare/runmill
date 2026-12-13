@@ -330,7 +330,7 @@ key.
 | --- | --- |
 | `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
 | `directory` | Retention pruned the object on the `retention.completedRuns` period. The row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. |
-| `index` | Neither the object nor a directory row is left: the object was pruned and none of the batch's directory writes landed. Its headline is counted from the member index rows inside `since`, which defaults to `"24h"` and is read only in this case. |
+| `index` | Neither the object nor a directory row answered: the object was pruned and its row was never written or was trimmed from the directory, which keeps the newest 2,000, or a read of either failed. Its headline is counted from the member index rows inside `since`, which defaults to `"24h"` and is read only in this case. |
 
 ```ts
 const detail = await client.batches.get(batchId);

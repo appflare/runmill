@@ -264,7 +264,7 @@ export const TABLES = {
       metered INTEGER,
       dispatch_lease INTEGER,
       schedule_tick TEXT,
-      seq INTEGER,
+      seq INTEGER NOT NULL,
       idem_key TEXT
     ) WITHOUT ROWID`,
     indexes: [

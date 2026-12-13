@@ -198,8 +198,9 @@ export interface ClientRunsPage {
 /**
  * Where a batch detail's headline came from. `object` is the batch's own
  * object, which is live. `directory` is the row a pruned batch left behind:
- * final counters, no member outcomes. `index` is a batch from before storage
- * v15, counted from its member index rows.
+ * final counters, no member outcomes. `index` is a batch whose object and
+ * directory row did not answer (pruned, never written or trimmed from the
+ * directory, or a failed read), counted from its member index rows.
  */
 export type ClientBatchDetailSource = "object" | "directory" | "index";
 

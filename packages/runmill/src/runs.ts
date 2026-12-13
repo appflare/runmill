@@ -58,8 +58,7 @@ export interface RunsListOptions {
   until?: SinceInput;
   tag?: string;
   /**
-   * Keep only runs that no other run triggered. Runs recorded before storage
-   * v11 carry no parentage on their index row and never match.
+   * Keep only runs that no other run triggered.
    */
   rootOnly?: boolean;
   /** Exact fairness lane the run dispatched through. */
@@ -78,8 +77,7 @@ export interface RunsListOptions {
    */
   scheduleKey?: string;
   /**
-   * Exact batch the run was started as part of. Runs recorded before storage
-   * v14 carry no batch on their index row and never match.
+   * Exact batch the run was started as part of.
    */
   batchKey?: BatchId;
   /**

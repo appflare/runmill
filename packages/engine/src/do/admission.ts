@@ -191,7 +191,7 @@ function dueHead(
   const [index, waiting] = resumableOnly ? RESUMABLE_ITEMS : PENDING_ITEMS;
   const row = sql
     .exec(
-      `SELECT seq AS rid, score, dispatch_ack AS ack, leased_at AS leased
+      `SELECT seq, score, dispatch_ack AS ack, leased_at AS leased
          FROM queue_item INDEXED BY ${index}
         WHERE ${waiting} AND concurrency_key IS ? AND score <= ?
         ORDER BY ${ADMISSION_ORDER} LIMIT 1`,
@@ -208,7 +208,7 @@ interface Position {
   ack: number;
   /** Lease time; `-Infinity` for none, which sorts first as SQLite's NULL does. */
   leased: number;
-  rid: number;
+  seq: number;
 }
 
 function position(r: Record<string, SqlStorageValue>): Position {
@@ -216,12 +216,12 @@ function position(r: Record<string, SqlStorageValue>): Position {
     score: Number(r.score),
     ack: Number(r.ack),
     leased: r.leased === null ? Number.NEGATIVE_INFINITY : Number(r.leased),
-    rid: Number(r.rid),
+    seq: Number(r.seq),
   };
 }
 
 function compare(a: Position, b: Position): number {
-  return a.score - b.score || a.ack - b.ack || cmp(a.leased, b.leased) || a.rid - b.rid;
+  return a.score - b.score || a.ack - b.ack || cmp(a.leased, b.leased) || a.seq - b.seq;
 }
 
 const cmp = (a: number, b: number) => (a < b ? -1 : a > b ? 1 : 0);
@@ -285,7 +285,7 @@ class DueLane {
     // asking for that many more is enough to find `want` after it.
     const rows = this.sql
       .exec(
-        `SELECT seq AS rid, run_id, score, dispatch_ack AS ack, leased_at AS leased, started, metered
+        `SELECT seq, run_id, score, dispatch_ack AS ack, leased_at AS leased, started, metered
            FROM queue_item INDEXED BY ${index}
            WHERE ${waiting} AND concurrency_key IS ? AND score <= ?${after ? " AND score >= ?" : ""}
            ORDER BY ${ADMISSION_ORDER} LIMIT ?`,

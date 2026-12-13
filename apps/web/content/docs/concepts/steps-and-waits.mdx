@@ -307,8 +307,8 @@ above is therefore race free: the approver can click before the task runs.
   different completion of the id is being handed to the runs waiting on it
   right now. Over HTTP, `true` is `200` and `false` is `404`. Completing an id
   whose completion a run already consumed is accepted and stored, since a run
-  created before it arrived may still park there; releases before this one
-  refused it with `false`. Two answers are not what they seem:
+  created before it arrived may still park there. Two answers are not what
+  they seem:
   - A completion whose delivery outlived its call was answered `true` before
     the delivery ended. That happens when more than 50 runs were waiting, or
     when the caller retried while it was out. If no run took it and ten are

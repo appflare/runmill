@@ -1573,7 +1573,14 @@ export const appControl: {
    * these lengths, as an app that does not cut them would send.
    */
   inflateErrors?: { name: number; message: number };
-} = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
+  /**
+   * Move the clock the app stamps on its step frames by this much, as an app
+   * whose clock is not the engine's would, and record each stamp sent.
+   */
+  stepClockShift?: number;
+  /** The step frames sent while `stepClockShift` is set: key, status, stamp. */
+  stepStamps: Array<{ key: string; status: string; at: number }>;
+} = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test", stepStamps: [] };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
 export const appHold: { release: (() => void) | undefined; reached: (() => void) | undefined } = {
@@ -1825,6 +1832,7 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
   });
   let sent = frames;
   if (appControl.inflateErrors) sent = sent.pipeThrough(withInflatedErrors(appControl.inflateErrors));
+  if (appControl.stepClockShift !== undefined) sent = sent.pipeThrough(withShiftedStepClock(appControl.stepClockShift));
   return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
 }
 
@@ -1851,6 +1859,31 @@ function withInflatedErrors(size: { name: number; message: number }): TransformS
       for (const line of lines) {
         const frame = line ? (JSON.parse(line) as unknown) : undefined;
         inflate(frame);
+        c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
+      }
+    },
+    flush(c) {
+      if (buffered) c.enqueue(encoder.encode(buffered));
+    },
+  });
+}
+
+/** Shift the `at` of every step frame by `shift`, recording each in `appControl.stepStamps`. */
+function withShiftedStepClock(shift: number): TransformStream<Uint8Array, Uint8Array> {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buffered = "";
+  return new TransformStream({
+    transform(chunk, c) {
+      buffered += decoder.decode(chunk, { stream: true });
+      const lines = buffered.split("\n");
+      buffered = lines.pop()!;
+      for (const line of lines) {
+        const frame = line ? (JSON.parse(line) as { t?: string; at?: number; entry?: { key: string; status: string } }) : undefined;
+        if (frame?.t === "step" && frame.at !== undefined && frame.entry) {
+          frame.at += shift;
+          appControl.stepStamps.push({ key: frame.entry.key, status: frame.entry.status, at: frame.at });
+        }
         c.enqueue(encoder.encode((frame ? JSON.stringify(frame) : line) + "\n"));
       }
     },
