@@ -11,6 +11,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setRunRowCheck } from "../src/index";
 import {
+  appResidentTokenWait,
   appSteps,
   formatMeasurement,
   IDENTITY_KEYS,
@@ -51,6 +52,15 @@ const RUN_OBJECT_BUDGET = { fiveSteps: 10, perStep: 1, trivial: 5 };
  * a sleep.
  */
 const PARKED_RUN_BUDGET = { sleep: 12, token: 10 };
+
+/**
+ * Writes of the run record by a run an app runs that waits, resident, on a
+ * directory token, then is completed: its start; the app pass's opening and
+ * its version; the waiting status, with the wait; the pass's park; the pass
+ * that the completion's alarm opens, and the settle; the duty list's last
+ * write.
+ */
+const APP_TOKEN_WAIT_RECORD_WRITES = 8;
 
 /**
  * Memo rows a parent writes for each further child it awaits in turn: the
@@ -213,6 +223,21 @@ describe("row-write budget", () => {
     const fifteen = await memoRows(15);
     const perStep = (fifteen - five) / 10;
     expect(perStep, `5 steps wrote ${five} memo rows, 15 wrote ${fifteen}`).toBeLessThanOrEqual(RUN_OBJECT_BUDGET.perStep);
+  });
+
+  it("an app pass resident in a token wait writes its record once for the wait", { timeout: 60_000 }, async () => {
+    const rows = await appResidentTokenWait();
+    const records = rows.filter((r) => r.table === "run" && r.kind === "put");
+    const changes = records.map((r) => {
+      const keys = new Set([...Object.keys(r.before ?? {}), ...Object.keys(r.after ?? {})]);
+      return [...keys].filter((k) => JSON.stringify(r.before?.[k]) !== JSON.stringify(r.after?.[k])).sort();
+    });
+    const report = changes.map((c, i) => `${records[i]!.before?.status} -> ${records[i]!.after?.status}: ${c.join(",")}`).join("\n");
+    // The wait goes on the record with the status that says the run waits.
+    const waits = changes.findIndex((c) => c.includes("regs"));
+    expect(records[waits]?.after?.status, report).toBe("waiting");
+    expect(records[waits]?.before?.status, report).toBe("running");
+    expect(records.length, report).toBeLessThanOrEqual(APP_TOKEN_WAIT_RECORD_WRITES);
   });
 
   it("a warm run writes to each shared object within budget", async () => {

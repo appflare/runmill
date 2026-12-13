@@ -435,6 +435,42 @@ export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Prom
 }
 
 /**
+ * An app pass that stays resident in a wait on a directory token, which is
+ * then completed: the rows the run's own object writes.
+ */
+export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Promise<MeterRow[]> {
+  const e = freshEnv("apptoken");
+  appControl.mode = "normal";
+  appControl.ns = ns;
+  appControl.stepsWithoutAt = false;
+  appControl.residentMs = 10_000;
+  const manifest: AppManifest = {
+    version: 1,
+    app: "meter",
+    url: "https://meter.test/api/runmill",
+    deploymentId: "dpl_meter",
+    tasks: [{ id: "app-gate-hold", kind: "task", queue: "app-gate-hold", hasSchema: false }],
+    queues: {},
+  };
+  await stub<{ registerApp(a: unknown): Promise<unknown> }>(ns, appsDOName(e)).registerApp({
+    env: e,
+    manifest,
+    bypass: "byp",
+  });
+  meter.reset();
+  const runId = runIdFor(e, 0);
+  const token = `gate-${e}`;
+  await trigger(ns, e, "app-gate-hold", { token }, { runId });
+  const runRows = () => meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+  // The pass is resident once the run reads as waiting.
+  await settle(e, () => runRows().some((r) => r.table === "run" && r.after?.status === "waiting"), "app wait");
+  const tokenStub = stub<{ completeTokenById(a: unknown): Promise<boolean> }>(ns, tokenDOName(e, token));
+  await tokenStub.completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
+  await settle(e, (rows) => retained(rows) >= 1, "app token run");
+  return runRows();
+}
+
+/**
  * A parent that awaits `n` trivial children one after another: the rows its
  * own object writes, children's objects left out.
  */

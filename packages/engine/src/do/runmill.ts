@@ -7279,9 +7279,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         let early: EarlyCompletion | undefined;
         let unreachable = false;
         // The wait a status write looks at for a registration to undo is
-        // on the record before the token object can take one. A park writes
-        // it with its status; a pass resident on the wait registers before
-        // it writes any, and pays a row for it once.
+        // on the record before the token object can take one. A park, and a
+        // pass that reports it waits, write it with their status; a caller
+        // that did not pays a row for it here.
         const marked = this.#loadRun();
         if (marked !== undefined && marked.regs?.[entry.key] === undefined) {
           this.#patchRun({ regs: { ...marked.regs, [entry.key]: tokenId } });
@@ -7832,7 +7832,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // and a token it waits on is registered now, the way a parked pass
           // registers it, so a completion can find this run.
           const entry = this.#memo().entry(frame.key);
-          if (entry !== undefined && entry.status === "pending" && entry.kind === "token") {
+          const onToken = entry !== undefined && entry.status === "pending" && entry.kind === "token";
+          // The status and a wait on a directory token go on the record in
+          // one write, ahead of the registration that lets the token object
+          // hold a row for the wait (see `#endedTokenWaits`).
+          this.#update({
+            status: "waiting",
+            ...(onToken && entry.tokenId !== undefined && isDirectoryToken(entry.tokenId)
+              ? { tokenWait: { key: entry.key, tokenId: entry.tokenId } }
+              : {}),
+          });
+          if (onToken) {
             // A registration that fails here is retried when the pass leaves
             // the wait: it parks, and the park registers again (see
             // `#settlePass`). A resident wait lasts seconds at most.
@@ -7842,7 +7852,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               this.#resolveWaiters(entry.key, { state: "completed", result: early.result });
             }
           }
-          this.#update({ status: "waiting" });
           await this.#indexWrite();
           return false;
         }
