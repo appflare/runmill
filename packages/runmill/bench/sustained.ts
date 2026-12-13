@@ -112,7 +112,9 @@ async function main(): Promise<void> {
     .map(([b, xs]) => {
       const ok = xs.filter((x) => x.runId !== undefined);
       const p = percentiles(xs.map((x) => x.ms));
-      return { fromS: (b * BUCKET_MS) / 1000, sent: xs.length, accepted: ok.length, perSec: (ok.length * 1000) / BUCKET_MS, p50: p.p50, p95: p.p95, p99: p.p99, max: p.max };
+      // The last bucket ends with the flood, not on the bucket grid.
+      const spanMs = Math.min(BUCKET_MS, floodMs - b * BUCKET_MS);
+      return { fromS: (b * BUCKET_MS) / 1000, sent: xs.length, accepted: ok.length, perSec: (ok.length * 1000) / spanMs, p50: p.p50, p95: p.p95, p99: p.p99, max: p.max };
     });
 
   // Harvest every row of the task since the flood began, then match by id.
