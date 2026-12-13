@@ -152,8 +152,8 @@ Sends `GET /api/runs` with any of these forwarded as query parameters:
 | `--limit <n>` | Maximum rows. The server default is `100`. |
 | `--url <url>` / `--key <key>` | Connection overrides |
 
-Output is a padded table with newest activity first. The CLI prints `no runs`
-when the result is empty.
+Output is a padded table, newest created first. The CLI prints `no runs` when
+the result is empty.
 
 | Column | Contents |
 |---|---|
@@ -162,12 +162,12 @@ when the result is empty.
 | `status` | Run status, followed by `(drifted)` when a pass recorded drift |
 | `version` | Code version of the latest pass: its tag when the deploy set one, otherwise the first 8 characters of the id, or the whole id when it has 12 characters or fewer. Blank when the pass reported none. |
 | `error` | Error name of the final failure, blank otherwise |
-| `updated` | Last activity as an ISO-8601 timestamp |
+| `created` | When the run was created, as an ISO-8601 timestamp |
 
 ```text
-run       task        status             version   error       updated
-9f2c1e0a  send-email  failed             v1.4.2    FetchError  2026-08-27T14:03:24.321Z
-c81ad200  send-email  waiting (drifted)  0f5e9a7c              2026-08-27T13:59:01.005Z
+run       task        status             version   error       created
+9f2c1e0a  send-email  failed             v1.4.2    FetchError  2026-08-27T14:03:20.000Z
+c81ad200  send-email  waiting (drifted)  0f5e9a7c              2026-08-27T13:58:44.120Z
 ```
 
 ## runmill trace

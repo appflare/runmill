@@ -18,6 +18,26 @@ dashboard would notice. Internal fixes that change no answer are left out.
   as `after` to read on; no `next` means the end. `limit` is a whole number
   from 1 to 1,000. The external client's `runs.list` and `GET /api/runs`
   (`after=`, answering `next`) page the same way.
+- **Runs list newest created first, not newest updated.** The index no
+  longer keeps a row per run ordered by its last change, which cost two rows
+  written per run and one more per status change. `runs.list`, the external
+  client, `GET /api/runs`, `runmill runs list`, tag listings and the tag
+  stream, `batches.get` members and the dashboard's runs list order by
+  creation time, and a run keeps its place as it changes, so paging reads each
+  run once. `since` and `until` (and a bulk filter's `since`/`until`,
+  `resolvedSince`/`resolvedUntil`, and an environment destroy's `since`) bound
+  when a run was created, not when it last changed: a run created before the
+  window that finished inside it is no longer listed, swept or destroyed. The
+  cursor is `{ createdAt, runId? }` (`RunsCursor`, was `{ updatedAt, runId? }`),
+  and over HTTP `<createdAt>:<runId>`; a cursor from an older release pages
+  by the wrong time. `metrics.runs` counts each run in the bucket it was
+  created in, under its status now, and its duration samples are the newest
+  created finished runs. `runmill runs list` prints a `created` column where
+  it printed `updated`. An index or tag object from format 31 or earlier,
+  migrated to 32, builds an index by creation time and drops the one by
+  update time: a one-time write of a row per run it holds. A run an older
+  release indexed by its last update moves its row to the bucket it was
+  created in on its next write.
 - **Dynamic schedules are keyed by `id`.** `schedules.create`, `get`,
   `delete` and the new calls take `{ id }`; `externalId` is now an optional
   owner label that many schedules may share. A call that passes only

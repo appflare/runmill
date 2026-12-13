@@ -68,7 +68,7 @@ const run = await client.runs.get(runId);
 const { runs: rows, next } = await client.runs.list({
   task: "send-receipt",
   status: "failed",
-  since: "24h",   // window over last activity, or a Date / ISO datetime; default "24h"
+  since: "24h",   // window over creation time, or a Date / ISO datetime; default "24h"
   tag: "org:acme",
   limit: 100,
 });

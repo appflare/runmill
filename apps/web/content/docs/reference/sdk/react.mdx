@@ -95,7 +95,7 @@ function useRunsWithTag(
 ): TagSubscriptionState // { runs: IndexRow[]; error?: Error }
 ```
 
-Returns a live list of runs with one tag, sorted by `updatedAt` descending. The
+Returns a live list of runs with one tag, sorted by `createdAt` descending. The
 hook can subscribe before the tag has any runs. Retention removes deleted runs
 from the list. With `tag: undefined`, the hook returns an empty state and does
 not connect.
