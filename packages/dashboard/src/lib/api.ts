@@ -69,8 +69,8 @@ export type {
  * Where a batch detail's headline came from. `object` is the batch's own
  * object, which is live and still holds its member outcomes. `directory` is
  * the row a batch left behind once retention pruned the object: final counters,
- * no outcomes. `index` is a batch from before engine storage v15, which
- * registered nothing and is counted from its member index rows.
+ * no outcomes. `index` is a batch with neither, counted from its member index
+ * rows.
  */
 export type BatchDetailSource = "object" | "directory" | "index";
 
@@ -116,8 +116,7 @@ export interface RunListRow {
   /** First terminal status. Absent while the run is still live. */
   finishedAt?: number;
   /**
-   * Run that triggered this one. Absent for a root run, and for any run
-   * recorded before the index carried parentage (engine storage v11).
+   * Run that triggered this one. Absent for a root run.
    */
   parentRunId?: string;
   /** Fairness lane the run dispatched through, when one was set. */
@@ -128,34 +127,29 @@ export interface RunListRow {
    */
   scheduleKey?: string;
   /**
-   * Batch trigger that started the run. Absent for a run no batch started, and
-   * for any run recorded before the index carried the key (engine storage v14).
+   * Batch trigger that started the run. Absent for a run no batch started.
    */
   batchKey?: string;
   /**
-   * Tags the run was triggered with. Absent for an untagged run, and for any
-   * run recorded before the index carried tags (engine storage v12).
+   * Tags the run was triggered with. Absent for an untagged run.
    */
   tags?: string[];
   /**
-   * Task body attempts the run opened, counting one in flight. Absent for any
-   * run recorded before the index carried it (engine storage v12).
+   * Task body attempts the run opened, counting one in flight.
    */
   attempts?: number;
   /**
-   * True once a replay pass recorded drift on the run. Absent otherwise, and
-   * for any run recorded before the index carried it (engine storage v23).
+   * True once a replay pass recorded drift on the run. Absent otherwise.
    */
   drifted?: boolean;
   /**
    * Code version of the run's most recent pass. Absent when that pass reported
-   * none, and for any run recorded before storage v23.
+   * none.
    */
   codeVersion?: string;
   /**
    * Tag of that version, when the Worker deploy set one. Absent for an
-   * untagged version, an app deployment, and any run recorded before storage
-   * v24.
+   * untagged version and an app deployment.
    */
   codeTag?: string;
 }
@@ -232,7 +226,7 @@ export interface RunDetail {
   parentRunId?: string;
   /**
    * Top of the parent chain. A root run reports itself. Absent for a child
-   * whose parent recorded no root, which is any run from before storage v11.
+   * whose parent recorded no root.
    */
   rootRunId?: string;
   /** Batch trigger that started this run. Absent when none did. */
@@ -730,8 +724,7 @@ export const api = {
      * Batches in this environment, newest first, read from the directory hub.
      * The directory is written when a batch seals, is canceled, and settles, so
      * a row's counters are as of its last status change; open a batch for live
-     * numbers. It is capped at the newest 2,000 batches, and a batch from
-     * before engine storage v15 registered nothing and never appears.
+     * numbers. It is capped at the newest 2,000 batches.
      */
     list: (limit = 100) =>
       call<{ batches: BatchDirectoryRow[] }>(`/api/batches?limit=${limit}`).then(

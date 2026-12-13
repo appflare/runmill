@@ -2,17 +2,16 @@
  * Batches: the runs one `batch.triggerAndWait` or `batch.trigger` call created
  * together.
  *
- * Since engine storage v15 a batch is an object of its own, and since v17 the
- * environment keeps a directory of them at `${env}:batchdir:hub`. This list
- * reads that directory, which is one row per batch rather than a grouping over
- * the run index, so it no longer has a time window: the newest batches are the
- * newest batches whenever they ran.
+ * A batch is an object of its own, and the environment keeps a directory of
+ * them at `${env}:batchdir:hub`. This list reads that directory, which is one
+ * row per batch rather than a grouping over the run index, so it has no time
+ * window: the newest batches are the newest batches whenever they ran.
  *
  * Two things follow from a directory written on status changes rather than on
  * every tick. A row's counters are as of the batch's last transition, so a
  * batch still creating children reads behind its own object; open it for live
- * numbers. And a batch an engine before v15 created registered nothing and does
- * not appear here at all, though it still opens by id.
+ * numbers. And a batch whose directory writes all failed does not appear here
+ * at all, though it still opens by id.
  */
 import { Boxes, RefreshCw } from "lucide-react";
 import { useQueryState } from "nuqs";
@@ -268,8 +267,7 @@ export function BatchesPage() {
             <p className="py-4 text-[11px] text-muted-foreground">
               The newest {LIST_LIMIT} batches, from the environment's batch directory, which
               keeps the newest 2,000. Row counters are as of each batch's last status change, so
-              a batch still creating children reads behind itself. A batch recorded before engine
-              storage v15 registered nothing and never appears here, though it still opens by id.
+              a batch still creating children reads behind itself.
             </p>
           </>
         )}
