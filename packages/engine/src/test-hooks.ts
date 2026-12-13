@@ -137,8 +137,8 @@ const defaultLaneRecount = new Set<string>();
 
 /**
  * Make one environment's queue shards recount the default lane's executing
- * items each time they ask for it, rather than every `LANE_CHECK_MS`, so a
- * test sees at once a count the shard let drift. Production never sets this.
+ * items each time they ask for it, rather than on their own pace, so a test
+ * sees at once a count the shard let drift. Production never sets this.
  */
 export function setDefaultLaneRecount(env: string, on: boolean): void {
   if (on) defaultLaneRecount.add(env);
@@ -147,6 +147,47 @@ export function setDefaultLaneRecount(env: string, on: boolean): void {
 
 export function defaultLaneRecountOn(env: string): boolean {
   return defaultLaneRecount.size > 0 && defaultLaneRecount.has(env);
+}
+
+/** What `setQueueWatch` keeps for one environment. */
+export interface QueueWatch {
+  /** Every default-lane count a recount found wrong, as the shard reported it. */
+  drifts: string[];
+  /**
+   * Counts of queue events: `default-full-due`, a pass whose admission read
+   * the default lane full with an item due on it; `lost-dispatch:<lane>`, a
+   * lost dispatch rescued; `stale-lease:<lane>`, a stale lease re-kicked;
+   * `<lane>` being `keyed` or `default`.
+   */
+  events: Record<string, number>;
+}
+
+const queueWatches = new Map<string, QueueWatch>();
+
+/**
+ * Keep an account of one environment's queue shards for a test: the
+ * default-lane counts they corrected and how often they hit the paths above.
+ * Turning it off discards the account. Production never sets this, so the
+ * engine's notes cost one map lookup.
+ */
+export function setQueueWatch(env: string, on: boolean): void {
+  if (on) queueWatches.set(env, { drifts: [], events: {} });
+  else queueWatches.delete(env);
+}
+
+/** The account `setQueueWatch` keeps for `env`, or undefined when it is off. */
+export function queueWatch(env: string): QueueWatch | undefined {
+  return queueWatches.get(env);
+}
+
+export function noteQueueEvent(env: string, event: string): void {
+  const watch = queueWatches.size > 0 ? queueWatches.get(env) : undefined;
+  if (watch) watch.events[event] = (watch.events[event] ?? 0) + 1;
+}
+
+export function noteDefaultLaneDrift(env: string, detail: string): void {
+  const watch = queueWatches.size > 0 ? queueWatches.get(env) : undefined;
+  if (watch) watch.drifts.push(detail);
 }
 
 const directStartOff = new Set<string>();

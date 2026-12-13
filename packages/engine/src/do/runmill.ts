@@ -107,6 +107,8 @@ import {
   laneCheckFaultEnvName,
   noteAlarmDropped,
   noteAlarmLive,
+  noteDefaultLaneDrift,
+  noteQueueEvent,
   runRowCheckOn,
   stepFailureInjector,
   testEnvName,
@@ -9947,9 +9949,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#defaultExecuting = counted;
         this.#defaultCountedAt = now;
         if (counted !== held) {
-          this.#raiseLaneFault(
-            `the default lane's executing count disagreed with the queue and was corrected: ${held} -> ${counted}`
-          );
+          const detail = `the default lane's executing count disagreed with the queue and was corrected: ${held} -> ${counted}`;
+          noteDefaultLaneDrift(this.#who().env, `${this.#who().key}: ${detail}`);
+          this.#raiseLaneFault(detail);
         }
       }
       return Math.min(this.#defaultExecuting!, limit);
@@ -10249,6 +10251,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.warn(
             `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
           );
+          noteQueueEvent(this.#who().env, `lost-dispatch:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
           const kick = retryDOCall(async () => {
             const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
             await this.#finishSettled(runId, await stub.resume({ lease: fresh, chain: chain + 1 }), chain);
@@ -10362,6 +10365,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Taken before anything is awaited, so another pass's admission cannot
       // stand in for this one's (see the recount's wake below).
       const defaultFull = !paused && this.#defaultReadFull;
+      if (defaultFull) noteQueueEvent(this.#who().env, "default-full-due");
       // Admission writes nothing until an item is taken, so a pass too deep
       // to start the runs leaves them all waiting for the alarm.
       const due = deep ? [] : admissible;
@@ -10430,6 +10434,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
       for (const runId of stale) {
         const row = this.#loadItem(runId)!;
+        noteQueueEvent(this.#who().env, `stale-lease:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
         // A dispatch a whole lease old may have run task code before its
         // object reset, so its token is no longer one a later park as
         // `pending-version` may give back.
