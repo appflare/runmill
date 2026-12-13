@@ -11214,8 +11214,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexQuery");
+      // Below a row, the window ends at that row's time (see `#newestRows`).
+      const until = args.before === undefined ? args.until : Math.min(args.until, args.before.at);
       const where: string[] = [`created_at >= ?`, `created_at <= ?`];
-      const params: (string | number)[] = [args.since, args.until];
+      const params: (string | number)[] = [args.since, until];
       if (args.status) {
         where.push(`status = ?`);
         params.push(args.status);
@@ -11246,8 +11248,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       where = [...where];
       params = [...params];
       if (before !== undefined) {
-        where.push(`(created_at, run_id) < (?, ?)`);
-        params.push(before.at, before.runId);
+        // Bounded by the row's time as a plain range too, so the read seeks
+        // to it rather than reading down from the end (see `indexScan`). A
+        // caller with a window of its own ends it there as well
+        // (`indexQuery`): of two upper bounds, the plan may seek by either.
+        where.push(`created_at <= ?`, `(created_at, run_id) < (?, ?)`);
+        params.push(before.at, before.at, before.runId);
       }
       const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
       return this.#sql
@@ -11291,8 +11297,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexScan");
+      // A page after a row starts the range at that row's time, not at the
+      // window's start: with a plain range and a row value both, SQLite
+      // seeks by the range and filters by the row value, so every page would
+      // read the shard again from the window's start.
+      const from = args.after === undefined ? args.since : Math.max(args.since, args.after.createdAt);
       const where: string[] = [`created_at >= ?`, `created_at <= ?`];
-      const params: (string | number)[] = [args.since, args.until];
+      const params: (string | number)[] = [from, args.until];
       if (args.status) {
         where.push(`status = ?`);
         params.push(args.status);

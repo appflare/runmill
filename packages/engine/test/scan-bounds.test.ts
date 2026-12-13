@@ -266,6 +266,46 @@ describe("index and tag objects", () => {
     expect((await reads(stub)).read).toBeLessThanOrEqual(10);
   });
 
+  it("a page of a shard walk or a listing deep inside a shard reads what it returns, in creation order", async () => {
+    // 5,000 rows, created a millisecond apart, whose run ids sort the other
+    // way round: a walk that followed run ids would page out of order.
+    const envName = `bounds-deep-${++seq}`;
+    const stub = stubOf(env.RUNMILL, indexDOName(envName, 1, 0));
+    await stub.upsertIndexRun({ env: envName, key: "1:0", row: row("completed") });
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(`DELETE FROM index_run`);
+    });
+    const base = Date.now() - 600_000;
+    const N = 5_000;
+    const id = (i: number) => `run_deep${String(N - i).padStart(5, "0")}` as RunId;
+    await fill(stub, INDEX_ROW, N, (i) => [id(i), "completed", base + i, base + i, base + i, base + i]);
+    await watch(stub);
+    const window = { env: envName, key: "1:0", since: base - 1, until: base + N };
+
+    // A walk to the end, a page of 100 at a time: every row once, oldest first.
+    const walked: string[] = [];
+    let after: { createdAt: number; runId: RunId } | undefined;
+    for (let page = 0; page < 60; page++) {
+      const rows: IndexRow[] = await stub.indexScan({ ...window, after, limit: 100 });
+      const r = await reads(stub);
+      // The page and the row past it, wherever in the shard it starts.
+      expect(r.read, `page ${page}: ${JSON.stringify(r.by)}`).toBeLessThanOrEqual(101 + 5);
+      walked.push(...rows.map((x) => x.runId));
+      if (rows.length < 100) break;
+      const last = rows[rows.length - 1]!;
+      after = { createdAt: last.createdAt, runId: last.runId };
+    }
+    expect(walked).toEqual(Array.from({ length: N }, (_, i) => id(i)));
+
+    // A listing page below a row deep in the shard, newest first.
+    for (const at of [4_999, 4_000, 1_000]) {
+      const rows: IndexRow[] = await stub.indexQuery({ ...window, before: { at: base + at, runId: id(at) }, limit: 100 });
+      const r = await reads(stub);
+      expect(r.read, `below row ${at}: ${JSON.stringify(r.by)}`).toBeLessThanOrEqual(101 + 5);
+      expect(rows.map((x) => x.runId)).toEqual(Array.from({ length: 100 }, (_, k) => id(at - 1 - k)));
+    }
+  });
+
   it("a lean cleanup reads each old live row once a lap, a batch per write at most", async () => {
     // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
     const envName = `bounds-walk-${++seq}`;
