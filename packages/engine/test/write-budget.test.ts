@@ -14,8 +14,10 @@ import {
   tokenWaitEnds,
   appResidentTokenWait,
   appSteps,
+  busyScenarios,
   formatMeasurement,
   phaseOf,
+  pricePerRun,
   scenarios,
   sequentialChildren,
   total,
@@ -32,15 +34,15 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 17, or 18 when the run's dispatch opens a new queue depth bucket
+ * Measured 16, or 17 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 18;
+const WARM_BUDGET = 17;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 56, or 57 when the clock opens a second queue depth bucket while it runs.
+ * Measured 55, or 56 when the clock opens a second queue depth bucket while it runs.
  */
-const COLD_BUDGET = 57;
+const COLD_BUDGET = 56;
 
 /**
  * Rows the run object itself writes, alarms included. Lower as cuts land. A
@@ -88,42 +90,61 @@ const WAKE_RUN_ROW_READS = 12;
  * its entry in `index_run_schedule`.
  */
 const SHARED_BUDGET: Record<string, Record<string, number>> = {
-  "trivial run": { queue: 4, index: 2 },
-  "5 steps": { queue: 5, index: 2 },
+  // Stored executing (the item and its lease entry), deleted when it settles.
+  "trivial run": { queue: 3, index: 2 },
+  "5 steps": { queue: 4, index: 2 },
   // Parked on the queue for the sleep, and back.
-  "wait.for sleep": { queue: 10, index: 3 },
-  "token wait": { queue: 10, index: 3 },
+  "wait.for sleep": { queue: 8, index: 3 },
+  "token wait": { queue: 8, index: 3 },
   // Two runs, the parent parked while the child runs.
-  triggerAndWait: { queue: 16, index: 5 },
+  triggerAndWait: { queue: 13, index: 5 },
   // Two tags.
-  "tags + metadata": { queue: 5, index: 2, tag: 4 },
-  "schedule tick": { queue: 6, index: 3, schedule: 2 },
+  "tags + metadata": { queue: 4, index: 2, tag: 4 },
+  "schedule tick": { queue: 5, index: 3, schedule: 2 },
   // A caller's idempotency key (its row and expiry entry) and a concurrency key.
   "keyed run": { queue: 6, index: 2 },
-  // Waits on the queue (its item and a lane record) until the alarm admits it.
-  "delayed run": { queue: 12, index: 2 },
-  "rate-limited queue": { queue: 5, index: 2 },
+  // Waits on the queue (its item in the line) until the alarm admits it.
+  "delayed run": { queue: 7, index: 2 },
+  "rate-limited queue": { queue: 4, index: 2 },
   // Waits while the queue is paused, and is admitted when it resumes.
-  "paused queue": { queue: 12, index: 2 },
-  // Two runs on a one-slot queue, enqueued together: neither starts as it is
-  // stored. The first is stored waiting with its lane's record (5), admitted
-  // by the dispatch, moving the record's head to the second (5), and finishes
-  // with the record counting it out (3); the second is stored behind it (3),
-  // admitted when the slot frees, which drops the record (4), and finishes (1).
-  "waits for a slot": { queue: 21, index: 4 },
+  "paused queue": { queue: 7, index: 2 },
+  // Two runs on a one-slot queue on the default lane, enqueued together:
+  // neither starts as it is stored. Each is stored waiting, in the line (2),
+  // admitted into the lease index (2) and deleted (1); the dispatch that
+  // admits them sets the shard's alarm.
+  "waits for a slot": { queue: 10, index: 4 },
   // A parent and the three children it awaits, admitted as they are enqueued.
-  batch: { queue: 32, index: 9 },
-  "bulk replay": { queue: 4, index: 2 },
+  batch: { queue: 23, index: 9 },
+  "bulk replay": { queue: 3, index: 2 },
 };
 
 /**
  * Rows a run's park and resume write to its queue shard, warm: the parked
- * item and its index entry, then the item executing again with its two
- * index entries.
+ * item and its index entry, then the item executing again with its lease
+ * entry.
  */
 const PARK_RESUME_BUDGET: Record<string, number> = {
-  "wait.for sleep": 5,
-  "token wait": 5,
+  "wait.for sleep": 4,
+  "token wait": 4,
+};
+
+/**
+ * Rows a run writes to each object, by role, on a busy queue: it waits
+ * behind runs that execute on its lane, or executes beside them (see
+ * `busyScenarios`). Its own rows, and its share of the rows that name no
+ * run, the depth sample among them; setting an alarm is not counted (see
+ * `pricePerRun`). Lower as cuts land.
+ *
+ * On the default lane a run that waits writes 5 rows of its own to the
+ * queue: stored in the line (2), admitted into the lease index (2), deleted
+ * (1). A keyed lane's run also moves its lane's record, which counts the
+ * lane's executing runs and indexes them, on admission and on finish.
+ * Measured: 5.5, 11.3 and 7.67 queue rows.
+ */
+const BUSY_BUDGET: Record<string, Record<string, number>> = {
+  "busy: behind a backlog": { queue: 6, run: 3, index: 2 },
+  "busy: keyed, behind a backlog": { queue: 12, run: 3, index: 2 },
+  "busy: sleeping, overlapped": { queue: 8, run: 9, index: 3 },
 };
 
 /**
@@ -279,6 +300,21 @@ describe("row-write budget", () => {
       const written = total(rows).written;
       expect(written, `${name}: park and resume wrote ${written} queue rows\n${formatMeasurement(warm)}`).toBeLessThanOrEqual(budget);
     }
+  });
+
+  it("a run on a busy queue writes to each object within budget", { timeout: 180_000 }, async () => {
+    const seen: Record<string, Record<string, number>> = {};
+    for (const [name, budgets] of Object.entries(BUSY_BUDGET)) {
+      const m = await busyScenarios[name]!();
+      const price = pricePerRun(m);
+      seen[name] = Object.fromEntries(price);
+      for (const [role, budget] of Object.entries(budgets)) {
+        const rows = price.get(role) ?? 0;
+        expect(rows, `${name}: a run wrote ${rows} rows to its ${role} object\n${formatMeasurement(m)}`).toBeLessThanOrEqual(budget);
+      }
+    }
+    // Printed so a cut can lower the budgets to what it measures.
+    console.log(`rows per run on a busy queue: ${JSON.stringify(seen)}`);
   });
 
   it("a new object of each role writes its schema and identity within budget", async () => {

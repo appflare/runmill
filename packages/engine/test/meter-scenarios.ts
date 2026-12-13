@@ -414,7 +414,9 @@ async function sleepingOverlapped(): Promise<Measurement> {
  * Rows a busy measurement's priced runs cost each, by role: the rows of
  * statements that name one of them (its item, its index row, its own run
  * object), plus their share of the rows that name no run in the window (the
- * depth sample, alarms, the shard's own bookkeeping), shared out by run.
+ * depth sample, the shard's own bookkeeping), shared out by run. Setting an
+ * alarm is left out: Cloudflare billed no row for one on 13 December 2026,
+ * and when a shard re-arms depends on timing the price should not.
  */
 export function pricePerRun(m: Measurement): Map<string, number> {
   const priced = new Set<string>(m.priced ?? []);
@@ -431,7 +433,7 @@ export function pricePerRun(m: Measurement): Map<string, number> {
   const own = new Map<string, number>();
   const shared = new Map<string, number>();
   for (const r of m.rows) {
-    if (r.written === 0) continue;
+    if (r.written === 0 || r.kind === "setAlarm") continue;
     const o = ownerOf(r);
     const into = o === undefined ? shared : priced.has(o) ? own : undefined;
     if (into) into.set(r.role, (into.get(r.role) ?? 0) + r.written);

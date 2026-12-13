@@ -8,7 +8,8 @@
  * `ctx.storage.sql.exec` before the engine captures it, keeps every cursor,
  * and reads each one's `rowsWritten` and `rowsRead` when a report is taken
  * (a cursor's counters grow as it is consumed, so they are read late). It
- * also counts `setAlarm` (billed as one row written), `deleteAlarm`, and
+ * also counts `setAlarm` (as one row written, though Cloudflare billed no
+ * row for one on 13 December 2026), `deleteAlarm`, and
  * `deleteAll`, and how many rows a `deleteAll` dropped, since the cursor never
  * sees those.
  *
