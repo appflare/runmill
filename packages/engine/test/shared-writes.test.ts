@@ -730,6 +730,43 @@ describe("a lean index shard's wait between retention laps", () => {
   });
 });
 
+describe("a lean index shard's retention walk under two retention periods", () => {
+  it("reads to the shorter period's cutoff: a completed row created between the two cutoffs goes, a failed one stays", { timeout: 60_000 }, async () => {
+    // RUNMILL keeps completed runs 14 days and failed runs 60. A run created
+    // 20 days ago and finished 15 days ago is past the completed cutoff and
+    // inside the failed one: the walk has to read that far to delete it.
+    const ns = env.RUNMILL;
+    const e = fresh("twoperiods");
+    const key = "1:0";
+    const name = indexDOName(e, 1, 0);
+    type Stub = Record<string, (a: unknown) => Promise<unknown>>;
+    const write = () =>
+      waitFor(
+        () => stubIn<Stub>(ns, name).upsertIndexRun!({ env: e, key, row: indexRow(newRunId(), "running", Date.now()) }),
+        () => true
+      );
+    await write();
+    const lean = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'index_run_expiry'`).toArray().length === 0
+    );
+    if (!lean) return;
+    const day = 86_400_000;
+    const created = Date.now() - 20 * day;
+    const finished = Date.now() - 15 * day;
+    await runInDurableObject(raw(ns, name), async (_i, state) => {
+      state.storage.sql.exec(INDEX_ROW, "run_done", "completed", created, finished, created, finished);
+      state.storage.sql.exec(INDEX_ROW, "run_fail", "failed", created, finished, created, finished);
+    });
+    // A fresh instance runs a pass on its first write.
+    await reset(raw(ns, name));
+    await write();
+    const left = await runInDurableObject(raw(ns, name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT run_id FROM index_run WHERE run_id IN ('run_done', 'run_fail')`).toArray().map((r) => r.run_id)
+    );
+    expect(left).toEqual(["run_fail"]);
+  });
+});
+
 describe("the queue's alarm", () => {
   it("is kept when it is already set sooner, and a pass that finds it gone sets it again", { timeout: 60_000 }, async () => {
     const ns = env.RUNMILL;
