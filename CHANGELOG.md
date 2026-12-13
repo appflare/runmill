@@ -99,12 +99,13 @@ describes what this release does rather than what it changes.
 - A queued run canceled through `runs.cancel` settles as canceled, and its
   parent and batch hear of it like any other settle.
 - Run metadata comes back with its keys sorted.
-- The retention cleanup of an index shard or tag object walks its rows in
-  listing order from where it last stopped, deleting expired completed and
-  canceled rows on one walk and expired failed rows on another, at most 200
-  rows read per write. Each walk gets at least half of them while it has rows
-  left, and records where it stopped whenever it has, so it makes progress
-  even when the object restarts between writes. See
+- A run's index and tag rows live exactly as long as its run object, and
+  only the run removes them. A run removes its rows before it deletes its
+  storage; if a removal fails, the run is kept, rows and all, and its
+  deletion is tried again an hour later. Index shards and tag objects no
+  longer remove rows they judge expired, so a run kept past its retention
+  period, or one that finished under a longer period than the one deployed
+  now, stays listed until it is deleted. See
   [Retention](apps/web/content/docs/guides/retention.mdx).
 
 ### Child runs and batches

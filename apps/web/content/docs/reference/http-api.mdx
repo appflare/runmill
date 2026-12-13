@@ -269,6 +269,11 @@ Every filter but `since` and `until` also applies to a `tag` query (`task`,
 `codeVersion`), which narrows the tag's retained list rather than the
 time-windowed index.
 
+A run is listed for exactly as long as its run object exists. Only the run
+removes its index and tag rows, when retention deletes it, so a run kept past
+its retention period is still listed. See
+[Retention](/docs/guides/retention).
+
 A `batch` value that is not a well-formed batch id returns `400`:
 
 ```json
