@@ -667,7 +667,7 @@ describe("a lean index shard's retention walk across resets", () => {
 describe("a lean index shard's wait between retention laps", () => {
   it("is kept across resets: once a lap ends, a fresh instance's write neither walks nor stores a place", { timeout: 90_000 }, async () => {
     // RUNMILL keeps the default retention, 14 days completed and 60 failed,
-    // so the walk reads rows created more than 14 days ago and waits 14 hours
+    // so the walk reads rows listed more than 14 days ago and waits 14 hours
     // between laps.
     const ns = env.RUNMILL;
     const e = fresh("lapwait");
@@ -733,8 +733,8 @@ describe("a lean index shard's wait between retention laps", () => {
 });
 
 describe("a lean index shard's retention walk under two retention periods", () => {
-  it("reads to the shorter period's cutoff: a completed row created between the two cutoffs goes, a failed one stays", { timeout: 60_000 }, async () => {
-    // RUNMILL keeps completed runs 14 days and failed runs 60. A run created
+  it("reads to the shorter period's cutoff: a completed row listed between the two cutoffs goes, a failed one stays", { timeout: 60_000 }, async () => {
+    // RUNMILL keeps completed runs 14 days and failed runs 60. A run listed
     // 20 days ago and finished 15 days ago is past the completed cutoff and
     // inside the failed one: the walk has to read that far to delete it.
     const ns = env.RUNMILL;

@@ -394,7 +394,7 @@ describe("run listing in waves", () => {
 
   it("pages a listing whose runs change while it is paged to each run once, in the order it began in", async () => {
     // Listed by update, a run that changed between two pages moved above the
-    // cursor and was skipped. Listed by creation, a run's place never moves:
+    // cursor and was skipped. Listed by `listedAt`, a run's place never moves:
     // its row is written again where it was, with its new status.
     const envName = `waves-page-${crypto.randomUUID().slice(0, 8)}`;
     const rand = mulberry32(7);
