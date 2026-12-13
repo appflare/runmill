@@ -437,41 +437,32 @@ export function waitingWake(
   sql: SqlStorage,
   now: number
 ): { nextScore: number | undefined; anyDue: boolean } {
-  const [index, waiting] = DUE_ITEMS;
-  const [lane, pending] = PENDING_ITEMS;
   const row = sql
     .exec(
       `SELECT
-         (SELECT MIN(score) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score > ?1) AS next,
-         (SELECT MIN(score) FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score > ?1) AS next0,
-         EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?1)
-           OR EXISTS (SELECT 1 FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score <= ?1) AS due`,
+         (SELECT MIN(score) FROM ${KEYED_WAITING} AND score > ?1) AS next,
+         (SELECT MIN(score) FROM ${DEFAULT_WAITING} AND score > ?1) AS next0,
+         ${ANY_DUE} AS due`,
       now
     )
     .toArray()[0];
-  const next = [row?.next, row?.next0].filter((v) => v !== null && v !== undefined).map(Number);
   return {
-    nextScore: next.length === 0 ? undefined : Math.min(...next),
+    nextScore: minOf(row?.next, row?.next0),
     anyDue: row !== undefined && Number(row.due) === 1,
   };
 }
 
 /** Whether any waiting item is due: a seek on `queue_item_due` and one on the default lane. */
 export function anyDue(sql: SqlStorage, now: number): boolean {
-  const [index, waiting] = DUE_ITEMS;
-  const [lane, pending] = PENDING_ITEMS;
-  return (
-    Number(
-      sql
-        .exec(
-          `SELECT EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?1)
-               OR EXISTS (SELECT 1 FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score <= ?1) AS due`,
-          now
-        )
-        .toArray()[0]?.due
-    ) === 1
-  );
+  return Number(sql.exec(`SELECT ${ANY_DUE} AS due`, now).toArray()[0]?.due) === 1;
 }
+
+/** Keyed waiting items, and the default lane's, as a `FROM ... WHERE` each. */
+const KEYED_WAITING = `queue_item INDEXED BY ${DUE_ITEMS[0]} WHERE ${DUE_ITEMS[1]}`;
+const DEFAULT_WAITING = `queue_item INDEXED BY ${PENDING_ITEMS[0]} WHERE ${PENDING_ITEMS[1]} AND ${DEFAULT_LANE}`;
+/** Whether a waiting item is due at `?1`: a seek on each. */
+const ANY_DUE = `(EXISTS (SELECT 1 FROM ${KEYED_WAITING} AND score <= ?1)
+                  OR EXISTS (SELECT 1 FROM ${DEFAULT_WAITING} AND score <= ?1))`;
 
 /** Waiting items, counted through the lane index rather than the table. */
 export function countWaiting(sql: SqlStorage): number {
@@ -499,12 +490,10 @@ export function countParked(sql: SqlStorage): number {
  * the default lane's through its part of `queue_item_lane`, a row each.
  */
 export function countDue(sql: SqlStorage, now: number): number {
-  const [index, waiting] = DUE_ITEMS;
-  const [lane, pending] = PENDING_ITEMS;
   const row = sql
     .exec(
-      `SELECT (SELECT COUNT(*) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?1)
-            + (SELECT COUNT(*) FROM queue_item INDEXED BY ${lane} WHERE ${pending} AND ${DEFAULT_LANE} AND score <= ?1) AS n`,
+      `SELECT (SELECT COUNT(*) FROM ${KEYED_WAITING} AND score <= ?1)
+            + (SELECT COUNT(*) FROM ${DEFAULT_WAITING} AND score <= ?1) AS n`,
       now
     )
     .toArray()[0]!;
@@ -620,6 +609,36 @@ const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing' AND concur
  * without it SQLite would read every executing item.
  */
 export const LEASES = `state = 'executing'`;
+
+/**
+ * Executing items of one run of `queue_item_lease`: the keyed ones (`0`) or
+ * the default lane's (`1`), as a `FROM ... WHERE` for a read to go on from.
+ */
+export function leaseRun(half: 0 | 1): string {
+  return `queue_item INDEXED BY queue_item_lease WHERE ${LEASES} AND (concurrency_key IS NULL) = ${half}`;
+}
+
+/**
+ * The earliest `leased_at` among executing items matching `where`, a seek
+ * on each run of `queue_item_lease` and the smaller kept (SQLite's
+ * two-argument `MIN` is NULL when either is).
+ */
+export function minLease(sql: SqlStorage, where: string, ...bindings: SqlStorageValue[]): number | undefined {
+  const row = sql
+    .exec(
+      `SELECT (SELECT MIN(leased_at) FROM ${leaseRun(0)} AND ${where}) AS k,
+              (SELECT MIN(leased_at) FROM ${leaseRun(1)} AND ${where}) AS d`,
+      ...bindings
+    )
+    .toArray()[0];
+  return minOf(row?.k, row?.d);
+}
+
+/** The smallest of the values that are not NULL, or undefined. */
+function minOf(...vs: unknown[]): number | undefined {
+  const set = vs.filter((v) => v !== null && v !== undefined).map(Number);
+  return set.length === 0 ? undefined : Math.min(...set);
+}
 
 /**
  * Check the lane records in key order from just past `after` against

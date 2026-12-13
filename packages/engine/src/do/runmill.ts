@@ -35,6 +35,8 @@ import {
   countLanes,
   countParked,
   countWaiting,
+  leaseRun,
+  minLease,
   LANE_CHECK_MS,
   LANE_CHECK_MS_PER_ROW,
   LANE_CHECK_ROWS,
@@ -10114,14 +10116,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // `queue_item_lease` seeks to the overdue items instead of
           // reading every unacknowledged one: the oldest of each of its two
           // runs (see `LEASES`), merged.
-          `SELECT run_id, dispatch_lease AS lease, leased_at FROM (
-             SELECT * FROM (SELECT run_id, dispatch_lease, leased_at FROM queue_item INDEXED BY queue_item_lease
-               WHERE ${LEASES} AND (concurrency_key IS NULL) = 0 AND dispatch_ack = 0
-                 AND leased_at IS NOT NULL AND leased_at <= ?1 ORDER BY leased_at LIMIT ?2)
-             UNION ALL
-             SELECT * FROM (SELECT run_id, dispatch_lease, leased_at FROM queue_item INDEXED BY queue_item_lease
-               WHERE ${LEASES} AND (concurrency_key IS NULL) = 1 AND dispatch_ack = 0
-                 AND leased_at IS NOT NULL AND leased_at <= ?1 ORDER BY leased_at LIMIT ?2))
+          `SELECT run_id, dispatch_lease AS lease, leased_at FROM (${([0, 1] as const)
+            .map(
+              (half) => `SELECT * FROM (SELECT run_id, dispatch_lease, leased_at FROM ${leaseRun(half)}
+                 AND dispatch_ack = 0 AND leased_at IS NOT NULL AND leased_at <= ?1 ORDER BY leased_at LIMIT ?2)`
+            )
+            .join(" UNION ALL ")})
            ORDER BY leased_at ASC LIMIT ?2`,
           now - this.#lostDispatchMs(leaseTimeoutMs),
           LOST_DISPATCH_SWEEP_LIMIT
@@ -10453,24 +10453,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // be read, and that run is asked again on its backoff. Leases taken
       // since are still checked on time, so the next of those counts too.
       if (nextUnacked !== undefined && nextUnacked <= now && unreadableRetryAt !== undefined) {
-        const younger = this.#sql
-          .exec(
-            `SELECT
-               (SELECT MIN(leased_at) FROM queue_item INDEXED BY queue_item_lease
-                  WHERE ${LEASES} AND (concurrency_key IS NULL) = 0 AND dispatch_ack = 0 AND leased_at > ?1) AS k,
-               (SELECT MIN(leased_at) FROM queue_item INDEXED BY queue_item_lease
-                  WHERE ${LEASES} AND (concurrency_key IS NULL) = 1 AND dispatch_ack = 0 AND leased_at > ?1) AS d`,
-            now - lostDispatchMs
-          )
-          .toArray()
-          .flatMap((r) => [r.k, r.d])
-          .filter((v) => v !== null && v !== undefined)
-          .map(Number)
-          .reduce<number | undefined>((m, v) => (m === undefined || v < m ? v : m), undefined);
-        nextUnacked =
-          younger === null || younger === undefined
-            ? unreadableRetryAt
-            : Math.min(unreadableRetryAt, Number(younger) + lostDispatchMs);
+        const younger = minLease(this.#sql, `dispatch_ack = 0 AND leased_at > ?1`, now - lostDispatchMs);
+        nextUnacked = younger === undefined ? unreadableRetryAt : Math.min(unreadableRetryAt, younger + lostDispatchMs);
       }
       // A shard holding `pending-version` items checks for their tasks on its
       // own ladder, and a shard the queue directory has not listed yet tries
@@ -10563,22 +10547,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * The oldest lease among executing items, and the oldest one not
      * acknowledged, from four seeks on `queue_item_lease` (each value of
-     * `dispatch_ack` in each of its two runs, see `LEASES`) rather than a
+     * `dispatch_ack` in each of its two runs, see `minLease`) rather than a
      * read of every executing item.
      */
     #oldestLeases(): { oldest?: number; unacked?: number } {
-      const min = (lane: 0 | 1, ack: 0 | 1) =>
-        `(SELECT MIN(leased_at) FROM queue_item INDEXED BY queue_item_lease
-            WHERE ${LEASES} AND (concurrency_key IS NULL) = ${lane} AND dispatch_ack = ${ack} AND leased_at IS NOT NULL)`;
-      const row = this.#sql
-        .exec(`SELECT ${min(0, 0)} AS u0, ${min(1, 0)} AS u1, ${min(0, 1)} AS a0, ${min(1, 1)} AS a1`)
-        .toArray()[0];
-      const at = (...vs: unknown[]) => {
-        const set = vs.filter((v) => v !== null && v !== undefined).map(Number);
-        return set.length === 0 ? undefined : Math.min(...set);
-      };
-      const unacked = at(row?.u0, row?.u1);
-      const acked = at(row?.a0, row?.a1);
+      const unacked = minLease(this.#sql, `dispatch_ack = 0 AND leased_at IS NOT NULL`);
+      const acked = minLease(this.#sql, `dispatch_ack = 1 AND leased_at IS NOT NULL`);
       const oldest = unacked === undefined ? acked : acked === undefined ? unacked : Math.min(unacked, acked);
       return { oldest, unacked };
     }
