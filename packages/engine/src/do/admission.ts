@@ -100,17 +100,15 @@ function laneOfKey(key: unknown): Lane {
 }
 
 /**
- * Executing items in one lane, counted as far as `limit` (a lane at `limit`
- * reads as `limit`, whatever it holds past it). A keyed lane's comes from its
- * record, one row; a keyed lane without a record has fewer than
+ * Executing items in one keyed lane, counted as far as `limit` (a lane at
+ * `limit` reads as `limit`, whatever it holds past it). It comes from the
+ * lane's record, one row; a lane without a record has fewer than
  * `LANE_RECORD_FLOOR` executing, one or none, counted through
- * `queue_item_executing` in at most two rows. The default lane has no
- * record: its count is `defaultExecuting`, the shard's own count of it, or
- * without one counted here through the index (every executing item of the
- * lane, a row each).
+ * `queue_item_executing` in at most two rows. The default lane has no record
+ * and is not counted here: its count is the shard's own (see
+ * `#defaultExecuting` in `runmill.ts`), handed to `admitDue`.
  */
-export function laneExecuting(sql: SqlStorage, lane: Lane, limit: number, defaultExecuting?: number): number {
-  if (lane === undefined) return Math.min(defaultExecuting ?? countDefaultExecuting(sql), limit);
+export function laneExecuting(sql: SqlStorage, lane: string, limit: number): number {
   const row = sql.exec(`SELECT executing FROM queue_lane WHERE lane = ?`, laneKey(lane)).toArray()[0];
   if (row !== undefined) return Math.min(Number(row.executing), limit);
   return Math.min(keyedExecutingUpTo(sql, lane, LANE_RECORD_FLOOR), limit);
@@ -346,9 +344,8 @@ class DueLane {
  * admitted. `limit` is the per-lane concurrency and `budget` the rate tokens
  * left in the window (`Infinity` without a rate limit). Each keyed lane's
  * executing count comes from its record; the default lane's from
- * `defaultExecuting`, asked only when the lane has a due head (counted
- * through the index without it). `fresh` says which admitted items spend a
- * token.
+ * `defaultExecuting`, the shard's own count, asked only when the lane has a
+ * due head. `fresh` says which admitted items spend a token.
  *
  * Only lanes with room and a due item are read; a lane at its limit admits
  * nothing in any round, so leaving it out changes nothing. A lane with room
@@ -370,7 +367,7 @@ class DueLane {
 export function admitDue(
   sql: SqlStorage,
   now: number,
-  args: { limit: number; budget: number; defaultExecuting?: () => number }
+  args: { limit: number; budget: number; defaultExecuting: () => number }
 ): Array<{ runId: RunId; fresh: boolean }> {
   const { limit, budget } = args;
   // Nothing due, nothing to read: a backlog that is all in the future costs
@@ -390,7 +387,7 @@ export function admitDue(
   // read that admits nothing changes nothing (see above).
   const fallback = dueHead(sql, now, undefined, budget === 0);
   if (fallback !== undefined) {
-    const running = laneExecuting(sql, undefined, limit, args.defaultExecuting?.());
+    const running = Math.min(args.defaultExecuting(), limit);
     if (running < limit) found = [...found, { lane: undefined, executing: running }];
   }
   const executing = new Map<Lane, number>();

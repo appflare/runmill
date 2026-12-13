@@ -9105,7 +9105,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // lease and send this run a start and a resume it does not need. The
         // run's pass carries the number back on its release (see `release`).
         // The move and the lease are one statement, so the item enters the executing
-        // indexes once (see `#setState` for what the move clears).
+        // indexes once (see `#setPending` for what the move clears).
         const now = this.#now();
         const lease = this.#nextLease(runId, now);
         this.#moving(runId, () =>
@@ -9120,7 +9120,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return lease;
       }
       // Keep the original score so a resumed run retains its queue position.
-      this.#setState(runId, "pending");
+      this.#setPending(runId);
       return false;
     }
 
@@ -9829,30 +9829,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Move an item to a state that is not `parked`. The recorded resume time
-     * belongs to the park it is leaving, so it clears here rather than at each
-     * caller: an item that is executing or waiting for admission is watched by
-     * the lease and admission paths, and a stale resume time would put it in
-     * the parked sweep as well.
-     */
-    /**
-     * Move an item between `pending` and `executing`.
+     * Put back in line an item that is waiting or parked, when its run asks
+     * for a slot and its lane is full. The recorded resume time belongs to
+     * the park it is leaving, so it clears here: an item waiting for
+     * admission is watched by the admission path, and a stale resume time
+     * would put it in the parked sweep as well. The item is not executing
+     * before or after (`acquire` takes an executing item's path first), so
+     * no lane's executing count moves and this is not a `#moving` write.
      *
-     * Either transition is proof that the run object exists, because only the
-     * run itself asks for its slot back, so both acknowledge the dispatch. A
-     * run that parks and resumes therefore never costs the lost-dispatch scan
-     * a single read, however long it lives. A run that is denied and waits in
-     * line is acknowledged here too, and its admission clears that again:
-     * the resume admission sends is a dispatch of its own.
+     * The request is proof that the run object exists, so it acknowledges
+     * the dispatch. A run that parks and resumes therefore never costs the
+     * lost-dispatch scan a single read, however long it lives. A run that is
+     * denied and waits in line is acknowledged here, and its admission
+     * clears that again: the resume admission sends is a dispatch of its own.
      */
-    #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
-      this.#moving(runId, () =>
-        this.#sql.exec(
-          `UPDATE queue_item SET state = ?, resume_at = NULL, pending_version = NULL, dispatch_ack = 1
-             WHERE run_id = ?`,
-          state,
-          runId
-        )
+    #setPending(runId: RunId): void {
+      this.#sql.exec(
+        `UPDATE queue_item SET state = 'pending', resume_at = NULL, pending_version = NULL, dispatch_ack = 1
+           WHERE run_id = ? AND state <> 'executing'`,
+        runId
       );
     }
 
@@ -9863,12 +9858,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * its key, two rows. Before the count is first taken there is nothing to
      * move, and nothing is read.
      *
-     * Every write that can change an item's state or remove it goes through
-     * here: the enqueue's insert, a grant of a slot in `acquire`,
-     * `#setState`, `#park`, admission's start in `#dispatch`, and the delete in
-     * `finish`. The one other write of `state`, the requeue of runs parked
-     * for a missing task (`#requeuePendingVersion`), moves `parked` items to
-     * `pending` and never touches an executing one.
+     * Every write that can move an item into or out of `executing`, or add
+     * or remove one, goes through here: the enqueue's insert, a grant of a
+     * slot in `acquire`, `#park`, admission's start in `#dispatch`, and the
+     * delete in `finish`. The writes of `state` that cannot are listed with
+     * their reasons in `test/default-lane-writes.test.ts`, which holds every
+     * other write of `queue_item` in this file to this rule.
      */
     #moving<T>(runId: RunId, write: () => T): T {
       if (this.#defaultExecuting === undefined) return write();
@@ -9932,7 +9927,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * run takes its offset from this queue when it starts.
      *
      * Parking is a run telling this queue it is alive, so it acknowledges the
-     * dispatch for the same reason `#setState` does.
+     * dispatch for the same reason `#setPending` does.
      */
     #park(
       runId: RunId,

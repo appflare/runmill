@@ -74,9 +74,10 @@ const LANE_SYNC = (key: string, delta: string, head: string, rhead: string) => {
  * a lane's one item through `queue_item_executing`.
  *
  * The default lane, of the items with no key, never has a record. There is
- * only one of it, so admission reads it directly (its head with a seek, its
- * executing items counted up to the limit, see `admitDue`) rather than find
- * it among records; and its record, on a busy queue, was rewritten on nearly
+ * only one of it, so admission reads it directly rather than find it among
+ * records: its head with a seek, and its executing items from the count the
+ * shard's instance keeps in memory (see `#defaultExecuting` in `runmill.ts`
+ * and `admitDue`). Its record, on a busy queue, was rewritten on nearly
  * every change of an item, about four rows a run.
  *
  * A record's executing count is still kept by adding and subtracting, so it
