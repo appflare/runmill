@@ -882,8 +882,6 @@ export const appControl: {
   schedules: Map<string, ScheduleInfo | undefined>;
   /** Let the next trigger call from the app land, then throw in place of its reply. */
   dropTriggerReply?: boolean;
-  /** Strip the child key from the app's trigger calls, as an engine before it would ignore it. */
-  oldEngine?: boolean;
   /** Calls the app made to the engine to mint a token. */
   tokenCalls: number;
 } = {
@@ -1044,11 +1042,6 @@ const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Re
     // A mint over the network settles in a later event-loop task; in
     // process it would not, and the body could not tell it from no I/O.
     await new Promise((r) => setTimeout(r, 1));
-  }
-  if (isTrigger && appControl.oldEngine && typeof init?.body === "string") {
-    const body = JSON.parse(init.body) as Record<string, unknown>;
-    delete body.childKey;
-    init = { ...init, body: JSON.stringify(body) };
   }
   const res = await worker.fetch(new Request(url, init), appControl.env, ctx);
   if (isTrigger && appControl.dropTriggerReply && res.ok) {

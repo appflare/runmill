@@ -701,8 +701,6 @@ export class TaskHandle<P, O, Id extends string = string> {
         force: opts.force,
         parentRunId: parent.parentRunId,
         rootRunId: parent.rootRunId,
-        // An engine that predates derived trigger ids ignores the key and
-        // mints, which is what every app trigger did before.
         childKey: parent.parentRunId !== undefined ? parent.childKey : undefined,
       }),
     });

@@ -590,8 +590,7 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
        * the id. A batch started moments ago answers from its object, before any
        * member has reached the index; one retention has pruned answers from its
        * directory row with no outcomes left to page. `since` widens the member
-       * search only for a batch that registered nothing, which is one from
-       * before storage v15.
+       * search only for a batch with neither an object nor a directory row.
        */
       async get(
         batchId: BatchId,

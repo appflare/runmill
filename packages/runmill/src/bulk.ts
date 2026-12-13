@@ -2,8 +2,8 @@
  * Start and read bulk actions from application code.
  *
  * A bulk action replays or cancels runs that already exist, either a selection
- * of run ids or everything a filter matches. Since storage v16 each action is
- * an object of its own, `${env}:bulk:<bulkId>`, which resolves its targets,
+ * of run ids or everything a filter matches. Each action is an object of its
+ * own, `${env}:bulk:<bulkId>`, which resolves its targets,
  * drains them on its own alarm, and records one outcome per target. Starting an
  * action returns as soon as the record exists, so a caller never holds a
  * request open for the work.

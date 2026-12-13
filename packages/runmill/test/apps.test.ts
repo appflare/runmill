@@ -325,21 +325,6 @@ describe("an app registered with the engine", () => {
     expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)), deduplicated: true });
   });
 
-  it("still records the trigger against an engine that ignores the child key", async () => {
-    // An engine before derived trigger ids drops the key and mints, so the
-    // id is not derived, but the app's memo still holds the run it got back.
-    const tag = `app-trig-old-${Date.now()}`;
-    appControl.oldEngine = true;
-    try {
-      const { runId, out } = await trigRetry(tag);
-      expect(out.runId).not.toBe(await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)));
-      expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
-      expect(digests.filter((d) => d === tag)).toHaveLength(1);
-    } finally {
-      appControl.oldEngine = false;
-    }
-  });
-
   it("registers a deployment it has not seen when that app triggers a task", async () => {
     await api("/api/apps/bots", { method: "DELETE" });
     const gone = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string }> }).apps;

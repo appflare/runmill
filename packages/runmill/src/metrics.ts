@@ -44,9 +44,9 @@ export const metrics = {
   /**
    * Runs by status over time plus per-task duration percentiles. Counts are
    * exact. Percentiles come from a capped sample of the newest finished runs
-   * per task, and `RunsMetrics.truncated` reports when a cap applied. Runs that
-   * finished before this deployment upgraded to storage v10 carry no duration
-   * stamps and are left out of the percentiles while still being counted.
+   * per task, and `RunsMetrics.truncated` reports when a cap applied. A run
+   * that never started (one canceled before its first pass) has no duration
+   * and is left out of the percentiles while still being counted.
    */
   async runs(opts: MetricsOptions = {}): Promise<RunsMetrics> {
     const { envName, ns } = resolveTarget(opts.env, "metrics.runs");
