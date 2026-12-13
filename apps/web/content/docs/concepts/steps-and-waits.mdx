@@ -461,8 +461,7 @@ nothing changed:
   children start are represented by the step that spawned them. A pass that
   reaches that step and then does not wait, because the code now calls
   `batch.trigger` where it called `batch.triggerAndWait`, reports the wait as
-  `missing`. A legacy batch that waits for its children one by one, and any
-  pass running operations concurrently, is not checked for this.
+  `missing`. A pass running operations concurrently is not checked for this.
 
 Runmill only sees branches through the operations they call. Two branches that
 reach the engine only after awaiting something else, such as a `fetch` outside

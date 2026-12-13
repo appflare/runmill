@@ -106,7 +106,7 @@ is one toggle away. Version is the code the run's latest pass ran on: the tag
 the deploy set, when it set one, and the start of the version id. Clicking it
 filters the list to that version. It is blank for runs without a
 [version binding](/docs/guides/deploy#deploying-under-running-runs), and shows
-the id alone for runs last written before engine storage v24.
+the id alone when the deploy set no tag.
 
 ### The bulk bar
 
@@ -324,8 +324,8 @@ no time window: the newest batches are the newest batches whenever they ran. The
 directory is written when a batch seals, is canceled, and settles, not on every
 tick, so a row's counters are as of the last transition and a batch still
 creating children reads behind itself. It polls every 8 seconds and keeps the
-newest 2,000 batches. A batch recorded before engine storage v15 registered
-nothing and never appears here, though it still opens by id.
+newest 2,000 batches. A batch whose directory writes all failed never appears
+here, though it still opens by id.
 
 ### Batch detail
 
@@ -350,8 +350,8 @@ list for the full member set with the list's own filters.
 A settled batch object is pruned on the completed-run retention period. Its
 directory row is not, so the page still opens: it shows the final counters and
 says the object is gone, and the per-member outcomes are no longer there. A
-batch from before storage v15 opens too, counted from the member runs still in
-the index.
+batch whose object is gone and that has no directory row opens too, counted
+from the member runs still in the index.
 
 ## Bulk actions
 

@@ -1,6 +1,6 @@
 ---
 title: Deploying
-description: Configure bindings, secrets, environments, schedules, and storage upgrades for a Runmill deployment.
+description: Configure bindings, secrets, environments, schedules, and the storage format for a Runmill deployment.
 ---
 
 Runmill deploys with your Worker. The package contains the engine, dashboard,
@@ -89,48 +89,24 @@ export default {
 };
 ```
 
-## Storage upgrades
+## Storage format
 
-After you update the package and deploy, each Durable Object updates its stored
-format the next time Runmill accesses it. You do not need to run a separate
-migration job. The object applies every missing migration in order, each
-migration in its own transaction together with the version it produces, so a
-migration that fails leaves the object at the last version it completed and
-the next access resumes from there.
+Every Durable Object records the storage format it was written in, and this
+engine writes and reads format 1. `GET /api/environment` reports
+`storageFormat`, the format this engine migrates objects to, and
+`runmill preflight` prints it for the deployed Worker.
 
-`GET /api/environment` reports `storageFormat`, the version this engine
-migrates objects to, and `runmill preflight` prints it for the deployed Worker.
-Compare it before and after a deploy: an upgrade that raises it is the one-way
-kind (see [Rolling back](#rolling-back)).
+When a later release changes the format, each object migrates itself the next
+time Runmill accesses it; there is no separate migration job. Each step runs
+in its own transaction together with the version it produces, so a step that
+fails leaves the object at the last version it completed and the next access
+resumes from there. A step that runs out of CPU is rolled back the same way,
+and every call to that object fails until it can finish, so for a release
+that rewrites large tables, raise `limits.cpu_ms` in your Wrangler
+configuration (up to 300,000 on the Workers Paid plan) for that deploy.
 
-### What the first wake after an upgrade costs
-
-Every object pays something once, on its first access after a deploy that
-raises the storage format. Measured locally (not yet on Cloudflare):
-
-- An object upgraded from v25 with nothing in the tables the newer migrations
-  touch writes about 51 rows and grows its storage by about 90 KB, mostly
-  index and table definitions.
-- v26 adds indexes over run index rows, idempotency keys and queue items, each
-  built in one pass over its table. Over a million rows in each of the three
-  it took about 2 seconds in total and wrote about 5 million rows.
-- v30 builds a record per queue lane from the queue items already there, in
-  one scan of `queue_item`: about 75 ms per 100,000 items.
-- v31 rewrites every row of the alert hub's schedule registry (one row per
-  schedule in the environment) to fill a new column.
-- v32 adds thirteen columns to every object, a row each.
-
-A Durable Object gets 30 seconds of CPU per invocation by default. If a
-migration runs out of CPU, its transaction is rolled back, the object stays at
-the version before it, and every call to that object fails the same way on
-every access until the migration can finish. Before a deploy that crosses v26
-or v30 on an object holding millions of idempotency keys, index rows or queue
-items, raise `limits.cpu_ms` in your Wrangler configuration (up to 300,000 on
-the Workers Paid plan) for that deploy. A timer the object had keeps firing
-once a minute while it is stuck, and does its work once the migration
-completes. A migration that runs out of CPU ends before Runmill can count the
-attempt, so this timer does not back off the way a refused one does (see
-below).
+Compare `storageFormat` before and after a deploy: a deploy that raises it is
+the one-way kind (see [Rolling back](#rolling-back)).
 
 ### Rolling back
 
@@ -141,23 +117,14 @@ format is therefore an outage for every object the newer code already woke,
 which keeps all its data but cannot be read until a newer engine is deployed
 again.
 
-What happens to the objects' timers depends on the version you roll back to.
-From this release on, an alarm that finds storage it cannot open logs the
-error, puts itself back and does nothing else: a minute out the first time,
-then twice as far each time, up to 15 minutes. So a sleeping
-run's wake, a schedule's next tick and a finished run's retention all survive
-the rollback, and run on the first firing after the newer package is deployed
-again, at most 15 minutes after it. The count of refusals is kept under a key
-of the object's key-value storage that no engine version uses for anything
-else, so what the newer engine stored is left exactly as it was. Releases
-before this one do not do that: there the alarm throws,
-Cloudflare retries it a few times and then stops, and after redeploying the
-newer package a sleeping run comes back only through its queue's sweep of
-parked runs, a schedule only through the schedule hub's watchdog (up to about
-90 minutes), and a finished run's retention not at all, so that object is
-kept, and billed for its storage, until something calls it. Deploying the
-newer package again restores access to every object, but on those older
-releases it does not by itself restore every timer.
+The objects' timers survive it. An alarm that finds storage it cannot open
+logs the error, puts itself back and does nothing else: a minute out the first
+time, then twice as far each time, up to 15 minutes. So a sleeping run's wake,
+a schedule's next tick and a finished run's retention all run on the first
+firing after the newer package is deployed again, at most 15 minutes after
+it. The count of refusals is kept under a key of the object's key-value
+storage that no engine version uses for anything else, so what the newer
+engine stored is left exactly as it was.
 
 Runs are not pinned to the code they started on. A run parked on a wait when
 you deploy resumes on the new code. See the next section.
@@ -208,8 +175,7 @@ wrong one.
 Without the binding, runs carry no version: the fields are absent and nothing
 else changes. Under `wrangler dev`, Wrangler gives the binding a new random id
 each time it starts, so a local run that spans a restart records a version
-change. Runs started before engine storage v23 record versions from their
-first pass after the upgrade; their earlier passes read as unknown.
+change.
 
 Tasks that run in an [app](/docs/guides/apps) record the app's deployment id
 instead, with `source: "app"`.
@@ -272,9 +238,8 @@ Finished runs are left out.
 last reported it to its queue, shown the way `runmill runs` shows it: the tag
 when the deploy set one, otherwise the first 8 characters of the version id
 (the whole id when it has 12 characters or fewer). `--json` carries the full
-id. A run reports it each time it parks. A run still in its first pass, or one that has
-not parked since you upgraded to a Runmill version with this check, shows as
-"(not reported)". "Drifted" counts runs that already recorded drift; a run that
+id. A run reports it each time it parks. A run still in its first pass shows
+as "(not reported)". "Drifted" counts runs that already recorded drift; a run that
 drifted once is likely to drift again under further changes. "Longest wait" is
 how far away the latest timed wait among those runs is, which is how long the
 runs could stay in flight if nothing else wakes them. Waits with no timeout,
@@ -318,19 +283,12 @@ What the count covers, and where it can fall short:
 - A shard joins the directory on the dispatch that follows its first run,
   not before admitting it, so a trigger never fails because the directory is
   unavailable. If the join fails, the shard retries every 10 seconds until it
-  lands. A shard that held runs before you upgraded to a Runmill version with
-  this check joins on its next dispatch, or when a check reads it, whichever
-  comes first, so run the check once after upgrading, while every queue is
-  still in your configuration. In that window, the runs on that shard are missed if nothing in your
+  lands. Until it does, the runs on that shard are missed if nothing in your
   configuration names its queue: a queue you removed, a queue override passed
   at trigger time, or an app's queue this Worker has not seen. Shards of
   configured queues are always read.
-- A shard still running code older than this check (during a gradual
-  deployment of the Runmill upgrade) cannot answer it, and the check fails
-  rather than reporting a partial count.
 - "Last ran on" is what each run reported when it last parked, so a run in its
-  first pass, or one that has not parked since the upgrade, shows as
-  "(not reported)". It is still counted.
+  first pass shows as "(not reported)". It is still counted.
 
 ## How `pending-version` runs recover
 
@@ -401,10 +359,9 @@ parking, and the queue dispatches the run again after its lease timeout.
 A parked run costs what any run costs once, its object, its row, and the pass
 that found the task missing, and nothing after that: it keeps no timer of
 its own, and the shard's hourly check is shared by every run parked there. The
-one exception is short-lived: while a queue has not yet confirmed that it is
-tracking the run, during a gradual deployment of a Runmill upgrade for
-example, the run retries its hand-off, backing off to every five minutes,
-until a queue on current code confirms it.
+one exception is short-lived: while its queue has not yet confirmed that it
+is tracking the run, as after a hand-off that failed, the run retries the
+hand-off, backing off to every five minutes, until the queue confirms it.
 
 The cost that does grow is the runs themselves. Anything still pointed at a
 removed task (a schedule, a producer, a webhook, a parent task) keeps

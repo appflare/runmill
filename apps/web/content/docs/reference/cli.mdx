@@ -308,8 +308,7 @@ pass, as the run last reported it when it parked, shown as in `runmill runs`:
 the deploy's tag when it set one, otherwise the first 8 characters of the
 version id, or the whole id when it has 12 characters or fewer. `--json`
 carries full ids. `(not reported)` covers runs still in their first
-pass, runs that have not parked since the upgrade that added this check, and
-passes on a Worker with no `CF_VERSION_METADATA` binding.
+pass and passes on a Worker with no `CF_VERSION_METADATA` binding.
 
 ```text
 task          in flight  waiting  running  pending-version  drifted  longest wait
@@ -322,7 +321,7 @@ send-receipt  (not reported)  1     0
 not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 12
 
 checked 9 queue shards in production
-deployed engine storage format: v32
+deployed engine storage format: v1
 ```
 
 With nothing in flight it prints `no runs in flight`, or `no runs in flight
@@ -334,7 +333,7 @@ pass. The `checked` line is how many queue shards the check read; it never
 opens a run. The last line is the storage format the deployed engine migrates
 objects to. If the package you are about to deploy has a higher one, the
 deploy cannot be rolled back past (see
-[Storage upgrades](/docs/guides/deploy#storage-upgrades)).
+[Storage format](/docs/guides/deploy#storage-format)).
 
 The count is a snapshot of the queue shards it read. It can miss a run
 triggered after its shard was read, and, for up to a few seconds after a

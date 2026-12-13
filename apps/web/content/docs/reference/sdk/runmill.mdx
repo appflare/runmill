@@ -897,7 +897,7 @@ Batches page.
 ```ts
 interface BatchResult<O> {
   /** Batch the members belong to. */
-  batchId?: BatchId;
+  batchId: BatchId;
   total: number;
   succeeded: number;
   failed: number;
@@ -931,10 +931,6 @@ What `batch.triggerAndWait` resolves with. `succeeded + failed + canceled`
 always equals `total`: a member whose run could not be created at all counts as
 failed and carries an `EngineError` naming its position, so one unstartable
 member never stalls its siblings.
-
-`batchId` is optional for one reason. A batch whose spawn step an engine older
-than storage format v14 memoized never minted an id, so a run parked mid-batch
-across that upgrade reports none. Everything a current engine starts has one.
 
 ### BatchTriggerResult
 
@@ -1009,11 +1005,8 @@ returning an empty list: `schedule` and `scheduleKey` together, an empty task
 or id, or a schedule of a task other than `task`, such as
 `{ task: "reminder", scheduleKey: ctx.schedule.id }` for a dynamic schedule.
 
-`rootOnly`, `concurrencyKey`, and `scheduleKey` read index columns that arrived
-with storage format v11, so a run recorded before that format matches none of
-the three. `batchKey` reads a column that arrived with v14 and behaves the same
-way. `drifted` and `codeVersion` read columns that arrived with v23. All of
-them narrow a tag query as well as an index query.
+`rootOnly`, `concurrencyKey`, `scheduleKey`, `batchKey`, `drifted`, and
+`codeVersion` narrow a tag query as well as an index query.
 
 ### RunId
 
@@ -1367,8 +1360,8 @@ its status now.
 Durations measure execution: the first replay pass to the first terminal
 status, with queue time excluded. They sample finished runs listed in the
 range, so a run still running, or listed before the range, is not in them.
-Runs that finished before the deployment reached storage format v10 have no
-stamps, so they count in `runs` and stay out of `sampled`.
+A run that finished without executing, such as one canceled before it
+started, has no duration, so it counts in `runs` and stays out of `sampled`.
 
 ### metrics.queues
 
@@ -1430,7 +1423,7 @@ import { batches } from "runmill";
 Reads about batches that already exist. Starting one is
 [`batch.trigger`](#batch) or [`batch.triggerAndWait`](#batch).
 
-Since storage format v17 the environment keeps a directory of its batches at
+The environment keeps a directory of its batches at
 `${env}:batchdir:hub`, and `batches.list` reads it. A batch registers itself
 there when it is sealed, and updates its row when it is canceled and again when
 its last member settles. Three things follow.
@@ -1544,7 +1537,7 @@ available:
 | --- | --- |
 | `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
 | `directory` | Retention has pruned the object. The directory row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. The member runs still list while their own retention keeps them. |
-| `index` | A batch from before storage format v15, which registered nothing. The headline is counted from the member index rows inside `since`. |
+| `index` | Neither the object nor a directory row is left: the object was pruned and none of the batch's directory writes landed. The headline is counted from the member index rows inside `since`. |
 
 ### BatchProgress
 
@@ -2430,11 +2423,8 @@ interface IndexRow {
 }
 ```
 
-`startedAt` and `finishedAt` arrived with storage format v10 and feed the
-duration percentiles in `metrics.runs`. Rows an older engine wrote leave both
-unset. `batchKey` arrived with v14 and backs `runs.list({ batchKey })` and the
-`batches` namespace, so a row an older engine wrote belongs to no batch.
-`drifted` and `codeVersion` arrived with v23, and `codeTag` with v24.
+`startedAt` and `finishedAt` feed the duration percentiles in `metrics.runs`.
+`batchKey` backs `runs.list({ batchKey })` and the `batches` namespace.
 
 ### RunStatus
 

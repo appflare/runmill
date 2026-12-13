@@ -206,14 +206,14 @@ the hub was called on every tick and counted its whole registry on each call
 
 ### Tail latency at the concurrency ceiling
 
-An earlier engine (before storage v20) measured this on Cloudflare: over 9,541
-runs flooded past a queue's `concurrency` budget, 98.7% finished in under 10
-seconds and 1.3% finished between 60.9 and 62.7 seconds, with nothing in
-between. Those runs executed once, in effectively zero time; the delay was a
+A build before the check for lost dispatches measured this on Cloudflare:
+over 9,541 runs flooded past a queue's `concurrency` budget, 98.7% finished in
+under 10 seconds and 1.3% finished between 60.9 and 62.7 seconds, with nothing
+in between. Those runs executed once, in effectively zero time; the delay was a
 dispatch the queue sent that never reached the run, noticed only by the
 stale-lease watchdog after `leaseTimeoutMs` (60 seconds by default).
 
-Storage v20 added a check for exactly that case: a dispatch not acknowledged
+Runmill now checks for exactly that case: a dispatch not acknowledged
 within one twelfth of `leaseTimeoutMs` (five seconds at the default) is checked
 once and started again if it was lost (see
 [Recovering a dispatch that never landed](/docs/concepts/queues#recovering-a-dispatch-that-never-landed)).
@@ -261,11 +261,11 @@ because the cost is dominated by the fan-out across index shards for the window
 rather than by the rows returned. Narrow the *window* to make a listing faster,
 not the limit.
 
-These figures predate storage v26. Before it, each index shard read every row
-in the window and sorted them for every listing, which is why a filter that
-reached fewer rows helped so much. Since v26 a shard reads newest first through
-an index on `updated_at` and stops once it has `limit` matching rows, so an
-unfiltered listing reads about `limit` rows per shard, and a filter reads
+These figures come from an earlier build, whose index shards read every row in
+the window and sorted them for every listing, which is why a filter that
+reached fewer rows helped so much. A shard now reads newest first in the order
+runs were listed (`listedAt`) and stops once it has `limit` matching rows, so
+an unfiltered listing reads about `limit` rows per shard, and a filter reads
 further back only as far as it must to find its matches. The fan-out across
 bucket-shard targets is unchanged, and it still sets the floor for a listing
 whose newest buckets do not fill the page. One whose newest buckets do fill it

@@ -47,15 +47,8 @@ same however many rows the index holds, and a large backlog of expired rows,
 such as one left by a shortened retention period, is cleared up to 200 rows per
 write.
 
-How it finds them depends on when the index object was created. One created
-before storage format 32 deletes up to 200 expired rows per write, oldest
-first within each status (not across completed, failed, and canceled rows
-together), and while it finds fewer than that it waits a minute before looking
-again: an expired row outlives its retention by about a minute, or by longer
-if the index object receives no writes.
-
-One created at format 32 or later keeps no index of finished rows, which saves
-a row written each time a run finishes. It walks its rows in the order the
+An index object keeps no index of finished rows, which saves a row written
+each time a run finishes. Instead it walks its rows in the order the
 runs were listed (`listedAt`), up to the runs listed one retention period ago
 (the shorter of the two; no run listed after that can have expired, since a
 run finishes after it is listed), deleting the

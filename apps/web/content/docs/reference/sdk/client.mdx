@@ -300,8 +300,8 @@ The listing takes no time range: the newest batches are the newest batches
 whenever they ran. Rows are written when a batch seals, is canceled, and
 settles, not on every tick, so a batch still creating children shows the totals
 it was sealed with. The directory keeps the newest 2,000 rows and is written
-best effort, so treat the list as a view rather than a ledger, and a batch from
-before storage format v15 registered nothing and never appears.
+best effort, so treat the list as a view rather than a ledger: a batch whose
+directory writes all failed never appears.
 
 ```ts
 for (const b of await client.batches.list({ limit: 50 })) {
@@ -330,7 +330,7 @@ key.
 | --- | --- |
 | `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
 | `directory` | Retention pruned the object on the `retention.completedRuns` period. The row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. |
-| `index` | A batch from before storage format v15. Its headline is counted from the member index rows inside `since`, which defaults to `"24h"` and is read only in this case. |
+| `index` | Neither the object nor a directory row is left: the object was pruned and none of the batch's directory writes landed. Its headline is counted from the member index rows inside `since`, which defaults to `"24h"` and is read only in this case. |
 
 ```ts
 const detail = await client.batches.get(batchId);
