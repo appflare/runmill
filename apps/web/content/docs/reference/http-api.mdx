@@ -264,8 +264,10 @@ A schedule filter that cannot match any run is a `400` rather than an empty
 list: `schedule` with `scheduleTask`, one of `scheduleTask` and `scheduleId`
 without the other, or a schedule of a task other than `task`.
 
-`root`, `ckey`, and `schedule` also apply to a `tag` query, which narrows the
-tag's retained list rather than the time-windowed index.
+Every filter but `since` and `until` also applies to a `tag` query (`task`,
+`status`, `root`, `ckey`, the schedule filters, `batch`, `drifted` and
+`codeVersion`), which narrows the tag's retained list rather than the
+time-windowed index.
 
 A `batch` value that is not a well-formed batch id returns `400`:
 
@@ -762,7 +764,7 @@ Response:
   run, like any completion.
   Up to ten completions are stored per id, each single use and kept for 30
   days. Completing an id whose completion a run already consumed answers
-  `200` and stores it; releases before this one answered `404`.
+  `200` and stores it.
 - `404 { "completed": false }` means the completion was refused and changed
   nothing: ten completions of the id are stored already, or a different
   completion of the id is being handed to the runs waiting on it right now.
@@ -1513,7 +1515,7 @@ available:
 |---|---|
 | `object` | The batch object is still there. `progress` is live and `/outcomes` pages the members |
 | `directory` | Retention has pruned the object on the `retention.completedRuns` period. The directory row holds the final counters, `progress` is absent, and `/outcomes` answers an empty page. The member runs still list while their own retention keeps them |
-| `index` | Neither the object nor a directory row is left: the object was pruned and none of the batch's directory writes landed. The headline is counted from the member index rows inside `since`, so it describes the members still in the index rather than the batch for all time |
+| `index` | Neither the object nor a directory row answered: the object was pruned and its row was never written or was trimmed from the directory, which keeps the newest 2,000, or a read of either failed. The headline is counted from the member index rows inside `since`, so it describes the members still in the index rather than the batch for all time |
 
 The extra fields on `progress`, beyond the headline's counters:
 

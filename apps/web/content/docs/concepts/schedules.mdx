@@ -320,10 +320,6 @@ Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `every` (with
 carry the payload; `get` returns it, with `lastScheduledAt`, the time the last
 tick that fired was scheduled for. `limit` defaults to 100 and is at most 500.
 
-A dynamic schedule created before the listings existed reaches them the
-first time it wakes: at its next tick, or when it is read, changed, paused or
-resumed. Until then `get` finds it and `list` does not.
-
 Each owner has a directory of its own, so listing one owner's schedules reads
 one object however many schedules the environment has. Listing everything,
 or one task, reads a page from each of sixteen directory shards and merges
@@ -362,8 +358,7 @@ code-defined schedule's key is its id: `runs.list({ scheduleKey: "nightly-cleanu
 
 It is `undefined` on a run something else triggered. A replay of a scheduled
 run keeps the original values. For a task served by an app, the engine sends
-the tick with the pass; an app or engine from before `ctx.schedule` existed
-leaves it `undefined` rather than failing.
+the tick with the pass.
 
 All of these calls read the ambient `withRunmill` context. Pass `{ env }` when
 calling from outside it.

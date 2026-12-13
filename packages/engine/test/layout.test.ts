@@ -137,10 +137,10 @@ const catalogueShape = () =>
 
 describe("the layout's shapes", () => {
   it("give the queue item one index per state it is read in, idem and index_run no index the item or the walk replaces, and the lane triggers", async () => {
-    const lean = await catalogueShape();
+    const shape = await catalogueShape();
     const indexesOf = (table: string) =>
       Object.fromEntries(
-        Object.entries(lean.indexes)
+        Object.entries(shape.indexes)
           .filter(([n, i]) => i.table === table && !n.startsWith("sqlite_autoindex_"))
           .map(([n, i]) => [n, `(${i.columns.join(", ")})${i.where ? ` WHERE ${i.where}` : ""}`])
       );
@@ -161,14 +161,14 @@ describe("the layout's shapes", () => {
       queue_item_pending_version: "(task_id) WHERE pending_version = 1",
       queue_item_metered: "(task_id) WHERE metered = 1",
     });
-    const triggers = Object.values(lean.triggers).filter((t) => t.includes(" ON queue_item "));
+    const triggers = Object.values(shape.triggers).filter((t) => t.includes(" ON queue_item "));
     // SQLite keeps a trigger's statement without its IF NOT EXISTS.
     expect(triggers.sort()).toEqual(LANE_TRIGGERS.map((t) => squash(t).replace(" IF NOT EXISTS", "")).sort());
   });
 
   it("are keyed without rowid except where code reads rowid order, and keep AUTOINCREMENT only on the alert outbox", async () => {
-    const lean = await catalogueShape();
-    const rowidTables = Object.entries(lean.tables)
+    const shape = await catalogueShape();
+    const rowidTables = Object.entries(shape.tables)
       .filter(([, t]) => !t.withoutRowid && t.columns.some((c) => c.pk > 0 && c.type !== "INTEGER"))
       .map(([n]) => n)
       .sort();
@@ -176,7 +176,7 @@ describe("the layout's shapes", () => {
     // breaks ties by connection order. (A queue item breaks admission's ties
     // by its own `seq`, not the rowid.)
     expect(rowidTables).toEqual(["kept_completion", "pool_instance"]);
-    const autoincrement = Object.entries(lean.tables)
+    const autoincrement = Object.entries(shape.tables)
       .filter(([, t]) => t.autoincrement)
       .map(([n]) => n);
     expect(autoincrement).toEqual(["alert_outbox"]);
@@ -251,8 +251,8 @@ const namesIn = (name: string) => runInDurableObject(raw(name), async (_i, state
 
 /**
  * An object's `_rm_meta` rows by key, and as `object` what its format row
- * says the object is (a lean `_rm_meta` has that column, and no row has
- * that key).
+ * says the object is (`_rm_meta` has that column, and no row has that
+ * key).
  */
 const stored = (name: string) =>
   runInDurableObject(raw(name), async (_i, state) => {

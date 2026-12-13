@@ -197,29 +197,24 @@ registered:
 So the hub's schedule load is about one call per active schedule per hour:
 100,000 minute-schedules cost it about 25 calls a second, a million about
 250. Ticks themselves never touch the hub between renewals, and the directory
-shards and owner directories are not touched by ticks at all. Before leases
-the hub was called on every tick and counted its whole registry on each call
-(100,008 rows read per tick at 100,000 schedules).
+shards and owner directories are not touched by ticks at all.
 - **Realtime subscribers hibernate.** Dashboard and API WebSockets attach to
   the run or tag they watch, and Cloudflare allows tens of thousands of
   hibernated sockets per object, so subscriber count is rarely the limit.
 
 ### Tail latency at the concurrency ceiling
 
-A build before the check for lost dispatches measured this on Cloudflare:
-over 9,541 runs flooded past a queue's `concurrency` budget, 98.7% finished in
-under 10 seconds and 1.3% finished between 60.9 and 62.7 seconds, with nothing
-in between. Those runs executed once, in effectively zero time; the delay was a
-dispatch the queue sent that never reached the run, noticed only by the
-stale-lease watchdog after `leaseTimeoutMs` (60 seconds by default).
-
-Runmill now checks for exactly that case: a dispatch not acknowledged
-within one twelfth of `leaseTimeoutMs` (five seconds at the default) is checked
-once and started again if it was lost (see
+Under a flood past a queue's `concurrency` budget, some dispatches the queue
+sends never reach their run. A dispatch not acknowledged within one twelfth of
+`leaseTimeoutMs` (five seconds at the default) is checked once and started
+again if it was lost (see
 [Recovering a dispatch that never landed](/docs/concepts/queues#recovering-a-dispatch-that-never-landed)).
 The engine's tests hold that a lost dispatch is recovered at that point rather
-than at the lease timeout, but the flood above has not been re-measured on
-Cloudflare since, so the size of today's tail is not known.
+than at the lease timeout. The tail this leaves has not been measured on
+Cloudflare. A pre-release build without the check, flooded with 9,541 runs,
+finished 98.7% of them in under 10 seconds and 1.3% between 60.9 and 62.7
+seconds, the stale-lease watchdog's `leaseTimeoutMs`; that is the tail the
+check exists to remove.
 
 What still takes the full `leaseTimeoutMs` is a pass that acknowledged its
 dispatch and then went quiet, such as a run object reset mid-pass: the
@@ -237,14 +232,16 @@ made before a trigger reached it.
 
 ## Read latency
 
-Measured with the read plane polled continuously for thirteen minutes while a
-bulk campaign ran underneath it, which is the situation that matters: an
-operator with the dashboard open while the system is busy.
+Measured on a pre-release build with the read plane polled continuously for
+thirteen minutes while a bulk campaign ran underneath it, which is the
+situation that matters: an operator with the dashboard open while the system
+is busy. That build read listings differently (see below), so take the
+listing rows as an upper bound.
 
 | Read | p50 | p95 | p99 | max |
 | --- | --- | --- | --- | --- |
 | `GET /api/runs?since=24h&limit=100` | 1,010 ms | 1,039 ms | 1,165 ms | 5,947 ms |
-| `GET /api/runs?since=24h&limit=5000` (now capped at 1,000) | 1,337 ms | 1,627 ms | 1,741 ms | 6,020 ms |
+| `GET /api/runs?since=24h&limit=5000` (the limit is 1,000) | 1,337 ms | 1,627 ms | 1,741 ms | 6,020 ms |
 | `GET /api/runs?task=…&status=…&since=6h` | 344 ms | 371 ms | 971 ms | 1,167 ms |
 | `GET /api/metrics/runs?range=6h` | 300 ms | 317 ms | 978 ms | 1,096 ms |
 | `GET /api/metrics/queues?range=6h` | 1,260 ms | 1,291 ms | 1,317 ms | 1,320 ms |
@@ -261,15 +258,14 @@ because the cost is dominated by the fan-out across index shards for the window
 rather than by the rows returned. Narrow the *window* to make a listing faster,
 not the limit.
 
-These figures come from an earlier build, whose index shards read every row in
-the window and sorted them for every listing, which is why a filter that
-reached fewer rows helped so much. A shard now reads newest first in the order
-runs were listed (`listedAt`) and stops once it has `limit` matching rows, so
-an unfiltered listing reads about `limit` rows per shard, and a filter reads
-further back only as far as it must to find its matches. The fan-out across
-bucket-shard targets is unchanged, and it still sets the floor for a listing
-whose newest buckets do not fill the page. One whose newest buckets do fill it
-now stops there (the figures above read every bucket in the window).
+The build measured read every row in the window on each index shard and sorted
+them for every listing, which is why a filter that reached fewer rows helped so
+much. A shard reads newest first in the order runs were listed (`listedAt`) and
+stops once it has `limit` matching rows, so an unfiltered listing reads about
+`limit` rows per shard, and a filter reads further back only as far as it must
+to find its matches. The fan-out across bucket-shard targets sets the floor for
+a listing whose newest buckets do not fill the page; one whose newest buckets
+do fill it stops there.
 
 `GET /api/queues` costs about the same as a wide listing because it fans out to
 every shard of every queue, so poll it on a timer measured in seconds rather
@@ -299,8 +295,8 @@ do not. Three places can feel this:
   request that starts a thousand runs one at a time is at the ceiling. Use
   `batch.trigger` instead, which costs one append RPC per 1,000 members and one
   seal, whatever the total.
-Destroying an environment used to be on this list and no longer is. It streams
-its work into an object and drains it from that object's own alarm, the way
+Destroying an environment is not on this list. It streams its work into an
+object and drains it from that object's own alarm, the way
 batches and bulk actions do, so none of the three has a size bounded by the
 request that started it. See [Destroying a large
 environment](#destroying-a-large-environment).
@@ -316,8 +312,8 @@ A tick makes at most **100 Durable Object calls** and runs for at most **five
 seconds**. Both bounds are needed and they guard different things. The call
 budget is the restructure in one line: a tick is a request, a request may make
 1,000 subrequests, and every call is wrapped in the three-attempt retry the rest
-of the engine uses, so 100 leaves the worst case at 300 and keeps the margin the
-inline version had already spent. The time bound is about the object rather than
+of the engine uses, so 100 leaves the worst case at 300, well inside the
+1,000. The time bound is about the object rather than
 the request: an invocation held open for tens of seconds gets reset out from
 under itself, which a measured walk over 31,000 runs ran into. Ten objects are
 destroyed at a time within those bounds, so a tick spends its budget rather than
@@ -333,18 +329,14 @@ with the error and the cursor kept. Starting another destroy resumes from
 whatever is left, which after a partial walk is a much smaller environment.
 
 The default `since` of 90 days is about 8,640 bucket-shard targets at the
-default index layout. That is now a number of ticks rather than a number of
-subrequests in one request, so a wide window is slower and no longer fragile.
+default index layout. That is a number of ticks rather than a number of
+subrequests in one request, so a wide window is slower but not fragile.
 Pass a `since` that covers your data if you would rather it were quick.
 
 A destroy of an environment already being destroyed returns the walk in flight
 rather than forking a second one, so a caller that polls and retries cannot make
-two walks race each other. Pausing the queues first is no longer necessary: the
+two walks race each other. There is no need to pause the queues first: the
 walk pauses every known queue shard before it deletes anything.
-
-This section previously recommended letting [retention](/docs/guides/retention)
-expire the data, or calling destroy in a loop and watching the run count
-yourself. Neither is needed now.
 
 ## Batches and bulk actions
 
@@ -369,13 +361,13 @@ created in 31 seconds and did not fully settle for 255 seconds, with the settle
 curve stalling for 37, 41, and 54 seconds at a time before jumping. Size a batch
 by how long you can wait for the last member, not the first.
 
-Those stalls are **unmeasured since the fix**. Each one is about the length of a
-lease timeout, which is what a child whose dispatch was lost used to cost: the
-whole batch waited a minute for one member, and a batch deep enough stacked
-several of those. Dispatches that never land are now caught in about five
-seconds instead, so the stalls should be far shorter, and the 255 second figure
-should be read as an upper bound from an engine that no longer exists. Nobody
-has re-run the 5,000 member batch to say what it is now.
+These figures come from a pre-release build without the check for lost
+dispatches. Each stall is about the length of a lease timeout, which is what a
+child whose dispatch was lost cost there: the whole batch waited a minute for
+one member, and a batch deep enough stacked several of those. A dispatch that
+never lands is caught in about five seconds, so the stalls should be far
+shorter; read the 255 second figure as an upper bound. The 5,000 member batch
+has not been measured again.
 
 **Draining a bulk action.** The acting phase works through about 100 targets per
 tick (`bulk.actChunk`). A cancel target is one Durable Object call and a replay
@@ -394,19 +386,16 @@ about a day, not the hour the per-tick arithmetic implies. Bound a bulk action
 to what you are willing to wait for, and prefer several narrow actions to one
 enormous one, since each reports progress independently.
 
-The cancel row is **unmeasured since the fix** and should be read as a floor
-rather than a rate. It was measured when a cancel target cost two Durable Object
-calls, a read of the run followed by the cancel itself. Dropping the read was
-part of making a cancel take effect on a pending run, so a cancel target now
-costs one call, the same as a replay target. Nobody has re-run the 2,000 target
-cancel against the fixed engine, so the honest thing to say is that the number
-above describes an engine that no longer exists and the new one cannot be slower.
+Read the cancel row as a floor rather than a rate. It was measured on a
+pre-release build in which a cancel target cost two Durable Object calls, a
+read of the run followed by the cancel itself. A cancel target costs one call,
+the same as a replay target, so a cancel cannot be slower than that row; it
+has not been measured again.
 
-The rescue for lost dispatches, described under
-[queues](/docs/concepts/queues), also changes what a bulk action sees while
-runs are moving underneath it, because a lost dispatch no longer holds a
-concurrency slot for a full minute. None of the figures in this section have
-been re-measured since that change.
+None of the figures in this section were measured with the rescue for lost
+dispatches, described under [queues](/docs/concepts/queues), which keeps a lost
+dispatch from holding a concurrency slot for a full minute. That changes what
+a bulk action sees while runs are moving underneath it.
 
 **Cancelling runs that have not started yet.** A bulk cancel takes effect on a
 run that has been enqueued but not yet dispatched. Such a run has no object
@@ -417,12 +406,9 @@ record into a canceled run without executing the task. The target is recorded as
 committed but the run will not read as canceled until its queue reaches it.
 
 This is the situation where a bulk cancel is most tempting: a large backlog
-behind a slow queue, where most targets are pending rather than running. It is
-also the situation an earlier version got wrong, recording those targets as
-`skipped` with reason `run-not-found` and letting them run about fifty seconds
-later. A measured cancel of 2,000 such runs came back with 28 cancelled and
-1,972 skipped, and every skipped run executed. That is fixed; `run-not-found`
-now belongs to the replay path alone.
+behind a slow queue, where most targets are pending rather than running. A
+cancel never skips such a target; `run-not-found` belongs to the replay path
+alone.
 
 A run id nothing ever started, a typo included, gets the same record and the
 same `done`. The record is what a cancel of a pending run is, and the action

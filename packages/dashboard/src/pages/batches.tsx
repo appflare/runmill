@@ -10,8 +10,9 @@
  * Two things follow from a directory written on status changes rather than on
  * every tick. A row's counters are as of the batch's last transition, so a
  * batch still creating children reads behind its own object; open it for live
- * numbers. And a batch whose directory writes all failed does not appear here
- * at all, though it still opens by id.
+ * numbers. And a batch whose directory writes all failed, or whose row was
+ * trimmed past the newest 2,000, does not appear here at all, though it still
+ * opens by id.
  */
 import { Boxes, RefreshCw } from "lucide-react";
 import { useQueryState } from "nuqs";

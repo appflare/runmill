@@ -272,9 +272,7 @@ describe("the lane record check on a live queue shard", () => {
     const stub = () => env.RUNMILL.get(env.RUNMILL.idFromName(name));
     const q = () => stub() as unknown as QueueStub;
     await q().enqueue({ env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "first" }), delay: HOUR });
-    // From here the check throws, as a storage fault inside it would. (It
-    // once dropped an index only the check read; on a lean shard admission
-    // and the lane triggers read every index the check does.)
+    // From here the check throws, as a storage fault inside it would.
     setLaneCheckFault(e);
     onTestFinished(() => setLaneCheckFault(undefined));
     await checkDueNow(stub());

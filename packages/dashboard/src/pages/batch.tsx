@@ -14,9 +14,10 @@
  * - `directory`: retention has pruned the object. The row it left behind holds
  *   the final counters; the per-member outcomes are gone. The member runs still
  *   list for as long as their own retention keeps them.
- * - `index`: a batch with neither: its object was pruned and none of its
- *   directory writes landed. Its headline is counted from the member index rows
- *   in the window.
+ * - `index`: neither the object nor a directory row answered: the object was
+ *   pruned and its row was never written or was trimmed from the directory, or
+ *   a read of either failed. Its headline is counted from the member index
+ *   rows in the window.
  */
 import { ArrowLeft, Boxes, ListFilter } from "lucide-react";
 import { useState } from "react";
@@ -158,7 +159,7 @@ export function BatchPage() {
                   detail?.source === "directory"
                     ? "Retention has removed this batch's object. These are the final counters it left in the directory; the per-member outcomes are gone."
                     : detail?.source === "index"
-                      ? "Neither this batch's object nor its directory row is left, so these numbers are counted from the member runs still in the index."
+                      ? "Neither this batch's object nor its directory row could be read, so these numbers are counted from the member runs still in the index."
                       : creating
                         ? "The batch object enqueues its children a chunk per alarm tick, so a large batch fills in over several ticks rather than in one call."
                         : progress?.canceling === true

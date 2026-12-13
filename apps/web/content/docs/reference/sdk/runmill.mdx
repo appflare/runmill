@@ -1537,7 +1537,7 @@ available:
 | --- | --- |
 | `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
 | `directory` | Retention has pruned the object. The directory row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. The member runs still list while their own retention keeps them. |
-| `index` | Neither the object nor a directory row is left: the object was pruned and none of the batch's directory writes landed. The headline is counted from the member index rows inside `since`. |
+| `index` | Neither the object nor a directory row answered: the object was pruned and its row was never written or was trimmed from the directory, which keeps the newest 2,000, or a read of either failed. The headline is counted from the member index rows inside `since`. |
 
 ### BatchProgress
 
@@ -1837,9 +1837,7 @@ or `opts.env` and throw if neither exists. See
 model and an example.
 
 `get`, `pause`, `resume` and `delete` take a task handle or a task id
-string. A call in the shape this API had before `id` existed (`create`
-without `id`, or any of these given only `{ externalId }`) throws an
-`EngineError` that names the rename.
+string. A call without `id` throws an `EngineError` that asks for it.
 
 ### schedules.create
 

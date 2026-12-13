@@ -114,8 +114,7 @@ async function knownTaskIds(ns: DurableObjectNamespace, envName: string, taskIds
  * environment's queue directory lists. The directory is what reaches a queue
  * this deployment no longer names, such as the default queue of a task it
  * removed, which is exactly where that task's runs wait. Configuration covers
- * shards that held items before the directory existed and have not dispatched
- * since.
+ * a shard whose join to the directory has not landed yet.
  */
 async function preflightShardKeys(ns: DurableObjectNamespace, envName: string): Promise<string[]> {
   const keys = new Set<string>();

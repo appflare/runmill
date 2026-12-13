@@ -67,7 +67,7 @@ describes what this release does rather than what it changes.
   over HTTP `<listedAt>:<runId>` or `<listedAt>`; `GET /api/runs` answers any
   other form with a `400` that says to list again without `after`.
   `metrics.runs` counts each run in the bucket it was listed in, under its
-  status now, and its duration samples are the newest listed finished runs,
+  current status, and its duration samples are the newest listed finished runs,
   so a run longer than the range is not in them. `deleteIndexRun` and
   `deleteTagRun` take the run's `listedAt`.
 - **Run listings accept any window.** One request reads at most the read
@@ -96,8 +96,8 @@ describes what this release does rather than what it changes.
   refused at startup. A run whose record storage refuses when it completes
   fails with an `EngineError` that says so, without its output; a step that
   storage refuses fails with one too.
-- A queued run canceled through `runs.cancel` is settled as canceled, so its
-  parent and batch hear of it.
+- A queued run canceled through `runs.cancel` settles as canceled, and its
+  parent and batch hear of it like any other settle.
 - Run metadata comes back with its keys sorted.
 - The retention cleanup of an index shard or tag object walks its rows in
   listing order from where it last stopped, deleting expired completed and
@@ -113,8 +113,7 @@ describes what this release does rather than what it changes.
   for** (its task, payload and options, or its `idempotencyKey`), never by its
   order, and its child's id is derived from the parent. A body whose waited
   call starts a new child on three passes in a row fails the run with an
-  error naming the task and the two usual causes, instead of starting children
-  forever. A call that would start a duplicate child fails the run. See
+  error naming the task and the two usual causes. A call that would start a duplicate child fails the run. See
   [Child runs](apps/web/content/docs/concepts/child-runs.mdx).
 - **A `trigger` inside a task body is recorded**: replay returns the same
   child, and the child's id is derived from the parent. `deduplicated` reports
@@ -178,7 +177,7 @@ describes what this release does rather than what it changes.
   sweep's kick. An answer that arrives after the hub stopped waiting is
   recorded if the hub object has not restarted in the meantime.
 - `POST /api/schedules/:id/kick` answers with the key it was given and the
-  route's own fields, not the schedule object's whole state.
+  route's own fields.
 
 ### Alerts
 
