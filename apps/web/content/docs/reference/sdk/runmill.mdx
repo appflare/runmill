@@ -596,7 +596,7 @@ The handler serves these routes relative to its mount path:
 | `POST /api/alerts/groups/:key/snooze` | key only | Silences a group until `{ until }` epoch ms or for `{ for: "2h" }`. An invalid body returns `400`. |
 | `GET /api/alerts/channels` | key only | Returns configured channel names and types. It never returns secrets. |
 | `GET /api/tasks` | key only | Returns the deployment registry as `{ id, queue, kind: "task" \| "schedule" }`. |
-| `GET /api/environment` | key only | Returns `{ name, isProduction, storageFormat }` for the environment this deployment serves. `storageFormat` is the storage format the engine migrates objects to. |
+| `GET /api/environment` | key only | Returns `{ name, isProduction, storageFormat }` for the environment this deployment serves. `storageFormat` is the storage format the engine writes. |
 | `GET /api/queues` | key only | Returns every known queue with its depth, lanes, paused flag, and configured limits. |
 | `POST /api/queues/:name/pause` and `/resume` | key only | Stops or restarts admissions and returns `{ queue }` with fresh stats. An unknown queue returns `404`. |
 | `GET /api/metrics/runs` | key only | Returns `{ metrics }`: runs by status over `range`, plus per-task duration percentiles. A `range` outside `6h`, `12h`, `24h` returns `400`. |

@@ -330,8 +330,8 @@ never dispatched: delayed, waiting for a slot or the rate limit, or on a
 paused queue. A run that was dispatched counts in flight even if it never
 recorded a step, such as one that parked as `pending-version` on its first
 pass. The `checked` line is how many queue shards the check read; it never
-opens a run. The last line is the storage format the deployed engine migrates
-objects to. If the package you are about to deploy has a higher one, the
+opens a run. The last line is the storage format the deployed engine writes.
+If the package you are about to deploy has a higher one, the
 deploy cannot be rolled back past (see
 [Storage format](/docs/guides/deploy#storage-format)).
 
