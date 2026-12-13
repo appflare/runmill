@@ -407,6 +407,26 @@ describe("an error too large to store whole", () => {
   }
 });
 
+describe("a thrown value that cannot be read the usual way", () => {
+  for (const kind of ["null-proto", "stack-getter"] as const) {
+    for (const inStep of [false, true]) {
+      it(`settles the run failed: ${kind}, thrown from ${inStep ? "a step" : "the body"}`, async () => {
+        const envName = `kv-odd-${++seq}`;
+        const runId = `run_kvodd${seq}` as RunId;
+        const stub = raw(env.RUNMILL, runDOName(envName, runId)) as unknown as RunStub;
+        const done = await stub.start({ env: envName, runId, taskId: "odd-throw", payload: superjson.stringify({ kind, inStep }) });
+        expect(done.status).toBe("failed");
+        const error = inStep ? done.steps.find((s) => s.id === "fails")?.error : done.error;
+        if (kind === "null-proto") {
+          expect(error).toMatchObject({ name: "Error", message: "[object Object]" });
+        } else {
+          expect(error).toMatchObject({ name: "Error", message: "a stack that throws", stack: "(could not be read)" });
+        }
+      });
+    }
+  }
+});
+
 describe("a record too large to store at its settle", () => {
   it("settles the run failed with an error that says so, without the output", async () => {
     const envName = `kv-toobig-${++seq}`;

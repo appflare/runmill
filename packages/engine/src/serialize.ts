@@ -31,14 +31,55 @@ export function boundError(se: SerializedError): SerializedError {
   return out;
 }
 
+/**
+ * What `read` gives, as text, or `fallback` when reading or converting it
+ * throws. A task can throw anything: an object with no prototype, which
+ * `String` refuses, or an error whose getters throw. Reading one must never
+ * throw, or the run that threw it never settles.
+ */
+export function thrownText(read: () => unknown, fallback: string): string {
+  let value: unknown;
+  try {
+    value = read();
+  } catch {
+    return fallback;
+  }
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return fallback;
+    }
+  }
+}
+
 export function serializeError(err: unknown): SerializedError {
-  if (err instanceof Error) {
+  let isError = false;
+  try {
+    isError = err instanceof Error;
+  } catch {
+    // A proxy whose prototype trap throws is no Error.
+  }
+  if (isError) {
     // Text, whatever a subclass or the thrower set: a run keeps its errors in
     // key-value storage, which refuses a function or a symbol outright.
-    const stack = err.stack === undefined ? undefined : String(err.stack);
-    return boundError({ name: String(err.name), message: String(err.message), ...(stack === undefined ? {} : { stack }) });
+    const e = err as Error;
+    const unread = "(could not be read)";
+    let stack: string | undefined;
+    try {
+      if (e.stack !== undefined) stack = thrownText(() => e.stack, unread);
+    } catch {
+      stack = unread;
+    }
+    return boundError({
+      name: thrownText(() => e.name, "Error"),
+      message: thrownText(() => e.message, unread),
+      ...(stack === undefined ? {} : { stack }),
+    });
   }
-  return boundError({ name: "Error", message: String(err) });
+  return boundError({ name: "Error", message: thrownText(() => err, "(a thrown value that could not be read)") });
 }
 
 export function deserializeError(se?: SerializedError): Error {

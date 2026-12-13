@@ -841,6 +841,34 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /**
+   * Throw a value that cannot be read the usual way: an object with no
+   * prototype, which `String` refuses, or an Error whose `stack` getter
+   * throws. From the body, or from a step when `inStep`.
+   */
+  "odd-throw": {
+    id: "odd-throw",
+    retry: { maxAttempts: 1 },
+    run: async (payload: { kind: "null-proto" | "stack-getter"; inStep?: boolean }, { step }: TaskContext) => {
+      const fail = () => {
+        if (payload.kind === "null-proto") {
+          const value = Object.create(null) as Record<string, unknown>;
+          value.note = "no prototype";
+          throw value;
+        }
+        const err = new Error("a stack that throws");
+        Object.defineProperty(err, "stack", {
+          get() {
+            throw new Error("stack getter");
+          },
+        });
+        throw err;
+      };
+      if (payload.inStep) await step.do("fails", { retry: { maxAttempts: 1 } }, fail);
+      fail();
+    },
+  },
+
   /** Return the payload's blob: an output as large as the payload. */
   "echo-blob": {
     id: "echo-blob",

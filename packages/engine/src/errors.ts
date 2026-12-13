@@ -1,3 +1,4 @@
+import { thrownText } from "./serialize";
 /**
  * Fail the run immediately, without retrying the step or task body. User code
  * may catch this error like any other error.
@@ -18,7 +19,7 @@ export class StepError extends Error {
   readonly attempts: number;
 
   constructor(stepId: string, cause: unknown, attempts: number) {
-    const msg = cause instanceof Error ? cause.message : String(cause);
+    const msg = thrownText(() => (cause instanceof Error ? cause.message : cause), "(could not be read)");
     super(`step "${stepId}" failed after ${attempts} attempt(s): ${msg}`, { cause });
     this.stepId = stepId;
     this.attempts = attempts;
