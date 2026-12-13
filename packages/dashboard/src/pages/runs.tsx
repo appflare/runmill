@@ -178,7 +178,7 @@ interface FilterPlan {
  * mapping is spelled out rather than spread: `task` becomes `taskId`, `ckey`
  * becomes `concurrencyKey`, `schedule` becomes `scheduleKey`, `batch` becomes
  * `batchKey`, `root` becomes `rootOnly`, `version` becomes `codeVersion`,
- * `drifted` keeps its name, and the created window becomes a
+ * `drifted` keeps its name, and the listed window becomes a
  * `since` timestamp plus, when the window has a closed end, an `until`. An
  * open end is left off, so the action sweeps up to a little past now, which is
  * where a run on a virtual clock ahead of ours writes its index row.
@@ -401,7 +401,7 @@ export function RunsPage() {
   // reaches the request and the panel explains the rest.
   const serverBatch = isBatchId(filters.batch.trim()) ? filters.batch.trim() : undefined;
 
-  // The created window: a relative range or an absolute pair. Its `since` and
+  // The listed window: a relative range or an absolute pair. Its `since` and
   // `until` are stable strings, so they can key the poll below.
   const created = resolveCreated(filters.range, filters.from, filters.to);
 
@@ -537,7 +537,7 @@ export function RunsPage() {
   const loadOlder = () => runsState.load("older", PAGE_SIZE);
 
   // Whether "Clear filters" has anything to clear: any non-default control,
-  // including a narrowed created window.
+  // including a narrowed listed window.
   const filtersActive =
     filters.status.length > 0 ||
     filters.task !== ANY ||
@@ -918,8 +918,8 @@ export function RunsPage() {
               (fetched?.length ?? 0) > 0
                 ? "The filters applied on this page matched none of the runs in the window."
                 : created.absolute
-                  ? "No runs in the selected window."
-                  : `No runs in the last ${created.label}.`
+                  ? "No runs listed in the selected window."
+                  : `No runs listed in the last ${created.label}.`
             }
             action={
               filtersActive ? (
