@@ -14,7 +14,7 @@ import {
 } from "../src/worker";
 import { configureSdk, sdkConfig } from "../src/config";
 import { resolvePayloadSettings } from "../src/payloads";
-import { shardIndexFor } from "@runmill/engine";
+import { MAX_INLINE_BYTES, shardIndexFor } from "@runmill/engine";
 import { receipts, sendReceipt, doomed, slowGreet, bulkNoop, batchLeaf, spreadNoop } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -181,7 +181,9 @@ describe("payloads config", () => {
       threshold: 4096,
     });
     expect(() => resolvePayloadSettings({ spillTo: "" })).toThrow(/payloads\.spillTo/);
-    for (const threshold of [0, -1, 1.5]) {
+    // Above the inline limit, a value under the threshold would stay in the
+    // run's record, which cannot hold it.
+    for (const threshold of [0, -1, 1.5, MAX_INLINE_BYTES + 1]) {
       expect(() => resolvePayloadSettings({ spillTo: "R2_PAYLOADS", threshold })).toThrow(
         /payloads\.threshold/
       );

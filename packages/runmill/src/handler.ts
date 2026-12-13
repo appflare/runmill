@@ -46,6 +46,7 @@ import {
   MAX_QUERY_TARGETS,
   MAX_QUERY_TARGETS_LIMIT,
   MAX_LIST_LIMIT,
+  MAX_TOKEN_ID_LENGTH,
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
   type AppManifest,
@@ -830,6 +831,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if ((m = /^\/api\/waitpoints\/([^/]+)\/complete$/.exec(rest)) && req.method === "POST") {
       const key = decodeURIComponent(m[1]!);
       if (!allow(`waitpoint:${key}`)) return json({ error: "unauthorized" }, 401);
+      if (key.length > MAX_TOKEN_ID_LENGTH) {
+        return json(
+          { error: `invalid waitpoint token id of ${key.length} characters; expected at most ${MAX_TOKEN_ID_LENGTH}` },
+          400
+        );
+      }
       let resultJson: string;
       try {
         const text = await req.text();

@@ -86,6 +86,21 @@ export class ReservedIdempotencyKeyError extends Error {
  */
 export const MAX_IDEMPOTENCY_KEY_LENGTH = 512;
 
+/**
+ * The longest waitpoint token id a caller may give, in characters. A run
+ * keeps the id on each wait on it and on its record while it waits.
+ */
+export const MAX_TOKEN_ID_LENGTH = 512;
+
+/** Refuse a caller's token id longer than `MAX_TOKEN_ID_LENGTH`, as every label's. */
+export function assertTokenId(id: string, what: string): void {
+  if (id.length > MAX_TOKEN_ID_LENGTH) {
+    throw new EngineError(
+      `${what}: invalid waitpoint token id of ${id.length} characters; expected at most ${MAX_TOKEN_ID_LENGTH}`
+    );
+  }
+}
+
 /** The error for a caller's idempotency key longer than `MAX_IDEMPOTENCY_KEY_LENGTH`, as every label's. */
 export function idempotencyKeyTooLong(length: number): EngineError {
   return new EngineError(

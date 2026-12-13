@@ -2596,9 +2596,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
   }
   const spillThreshold = opts.payloads?.threshold ?? DEFAULT_SPILL_THRESHOLD;
-  if (opts.payloads && (!Number.isInteger(spillThreshold) || spillThreshold < 1)) {
+  // A value at or under the threshold stays in the run's record, which
+  // holds at most `MAX_INLINE_BYTES` of one.
+  if (opts.payloads && (!Number.isInteger(spillThreshold) || spillThreshold < 1 || spillThreshold > MAX_INLINE_BYTES)) {
     throw new EngineError(
-      `payloads.threshold must be a whole number of bytes of at least 1 (got ${opts.payloads.threshold})`
+      `payloads.threshold must be a whole number of bytes from 1 to ${MAX_INLINE_BYTES} ` +
+        `(got ${opts.payloads.threshold})`
     );
   }
   const spill = opts.payloads

@@ -11,10 +11,12 @@ import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
   assertCallerKey,
+  assertTokenId,
   ENGINE_FORMAT_VERSION,
   EngineError,
   MAX_IDEMPOTENCY_KEY_LENGTH,
   MAX_INLINE_BYTES,
+  MAX_TOKEN_ID_LENGTH,
   queueDOName,
   runDOName,
   tokenDOName,
@@ -24,6 +26,7 @@ import {
 } from "../src/index";
 import { MAX_ERROR_MESSAGE, MAX_ERROR_STACK } from "../src/serialize";
 import { MemoRows } from "../src/do/run-store";
+import { defineRunmill } from "../src/do/index";
 import { setAlarmFault, setCoupledWriteInjector } from "../src/test-hooks";
 import { editRun, readRun } from "./fixtures/run-record";
 
@@ -504,6 +507,34 @@ describe("a record too large to store at its settle", () => {
     );
     expect(() => assertCallerKey("k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH + 1))).toThrow(EngineError);
     expect((await queue.enqueue({ ...item, idempotencyKey: "k".repeat(MAX_IDEMPOTENCY_KEY_LENGTH) })).runId).toBeTruthy();
+  });
+});
+
+describe("a waitpoint token id", () => {
+  it("is refused past 512 characters: the run fails with an EngineError, and 512 parks", async () => {
+    const start = async (token: string) => {
+      const envName = `kv-tokid-${++seq}`;
+      const runId = `run_kvtokid${seq}` as RunId;
+      const stub = raw(env.RUNMILL, runDOName(envName, runId)) as unknown as RunStub;
+      return stub.start({ env: envName, runId, taskId: "gate-echo", payload: superjson.stringify({ token }) });
+    };
+    const refused = await start("t".repeat(MAX_TOKEN_ID_LENGTH + 1));
+    expect(refused.status).toBe("failed");
+    expect(refused.error).toMatchObject({
+      name: "EngineError",
+      message: expect.stringMatching(/wait\.forToken: invalid waitpoint token id of 513 characters; expected at most 512/),
+    });
+    expect((await start("t".repeat(MAX_TOKEN_ID_LENGTH))).status).toBe("waiting");
+    expect(() => assertTokenId("t".repeat(MAX_TOKEN_ID_LENGTH + 1), "wait.complete")).toThrow(EngineError);
+  });
+});
+
+describe("payloads.threshold", () => {
+  it("is refused above the inline limit, where a value under it would not fit in the run's record", () => {
+    const define = (threshold: number) =>
+      defineRunmill({}, { binding: "RUNMILL", payloads: { spillTo: "R2_PAYLOADS", threshold } });
+    expect(() => define(MAX_INLINE_BYTES + 1)).toThrow(/payloads\.threshold must be a whole number of bytes from 1 to 1048576/);
+    expect(() => define(MAX_INLINE_BYTES)).not.toThrow();
   });
 });
 

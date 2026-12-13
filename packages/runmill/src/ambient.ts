@@ -18,6 +18,7 @@ import {
   type StreamSource,
   type WaitApi,
   type TaskContext,
+  assertTokenId,
   engineWorkOf,
 } from "@runmill/engine";
 import superjson from "superjson";
@@ -168,6 +169,7 @@ export const wait: AmbientWait = {
   until: async (date) => requireCtx("wait.until").wait.until(date),
   forToken: async (opts) => requireCtx("wait.forToken").wait.forToken(opts),
   createToken: async (opts = {}) => {
+    if (opts.id !== undefined) assertTokenId(opts.id, "wait.createToken");
     const ctx = currentTaskContext();
     const vars = (ctx
       ? ctx.env
@@ -223,6 +225,7 @@ export const wait: AmbientWait = {
     return work ? work(finish) : finish();
   },
   complete: async (tokenId, payload, opts = {}) => {
+    assertTokenId(tokenId, "wait.complete");
     const vars = (opts.env ?? ambientContext()?.env ?? resolveAppConfig()?.vars) as
       | Record<string, unknown>
       | undefined;

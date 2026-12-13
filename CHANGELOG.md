@@ -141,7 +141,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
   was cut. An error large enough that the run could not store it left the
   run running, with nothing stored, and ran its body again on every start.
 - An idempotency key is at most 512 characters; a longer one is refused at
-  trigger with an `EngineError`, as a long tag or concurrency key is. A run
+  trigger with an `EngineError`, as a long tag or concurrency key is. A
+  waitpoint token id is at most 512 characters too: `wait.forToken` fails the
+  run with an `EngineError`, `wait.createToken` and `wait.complete` throw one,
+  and `POST /api/waitpoints/:id/complete` answers `400`. `payloads.threshold`
+  is at most 1 MiB, the most a run's record holds of one value; a larger one
+  is refused at startup. A run
   whose record storage refuses when it completes fails with an `EngineError`
   that says so, without its output, instead of staying running; a step that
   storage refuses fails with one too, not a bare `SQLITE_TOOBIG`.

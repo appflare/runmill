@@ -383,6 +383,15 @@ describe("HTTP handler", () => {
     expect(unknown.status).toBe(404);
   });
 
+  it("refuses a waitpoint id longer than 512 characters with a 400", async () => {
+    const res = await api(`/api/waitpoints/${"w".repeat(513)}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ approved: true }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/513 characters; expected at most 512/);
+  });
+
   it("completes a waitpoint by stable id over HTTP", async () => {
     const trigger = await api("/api/tasks/expense/trigger", {
       method: "POST",
