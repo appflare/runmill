@@ -98,8 +98,9 @@ async function count(stub: DurableObjectStub, statement: string, ...params: unkn
   });
 }
 
-const INDEX_ROW = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at, attempts)
-  VALUES (?, 'simple', ?, 'q', ?, ?, ?, ?, 1)`;
+/** A row listed when it was created: the third value is both. */
+const INDEX_ROW = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, started_at, finished_at, attempts)
+  VALUES (?1, 'simple', ?2, 'q', ?3, ?3, ?4, ?5, ?6, 1)`;
 
 const row = (status: IndexRow["status"], at = Date.now()): IndexRow => ({
   runId: newRunId(),
@@ -107,6 +108,7 @@ const row = (status: IndexRow["status"], at = Date.now()): IndexRow => ({
   status,
   queue: "q",
   createdAt: at,
+  listedAt: at,
   updatedAt: at,
   startedAt: at,
   finishedAt: status === "running" ? undefined : at,
@@ -175,8 +177,8 @@ describe("index and tag objects", () => {
       // walks the time index newest first passes every other row first.
       await fill(
         stub,
-        `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, attempts, schedule_key)
-           VALUES (?, 'simple', 'completed', 'q', ?, ?, 1, ?)`,
+        `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, attempts, schedule_key)
+           VALUES (?1, 'simple', 'completed', 'q', ?2, ?2, ?3, 1, ?4)`,
         5_003,
         (i) => {
           const at = now - i;
@@ -266,7 +268,96 @@ describe("index and tag objects", () => {
     expect((await reads(stub)).read).toBeLessThanOrEqual(10);
   });
 
-  it("a lean cleanup reads each old live row it passes once per class, not once per write", async () => {
+  it("a lean object refuses to delete a row without the run's listing time, rather than read every row", async () => {
+    for (const role of ["index", "tag"] as const) {
+      const envName = `bounds-delete-${role}-${++seq}`;
+      const key = role === "index" ? "1:0" : "t";
+      const stub = stubOf(env.RUNMILL, role === "index" ? indexDOName(envName, 1, 0) : tagDOName(envName, key));
+      const r = row("completed");
+      if (role === "index") await stub.upsertIndexRun({ env: envName, key, row: r });
+      else await stub.upsertTagRun({ env: envName, key, row: r });
+      const lean = (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
+      const del = (listedAt?: number) =>
+        role === "index" ? stub.deleteIndexRun(r.runId, listedAt) : stub.deleteTagRun(r.runId, listedAt);
+      const held = () => count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id = ?`, r.runId);
+      if (lean) {
+        await expect(del()).rejects.toThrow(/listing time/);
+        expect(await held()).toBe(1);
+      }
+      await del(r.listedAt);
+      expect(await held()).toBe(0);
+    }
+  });
+
+  it("a page of a shard walk or a listing deep inside a shard reads what it returns, in listing order", async () => {
+    // 5,000 rows, listed a millisecond apart, whose run ids sort the other
+    // way round: a walk that followed run ids would page out of order.
+    const envName = `bounds-deep-${++seq}`;
+    const stub = stubOf(env.RUNMILL, indexDOName(envName, 1, 0));
+    await stub.upsertIndexRun({ env: envName, key: "1:0", row: row("completed") });
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(`DELETE FROM index_run`);
+    });
+    const base = Date.now() - 600_000;
+    const N = 5_000;
+    const id = (i: number) => `run_deep${String(N - i).padStart(5, "0")}` as RunId;
+    await fill(stub, INDEX_ROW, N, (i) => [id(i), "completed", base + i, base + i, base + i, base + i]);
+    await watch(stub);
+    const window = { env: envName, key: "1:0", since: base - 1, until: base + N };
+
+    // A walk to the end, a page of 100 at a time: every row once, oldest first.
+    const walked: string[] = [];
+    let after: { listedAt: number; runId: RunId } | undefined;
+    for (let page = 0; page < 60; page++) {
+      const rows: IndexRow[] = await stub.indexScan({ ...window, after, limit: 100 });
+      const r = await reads(stub);
+      // The page and the row past it, wherever in the shard it starts.
+      expect(r.read, `page ${page}: ${JSON.stringify(r.by)}`).toBeLessThanOrEqual(101 + 5);
+      walked.push(...rows.map((x) => x.runId));
+      if (rows.length < 100) break;
+      const last = rows[rows.length - 1]!;
+      after = { listedAt: last.listedAt, runId: last.runId };
+    }
+    expect(walked).toEqual(Array.from({ length: N }, (_, i) => id(i)));
+
+    // A listing page below a row deep in the shard, newest first.
+    for (const at of [4_999, 4_000, 1_000]) {
+      const rows: IndexRow[] = await stub.indexQuery({ ...window, before: { at: base + at, runId: id(at) }, limit: 100 });
+      const r = await reads(stub);
+      expect(r.read, `below row ${at}: ${JSON.stringify(r.by)}`).toBeLessThanOrEqual(101 + 5);
+      expect(rows.map((x) => x.runId)).toEqual(Array.from({ length: 100 }, (_, k) => id(at - 1 - k)));
+    }
+  });
+
+  it("a shard walk names every row once when many share a millisecond", async () => {
+    // 40 rows to the millisecond, so every page of 100 ends inside one: a
+    // walk that resumed after the millisecond rather than after the row
+    // would drop the rest of it, and a bulk action would silently miss them.
+    const envName = `bounds-tie-${++seq}`;
+    const stub = stubOf(env.RUNMILL, indexDOName(envName, 1, 0));
+    await stub.upsertIndexRun({ env: envName, key: "1:0", row: row("completed") });
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(`DELETE FROM index_run`);
+    });
+    const base = Date.now() - 600_000;
+    const N = 1_200;
+    const id = (i: number) => `run_tie${String(i).padStart(5, "0")}` as RunId;
+    const at = (i: number) => base + Math.floor(i / 40);
+    await fill(stub, INDEX_ROW, N, (i) => [id(i), "completed", at(i), at(i), at(i), at(i)]);
+    const window = { env: envName, key: "1:0", since: base - 1, until: base + N };
+    const walked: string[] = [];
+    let after: { listedAt: number; runId: RunId } | undefined;
+    for (let page = 0; page < 20; page++) {
+      const rows: IndexRow[] = await stub.indexScan({ ...window, after, limit: 100 });
+      walked.push(...rows.map((x) => x.runId));
+      if (rows.length < 100) break;
+      const last = rows[rows.length - 1]!;
+      after = { listedAt: last.listedAt, runId: last.runId };
+    }
+    expect(walked).toEqual(Array.from({ length: N }, (_, i) => id(i)));
+  });
+
+  it("a lean cleanup reads each old live row once a lap, a batch per write at most", async () => {
     // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
     const envName = `bounds-walk-${++seq}`;
     const tag = "walk";
@@ -277,41 +368,40 @@ describe("index and tag objects", () => {
       (await count(stub, `SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'index_run_expiry'`)) === 0;
     if (!lean) return;
     const old = Date.now() - 3_600_000;
-    // 2,000 runs that went quiet an hour ago, and 100 expired rows behind them.
+    // 2,000 runs created an hour ago and still live, and 100 expired rows
+    // created after them.
     const LIVE = 2_000;
     await fill(stub, INDEX_ROW, LIVE, (i) => [`run_live${i}`, "running", old, old, old, null]);
     await fill(stub, INDEX_ROW, 100, (i) => [`run_old${i}`, "completed", old + 1, old + 1, old + 1, old + 1]);
     await sleep(700);
     await watch(stub);
     // The walk's statement, as `watch` records it (its first 70 characters).
-    const WALK = "SELECT run_id, status, updated_at FROM index_run INDEXED BY";
+    const WALK = "SELECT listed_at, run_id, status, updated_at FROM index_run";
+    const walkedBy = (by: Record<string, number>) =>
+      Object.entries(by)
+        .filter(([text]) => text.includes(WALK))
+        .reduce((sum, [, n]) => sum + n, 0);
     let walked = 0;
     let writes = 0;
     while ((await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_old%'`)) > 0 && writes < 40) {
       await upsert();
       writes++;
       const r = await reads(stub);
-      expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(2 * 200 + 30);
-      walked += Object.entries(r.by)
-        .filter(([text]) => text.includes(WALK))
-        .reduce((sum, [, n]) => sum + n, 0);
+      expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(200 + 30);
+      walked += walkedBy(r.by);
     }
     expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_old%'`)).toBe(0);
-    // Each class's walk reads every live row it passes once: the completed
-    // walk reaches the expired rows past every live one, and the failed walk
-    // takes its share of each pass alongside it.
-    expect(walked).toBeGreaterThan(LIVE);
-    expect(walked).toBeLessThanOrEqual(2 * (LIVE + 100) + 200);
-    // Later writes pick up where it stopped: the live rows are not read again.
+    // One lap: every live row once, then the expired ones behind them (and
+    // the rows these writes added, once they are old enough to be in range).
+    expect(walked).toBeGreaterThanOrEqual(LIVE + 100);
+    expect(walked).toBeLessThanOrEqual(LIVE + 100 + 200 + 40);
+    expect(writes).toBeLessThanOrEqual(Math.floor((LIVE + 100 + 40) / 200) + 1);
+    // A later lap reads them again, a batch per write.
     for (let i = 0; i < 3; i++) {
       await sleep(700);
       await upsert();
-      const r = await reads(stub);
-      const again = Object.entries(r.by)
-        .filter(([text]) => text.includes(WALK))
-        .reduce((sum, [, n]) => sum + n, 0);
-      // The failed walk passes the live rows once, a batch per write.
-      expect(again).toBeLessThanOrEqual(200);
+      // A batch, and the row past it that ends the range read.
+      expect(walkedBy((await reads(stub)).by)).toBeLessThanOrEqual(200 + 1);
     }
     expect(await count(stub, `SELECT COUNT(*) AS n FROM index_run WHERE run_id LIKE 'run_live%'`)).toBe(LIVE);
   });

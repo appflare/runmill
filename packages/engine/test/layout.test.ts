@@ -164,10 +164,11 @@ const catalogueShape = () =>
  * objects were released (see `layout.ts` and `queue-shape.ts`): it adds `seq`
  * in place of the rowid and `idem_key`, the key it was admitted under, and has
  * its own indexes and lane triggers. Its `idem` table has no index by run id,
- * which the item's key replaces, and a lean `index_run` has no index of
- * finished rows, which the retention walk replaces, and a lean
- * `token_directory` no index by creation, which a capped directory does
- * without. A lean `_rm_meta` has an
+ * which the item's key replaces. A lean `index_run` is keyed by listing
+ * time and run id, the order listings read, and has no index by update or
+ * of finished rows: the key serves the listings and the retention walk. A
+ * lean `token_directory` has no index by creation, which a capped directory
+ * does without. A lean `_rm_meta` has an
  * `object` column, which its format row carries the object's identity in. A
  * full object keeps the ladder's shape, and the engine reads both.
  *
@@ -177,6 +178,8 @@ const catalogueShape = () =>
  */
 const LEAN_ONLY = {
   columns: { queue_item: ["seq", "idem_key"], _rm_meta: ["object"] } as Record<string, string[]>,
+  /** Tables keyed otherwise than the ladder's, by these columns in order. */
+  keys: { index_run: ["listed_at", "run_id"] } as Record<string, string[]>,
   /** Tables whose indexes and triggers are pinned below instead of the ladder's. */
   reshaped: ["queue_item", "idem", "index_run", "token_directory"],
   /** The ladder's tables no lean object has. */
@@ -197,8 +200,17 @@ describe("the lean layout's shapes", () => {
     for (const [name, table] of Object.entries(lean.tables)) {
       // A primary key column is never null either way; WITHOUT ROWID just
       // says so in the pragma.
+      const rekeyed = LEAN_ONLY.keys[name];
       const columns = (t: Shape["tables"][string]) =>
-        t.columns.map((c) => ({ ...c, notnull: c.pk > 0 ? null : c.notnull }));
+        t.columns.map((c) => ({
+          ...c,
+          notnull: c.pk > 0 || rekeyed !== undefined ? null : c.notnull,
+          pk: rekeyed !== undefined ? null : c.pk,
+        }));
+      if (rekeyed !== undefined) {
+        const key = table.columns.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
+        expect(key, name).toEqual(rekeyed);
+      }
       const extra = LEAN_ONLY.columns[name] ?? [];
       expect(columns(table).filter((c) => !extra.includes(c.name)), name).toEqual(columns(ladder.tables[name]!));
       expect(table.columns.filter((c) => extra.includes(c.name)).map((c) => c.name), name).toEqual(extra);
@@ -230,8 +242,7 @@ describe("the lean layout's shapes", () => {
     expect(indexesOf("idem")).toEqual({ idem_expiry: "(expires_at)" });
     expect(indexesOf("token_directory")).toEqual({});
     expect(indexesOf("index_run")).toEqual({
-      index_run_updated: "(updated_at)",
-      index_run_schedule: "(schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
+      index_run_schedule: "(schedule_key, listed_at, run_id) WHERE schedule_key IS NOT NULL",
     });
     const indexes = indexesOf("queue_item");
     expect(indexes).toEqual({
@@ -303,8 +314,8 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
     triggers: ["queue_lane_delete", "queue_lane_insert", "queue_lane_move", "queue_lane_update"],
     lazy: ["idem"],
   },
-  index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule", "index_run_updated"] },
-  tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule", "index_run_updated"] },
+  index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule"] },
+  tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule"] },
   queuedir: { tables: ["_rm_meta", "queue_dir"] },
   token: { tables: ["_rm_meta"], lazy: ["token_result"] },
   tokendir: { tables: ["_rm_meta", "token_directory"] },
@@ -373,6 +384,7 @@ describe("a new object of each role", () => {
       taskId: "simple",
       status: "completed",
       createdAt: Date.now(),
+      listedAt: Date.now(),
       updatedAt: Date.now(),
     });
     const dirEntry = {
@@ -488,12 +500,12 @@ describe("a new object of each role", () => {
         limit: 10,
       })
     ).toEqual([]);
-    await stubOf<{ deleteIndexRun(id: RunId): Promise<void> }>(index).deleteIndexRun("run_x" as RunId);
+    await stubOf<{ deleteIndexRun(id: RunId, listedAt: number): Promise<void> }>(index).deleteIndexRun("run_x" as RunId, 1);
     const tag = tagDOName(e, "red");
     expect(await stubOf<{ tagQuery(a: unknown): Promise<IndexRow[]> }>(tag).tagQuery({ env: e, key: "red" })).toEqual(
       []
     );
-    await stubOf<{ deleteTagRun(id: RunId): Promise<void> }>(tag).deleteTagRun("run_x" as RunId);
+    await stubOf<{ deleteTagRun(id: RunId, listedAt: number): Promise<void> }>(tag).deleteTagRun("run_x" as RunId, 1);
     const queue = queueDOName(e, "idle");
     const stats = await stubOf<{ stats(): Promise<QueueStats>; resumeQueue(): Promise<QueueStats> }>(queue).stats();
     expect(stats.pending).toBe(0);
@@ -851,6 +863,16 @@ describe("objects written at format 25", () => {
       // Nothing was rebuilt: the old object still holds every table.
       expect((await namesIn(name)).tables, name).toEqual(ladderTables);
     }
+    // The index shard lists by listing time from rung 32 on: its update-order
+    // index gave way to one in that order, and its schedule index
+    // follows. Its index of finished rows stays, for its retention cleanup.
+    const indexes = async (name: string) =>
+      (await namesIn(name)).indexes.filter((n) => n.startsWith("index_run_")).sort();
+    expect(await indexes(indexDOName(e, bucket, listedShard))).toEqual([
+      "index_run_expiry",
+      "index_run_listed",
+      "index_run_schedule",
+    ]);
   });
 });
 

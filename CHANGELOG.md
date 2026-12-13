@@ -24,6 +24,32 @@ dashboard would notice. Internal fixes that change no answer are left out.
   as `after` to read on; no `next` means the end. `limit` is a whole number
   from 1 to 1,000. The external client's `runs.list` and `GET /api/runs`
   (`after=`, answering `next`) page the same way.
+- **Runs list newest listed first, not newest updated.** Each index row
+  carries `listedAt`, the time its run first entered the listing, fixed from
+  then on: within milliseconds of `createdAt` for a run that starts at once,
+  and when it starts for one that was delayed or waited in a backlogged or
+  paused queue. `runs.list`, the external client, `GET /api/runs`,
+  `runmill runs list`, tag listings and the tag stream, `batches.get` members
+  and the dashboard's runs list order by it, newest first. A run keeps its
+  place as it changes, so paging reads each run once, and a run listed while
+  you page arrives at the top. Its row reaches the index a moment after its
+  `listedAt` is set, later if that write has to be retried, so a new listing
+  from the top is what shows every run. The index no
+  longer keeps a row per run ordered by its last change, which cost two rows
+  written per run and one more per status change. `since` and `until` (and a
+  bulk filter's `since`/`until`, `resolvedSince`/`resolvedUntil`, and an
+  environment destroy's `since`) bound `listedAt`, not when a run last
+  changed: a run listed before the window that finished inside it is no
+  longer listed, swept or destroyed. The cursor is `{ listedAt, runId? }`
+  (`RunsCursor`, was `{ updatedAt, runId? }`), and over HTTP
+  `<listedAt>:<runId>` or `<listedAt>`; `GET /api/runs` answers any other
+  form with a `400` that says to list again without `after`. `metrics.runs`
+  counts each run in the bucket it was listed in, under its status now, and
+  its duration samples are the newest listed finished runs, so a run longer
+  than the range is not in them; the dashboard's metrics labels say so.
+  `runmill runs list` prints `listed` and `created` columns where it printed
+  `updated`. `deleteIndexRun` and `deleteTagRun` take the run's `listedAt`,
+  which a lean object requires.
 - **Dynamic schedules are keyed by `id`.** `schedules.create`, `get`,
   `delete` and the new calls take `{ id }`; `externalId` is now an optional
   owner label that many schedules may share. A call that passes only
@@ -124,7 +150,7 @@ dashboard would notice. Internal fixes that change no answer are left out.
   bills SQLite storage by. Measured locally per warm run: a run object 7 fewer
   (12 to 5 for a run with no steps), a queue shard 16 rows to 4 or 5 for a
   run that starts when it is triggered (a queue with room and nothing
-  waiting), an index shard 5 to 4, a tag object 1 fewer per tag, a schedule 4
+  waiting), an index shard 5 to 2, a tag object 1 fewer per tag, a schedule 4
   to 2 per tick, and a token wait 21 to 10 on its run object, 12 to 8 on the
   token object and 3 to 2 on the token directory. A new object's schema and
   identity cost one row fewer (its identity is kept on its format row), and a
@@ -139,9 +165,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   holding the format, so it costs a row and its expiry alarm. A run object
   that holds anything has the `run` key, and an engine refuses one whose
   format it does not know without writing. A 5-step run writes 10 rows to its
-  run object, and 19 in all warm. Completing a waitpoint and a run's status write
-  read the waits they need by their keys, so they cost the same on a run of
-  1,000 steps as on a run of one.
+  run object, and 17 in all warm (5 on its queue shard, 2 on its index
+  shard). Completing a waitpoint and a run's status write read the waits they
+  need by their keys, so they cost the same on a run of 1,000 steps as on a
+  run of one.
 - The retention cleanup of an index shard or tag object created at format 32
   walks its rows in update order from where it last stopped, deleting expired
   completed and canceled rows on one walk and expired failed rows on another,
@@ -155,6 +182,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
   than the budget still answers `400` (`IndexWindowTooWideError`).
 - A schedule more than 1,000 ticks late fires once, for the latest tick.
   Schedule leases on the hub are spread over a quarter of an hour.
+- The schedule watchdog no longer reports a schedule as missed because one
+  kick went unanswered: a healthy schedule that was slow to answer, and whose
+  renewal was lost, was reported to the alert rule though it missed nothing.
+  The hub now reports an unreachable schedule only when a second sweep in a
+  row, 15 minutes later, also gets no answer and nothing came from the
+  schedule in between, so one that is truly gone is reported a sweep later
+  than before. Late ticks a kick finds are reported even when its answer is
+  lost: the schedule hands them to the next sweep's kick. An answer that
+  arrives after the hub stopped waiting is recorded if the hub object has not
+  restarted in the meantime.
 - `run.failed` is alerted once per run, and a schedule's "failing" and
   "payload missing" reports once per run of failures or lost payload copy.
   A schedule's report is marked sent only after the alert hub took it, and

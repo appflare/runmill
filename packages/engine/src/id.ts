@@ -159,8 +159,9 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
  * suffix is shaped the same way, so the result is an ordinary run id
  * everywhere: `isRunId` accepts it and it names a Durable Object. What it
  * gives up is the creation-time ordering of a minted id. Nothing reads time
- * out of a run id: the index buckets and orders by `updated_at`, shards by a
- * hash of the id, and pages a shard in id order only as a stable cursor.
+ * out of a run id: the index buckets and orders by `listed_at`, the time the
+ * run was first listed, breaks ties in one millisecond by id, and shards by a
+ * hash of the id.
  */
 export async function deriveChildRunId(
   parentRunId: string,

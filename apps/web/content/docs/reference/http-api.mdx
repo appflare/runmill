@@ -234,7 +234,9 @@ members with [`GET /api/runs?batch=<id>`](#get-apiruns).
 
 ## GET /api/runs
 
-Lists runs by newest activity first. Admin credentials may use any filters. A
+Lists runs newest listed first: in the order runs first appeared in the
+listing (`listedAt`, see [the order of a listing](#the-order-of-a-listing)).
+Admin credentials may use any filters. A
 `tag:<tag>` token may list only its own tag, and the request must include the
 matching `?tag=` value. An unfiltered list or a different tag requires the
 admin key.
@@ -245,8 +247,8 @@ Query parameters:
 |---|---|---|---|
 | `task` | string | No | Filter by task id |
 | `status` | string | No | One of `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
-| `since` | string | No | Window over last activity, such as `"30s"`, `"24h"`, or `"30d"`, or an absolute start as a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Any window is accepted; a start more than 366 days before the end is read as 366 days. Tag queries ignore this option and return the retained tag list. URL-encode a `+` timezone offset as `%2B`, or use `Z`. |
-| `until` | string | No | Where the window ends: a duration back from now or an absolute datetime, like `since`. Defaults to an hour past now so runs on a virtual clock still list. Ignored for tag queries |
+| `since` | string | No | Window over listing time (`listedAt`), such as `"30s"`, `"24h"`, or `"30d"`, or an absolute start as a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Any window is accepted; a start more than 366 days before the end is read as 366 days. Tag queries ignore this option and return the retained tag list. URL-encode a `+` timezone offset as `%2B`, or use `Z`. |
+| `until` | string | No | Where the window of listing times ends: a duration back from now or an absolute datetime, like `since`. Defaults to an hour past now so runs on a virtual clock still list. Ignored for tag queries |
 | `tag` | string | No | Filter by tag. Runmill returns that tag's retained live list |
 | `root` | string | No | Set `root=1` to keep only runs that no other run triggered. Any other value leaves parentage unfiltered |
 | `ckey` | string | No | Exact `concurrencyKey` the run dispatched through |
@@ -256,7 +258,7 @@ Query parameters:
 | `drifted` | string | No | Set `drifted=1` (or `true`) to keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `codeVersion` | string | No | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. A tag does not match |
 | `limit` | number | No | Max rows, from 1 to 1,000. Default `100`. Any other value returns `400` |
-| `after` | string | No | The `next` of the page before, to read the rows after it. Either `<updatedAt>:<runId>`, a row, or `<updatedAt>` alone, a time: the rows updated before it. Anything else returns `400` |
+| `after` | string | No | The `next` of the page before, to read the rows after it. Either `<listedAt>:<runId>`, a row, or `<listedAt>` alone, a time: the rows listed before it. Anything else returns `400` saying to list again without `after` |
 
 A schedule filter that cannot match any run is a `400` rather than an empty
 list: `schedule` with `scheduleTask`, one of `scheduleTask` and `scheduleId`
@@ -295,6 +297,7 @@ Response `200` contains index rows:
       "queue": "send-email",
       "errorName": "FetchError",
       "createdAt": 1756250000000,
+      "listedAt": 1756250000012,
       "updatedAt": 1756250004321
     }
   ]
@@ -308,7 +311,8 @@ Response `200` contains index rows:
 | `status` | string | Run status |
 | `queue` | string? | Queue name, when the run went through one |
 | `errorName` | string? | Error class name of the final failure |
-| `createdAt` | number | Epoch ms |
+| `createdAt` | number | Epoch ms the run was triggered |
+| `listedAt` | number | Epoch ms the run first entered the listing, which orders it and which `since`, `until` and `after` go by. Fixed from then on |
 | `updatedAt` | number | Epoch ms, last status change |
 | `startedAt` | number? | Epoch ms of the first replay pass. Absent for a run that never executed, and for rows written before storage format v10 |
 | `finishedAt` | number? | Epoch ms of the first terminal status. Absent while the run is live, and for rows written before storage format v10 |
@@ -322,6 +326,16 @@ Response `200` contains index rows:
 | `next` | string? | On the response, beside `runs`: present when the page is full. Pass it as `after` |
 
 A tag that has never been attached to a run returns `{ "runs": [] }`.
+
+### The order of a listing
+
+A listing is ordered by when each run first appeared in it, `listedAt`, newest
+first. For a run that starts at once that is within milliseconds of when it
+was triggered (`createdAt`). A run that was delayed, or waited in a
+backlogged or paused queue, appears when it starts, at the top, though it was
+created earlier; a run canceled before it started appears when the cancel
+was applied. `since` and `until` bound `listedAt`, so a window finds a run by
+when it appeared, not by when it was triggered.
 
 ### Paging and what one request costs
 
@@ -338,15 +352,18 @@ A sparse filter over 30 days on the default layout (2,888 objects) takes four
 requests of at most 800 objects each. A tag query reads one object and
 ignores the window.
 
-A run updated between two requests moves to the top of the listing, above the
-cursor: the pages after it skip it, or, if an earlier page held it, it can
-appear twice. Keep the first.
+A run keeps its place in the listing as it changes, so paging reads each run
+once: a run that changed between two requests is on the page that reaches its
+`listedAt`, with its status then. A run that appears while you page is at the
+top of a new listing, not on a later page. Its row reaches the index a moment
+after its `listedAt` is set, and later if that write has to be retried, so a
+row can land just behind a `next` you already hold: list again from the top to
+see every run.
 
 A run parked for a long time, waiting two weeks on an approval token for
-example, was last updated when it parked, so it lists under that time. Find it
-with a window that reaches back that far and `status=waiting`, and follow
-`next` to the end; or tag runs you will look for and list by `tag`, which
-ignores the window.
+example, lists under the time it first appeared. Find it with a window that
+reaches back that far and `status=waiting`, and follow `next` to the end; or
+tag runs you will look for and list by `tag`, which ignores the window.
 
 ## GET /api/runs/:id
 
@@ -1167,8 +1184,8 @@ credentials. An unknown queue returns status `404`.
 
 ## GET /api/metrics/runs
 
-Returns runs by status over time plus per-task duration percentiles.
-Authentication requires admin credentials.
+Returns the runs listed in a window ([`listedAt`](#the-order-of-a-listing)) by their status now, over time, plus
+per-task duration percentiles. Authentication requires admin credentials.
 
 The window ends now and is aligned to the bucket grid, so the newest bucket is
 a whole one and two requests seconds apart return the same bucket starts. Every
@@ -1222,7 +1239,7 @@ Response `200`:
 | `series` | object[] | 24 buckets, oldest first, zero-filled |
 | `totals` | object | Status counts over the whole window |
 | `tasks` | object[] | Per-task counts and percentiles, busiest first |
-| `sampleCap` | number | Newest finished runs per task that percentiles may use |
+| `sampleCap` | number | Newest listed finished runs per task that percentiles may use |
 | `truncated` | boolean | `true` when a cap dropped duration samples, so percentiles come from a subset. Counts stay exact either way |
 
 Each `series` entry:
@@ -1230,12 +1247,12 @@ Each `series` entry:
 | Field | Type | Description |
 |---|---|---|
 | `at` | number | Bucket start in epoch ms. The bucket covers `[at, at + bucketMs)` |
-| `counts` | object | Runs whose last status change landed in the bucket, keyed by every run status |
+| `counts` | object | Runs listed in the bucket, by their status now, keyed by every run status |
 | `total` | number | Sum of `counts` |
 
-A run appears in the bucket holding its most recent status change, so a run
-that starts in one bucket and finishes in another is counted once, under its
-newest status.
+A run appears in the bucket it was listed in, so a run that starts in one
+bucket and finishes in another is counted once, under its status now. A run
+listed before the window is not counted, however recently it changed.
 
 Each `tasks` entry:
 
@@ -1248,9 +1265,11 @@ Each `tasks` entry:
 | `p95` | number? | 95th percentile execution duration in ms. Absent with no samples |
 
 Durations measure execution: the first replay pass to the first terminal
-status, excluding queue time. Runs that finished before the deployment upgraded
-to storage format v10 carry no stamps. They are counted in `runs` and left out
-of `sampled` and the percentiles.
+status, excluding queue time. They sample finished runs listed in the range,
+so a run that is still running, or one listed before the range, is not in
+them: a task whose runs last longer than the range has no samples. Runs that
+finished before the deployment upgraded to storage format v10 carry no stamps.
+They are counted in `runs` and left out of `sampled` and the percentiles.
 
 Each index shard aggregates its own rows and returns capped duration samples,
 so the response size does not grow with the number of runs in the window.
@@ -1422,7 +1441,7 @@ Query parameters:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `limit` | number | No | Max member runs, newest activity first. Default `100`, at most `1000`; any other value returns `400`. Page every member with [`GET /api/runs?batch=<id>`](#get-apiruns) |
+| `limit` | number | No | Max member runs, newest listed first. Default `100`, at most `1000`; any other value returns `400`. Page every member with [`GET /api/runs?batch=<id>`](#get-apiruns) |
 | `since` | string | No | How far back to look for member runs, such as `"7d"` or a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Read only when `source` is `index`; every other batch carries its own stamps and the member window comes from those |
 
 ```bash
@@ -1611,8 +1630,8 @@ window:
 
 | Name | Type | Description |
 |---|---|---|
-| `since` | number | Inclusive lower bound on `updatedAt`, epoch ms. Defaults to 24 hours ago |
-| `until` | number | Inclusive upper bound on `updatedAt`, epoch ms. Defaults to a little past now, so a run on a virtual clock ahead of the server is still swept |
+| `since` | number | Inclusive lower bound on `listedAt`, epoch ms. Defaults to 24 hours ago |
+| `until` | number | Inclusive upper bound on `listedAt`, epoch ms. Defaults to a little past now, so a run on a virtual clock ahead of the server is still swept |
 | `status` | string | One of `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
 | `taskId` | string | Exact task id |
 | `rootOnly` | boolean | Keep only runs no other run triggered |
@@ -1794,8 +1813,8 @@ Response `200`:
 | `source` | string | `selection` when the action named its run ids, `filter` when it resolved them |
 | `filter` | object? | The filter a filter action resolved from. Absent for a selection |
 | `pending` | number | Targets with no outcome yet: `matched - done - skipped - failed` |
-| `resolvedSince` | number? | Inclusive `updatedAt` lower bound the action actually swept. Absent for a selection |
-| `resolvedUntil` | number? | Inclusive `updatedAt` upper bound the action actually swept. Absent for a selection |
+| `resolvedSince` | number? | Inclusive `listedAt` lower bound the action actually swept. Absent for a selection |
+| `resolvedUntil` | number? | Inclusive `listedAt` upper bound the action actually swept. Absent for a selection |
 | `finishedAt` | number? | Epoch ms the action first reached `completed` or `aborted` |
 
 Each `members` entry:
@@ -2280,11 +2299,11 @@ the rest because an earlier replay pass may have sent a longer stale tail.
 
 `GET /api/tags/:tag/stream` sends a live list of runs with one tag.
 
-The first frame is a `snapshot` with up to 100 rows ordered by newest activity.
+The first frame is a `snapshot` with up to 100 rows, newest listed first.
 It contains an empty array when no run has the tag.
 
 ```json
-{ "type": "snapshot", "seq": 3, "runs": [ { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "running", "createdAt": 1756250000000, "updatedAt": 1756250000000 } ] }
+{ "type": "snapshot", "seq": 3, "runs": [ { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "running", "createdAt": 1756250000000, "listedAt": 1756250000000, "updatedAt": 1756250000000 } ] }
 ```
 
 Each element has the same index-row fields returned by `GET /api/runs`.
@@ -2292,10 +2311,10 @@ Each element has the same index-row fields returned by `GET /api/runs`.
 #### Delta messages
 
 `run` adds or updates one row when a tagged run starts or changes status.
-Replace the row with the same `runId`, then sort by `updatedAt` descending:
+Replace the row with the same `runId`, then sort by `listedAt` descending:
 
 ```json
-{ "seq": 4, "type": "run", "run": { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "completed", "queue": "send-email", "createdAt": 1756250000000, "updatedAt": 1756250004321 } }
+{ "seq": 4, "type": "run", "run": { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "completed", "queue": "send-email", "createdAt": 1756250000000, "listedAt": 1756250000000, "updatedAt": 1756250004321 } }
 ```
 
 `remove` reports that retention deleted a run. Remove it from the list:

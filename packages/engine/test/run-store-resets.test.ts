@@ -394,55 +394,6 @@ describe("a reset at a run store write", () => {
     });
   });
 
-  it("while it removes the row a run left in an older index bucket, finishes the removal after", async () => {
-    // Park in one hour's bucket, then finish two hours on, in another. The
-    // write to the new bucket lands and records so (`landed`) before it
-    // deletes the old row; the delete is held, and the object reset under it.
-    setChaosInjector(testEnv, {
-      seed: 1,
-      rate: 1,
-      roles: ["index"],
-      methods: ["deleteIndexRun"],
-      modes: ["delay"],
-      delayMs: 1_500,
-      maxFaults: 1,
-    });
-    const runId: RunId = `run_bucket-${uniq}`;
-    const key = `${testEnv}:${runId}`;
-    deployedShape.set(key, "v1");
-    const name = runDOName(testEnv, runId);
-    const parked = await runStub(runId).start({ env: testEnv, runId, taskId: "drift-shape", payload: superjson.stringify({ key }) });
-    expect(parked.status).toBe("waiting");
-    const indexState = () =>
-      runInDurableObject(object(name), async (_i, state) =>
-        readRun(state)!.indexState as {
-          at: string;
-          old?: string[];
-          landed?: string;
-        }
-      );
-    const first = (await indexState()).at;
-    void runStub(runId).advanceClock(2 * 3_600_000).catch(() => {});
-    await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the old row's delete was never held");
-    const moving = await settled(indexState);
-    expect(moving.at).not.toBe(first);
-    expect(moving.old).toEqual([first]);
-    expect(moving.landed).toBe(moving.at);
-    await reset(name);
-
-    // The duty pass comes back on its retry alarm, writes the current row
-    // again, and deletes the old one.
-    const after = await until(indexState, (s) => (s.old ?? []).length === 0, "the old bucket was never cleared");
-    expect(after.at).toBe(moving.at);
-    expect((await settled(() => runStub(runId).getState())).status).toBe("completed");
-    const rowIn = (index: string) =>
-      runInDurableObject(object(index), async (_i, state) =>
-        state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
-      );
-    expect(await rowIn(first)).toEqual([]);
-    expect(await rowIn(after.at)).toEqual([{ status: "completed" }]);
-  });
-
   it("after a token completed a wait, keeps the delivery it took and asks the token for nothing more", async () => {
     const runId: RunId = `run_token-${uniq}`;
     const name = runDOName(testEnv, runId);

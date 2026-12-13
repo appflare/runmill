@@ -77,7 +77,7 @@ export type BatchDetailSource = "object" | "directory" | "index";
 /** One batch from `GET /api/batches/:id`. */
 export interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows, newest activity first. */
+  /** Member index rows, newest listed first. */
   runs: RunListRow[];
   /** Live counters from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;
@@ -104,6 +104,12 @@ export interface RunListRow {
   queue?: string;
   errorName?: string;
   createdAt: number;
+  /**
+   * When the run first entered the listing, fixed from then on: when it
+   * started, for one that was delayed or waited in a queue. The list is
+   * ordered by it, newest first.
+   */
+  listedAt: number;
   updatedAt: number;
   /** First replay pass. Absent for a run that never executed. */
   startedAt?: number;
@@ -617,7 +623,7 @@ export interface TriggerOptions {
 export const api = {
   runs: {
     /**
-     * Runs matching `opts`, newest update first, and `next`, where the listing
+     * Runs matching `opts`, newest listed first, and `next`, where the listing
      * stopped. Pages of at most `RUNS_PAGE_MAX` are read one after another
      * until `limit` rows or the start of the window. One request reads at most
      * the server's read budget of index objects, and a request that spends it

@@ -42,17 +42,18 @@ export interface RunsListOptions {
   task?: string;
   status?: RunStatus;
   /**
-   * How far back to list: a duration window ending now (`"24h"`), or an
-   * absolute start as a `Date` or datetime string. Defaults to `"24h"` and
-   * does not apply to tag queries. Any window is accepted, up to 366 days
-   * back from its end; one call reads at most the read budget of index
-   * objects and returns `next` for the rest.
+   * How far back to list, by when runs were listed (`listedAt`): a duration window
+   * ending now (`"24h"`), or an absolute start as a `Date` or datetime
+   * string. Defaults to `"24h"` and does not apply to tag queries. Any
+   * window is accepted, up to 366 days back from its end; one call reads at
+   * most the read budget of index objects and returns `next` for the rest.
    */
   since?: SinceInput;
   /**
-   * Where the window ends: a duration back from now, or an absolute end as a
-   * `Date` or datetime string. Defaults to an hour past now so runs on a
-   * virtual clock still list. Does not apply to tag queries.
+   * Where the window of listing times ends: a duration back from now, or
+   * an absolute end as a `Date` or datetime string. Defaults to an hour past
+   * now so runs on a virtual clock still list. Does not apply to tag
+   * queries.
    */
   until?: SinceInput;
   tag?: string;
@@ -96,9 +97,11 @@ export interface RunsListOptions {
   limit?: number;
   /**
    * Where the previous page ended: pass its `next` to read the rows after
-   * it. A cursor `{ updatedAt, runId }` naming a row also works. A run
-   * updated while you paged moves above the cursor: it is skipped, or, if an
-   * earlier page held it, shows up twice; keep the first.
+   * it. A cursor `{ listedAt, runId }` naming a row also works. A run keeps
+   * its place as it changes, so paging neither skips a run nor shows one
+   * twice, and a run listed after the first page comes first in a new
+   * listing. Its row reaches the index a moment after its `listedAt` is
+   * set, so it can land just behind a cursor already held.
    */
   after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */
@@ -199,7 +202,7 @@ export function scheduleFilterKey(opts: {
 
 export const runs = {
   /**
-   * One page of runs, newest update first, with `next` to pass as `after`
+   * One page of runs, newest listed first (see `IndexRow.listedAt`), with `next` to pass as `after`
    * for the rest. `next` is set when the page is full, or when the request
    * spent its read budget (`index.maxQueryTargets`) before reaching the start
    * of the window, in which case the page can be short, even empty, and the
@@ -219,8 +222,8 @@ export const runs = {
     if (opts.tag !== undefined) {
       const tag = opts.tag;
       try {
-        // One tag object holds the whole listing, so rows that share a stamp
-        // are ordered by run id alone.
+        // One tag object holds the whole listing, so rows listed in the same
+        // millisecond are ordered by run id alone.
         const rows = await retryDOCall(() => {
           const stub = ns.get(ns.idFromName(tagDOName(envName, tag))) as unknown as TagQueryStub;
           return stub.tagQuery({
@@ -234,8 +237,8 @@ export const runs = {
             batchKey: opts.batchKey,
             drifted: opts.drifted,
             codeVersion: opts.codeVersion,
-            // A cursor without a run id takes nothing at its stamp.
-            before: after === undefined ? undefined : { at: after.updatedAt, runId: after.runId ?? "" },
+            // A cursor without a run id takes nothing at its time.
+            before: after === undefined ? undefined : { at: after.listedAt, runId: after.runId ?? "" },
             limit,
           });
         });
@@ -245,12 +248,12 @@ export const runs = {
             ? rows
             : rows.filter(
                 (r) =>
-                  r.updatedAt < after.updatedAt ||
-                  (r.updatedAt === after.updatedAt && after.runId !== undefined && r.runId < after.runId)
+                  r.listedAt < after.listedAt ||
+                  (r.listedAt === after.listedAt && after.runId !== undefined && r.runId < after.runId)
               );
         const last = page[page.length - 1];
         return page.length >= limit && last !== undefined
-          ? { runs: page, next: { updatedAt: last.updatedAt, runId: last.runId } }
+          ? { runs: page, next: { listedAt: last.listedAt, runId: last.runId } }
           : { runs: page };
       } catch (err) {
         // An unused tag has no Durable Object state and represents an empty list.

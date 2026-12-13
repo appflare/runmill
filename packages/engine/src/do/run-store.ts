@@ -170,15 +170,13 @@ export interface VersionRow {
 }
 
 /**
- * Where the run's index row lives, kept only as far as it is needed: `at` is
- * the bucket the last write went to, `old` the buckets it left whose row may
- * still be there, and `landed` the bucket whose write landed, recorded only
- * while there are old buckets to clean (see `#indexWrite`).
+ * Where a run's index row is, both set by the run's start for good (see
+ * `#indexWrite`): `at` names the index object that holds it, and `listedAt`
+ * is when the run was first listed, which keys the row there and orders it.
  */
 export interface IndexState {
   at?: string;
-  old?: string[];
-  landed?: string;
+  listedAt?: number;
 }
 
 export function attemptRecord(r: AttemptRow): RunAttemptRecord {

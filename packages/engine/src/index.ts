@@ -319,6 +319,7 @@ export {
   type IndexConfig,
   type IndexTarget,
   type RunsCursor,
+  type IndexScanCursor,
   type RunsPage,
   type RunsQuery,
 } from "./read/index-plane";

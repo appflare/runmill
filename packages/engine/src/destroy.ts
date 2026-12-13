@@ -91,8 +91,8 @@ export const DESTROY_FAIL_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 
 /**
  * How far back the walk reads run index buckets when the caller names no
- * window. Runs that last changed before it are not found and age out on
- * retention instead.
+ * window. Runs listed before it are not found and age out on retention
+ * instead.
  */
 export const DESTROY_DEFAULT_WINDOW = "90d";
 
@@ -156,7 +156,7 @@ export interface DestroyProgress {
   /** Run ids the index walk has named so far. */
   matched: number;
   destroyed: DestroyCounts;
-  /** Inclusive `updatedAt` bounds the run walk covers. */
+  /** Inclusive `listedAt` bounds the run walk covers. */
   since: number;
   until: number;
   /**

@@ -12,14 +12,15 @@ const row = (now: number, status: IndexRow["status"]): IndexRow => ({
   status,
   queue: "noop",
   createdAt: now,
+  listedAt: now,
   updatedAt: now,
   startedAt: now,
   finishedAt: status === "running" ? undefined : now,
   attempts: 1,
 });
 
-const INSERT = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, started_at, finished_at, attempts)
-  VALUES (?, 'noop', ?, 'noop', ?, ?, ?, ?, 1)`;
+const INSERT = `INSERT INTO index_run (run_id, task_id, status, queue, created_at, listed_at, updated_at, started_at, finished_at, attempts)
+  VALUES (?1, 'noop', ?2, 'noop', ?3, ?3, ?4, ?5, ?6, 1)`;
 
 describe("index plane cost against rows held", () => {
   it("index shard and tag object", async () => {

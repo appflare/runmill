@@ -25,15 +25,15 @@ import { ROLE_TABLES } from "../src/do/layout";
 
 /**
  * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
- * Measured 19, or 20 when the run's dispatch opens a new queue depth bucket
+ * Measured 17, or 18 when the run's dispatch opens a new queue depth bucket
  * (one `queue_depth` row, by the clock); the first run always opens one.
  */
-const WARM_BUDGET = 20;
+const WARM_BUDGET = 18;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 59, or 60 when the clock opens a second queue depth bucket while it runs.
+ * Measured 56, or 57 when the clock opens a second queue depth bucket while it runs.
  */
-const COLD_BUDGET = 60;
+const COLD_BUDGET = 57;
 
 /**
  * Rows the run object itself writes, alarms included. Lower as cuts land. A
@@ -74,34 +74,38 @@ const WAKE_RUN_ROW_READS = 12;
  * is a row per minute the queue is active, whatever the runs, so a run that
  * happens to open a new minute writes one more (see `QUEUE_DEPTH_SAMPLE_MS`).
  * Lower as cuts land.
+ *
+ * An index or tag object writes one row per status write of a run (its
+ * `index_run` row, in place), and a scheduled run's first write one more,
+ * its entry in `index_run_schedule`.
  */
 const SHARED_BUDGET: Record<string, Record<string, number>> = {
-  "trivial run": { queue: 4, index: 4 },
-  "5 steps": { queue: 5, index: 4 },
+  "trivial run": { queue: 4, index: 2 },
+  "5 steps": { queue: 5, index: 2 },
   // Parked on the queue for the sleep, and back.
-  "wait.for sleep": { queue: 10, index: 6 },
-  "token wait": { queue: 10, index: 6 },
+  "wait.for sleep": { queue: 10, index: 3 },
+  "token wait": { queue: 10, index: 3 },
   // Two runs, the parent parked while the child runs.
-  triggerAndWait: { queue: 16, index: 10 },
+  triggerAndWait: { queue: 16, index: 5 },
   // Two tags.
-  "tags + metadata": { queue: 5, index: 4, tag: 8 },
-  "schedule tick": { queue: 6, index: 6, schedule: 2 },
+  "tags + metadata": { queue: 5, index: 2, tag: 4 },
+  "schedule tick": { queue: 6, index: 3, schedule: 2 },
   // A caller's idempotency key (its row and expiry entry) and a concurrency key.
-  "keyed run": { queue: 6, index: 4 },
+  "keyed run": { queue: 6, index: 2 },
   // Waits on the queue (its item and a lane record) until the alarm admits it.
-  "delayed run": { queue: 12, index: 4 },
-  "rate-limited queue": { queue: 5, index: 4 },
+  "delayed run": { queue: 12, index: 2 },
+  "rate-limited queue": { queue: 5, index: 2 },
   // Waits while the queue is paused, and is admitted when it resumes.
-  "paused queue": { queue: 12, index: 4 },
+  "paused queue": { queue: 12, index: 2 },
   // Two runs on a one-slot queue, enqueued together: neither starts as it is
   // stored. The first is stored waiting with its lane's record (5), admitted
   // by the dispatch, moving the record's head to the second (5), and finishes
   // with the record counting it out (3); the second is stored behind it (3),
   // admitted when the slot frees, which drops the record (4), and finishes (1).
-  "waits for a slot": { queue: 21, index: 8 },
+  "waits for a slot": { queue: 21, index: 4 },
   // A parent and the three children it awaits, admitted as they are enqueued.
-  batch: { queue: 32, index: 18 },
-  "bulk replay": { queue: 4, index: 4 },
+  batch: { queue: 32, index: 9 },
+  "bulk replay": { queue: 4, index: 2 },
 };
 
 /**
@@ -124,11 +128,11 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   // A run object creates nothing: its first write is its run (see
   // `RUN_KEY`), and it is checked to write no row of creation below.
   queue: 23,
-  index: 7,
+  index: 6,
   queuedir: 5,
   token: 3,
   tokendir: 5,
-  tag: 7,
+  tag: 6,
   schedule: 3,
   alert: 14,
   // Each also writes a `do_role` row for engines before format 32 (see

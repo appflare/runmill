@@ -1,5 +1,5 @@
 /**
- * The runs list's created-time window, resolved from three URL keys.
+ * The runs list's window on when runs were listed, resolved from three URL keys.
  *
  * `range` is a relative window ending now, written as `<n><unit>` with `m`,
  * `h`, or `d` (`"15m"`, `"7d"`). `from` and `to` are absolute instants as ISO

@@ -1,7 +1,8 @@
 /**
- * The runs list's created-time filter: one button that opens a popover with a
- * relative dial ("in the last 7 days") and an absolute range ("from X to Y"),
- * the way trigger.dev shapes the same control.
+ * The runs list's filter on when runs were listed (`since` and `until`): one
+ * button that opens a popover with a relative dial ("in the last 7 days") and
+ * an absolute range ("from X to Y"), the way trigger.dev shapes the same
+ * control.
  *
  * The two halves are radio-exclusive because they answer the same question two
  * ways. Applying the relative half clears `from` and `to`; applying the
@@ -172,7 +173,7 @@ export function CreatedFilter({
           title={disabled === true ? disabledReason : undefined}
         >
           <CalendarClock className="h-3.5 w-3.5" />
-          <span className="text-muted-foreground">Created:</span>
+          <span className="text-muted-foreground">Listed:</span>
           {window.label}
         </Button>
       </PopoverTrigger>
@@ -190,7 +191,7 @@ export function CreatedFilter({
               checked={mode === "relative"}
               onChange={() => setMode("relative")}
             />
-            <span className="text-xs font-medium">Created in the last</span>
+            <span className="text-xs font-medium">Listed in the last</span>
           </label>
 
           <div className={cn("space-y-2", mode !== "relative" && "opacity-50")}>

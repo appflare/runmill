@@ -80,7 +80,7 @@ export interface BatchesListOptions {
 
 export interface BatchGetOptions {
   /**
-   * Member runs to return with the headline, newest activity first. Defaults
+   * Member runs to return with the headline, newest listed first. Defaults
    * to 100, at most 1,000 (`MAX_LIST_LIMIT`), like a run listing. Page every
    * member with `runs.list({ batchKey })`.
    */
@@ -120,7 +120,7 @@ export type BatchDetailSource = "object" | "directory" | "index";
 /** One batch with its headline, its member runs, and its live progress. */
 export interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows in the window, newest activity first. */
+  /** Member index rows in the window, newest listed first. */
   runs: IndexRow[];
   /** Live state from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;

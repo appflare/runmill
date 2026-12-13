@@ -5,7 +5,10 @@
  * Everything here comes from the bucketed metrics endpoints, plus two small
  * run-list probes for the two counts that have to be current rather than
  * bucketed. Each cell says what it measures, because "Running" over a
- * 24 hour index and "Running" right now are different numbers.
+ * 24 hour index and "Running" right now are different numbers. Every count
+ * is of runs listed in a window, by their status now: the run index files a
+ * run under its listing time, so a run listed before the window is in none
+ * of them, however recently it changed.
  */
 import { Activity, AlertTriangle, CheckCircle2, Layers, XCircle } from "lucide-react";
 import { useQueryState } from "nuqs";
@@ -193,7 +196,7 @@ function LiveStrip({
   live: { running: number; waiting: number } | undefined;
 }) {
   const busiest = metrics?.tasks[0];
-  const probeNote = `Runs still in this status among the last 24 hours of index rows, up to ${PROBE_LIMIT}.`;
+  const probeNote = `Runs in this status now among those listed in the last 24 hours, up to ${PROBE_LIMIT}. A run listed before that is not counted, however long it has been running or waiting.`;
 
   // The cells keep their width and the strip scrolls sideways rather than
   // crushing six numbers into a phone. Nothing changes above the width where
@@ -201,23 +204,23 @@ function LiveStrip({
   return (
     <div className="flex h-14 shrink-0 items-stretch divide-x divide-border overflow-x-auto border-b border-border bg-muted/30">
       <StripCell
-        label="Running now"
+        label="Running, listed 24h"
         value={live === undefined ? "0" : live.running.toLocaleString()}
         title={probeNote}
         tone={live !== undefined && live.running > 0 ? "active" : undefined}
         pending={live === undefined}
       />
       <StripCell
-        label="Waiting now"
+        label="Waiting, listed 24h"
         value={live === undefined ? "0" : live.waiting.toLocaleString()}
         title={probeNote}
         tone={live !== undefined && live.waiting > 0 ? "warning" : undefined}
         pending={live === undefined}
       />
       <StripCell
-        label={`Failed ${range}`}
+        label={`Failed, listed ${range}`}
         value={metrics === undefined ? "0" : metrics.totals.failed.toLocaleString()}
-        title={`Runs whose last status change in the last ${range} was a failure.`}
+        title={`Runs listed in the last ${range} that failed.`}
         tone={metrics !== undefined && metrics.totals.failed > 0 ? "error" : undefined}
         pending={metrics === undefined}
       />
@@ -228,15 +231,15 @@ function LiveStrip({
         }
         title={
           busiest === undefined
-            ? `95th percentile execution time of the busiest task in the last ${range}.`
-            : `95th percentile execution time of ${busiest.taskId}, the busiest task in the last ${range}, over ${busiest.sampled.toLocaleString()} sampled runs.`
+            ? `95th percentile execution time of the busiest task, over finished runs listed in the last ${range}.`
+            : `95th percentile execution time of ${busiest.taskId}, the task with the most runs listed in the last ${range}, over ${busiest.sampled.toLocaleString()} of them that finished.`
         }
         pending={metrics === undefined}
       />
       <StripCell
-        label={`Runs ${range}`}
+        label={`Runs listed ${range}`}
         value={metrics === undefined ? "0" : totalRuns(metrics).toLocaleString()}
-        title={`Runs counted in the last ${range}, each in the bucket of its last status change.`}
+        title={`Runs listed in the last ${range}, each in the bucket it was listed in, by its status now.`}
         pending={metrics === undefined}
       />
       <StripCell
@@ -314,13 +317,13 @@ function StatTiles({ metrics, range }: { metrics: RunsMetrics; range: MetricsRan
       <StatTile
         label="Completed"
         value={totals.completed.toLocaleString()}
-        hint={`in the last ${range}`}
+        hint={`of runs listed in the last ${range}`}
         tone={totals.completed > 0 ? "success" : undefined}
       />
       <StatTile
         label="Failed"
         value={totals.failed.toLocaleString()}
-        hint={finished === 0 ? "no finished runs" : `of ${finished.toLocaleString()} finished`}
+        hint={finished === 0 ? "no finished runs" : `of ${finished.toLocaleString()} finished, listed in the last ${range}`}
         tone={totals.failed > 0 ? "error" : undefined}
       />
       <StatTile
@@ -329,18 +332,18 @@ function StatTiles({ metrics, range }: { metrics: RunsMetrics; range: MetricsRan
         hint={
           totals["pending-version"] > 0
             ? `plus ${totals["pending-version"].toLocaleString()} pending version`
-            : `in the last ${range}`
+            : `of runs listed in the last ${range}`
         }
       />
       <StatTile
         label="Success rate"
         value={finished === 0 ? "n/a" : `${Math.round((totals.completed / finished) * 100)}%`}
-        hint="completed of finished"
+        hint={`completed of finished, listed in the last ${range}`}
       />
       <StatTile
         label="Busiest task"
         value={busiest === undefined ? "none" : busiest.taskId}
-        hint={busiest === undefined ? `no runs in the last ${range}` : `${busiest.runs.toLocaleString()} runs`}
+        hint={busiest === undefined ? `no runs listed in the last ${range}` : `${busiest.runs.toLocaleString()} runs listed`}
       />
       <StatTile
         label={`Peak ${bucketLabel(metrics.bucketMs)} bucket`}
@@ -375,7 +378,7 @@ function TaskDurations({ metrics, range }: { metrics: RunsMetrics; range: Metric
 
       {rows.length === 0 ? (
         <p className="py-6 text-center text-xs text-muted-foreground">
-          No task ran in the last {range}.
+          No run listed in the last {range} has finished.
         </p>
       ) : (
         // The five columns need more width than a phone has, so the table
@@ -418,6 +421,10 @@ function TaskDurations({ metrics, range }: { metrics: RunsMetrics; range: Metric
         </div>
       )}
 
+      <p className="mt-2 text-[11px] text-muted-foreground">
+        Durations sample finished runs listed in the last {range}: a run listed before
+        it, or still running, is not in them.
+      </p>
       {metrics.tasks.length > rows.length && (
         <p className="mt-2 text-[11px] text-muted-foreground">
           Showing the {rows.length} busiest of {metrics.tasks.length} tasks.
@@ -425,9 +432,9 @@ function TaskDurations({ metrics, range }: { metrics: RunsMetrics; range: Metric
       )}
       {metrics.truncated && (
         <p className="mt-2 text-[11px] text-muted-foreground">
-          At least one task ran more than {metrics.sampleCap.toLocaleString()} times in this
-          range, so its percentiles come from the newest {metrics.sampleCap.toLocaleString()}{" "}
-          samples. Run counts stay exact.
+          At least one task finished more than {metrics.sampleCap.toLocaleString()} runs listed
+          in this range, so its percentiles come from the newest listed{" "}
+          {metrics.sampleCap.toLocaleString()}. Run counts stay exact.
         </p>
       )}
     </section>
@@ -647,16 +654,18 @@ export function MetricsPage() {
               points={toAreaPoints(metrics)}
               height={220}
               unitLabel={`runs per ${bucketLabel(metrics.bucketMs)}`}
-              emptyNote={`No runs in the last ${range} yet`}
+              emptyNote={`No runs listed in the last ${range} yet`}
               formatBucket={formatClockTime}
               formatTooltip={(at) =>
                 `${formatClockTime(at)} to ${formatClockTime(at + metrics.bucketMs)}`
               }
-              ariaLabel={`Runs by status over the last ${range}, stacked by status`}
+              ariaLabel={`Runs listed over the last ${range}, stacked by their status now`}
             />
           )}
           <p className="mt-2 text-[11px] text-muted-foreground">
-            Each run counts once, in the bucket holding its last status change.
+            Each run counts once, in the bucket it was listed in, by its status now. A run
+            is listed when it first appears in the runs list: within moments of being
+            triggered, or when it starts if it was delayed or waited in a queue.
           </p>
         </section>
 
@@ -675,7 +684,7 @@ export function MetricsPage() {
         {metrics !== undefined && totalRuns(metrics) === 0 && metrics.tasks.length === 0 && (
           <EmptyState
             icon={Activity}
-            title={`No runs in the last ${range}`}
+            title={`No runs listed in the last ${range}`}
             description="Trigger a task and this page fills in on the next poll. The charts keep their frame so the shape of the range stays readable."
           />
         )}
