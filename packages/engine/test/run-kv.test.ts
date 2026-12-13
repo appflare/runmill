@@ -214,14 +214,34 @@ describe("a run object's format", () => {
       format: ENGINE_FORMAT_VERSION,
       pruneAt: held.alarm,
     });
-    // The first start turns it into the run, born canceled and named.
+    // The first start turns it into the run, born canceled and named, and
+    // keeps the stub's expiry.
     const snap = await stub.start({ env: envName, runId, taskId: "simple", payload: superjson.stringify({ n: 1 }) });
     expect(snap.status).toBe("canceled");
     expect(await runInDurableObject(raw(env.RUNMILL, name), async (_i, state) => readRun(state))).toMatchObject({
       format: ENGINE_FORMAT_VERSION,
       env: envName,
       id: runId,
+      pruneAt: held.alarm,
     });
+  });
+
+  it("is not made by a completion that reaches an object with no run", async () => {
+    const envName = `kv-nokeep-${++seq}`;
+    const runId = `run_kvnokeep${seq}` as RunId;
+    const name = runDOName(envName, runId);
+    const stub = raw(env.RUNMILL, name) as unknown as RunStub;
+    // The object holds a cancel that came before its run, and no run; a
+    // call that addressed it since named it in memory, so a completion
+    // reaches it. (One that reaches a fresh object is refused before.)
+    await stub.cancel();
+    await stub.recordChildren({ env: envName, runId, children: [] });
+    const before = await holdings(env.RUNMILL, name);
+    // A child's completion, which a run would keep for a wait it has not made.
+    expect(await stub.completeWaitpoint(`$child:run_kvnokeepchild${seq}`, superjson.stringify(1), { keepIfEarly: true })).toBe(
+      false
+    );
+    expect(await holdings(env.RUNMILL, name)).toEqual(before);
   });
 
   it("expires on its alarm even after a call named the object in memory", async () => {
