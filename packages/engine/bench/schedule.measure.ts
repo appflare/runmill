@@ -24,7 +24,6 @@ import {
   shardIndexFor,
   SCHEDULE_DIR_SHARDS,
 } from "../src/index";
-import { runInDurableObject } from "cloudflare:test";
 import { fmt, instrument, seed, stub, take, topOf, type Counts } from "./lib";
 
 const SCHEDULES = 100_000;
@@ -79,23 +78,15 @@ describe("dynamic schedule cost at 100,000 schedules over 10,000 owners", () => 
       taskId: "noop",
       nextTick: now + 86_400_000,
       until: now + 86_400_000,
+      version: 0,
     });
-    const hubColumns = await runInDurableObject(stub(hubName), async (_i, state) =>
-      state.storage.sql
-        .exec(`SELECT name FROM pragma_table_info('schedule_registry')`)
-        .toArray()
-        .map((r) => String((r as { name: string }).name))
-    );
-    const leased = hubColumns.includes("due_at");
     await seed(
       hubName,
-      leased
-        ? `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at, due_at) VALUES (?, 'noop', ?, ?, ?)`
-        : `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at) VALUES (?, 'noop', ?, ?)`,
+      `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at, due_at, version) VALUES (?, 'noop', ?, ?, ?, 0)`,
       SCHEDULES,
       (i) => {
         const at = now + 86_400_000 + i * 1000;
-        return leased ? [`noop::${id(i)}`, at, now, at] : [`noop::${id(i)}`, at, now];
+        return [`noop::${id(i)}`, at, now, at];
       }
     );
     const mine = Array.from({ length: SCHEDULES / OWNERS }, (_, k) => 42 + k * OWNERS);
@@ -208,7 +199,7 @@ describe("dynamic schedule cost at 100,000 schedules over 10,000 owners", () => 
     const middle = await everything({ taskId: "noop", id: id(SCHEDULES / 2) });
 
     const out = [
-      `registry=${SCHEDULES}${leased ? " (leases)" : ""} schedules=${SCHEDULES} owners=${OWNERS} shards=${SCHEDULE_DIR_SHARDS} page=${PAGE}`,
+      `registry=${SCHEDULES} schedules=${SCHEDULES} owners=${OWNERS} shards=${SCHEDULE_DIR_SHARDS} page=${PAGE}`,
       line("create: schedule object", create.schedule),
       line("create: directory shard", create.shard),
       line("create: owner directory", create.owner),

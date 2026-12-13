@@ -19,7 +19,6 @@ From this folder:
 ```sh
 ../../../node_modules/.bin/vitest run --config vitest.config.ts index.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts queue.measure.ts
-../../../node_modules/.bin/vitest run --config vitest.config.ts migrate.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts metrics.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts schedule.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts lanecheck.measure.ts
@@ -48,8 +47,7 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
 - `queue.measure.ts`, first case: a queue shard whose `idem` table holds K
   keys, per dispatched run, with every second run carrying a user idempotency
   key. `steady` has every stored key live. `draining` has every stored key
-  expired, which is an engine that never purged keys meeting a version that
-  does.
+  expired, so the shard's cleanup has a backlog to purge.
 - `queue.measure.ts`, second case: a queue shard with K pending items, per
   enqueue of a delayed item. `delayed`: none are due yet. `due-full-lane`: all
   are due but the only lane is at its concurrency limit. `due-many-lanes`: the
@@ -64,16 +62,6 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   (`BENCH_LANES`, default 20,000), per enqueue of a delayed item, with time
   per enqueue. `full-due`: every lane is at its limit with two due items
   behind it. `delayed`: every lane holds one item that is not due yet.
-- `migrate.measure.ts`: time and rows for upgrading a v25 object that holds K
-  rows in each of `index_run` (one in ten started by a schedule), `idem` and
-  `queue_item` to storage v26; time
-  and rows for upgrading a v29 queue shard holding K items to v30, which
-  builds its lane records (`few`: about 100 lanes, `many`: one lane per ten
-  items); the extra rows a new object writes when it bootstraps to v30
-  rather than v29; and, through the object's own transaction, the rows and
-  bytes of an object's first wake at the current version: a fresh object, and
-  one at v25 with nothing in its tables.
-
 - `lanecheck.measure.ts`: the lane record check on a queue shard with many
   lanes (`BENCH_CHECK_LANES`, default 196,000, with `BENCH_CHECK_PER` items
   each, default 10): rows read and time per share a dispatch runs, how many

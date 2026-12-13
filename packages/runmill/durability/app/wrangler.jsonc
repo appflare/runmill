@@ -1,9 +1,9 @@
 {
   // The Worker name and the Durable Object class name together decide the
   // local namespace id, and therefore which directory under
-  // .wrangler/state/v3/do a process opens. The upgrade campaign depends on
-  // two different builds agreeing on both, so neither may be changed without
-  // reading packages/runmill/durability/README.md first.
+  // .wrangler/state/v3/do a process opens. A campaign restarts a process on
+  // the same state and must find the same objects there, so neither may be
+  // changed without reading packages/runmill/durability/README.md first.
   "name": "runmill-durability",
   "main": "worker.ts",
   "compatibility_date": "2025-08-01",

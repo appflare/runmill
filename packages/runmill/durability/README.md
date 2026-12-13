@@ -51,7 +51,6 @@ lib/
 control-alarm.ts            does the kill kill workerd; do alarms survive
 control-touch.ts            which call revives which stuck object
 campaign-a.ts               kill and restart convergence
-campaign-b.ts               upgrade mid-flight, v17 to v18 and back
 campaign-c.ts               retention vacuum under restart pressure
 ```
 
@@ -76,14 +75,6 @@ bun packages/runmill/durability/campaign-a.ts --cycles=5 --port=8830 --fresh
 #   --cycles=N  --port=N  --state=DIR  --out=DIR  --seed=N  --fresh
 #   Artifacts: /tmp/runmill-dur/campaign-a/{results.json,driver.log,wrangler.log}
 #   Exit code is non-zero when any HARD violation fired.
-
-# B: upgrade mid-flight. Needs the old worktree first.
-git worktree add /tmp/runmill-old 152392c9
-(cd /tmp/runmill-old && bun install)
-bun packages/runmill/durability/campaign-b.ts
-#   Artifacts: /tmp/runmill-dur/campaign-b/{results.json,driver.log,old-1.log,new-1.log,old-2.log}
-#   Copies app/ into the old worktree itself; nothing to do by hand.
-git worktree remove --force /tmp/runmill-old
 
 # C: retention vacuum under restart pressure.
 bun packages/runmill/durability/campaign-c.ts
@@ -140,36 +131,6 @@ Note what did **not** change: local `wrangler dev` still never re-schedules a
 persisted alarm after a restart, so under this harness the recovery paths above
 still need something to arm the first alarm. What changed is that the recovery
 exists at all, and that the run and batch cases now have one.
-
-## Campaign B
-
-Builds mid-flight state on the checkpoint engine (storage v17), kills it, and
-brings up HEAD (v18) on the same state directory.
-
-**The campaign is void unless both builds address the same objects**, so that
-is checked from disk before anything else. `wrangler dev --persist-to DIR`
-stores objects at `DIR/v3/do/<worker-name>-<class-name>/<id>.sqlite`, so two
-builds share objects exactly when they agree on the Worker name and the class
-name. Both configs say `runmill-durability` and `Runmill`. The campaign asserts
-that exactly one namespace directory exists after both builds have run, that
-HEAD created no second directory, and that HEAD can read a run the old engine
-created. If any of those fail it reports the campaign void rather than
-continuing.
-
-The fixture app is copied into the old worktree verbatim. That is safe because
-the SDK surface did not move between the checkpoint and HEAD: the diff over
-`packages/runmill/src` touches only `src/test/index.ts`, which the fixture does
-not import.
-
-Migration evidence comes from the SQLite files, not from a log line. Every
-engine object carries `_rm_meta` with `format_version`, `do_role`, and
-`do_key`, so the campaign snapshots every object before the upgrade, again at
-the new engine's boot, and again after touching everything, and diffs the
-versions.
-
-Phase 3 puts the old engine back on the migrated storage to exercise
-`ensureFormat`'s reject-newer contract, records verbatim what it does to each
-probe, and then re-reads the files to confirm the refusal changed nothing.
 
 ## Campaign C
 

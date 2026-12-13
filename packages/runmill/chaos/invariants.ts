@@ -597,7 +597,7 @@ export async function checkInvariants(
           { queue: name, shard, stats }
         );
       }
-      // The lane records admission reads (storage v30) agree with the items.
+      // The lane records admission reads (`queue_lane`) agree with the items.
       // A count too high starves a lane and one too low runs it over its
       // limit, so a disagreement is a correctness failure even when the
       // drain happened to finish.
