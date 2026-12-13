@@ -400,6 +400,63 @@ describe("bulk targets acted on at once", () => {
     expect(chaosPeakInFlight(testEnv)["run.cancel"]).toBe(4);
   });
 
+  it("recounts at the next tick when a tick could not add up what it wrote", { timeout: 90_000 }, async () => {
+    // Four ticks of twelve. The second tick writes its twelve outcomes and
+    // then fails to add them to the counters, and throws. The counters lag
+    // the members until the next tick, which recounts them, rather than
+    // until the action completes.
+    const wide = env.RUNMILL_BULK_WIDE;
+    arm({ rate: 1, modes: ["delay"], delayMs: 600, roles: ["run"], methods: ["cancel"] });
+    const bulkId = await startBulk(wide, "cancel", unstarted(48));
+    const kick = () =>
+      bulkOf(wide, bulkId)
+        .kickBulk({ env: testEnv, bulkId })
+        .then(
+          (r) => r!,
+          (err: unknown) => (err instanceof Error ? err.message : String(err))
+        );
+    const first = await kick();
+    expect(first).toMatchObject({ status: "acting", done: 12 });
+    await faultOnce(wide, bulkId, "UPDATE bulk_meta SET done = done +");
+    expect(await kick()).toContain("SQLITE_NOMEM");
+    const lagging = (await bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }))!;
+    expect(lagging.done).toBe(12);
+    expect((await membersOf(wide, bulkId)).filter((m) => m.state === "done")).toHaveLength(24);
+    const third = await kick();
+    expect(third).toMatchObject({ status: "acting", done: 36 });
+    expect((await driven(wide, bulkId)).done).toBe(48);
+  });
+
+  it("recounts on the first tick after a reset cut off a tick's add", { timeout: 90_000 }, async () => {
+    // The first target's cancel answers at once and the rest take a while,
+    // so its outcome is written while three calls are still out. A reset
+    // then loses the tick before it adds up what it wrote. The counters lag
+    // the members, never lead them, and the new instance's first tick
+    // recounts them.
+    const wide = env.RUNMILL_BULK_WIDE;
+    const ids = unstarted(24);
+    arm({
+      rate: 1,
+      modes: ["delay"],
+      delayMs: 1_500,
+      targets: ids.slice(1).map((id) => runDOName(testEnv, id)),
+      methods: ["cancel"],
+    });
+    const bulkId = await startBulk(wide, "cancel", ids);
+    await waitFor(
+      () => membersOf(wide, bulkId),
+      (members) => members[0]!.state === "done"
+    );
+    await reset(wide, bulkId);
+    const behind = (await bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }))!;
+    expect(behind.done).toBe(0);
+    // The new instance's first tick acts on twelve more and recounts, so it
+    // counts the one the reset left uncounted.
+    const next = (await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId }))!;
+    expect(next).toMatchObject({ status: "acting", done: 13 });
+    expect((await driven(wide, bulkId)).done).toBe(24);
+  });
+
   it("keeps its counters equal to its members as outcomes arrive out of order", { timeout: 90_000 }, async () => {
     // Each call is either held a while and answered, or answered at once with
     // an error the engine does not retry, by the dice, so targets finish done

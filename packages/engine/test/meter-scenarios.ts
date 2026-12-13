@@ -24,6 +24,7 @@ import {
   queueDOName,
   runDOName,
   scheduleDOName,
+  setChaosInjector,
   shardOf,
   tokenDOName,
   type AppManifest,
@@ -343,6 +344,36 @@ export async function bulkCancelOf(n: number, ns: Ns = env.RUNMILL_METER): Promi
     await sleep(25);
   }
   await settle(e, () => true, "bulk cancel");
+  return meter.rows(e);
+}
+
+/**
+ * The ticks of a bulk cancel of `n` ids, counted from its first tick until
+ * it has completed, with every cancel answered without reaching a run object
+ * (chaos `unreached`) so thousands of targets cost no objects. The rows each
+ * tick reads on the action's own object are what this is for; the outcomes
+ * themselves are all `failed`, which reads the same as any other.
+ */
+export async function bulkTicksOf(n: number, ns: Ns = env.RUNMILL_METER): Promise<MeterRow[]> {
+  const e = freshEnv("bulkread");
+  const bulkId = newBulkId();
+  const bulk = () =>
+    stub<{ createBulk(a: unknown): Promise<unknown>; bulkRecord(a: unknown): Promise<{ status: string } | undefined> }>(
+      ns,
+      bulkDOName(e, bulkId)
+    );
+  setChaosInjector(e, { seed: 1, rate: 1, modes: ["unreached"], roles: ["run"], methods: ["cancel"] });
+  try {
+    await bulk().createBulk({ env: e, bulkId, kind: "cancel", runIds: Array.from({ length: n }, () => newRunId()) });
+    meter.reset();
+    const deadline = Date.now() + 120_000;
+    while ((await bulk().bulkRecord({ env: e, bulkId }))?.status !== "completed") {
+      if (Date.now() > deadline) throw new Error("meter: bulk ticks did not complete");
+      await sleep(50);
+    }
+  } finally {
+    setChaosInjector(e, undefined);
+  }
   return meter.rows(e);
 }
 

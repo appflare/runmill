@@ -304,7 +304,16 @@ describe("bulk selection actions", () => {
 
   it("deduplicates a selection that names the same run twice", { timeout: 30_000 }, async () => {
     const runId = await parked("dedupe");
-    const bulkId = await startBulk("cancel", { runIds: [runId, runId, runId] });
+    const bulkId = newBulkId();
+    // The record the creation returns counts one, before any tick has had a
+    // chance to recount it.
+    const created = await stub<BulkStub>(bulkDOName(testEnv, bulkId)).createBulk({
+      env: testEnv,
+      bulkId,
+      kind: "cancel",
+      runIds: [runId, runId, runId],
+    });
+    expect(created.matched).toBe(1);
     const record = await finished(bulkId);
     // Three ids, one run: the action acts once and counts once.
     expect(record.matched).toBe(1);

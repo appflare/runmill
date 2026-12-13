@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { setRunRowCheck } from "../src/index";
 import {
   bulkCancelOf,
+  bulkTicksOf,
   tokenWaitEnds,
   appResidentTokenWait,
   appSteps,
@@ -124,6 +125,14 @@ const SHARED_BUDGET: Record<string, Record<string, number>> = {
  * brings the next tick, plus the status write that completes it.
  */
 const BULK_ACT_BUDGET = { perTarget: 2, perTick: 2, completion: 1 };
+
+/**
+ * Rows a bulk tick reads on the action's own object, at the default chunk of
+ * 100, whatever the action's size: the chunk's members, one row for each
+ * outcome written and each abort check, and the record. The first tick an
+ * instance runs and the last are not held to it, as they recount.
+ */
+const BULK_TICK_READ_BUDGET = 310;
 
 /**
  * Rows a run's park and resume write to its queue shard, warm: the parked
@@ -288,6 +297,21 @@ describe("row-write budget", () => {
     expect(written, `acting on ${targets} targets wrote ${written} rows to the action: ${report}`).toBeLessThanOrEqual(
       BULK_ACT_BUDGET.perTarget * targets + BULK_ACT_BUDGET.perTick * ticks + BULK_ACT_BUDGET.completion
     );
+  });
+
+  it("a bulk action's tick reads a few hundred rows however large the action", { timeout: 180_000 }, async () => {
+    // 10,000 targets at 100 a tick is 100 ticks. The first tick an instance
+    // runs and the one that completes the action recount the members, which
+    // reads every one of them; every tick between reads its chunk and a fixed
+    // handful besides.
+    const rows = (await bulkTicksOf(10_000)).filter((r) => r.role === "bulk" && r.entry === "alarm");
+    const perTick = new Map<number, number>();
+    for (const r of rows) perTick.set(r.entryId, (perTick.get(r.entryId) ?? 0) + r.read);
+    const ticks = [...perTick.entries()].sort((a, b) => a[0] - b[0]).map(([, read]) => read);
+    expect(ticks.length).toBeGreaterThanOrEqual(100);
+    const between = ticks.slice(1, -1);
+    console.log(`bulk rows read per tick at 10,000 members: first ${ticks[0]}, between ${Math.min(...between)}..${Math.max(...between)}, last ${ticks.at(-1)}`);
+    expect(Math.max(...between), `rows read per tick: ${JSON.stringify(ticks)}`).toBeLessThanOrEqual(BULK_TICK_READ_BUDGET);
   });
 
   it("a park and resume write to the queue within budget", async () => {

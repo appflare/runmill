@@ -15929,6 +15929,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #bulkTick: Promise<void> | undefined;
 
     /**
+     * Whether this instance has recounted the action's counters, or moved them
+     * only by adds that landed since it did. A reset clears it with the rest
+     * of the instance, and a failed add clears it (see `#settleBulkIfDone`).
+     */
+    #bulkCountsChecked = false;
+
+    /**
      * Wait until this instance has no bulk tick running, whatever it ended
      * in: a tick that threw is the alarm's to retry, not the waiter's. The
      * caller goes on with no await between this and its decision, so no tick
@@ -16158,7 +16165,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         ended = await Promise.allSettled(workers);
       } finally {
-        this.#addBulkCounts(counted);
+        try {
+          this.#addBulkCounts(counted);
+        } catch (err) {
+          // The outcomes are written and the counters are behind them: the
+          // next settle recounts.
+          this.#bulkCountsChecked = false;
+          throw err;
+        }
       }
       const thrown = ended.find((end): end is PromiseRejectedResult => end.status === "rejected");
       if (thrown !== undefined) throw thrown.reason;
@@ -16298,14 +16312,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * failed` equals `matched` however the action ended.
      */
     async #settleBulkIfDone(): Promise<void> {
-      // Counters are never load-bearing for correctness. Before an action is
-      // finalized its meta row is checked against the members themselves, so a
-      // bump that never landed cannot finish an action with totals that do not
-      // add up.
-      this.#repairBulkCounters();
       const meta = this.#bulkRow();
       if (meta === undefined) return;
       if (meta.status === "completed" || meta.status === "aborted") return;
+      // Counters are never load-bearing for correctness, and they are
+      // recounted from the members only when they may be wrong, since a
+      // recount reads every member: before the action is finalized, so a
+      // count a tick lost cannot finish it with totals that do not add up; on
+      // the first settle an instance runs, which covers a tick a reset cut
+      // off before it added up what it wrote; and after a tick whose add
+      // failed (`#drainBulkAct`). Between them a tick reads its chunk and a
+      // handful of rows besides. Until a recount the counters can only lag
+      // the members, since an add counts only writes that decided a pending
+      // member, so the progress they show never moves backwards.
+      const finalizing = meta.aborting || (meta.status === "acting" && !this.#bulkHasPending());
+      if (finalizing || !this.#bulkCountsChecked) this.#repairBulkCounters();
+      this.#bulkCountsChecked = true;
       const now = this.#now();
       if (meta.aborting) {
         // One transaction, because the three statements are coupled: the sweep
@@ -16340,7 +16362,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#publishBulk();
         return;
       }
-      if (meta.status !== "acting" || this.#pendingBulkMembers() > 0) return;
+      if (!finalizing) return;
       this.#sql.exec(
         `UPDATE bulk_meta SET status = 'completed', finished_at = ?, updated_at = ?`,
         now,
@@ -16361,7 +16383,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (meta === undefined) return;
       const more =
         meta.status === "resolving" ||
-        (meta.status === "acting" && this.#pendingBulkMembers() > 0);
+        (meta.status === "acting" && this.#bulkHasPending());
       if (more) await this.#setAlarm(Date.now() + waitMs);
     }
 
@@ -16379,8 +16401,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .exec(`SELECT COALESCE(MAX(ordinal), -1) + 1 AS n FROM bulk_member`)
           .toArray()[0]!.n
       );
+      let added = 0;
       for (const target of targets) {
-        this.#sql.exec(
+        const insert = this.#sql.exec(
           `INSERT OR IGNORE INTO bulk_member (ordinal, run_id, task_id, state, updated_at)
            VALUES (?, ?, ?, 'pending', ?)`,
           ordinal,
@@ -16388,12 +16411,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           target.taskId ?? null,
           now
         );
+        insert.toArray();
+        if (insert.rowsWritten > 0) added++;
         ordinal++;
       }
-      this.#sql.exec(
-        `UPDATE bulk_meta SET matched = (SELECT COUNT(*) FROM bulk_member), updated_at = ?`,
-        now
-      );
+      // Added to rather than counted, which would read every member on every
+      // slice a filter resolves.
+      this.#sql.exec(`UPDATE bulk_meta SET matched = matched + ?, updated_at = ?`, added, now);
     }
 
     /**
@@ -16431,6 +16455,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return write.rowsWritten > 0 && counts;
     }
 
+    /** Whether any member is still pending: one row read, not a count. */
+    #bulkHasPending(): boolean {
+      return this.#sql.exec(`SELECT 1 FROM bulk_member WHERE state = 'pending' LIMIT 1`).toArray().length > 0;
+    }
+
     #pendingBulkMembers(): number {
       return Number(
         this.#sql
@@ -16446,8 +16475,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * A member's `state` is its outcome, so the whole recount is one
      * `GROUP BY state` covered by `bulk_member_state`, plus the row count for
-     * `matched`. That is cheap enough to run on every settle: it reads an index, never a member payload, and returns at
-     * most four rows however many targets the action holds.
+     * `matched`. It reads an index, never a member payload, but it reads one
+     * index row per member, so it runs only when the counters may be wrong
+     * (`#settleBulkIfDone`).
      *
      * Returns true when it changed anything, so callers can republish.
      */
