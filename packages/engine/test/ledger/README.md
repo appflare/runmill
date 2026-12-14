@@ -51,7 +51,10 @@ It exits 1 when a billed unit regresses, 2 when it could not measure.
 measures it: `vitest.ledger.config.ts`, `test/meter.ts`,
 `test/meter-scenarios.ts` and this folder, tasks included (`worker.ts`). Only
 the engine under them differs. The base's own copies are put back afterwards
-in a checkout `compare` did not make. If a later ledger uses engine exports
+in a checkout `compare` did not make. Since the candidate's code then judges
+both sides, `compare` lists the files of that code that differ from the
+base's own, first thing in `compare.md` and on stdout ("harness differs from
+base: ..."), so a loosened budget or changed scenario is visible. If a later ledger uses engine exports
 the base lacks, the base side fails to build and `compare` says so; measure
 the two with `run` from each tree and use `diff` instead.
 

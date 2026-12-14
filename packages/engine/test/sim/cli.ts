@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { git, withBaseTree } from "../compare-tree";
+import { git, harnessNotice, withBaseTree } from "../compare-tree";
 import {
   DEFAULT_COMPRESSION,
   SIM_MARKER,
@@ -157,10 +157,11 @@ function run(opts: Opts): number {
   return checks.some((c) => c.verdict === "fail") ? 1 : 0;
 }
 
-function report(base: SimResult[], cand: SimResult[], out: string): number {
+function report(base: SimResult[], cand: SimResult[], out: string, harnessDiffers?: string[]): number {
   const result = compareResults(base, cand);
-  const md = formatComparison(result, base, cand);
-  write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions }, md);
+  const notice = harnessDiffers === undefined ? [] : [`**${harnessNotice(harnessDiffers)}**`, ""];
+  const md = [...notice, formatComparison(result, base, cand)].join("\n");
+  write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions, harnessDiffers }, md);
   console.log(md);
   process.stderr.write(`wrote ${join(out, "compare.json")} and ${join(out, "compare.md")}\n`);
   return result.regressions.length > 0 ? 1 : 0;
@@ -190,12 +191,12 @@ function compare(opts: Opts): number {
       tag: "runmill-sim",
       check: checkHooks,
     },
-    (base, ref) => {
+    (base, ref, differs) => {
       // One side after the other, never together: both share the machine's
       // cores, and a side measured while the other runs is measured slower.
       const baseResults = measure(base, list, `base ${ref}`);
       const candResults = measure(ROOT, list, "candidate (working tree)");
-      return report(baseResults, candResults, outOf(opts));
+      return report(baseResults, candResults, outOf(opts), differs);
     }
   );
 }

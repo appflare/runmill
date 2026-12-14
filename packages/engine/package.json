@@ -9,7 +9,7 @@
     "./id": "./src/id.ts"
   },
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run && bun test ./test/compare.bun.test.ts",
     "typecheck": "tsc --noEmit",
     "ledger": "bun test/ledger/cli.ts run",
     "ledger:compare": "bun test/ledger/cli.ts compare",

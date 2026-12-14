@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { git, sh, withBaseTree } from "../compare-tree";
+import { git, harnessNotice, sh, withBaseTree } from "../compare-tree";
 import { cheaper, compareLedgers, formatComparison, formatLedger, keyOf, LEDGER_MARKER, type Ledger } from "./report";
 
 /** This checkout's engine package. */
@@ -115,9 +115,10 @@ const comparison = (baseLedger: Ledger, candLedger: Ledger, opts: Map<string, st
   compareLedgers(baseLedger, candLedger, { thresholdPct: thresholdOf(opts), allow: allowOf(opts) });
 
 /** Print and write the comparison of two ledgers; the exit code is 1 on a regression. */
-function report(baseLedger: Ledger, candLedger: Ledger, opts: Map<string, string | true>, out: string): number {
+function report(baseLedger: Ledger, candLedger: Ledger, opts: Map<string, string | true>, out: string, harnessDiffers?: string[]): number {
   const result = comparison(baseLedger, candLedger, opts);
-  const text = formatComparison(result, baseLedger, candLedger);
+  const notice = harnessDiffers === undefined ? [] : [`**${harnessNotice(harnessDiffers)}**`, ""];
+  const text = [...notice, formatComparison(result, baseLedger, candLedger)].join("\n");
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, "compare.md"), `${text}\n`);
   console.log(text);
@@ -149,7 +150,7 @@ function compare(opts: Map<string, string | true>): number {
       harness: HARNESS,
       tag: "runmill-ledger",
     },
-    (base, ref) => {
+    (base, ref, differs) => {
       let baseLedger = measure(base, only, `base ${ref}`);
       let candLedger = measure(ROOT, only, "candidate (working tree)");
       // A timer that races the work it backs up can add a request to one
@@ -165,7 +166,7 @@ function compare(opts: Map<string, string | true>): number {
       write(out, "base", baseLedger);
       write(out, "candidate", candLedger);
       process.stderr.write(`wrote base.json, base.md, candidate.json and candidate.md to ${out}\n`);
-      return report(baseLedger, candLedger, opts, out);
+      return report(baseLedger, candLedger, opts, out, differs);
     }
   );
 }

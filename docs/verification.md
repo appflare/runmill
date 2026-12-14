@@ -87,6 +87,12 @@ a base older than Layer 2 is refused with a message. Until Layer 2 is on
 `main`, pass `--base` the commit your branch started from if that commit has
 the hooks.
 
+The candidate's harness judges both sides, so a change that loosens a
+threshold or edits a scenario passes itself. Both compares (this one and
+Layer 1's) therefore list the harness files that differ from the base's own
+copies, first thing in `compare.md` and on stdout: "harness differs from
+base: ...". Read those diffs before trusting a pass.
+
 ### What it runs
 
 Three scenarios, the deployed A/B's two queue shapes, each in its own
