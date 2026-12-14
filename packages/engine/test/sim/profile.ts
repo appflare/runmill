@@ -275,7 +275,7 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       queue: "flat100",
       shards: 1,
       slots: 100,
-      load: { mode: "open", rate: 500, preload: 0, runs: 2_400, seconds: 60 },
+      load: { mode: "closed", concurrency: 32, preload: 0, runs: 2_400, seconds: 60 },
       compression: 1,
       latency: cloudLat,
       physics: cloudPhysics,
