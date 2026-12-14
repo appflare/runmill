@@ -21,6 +21,14 @@ Write commit messages as [Conventional Commits](https://www.conventionalcommits.
 - The local Layer 1 and Layer 2 checks come first. A deployed A/B is for confirming a result that already holds locally, not for searching.
 - `ab.ts estimate` and `--dry-run` are free and never contact Cloudflare. If a run was interrupted, `ab.ts sweep` deletes its leftovers and nothing else.
 
+## Performance claims
+
+See `docs/verification.md`.
+
+- A performance claim (faster, cheaper, more throughput) must include the output of both local compares: `bun run ledger:compare` (Layer 1, cost per run) and `bun run sim:compare` (Layer 2, behaviour under sustained load), run from `packages/engine`.
+- Label any local in-process throughput or latency number as a proxy. Every object runs in one workerd thread with no network between them, so such numbers hide latency-bound serial work, timeouts, and memory growth. A change once measured 50 to 100% faster that way and collapsed when deployed.
+- Engine code that adds a recovery or pacing interval routes it through `scaledMs`, a collection held in memory that can grow with load notes its size with `noteGauge`, and a call to another object goes through `#stubFor`. The load simulation sees nothing else.
+
 ## Pull requests
 
 Merge with a merge commit. Do not squash and do not rebase away commits: the history of a pull request is kept.

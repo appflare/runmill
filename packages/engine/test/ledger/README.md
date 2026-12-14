@@ -117,8 +117,10 @@ ledger:budget` and commit it with the cut.
 ## What it cannot tell you
 
 - Latency, throughput, or where a single object saturates: the counts are the
-  same however fast or slow the runtime is. That is the next layer.
-- Memory or CPU time, and so duration charges: also later layers.
+  same however fast or slow the runtime is. That is Layer 2, the load
+  simulation (`bun run sim:compare`; see `docs/verification.md`).
+- Memory or CPU time, and so duration charges: the simulation counts the
+  in-memory collections that note themselves, nothing measures bytes.
 - The cost of traffic shapes it does not reproduce. Locally an object
   answers in well under a millisecond, so the flood never builds a line on
   its queue: every run starts as it is stored. Deployed, runs wait, and a

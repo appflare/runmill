@@ -188,7 +188,8 @@ so a new one shows up as itself the first time it happens.
 A local benchmark once showed a change +50-100% faster. Deployed side by side
 on Cloudflare it was 2-10x slower at completing runs under load and ~17% more
 expensive per run. `ab.ts` automates the deployed comparison, because that is
-the only number worth trusting.
+the only number worth trusting. It is the third of three layers; run the two
+free local ones first (`docs/verification.md`).
 
 **Agents: never run `ab.ts run` or `ab.ts probe`, and never create or edit the
 allowance file, without the user's explicit approval in the conversation.**
