@@ -4275,12 +4275,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * discards.
      */
     async #startReply(served: boolean, lease: number | undefined, brief?: boolean): Promise<StartReply> {
-      if (this.#inlineIndexNeeded && this.#inlineFinishNeeded) {
-        await Promise.all([this.#flushInlineIndex(), this.#flushInlineFinish()]);
-      } else {
-        await this.#flushInlineIndex();
-        await this.#flushInlineFinish();
-      }
+      await this.#flushInlineIndex();
+      await this.#flushInlineFinish();
       if (brief) {
         const run = this.#loadRun();
         const status = run?.status ?? "running";
@@ -10545,6 +10541,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (!deletedAny) return;
       if (fastDispatched) {
+        // Proactively reset `#chain` via an immediate alarm while all slots stay
+        // full, so pure-drain backlogs cycle 0 -> 2 -> 4 -> 6 -> 0 without ever
+        // pausing to drain slots to zero or dumping a full shard into one alarm.
+        if (dispatchChain >= DISPATCH_CHAIN_MAX - 2 && toKick.length > 0) {
+          await this.#armQueueAlarm(Date.now() + 1);
+        }
         const leaseTimeoutMs = scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS);
         const lostDispatchMs = this.#lostDispatchMs(leaseTimeoutMs);
         const alarmCovered =
