@@ -6048,6 +6048,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const { env, at: name, key, row } = this.#indexWriteSpec(run);
       const listedAt = row.listedAt;
       let landed = true;
+      let indexCleaned = false;
       const writeIndex = async () => {
         try {
           await retryDOCall(() => {
@@ -6061,6 +6062,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         if (this.#runGone()) {
           // Deleted while the write was out: the row it put there is no one's.
+          indexCleaned = true;
           try {
             await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt));
           } catch (err) {
@@ -6075,7 +6077,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // Write the index row and every tag object in parallel: they are
       // independent Durable Objects, and each drops writes older than the row
-      // it holds.
+      // it holds. If the run is deleted while any branch is still in flight,
+      // clean up every branch that returned before `#runGone()` flipped.
+      const cleanedTags = new Set<string>();
       await Promise.all([
         writeIndex(),
         ...run.tags.map(async (tag) => {
@@ -6085,6 +6089,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               return stub.upsertTagRun({ env, key: tag, row });
             });
             if (this.#runGone()) {
+              cleanedTags.add(tag);
               await retryDOCall(() =>
                 (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
               );
@@ -6095,6 +6100,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
         }),
       ]);
+      if (this.#runGone()) {
+        const cleanups: Promise<void>[] = [];
+        if (!indexCleaned) {
+          cleanups.push(
+            retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id, listedAt)).catch((err) => {
+              console.error(`[runmill] index cleanup for ${run.id} failed`, err);
+              landed = false;
+            })
+          );
+        }
+        for (const tag of run.tags) {
+          if (cleanedTags.has(tag)) continue;
+          cleanups.push(
+            retryDOCall(() =>
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id, listedAt)
+            ).catch((err) => {
+              console.error(`[runmill] tag cleanup "${tag}" for ${run.id} failed`, err);
+              landed = false;
+            })
+          );
+        }
+        if (cleanups.length > 0) await Promise.all(cleanups);
+      }
       return landed;
     }
 
@@ -9562,6 +9590,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // run now, and the item keeps every key it holds, so its release
         // frees them all (see `itemKeys`).
         existed = inserted.rowsWritten === 0;
+        if (!direct && !existed) this.#bumpPendingCount(1);
         // A keyed item is something the lane check reads (see `#laneCheckEmpty`).
         if (item.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
         if (existed && keys.length > 0) this.#addItemKeys(runId, keys);
@@ -9839,10 +9868,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             ),
           concurrencyKey === undefined ? 1 : 0
         );
+        if (state === "pending") this.#bumpPendingCount(-1);
         return lease;
       }
       // Keep the original score so a resumed run retains its queue position.
       this.#setPending(runId);
+      if (state === "parked") this.#bumpPendingCount(1);
       return false;
     }
 
@@ -10010,6 +10041,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            WHERE ${where}`,
         ...taskIds
       );
+      this.#bumpPendingCount(n);
       this.#noteRequeued(moved, this.#now());
       this.#settlePendingVersionLadder();
       return n;
@@ -10224,7 +10256,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         () => this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ? RETURNING state, concurrency_key`, runId).toArray(),
         (rows) => (rows.length > 0 && rows[0]!.state === "executing" && rows[0]!.concurrency_key === null ? -1 : 0)
       );
-      if (deleted.length > 0) await this.#dispatch(chain);
+      if (deleted.length > 0) {
+        if (deleted[0]!.state === "pending") this.#bumpPendingCount(-1);
+        await this.#dispatch(chain);
+      }
     }
 
     /** Delete the keys a run holds, except the `child:` key of a derived run. */
@@ -10532,6 +10567,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               (rows) => (rows.length > 0 && rows[0]!.state === "executing" && rows[0]!.concurrency_key === null ? -1 : 0)
             );
             if (deleted.length > 0) {
+              if (deleted[0]!.state === "pending") this.#bumpPendingCount(-1);
               anyDeleted = true;
               if (item.chain > maxChain) maxChain = item.chain;
             }
@@ -11487,6 +11523,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             );
             toKick.push({ runId, row, lease });
           }
+          this.#bumpPendingCount(-due.length);
         });
         for (const { runId, row, lease } of toKick) {
           this.#kickAdmitted(runId, row, lease, now, chain, row.started);
@@ -12041,6 +12078,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       held.n = count();
       held.at = real;
       return held.n;
+    }
+
+    /** Keep a cached paced pending count current across local queue_item mutations without extra SQL reads. */
+    #bumpPendingCount(delta: number): void {
+      if (delta === 0 || this.#counted.pending.at === undefined) return;
+      this.#counted.pending.n = Math.max(0, this.#counted.pending.n + delta);
     }
 
     /** The stored row of the bucket at `at`, if one is: one row read. */
