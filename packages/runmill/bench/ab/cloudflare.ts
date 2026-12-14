@@ -4,9 +4,10 @@
  * outside the tool's prefix, so a bug elsewhere cannot deploy over, or
  * delete, anything else in the account.
  *
- * Nothing here prints the API token, the account's workers.dev subdomain, or
- * the bench API key. Wrangler's own output names the deployed URL, so it is
- * masked before it is shown or logged.
+ * Nothing here prints the API token, the account id, the account's
+ * workers.dev subdomain, or the bench API key. Wrangler's own output names
+ * the deployed URL, and API paths and errors carry the account id, so both
+ * are masked before they are shown or logged.
  */
 import type { Subprocess } from "bun";
 import { isToolName } from "./plan";
@@ -25,12 +26,23 @@ export function credsFromEnv(env: Record<string, string | undefined> = process.e
         "Workers subdomain read, and Account Analytics read."
     );
   }
+  maskValue(accountId, "<account>");
+  maskValue(apiToken, "<token>");
   return { accountId, apiToken };
 }
 
-/** Hides the account's workers.dev subdomain anywhere in a block of text. */
+const masked = new Map<string, string>();
+
+/** From now on `maskText` replaces `value` with `label` wherever it appears. */
+export function maskValue(value: string, label: string): void {
+  if (value.length >= 6) masked.set(value, label);
+}
+
+/** Hides the account's workers.dev subdomain, and every value given to `maskValue`, anywhere in a block of text. */
 export function maskText(text: string): string {
-  return text.replace(/\b([a-z0-9-]+)\.([a-z0-9-]+)\.workers\.dev\b/gi, "$1.<subdomain>.workers.dev");
+  let out = text.replace(/\b([a-z0-9-]+)\.([a-z0-9-]+)\.workers\.dev\b/gi, "$1.<subdomain>.workers.dev");
+  for (const [value, label] of masked) out = out.split(value).join(label);
+  return out;
 }
 
 export function assertToolName(name: string): void {
@@ -52,7 +64,10 @@ export class CloudflareApi {
   constructor(
     readonly creds: CfCreds,
     private readonly fetchImpl: FetchLike = fetch
-  ) {}
+  ) {
+    maskValue(creds.accountId, "<account>");
+    maskValue(creds.apiToken, "<token>");
+  }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<{ result: T; resultInfo?: { page?: number; total_pages?: number } }> {
     const res = await this.fetchImpl(`${API}${path}`, {
@@ -65,11 +80,11 @@ export class CloudflareApi {
     try {
       body = JSON.parse(text);
     } catch {
-      throw new Error(`Cloudflare API ${path.split("?")[0]}: ${res.status}, non-JSON response`);
+      throw new Error(maskText(`Cloudflare API ${path.split("?")[0]}: ${res.status}, non-JSON response`));
     }
     if (!res.ok || body.success === false) {
       const msg = (body.errors ?? []).map((e) => e.message).join("; ") || `status ${res.status}`;
-      throw new Error(`Cloudflare API ${path.split("?")[0]}: ${maskText(msg)}`);
+      throw new Error(maskText(`Cloudflare API ${path.split("?")[0]}: ${msg}`));
     }
     return { result: body.result as T, resultInfo: body.result_info };
   }
@@ -119,7 +134,7 @@ export class CloudflareApi {
     });
     const body = (await res.json().catch(() => ({}))) as { data?: T; errors?: Array<{ message?: string }> | null };
     if (!res.ok || (body.errors && body.errors.length > 0)) {
-      throw new Error(`GraphQL analytics: ${(body.errors ?? []).map((e) => e.message).join("; ") || `status ${res.status}`}`);
+      throw new Error(maskText(`GraphQL analytics: ${(body.errors ?? []).map((e) => e.message).join("; ") || `status ${res.status}`}`));
     }
     if (body.data === undefined) throw new Error("GraphQL analytics: empty response");
     return body.data;

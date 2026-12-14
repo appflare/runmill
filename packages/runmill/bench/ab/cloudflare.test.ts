@@ -121,3 +121,23 @@ describe("wrangler runner", () => {
     }
   });
 });
+
+describe("account id masking", () => {
+  test("API errors and the request path never show the account id or token", async () => {
+    const accountId = "0123456789abcdef0123456789abcdef";
+    const a = new CloudflareApi({ accountId, apiToken: "tok-secret-value" }, async () =>
+      Response.json({ success: false, errors: [{ message: `account ${accountId} lacks permission (token tok-secret-value)` }] }, { status: 403 })
+    );
+    const err = await a.listScripts().catch((e: Error) => e);
+    expect(String(err)).not.toContain(accountId);
+    expect(String(err)).not.toContain("tok-secret-value");
+    expect(String(err)).toContain("/accounts/<account>/workers/scripts");
+    // And in anything logged afterwards.
+    expect(maskText(`deploying to ${accountId}`)).toBe("deploying to <account>");
+  });
+
+  test("credentials from the environment are masked as soon as they are read", () => {
+    credsFromEnv({ CLOUDFLARE_ACCOUNT_ID: "fedcba9876543210", CLOUDFLARE_API_TOKEN: "another-token" });
+    expect(maskText("x fedcba9876543210 another-token y")).toBe("x <account> <token> y");
+  });
+});

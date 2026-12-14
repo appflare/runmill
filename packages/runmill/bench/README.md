@@ -210,7 +210,7 @@ Analytics read).
 
 ### What `run` does
 
-1. Checks out the base ref (default `main`) as a temporary detached worktree
+1. Checks out the base ref (default `origin/main`, since a local `main` can lag) as a temporary detached worktree
    under the run directory and runs `bun install` there. The candidate is the
    working tree `ab.ts` runs from, uncommitted changes included.
 2. Copies `ab/app/` (the A/B fixture) into the base checkout and writes one
