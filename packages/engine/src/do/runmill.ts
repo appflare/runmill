@@ -9187,6 +9187,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure("queue");
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
       this.#assertRole("queue", "enqueue");
+      this.#chain = item.chain ?? 0;
       const admitted = this.#admit(
         this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item,
         { chain: item.chain }
@@ -9312,6 +9313,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (args.items.length === 0 && !this.#hasStorage("queue")) return { runIds: [] };
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
+      this.#chain = args.chain ?? 0;
       const runIds: RunId[] = [];
       const started: Array<{ runId: RunId; lease?: number; score: number; tokenAt?: number; row?: QueueRow; heldKey?: string }> = [];
       // Runs whose items were here already, whose start may have been lost.
@@ -9775,18 +9777,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             callerIndexes,
           };
       // `callerFinishes` receives the reply without an incoming RPC back into
-      // this queue shard, so a flat root run keeps the shard's call depth at
-      // `chain`. Runs with a parent or batch (or resumed runs) may trigger
-      // callbacks back into this shard via `completeWaitpoint`/`acquire`, so
-      // they advance the chain count as before.
-      const replyChain =
-        !resume && row.parent === undefined && row.batchId === undefined ? chain : kicked + 1;
+      // this queue shard, so a flat root run inherits whatever incoming call
+      // depth this shard currently carries (`this.#chain`), which stays 0 on
+      // external floods/alarms while rising if the run itself triggered or
+      // replayed a successor onto this shard. Runs with a parent or batch (or
+      // resumed runs) may trigger callbacks back into this shard via
+      // `completeWaitpoint`/`acquire`, so they advance at least `kicked + 1`.
+      const flatRoot = !resume && row.parent === undefined && row.batchId === undefined;
       // Create a stub for each attempt because a reset invalidates the old stub.
       const kick = retryDOCall(async () => {
         const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
         const reply = resume
           ? await stub.resume({ lease, chain: kicked, callerFinishes: true, callerIndexes })
           : await stub.start(startPayload!);
+        const replyChain = flatRoot ? this.#chain : Math.max(this.#chain, kicked + 1);
         await this.#finishSettled(runId, reply, replyChain, true);
       });
       this.ctx.waitUntil(
@@ -9994,6 +9998,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
       this.#ensure("queue");
+      this.#chain = chain ?? 0;
       const raw = this.#sql
         .exec(`SELECT state, concurrency_key, dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
         .toArray()[0] as Record<string, unknown> | undefined;
@@ -10059,6 +10064,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async requeuePendingVersion(runId: RunId, chain?: number): Promise<{ tracked: boolean }> {
       this.#assertRole("queue", "requeuePendingVersion");
       this.#ensure();
+      this.#chain = chain ?? 0;
       const item = this.#loadItem(runId);
       if (!item) return { tracked: false };
       this.#sql.exec(`UPDATE queue_item SET pending_version = 1 WHERE run_id = ? AND state = 'parked'`, runId);
@@ -10307,6 +10313,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): Promise<void> {
       this.#assertRole("queue", "finish");
       this.#ensure("queue");
+      this.#chain = chain ?? 0;
       if (indexWrite !== undefined) {
         await this.#finishSettled(runId, { status, indexWrite }, chain ?? 0, true);
         await this.#dispatch(chain);
@@ -10647,7 +10654,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               if (item.chain < minChain) minChain = item.chain;
             }
           }
-          dispatchChain = Number.isFinite(minChain) ? minChain : 0;
+          dispatchChain = Math.max(Number.isFinite(minChain) ? minChain : 0, this.#chain);
           // Combine finish deletes and replacement admissions into one SQLite
           // transaction (one output gate on Cloudflare) on the warm default-lane path.
           if (
@@ -11616,7 +11623,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#purgeExpiredKeys();
         this.#checkDepth(
           this.#sampleDepth({
-            pending: fastDirect ? 0 : undefined,
+            pending:
+              fastDirect && this.#counted.pending.at !== undefined && this.#counted.pending.n === 0
+                ? 0
+                : undefined,
             executing: keyedEmpty && this.#defaultExecuting !== undefined ? this.#defaultExecuting : undefined,
           })
         );
