@@ -66,7 +66,7 @@ import {
 } from "./ab/cloudflare";
 import { collectCosts, fetchUsage, type Costs, type SideUsage } from "./ab/cost";
 import { driveSegment, missingSegment } from "./ab/drive";
-import { sweepRemote } from "./ab/leftovers";
+import { deleteAndVerify, sweepRemote } from "./ab/leftovers";
 import type { SegmentMetrics } from "./ab/metrics";
 import {
   checkCeilings,
@@ -262,9 +262,12 @@ function writeKey(runDir: string, session: Session): { key: string; keyFile: str
 async function deploy(o: { g: Guarded; wrangler: Wrangler; api: CloudflareApi; name: string; config: string; key: string }): Promise<void> {
   const { g, name } = o;
   g.session.onTeardown(`delete ${name}`, async () => {
-    const ok = await deleteWorker(o.wrangler, name);
-    const left = await o.api.namespacesOf(name).catch(() => [] as string[]);
-    g.log(ok && left.length === 0 ? `deleted ${name} and its Durable Object namespace` : `delete of ${name} incomplete (ok=${ok}, namespaces left ${left.length}); run ab.ts sweep`);
+    const r = await deleteAndVerify(
+      { deleteWorker: (n) => deleteWorker(o.wrangler, n), listScripts: () => o.api.listScripts(), namespacesOf: (n) => o.api.namespacesOf(n), sleep },
+      name
+    );
+    if (r.problem !== undefined) g.session.leftover(r.problem);
+    else g.log(r.deleted ? `deleted ${name}; the account lists neither it nor its Durable Object namespace` : `${name} was never deployed; nothing to delete`);
   });
   g.cloudTouched = true;
   g.log(`deploying ${name}`);
@@ -330,7 +333,7 @@ async function cmdRun(flags: Flags): Promise<void> {
   const est = estimateProfile(profile);
   const g = guard("run", est, flags, dryRun);
   const { log, session, runDir, runId } = g;
-  const wrangler = wranglerRunner({ bin: wranglerBin(), cwd: runDir, creds, log });
+  const wrangler = wranglerRunner({ bin: wranglerBin(), cwd: runDir, creds, log, children: session.children });
   const expiresAt = startedAt + MAX_WALL_MS + EXPIRY_MARGIN_MS;
   const names: Record<Side, string> = { base: workerName(runId, "base"), cand: workerName(runId, "cand") };
   const configs: Record<Side, string> = { base: join(runDir, "wrangler-base.json"), cand: join(runDir, "wrangler-cand.json") };
@@ -411,6 +414,7 @@ async function cmdRun(flags: Flags): Promise<void> {
     await session.teardown();
     state.windowEndMs = Date.now();
     saveState();
+    if (session.problems.length > 0) process.exitCode = 3;
   }
 
   // The allowance is closed before analytics are read: they only feed the report.
@@ -461,8 +465,9 @@ async function cmdRun(flags: Flags): Promise<void> {
   const failing = verdicts.filter((v) => failingCall(v.call));
   if (failing.length > 0) {
     log(`FAIL: ${failing.map((v) => `${v.metric} ${callText(v.call)}`).join("; ")}`);
-    process.exitCode = 1;
+    if (process.exitCode !== 3) process.exitCode = 1;
   }
+  if (session.problems.length > 0) log(`exit 3: teardown left something behind or could not confirm it gone; run \`ab.ts sweep\``);
 }
 
 // ---------------------------------------------------------------- probe
@@ -477,7 +482,7 @@ async function cmdProbe(flags: Flags): Promise<void> {
   const startedAt = Date.now();
   const g = guard("probe", estimateProbe(), flags, dryRun);
   const { log, session, runDir, runId } = g;
-  const wrangler = wranglerRunner({ bin: wranglerBin(), cwd: runDir, creds, log });
+  const wrangler = wranglerRunner({ bin: wranglerBin(), cwd: runDir, creds, log, children: session.children });
   const name = workerName(runId, "probe");
   const config = join(runDir, "wrangler-probe.json");
   let calibration: unknown;
@@ -503,6 +508,7 @@ async function cmdProbe(flags: Flags): Promise<void> {
     throw err;
   } finally {
     await session.teardown();
+    if (session.problems.length > 0) process.exitCode = 3;
   }
   session.finalize(undefined);
   if (calibration !== undefined) {
@@ -564,7 +570,10 @@ run and probe spend money. Agents: never run them without the user's explicit
 approval in the conversation (AGENTS.md). --dry-run builds and verifies the
 bundles locally and never contacts Cloudflare.
 
-run exits 1 when any verdict is worse or any segment incomplete.`;
+run exits 0 only when no verdict is worse or incomplete and teardown was
+confirmed from the account's lists; 1 when a verdict is worse or a segment
+incomplete; 3 when a delete failed or something was left behind (then run
+ab.ts sweep).`;
 
 async function main(): Promise<void> {
   const { command, flags } = parseArgs(process.argv.slice(2));
@@ -588,5 +597,6 @@ try {
 } catch (err) {
   const msg = err instanceof AllowanceError || err instanceof LockError ? (err as Error).message : String(err);
   console.error(maskText(msg));
-  process.exitCode = 1;
+  // 3 (something left deployed) outranks the error that ended the run.
+  if (process.exitCode !== 3) process.exitCode = 1;
 }

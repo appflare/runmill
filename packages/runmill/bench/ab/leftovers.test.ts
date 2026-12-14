@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { orphanNamespaces, planSweep, sweepRemote } from "./leftovers";
+import { deleteAndVerify, orphanNamespaces, planSweep, sweepRemote } from "./leftovers";
 import { deleteWorker, type Wrangler } from "./cloudflare";
 
 // Names a production account could plausibly hold, including near misses.
@@ -64,5 +64,55 @@ describe("sweep name filter", () => {
     expect(ran).toEqual([]);
     await deleteWorker(w, OURS[0]!);
     expect(ran).toEqual([["delete", "--name", OURS[0]!, "--force"]]);
+  });
+});
+
+describe("deleting one of this run's Workers", () => {
+  const deps = (o: { ok?: boolean; scripts?: string[][]; namespaces?: string[][]; fail?: boolean }) => {
+    let i = 0;
+    let j = 0;
+    const calls: string[] = [];
+    return {
+      calls,
+      d: {
+        deleteWorker: async (n: string) => (calls.push(`delete ${n}`), o.ok ?? true),
+        listScripts: async () => {
+          if (o.fail) throw new Error("Cloudflare API /workers/scripts: 503");
+          return o.scripts?.[Math.min(i++, o.scripts.length - 1)] ?? [];
+        },
+        namespacesOf: async () => o.namespaces?.[Math.min(j++, o.namespaces.length - 1)] ?? [],
+        sleep: async () => void calls.push("sleep"),
+      },
+    };
+  };
+  const name = "runmill-ab-abcd1234-cand";
+
+  test("clean when the account lists neither the script nor its namespace", async () => {
+    expect(await deleteAndVerify(deps({ scripts: [["other-prod-worker"]] }).d, name)).toEqual({ deleted: true });
+  });
+
+  test("a failed delete of a Worker that never landed leaves nothing, and is not a problem", async () => {
+    expect(await deleteAndVerify(deps({ ok: false }).d, name)).toEqual({ deleted: false });
+  });
+
+  test("a namespace still listed after the retries is a problem, whatever wrangler said", async () => {
+    const { d, calls } = deps({ ok: true, namespaces: [["ns-1"]] });
+    const r = await deleteAndVerify(d, name);
+    expect(r.problem).toMatch(/incomplete \(wrangler delete succeeded\): namespace ns-1 still in the account/);
+    expect(calls.filter((c) => c === "sleep")).toHaveLength(3);
+  });
+
+  test("a listing that lags the delete is checked again before it counts", async () => {
+    expect(await deleteAndVerify(deps({ scripts: [[name], []] }).d, name)).toEqual({ deleted: true });
+  });
+
+  test("a listing that cannot be read is a problem, never a clean result", async () => {
+    expect((await deleteAndVerify(deps({ fail: true }).d, name)).problem).toMatch(/could not confirm .* is gone.*503/);
+  });
+
+  test("refuses a name outside the prefix before deleting anything", async () => {
+    const { d, calls } = deps({});
+    await expect(deleteAndVerify(d, "my-prod-api")).rejects.toThrow(/not a runmill-ab resource/);
+    expect(calls).toEqual([]);
   });
 });

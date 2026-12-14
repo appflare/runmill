@@ -273,6 +273,12 @@ any segment incomplete.
   one holds it; a live one is never broken.
 - **Teardown** runs on return, on error, on SIGINT/SIGTERM/SIGHUP and on an
   uncaught exception. Only SIGKILL skips it, which is what the next two are for.
+  Every wrangler call has a timeout (5 minutes, 2 for a secret or delete) and
+  is killed by a signal: a deploy in flight is killed and waited for, then
+  deleted. A delete counts as done only when the account's script and
+  namespace lists no longer show the Worker; anything left, or a list that
+  cannot be read, ends the run with a loud banner and exit code 3: run
+  `ab.ts sweep`.
 - **Expiry.** Each deployed Worker carries `RUNMILL_AB_EXPIRES_AT` (start + wall
   ceiling + 15 minutes) and refuses every request after it, health included;
   without one it refuses everything. The A/B fixture has no schedule, no

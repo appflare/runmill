@@ -7,6 +7,10 @@
  * registered delete is not) and run once, newest first. Then the finalizer
  * settles the allowance and releases the lock. Only SIGKILL skips all of
  * this, and that case is what the fixture's expiry and `sweep` are for.
+ *
+ * A teardown step that throws, or reports something left behind with
+ * `leftover`, is collected in `problems`; teardown ends with a loud banner
+ * naming them, and the command exits non-zero.
  */
 import type { Subprocess } from "bun";
 
@@ -14,6 +18,8 @@ export class Session {
   readonly children = new Set<Subprocess>();
   /** Why driving stopped early, if it did. */
   stopped: string | undefined;
+  /** What teardown could not delete or could not verify as deleted. */
+  readonly problems: string[] = [];
   private readonly actions: Array<{ name: string; fn: () => Promise<void> | void }> = [];
   private teardownPromise: Promise<void> | undefined;
   private finalized = false;
@@ -25,6 +31,12 @@ export class Session {
 
   onTeardown(name: string, fn: () => Promise<void> | void): void {
     this.actions.push({ name, fn });
+  }
+
+  /** Record something teardown left behind (or could not confirm gone). */
+  leftover(what: string): void {
+    this.problems.push(what);
+    this.log(`LEFTOVER: ${what}`);
   }
 
   /** Stop driving: kill every driver subprocess. Teardown still has to be awaited. */
@@ -43,13 +55,25 @@ export class Session {
   teardown(): Promise<void> {
     this.teardownPromise ??= (async () => {
       if (this.deadlineTimer !== undefined) clearTimeout(this.deadlineTimer);
-      for (const c of this.children) c.kill("SIGKILL");
+      // A deploy killed here must be gone before its Worker is deleted, or
+      // it could finish after the delete.
+      const killed = [...this.children];
+      for (const c of killed) c.kill("SIGKILL");
+      await Promise.race([Promise.all(killed.map((c) => c.exited)), new Promise((r) => setTimeout(r, 10_000))]);
       for (const a of [...this.actions].reverse()) {
         try {
           await a.fn();
         } catch (err) {
-          this.log(`teardown step "${a.name}" failed: ${String(err)}. Run \`bun packages/runmill/bench/ab.ts sweep\`.`);
+          this.leftover(`teardown step "${a.name}" failed: ${String(err)}`);
         }
+      }
+      if (this.problems.length > 0) {
+        const bar = "!".repeat(72);
+        this.log(bar);
+        this.log(`TEARDOWN INCOMPLETE: ${this.problems.length} problem(s). Resources may still be deployed and billing.`);
+        for (const p of this.problems) this.log(`  - ${p}`);
+        this.log("Run `bun packages/runmill/bench/ab.ts sweep` now, and check its output.");
+        this.log(bar);
       }
     })();
     return this.teardownPromise;

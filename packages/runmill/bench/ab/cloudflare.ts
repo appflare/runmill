@@ -8,6 +8,7 @@
  * the bench API key. Wrangler's own output names the deployed URL, so it is
  * masked before it is shown or logged.
  */
+import type { Subprocess } from "bun";
 import { isToolName } from "./plan";
 
 export interface CfCreds {
@@ -131,14 +132,30 @@ export interface WranglerResult {
   out: string;
 }
 
-export type Wrangler = (args: string[], opts?: { input?: string }) => Promise<WranglerResult>;
+export type Wrangler = (args: string[], opts?: { input?: string; timeoutMs?: number }) => Promise<WranglerResult>;
+
+/** A wrangler call that has not exited by then is killed and counted as failed. */
+export const WRANGLER_TIMEOUT_MS = 5 * 60_000;
+/** Exit code reported for a wrangler call killed at its timeout. */
+export const TIMED_OUT = 124;
 
 /**
  * Runs the checkout's own wrangler. Credentials pass through the environment
  * and nothing else; output is masked before anyone sees it.
+ *
+ * Every call has a timeout, and joins `children` while it runs, so the
+ * session's signal handler and teardown kill a deploy in flight before they
+ * delete what it may have created.
  */
-export function wranglerRunner(opts: { bin: string; cwd: string; creds: CfCreds | undefined; log: (line: string) => void }): Wrangler {
-  return async (args, { input } = {}) => {
+export function wranglerRunner(opts: {
+  bin: string;
+  cwd: string;
+  creds: CfCreds | undefined;
+  log: (line: string) => void;
+  children?: Set<Subprocess>;
+  timeoutMs?: number;
+}): Wrangler {
+  return async (args, { input, timeoutMs } = {}) => {
     // Without credentials (a local --dry-run) the token is removed from the
     // child's environment outright, so a bundle check cannot reach the account.
     const env: Record<string, string | undefined> = { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" };
@@ -155,11 +172,51 @@ export function wranglerRunner(opts: { bin: string; cwd: string; creds: CfCreds 
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    const out = maskText(`${stdout}${stderr}`);
+    opts.children?.add(proc);
+    const limit = timeoutMs ?? opts.timeoutMs ?? WRANGLER_TIMEOUT_MS;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGTERM");
+      setTimeout(() => proc.kill("SIGKILL"), 5_000).unref?.();
+    }, limit);
+    // Output is read as it comes rather than to the end of the pipe: a killed
+    // wrangler can leave a helper process holding the pipe open.
+    const stdout = drain(proc.stdout);
+    const stderr = drain(proc.stderr);
+    let code: number;
+    try {
+      code = await proc.exited;
+    } finally {
+      clearTimeout(timer);
+      opts.children?.delete(proc);
+    }
+    await Promise.race([Promise.all([stdout.done, stderr.done]), new Promise((r) => setTimeout(r, 2_000))]);
+    stdout.cancel();
+    stderr.cancel();
+    let text = `${stdout.text()}${stderr.text()}`;
+    if (timedOut) {
+      code = TIMED_OUT;
+      text += `\nwrangler ${args[0] ?? ""} timed out after ${Math.round(limit / 1000)} s and was killed`;
+    }
+    const out = maskText(text);
     for (const line of out.split("\n")) if (line.trim().length > 0) opts.log(`  wrangler: ${line}`);
     return { code, out };
   };
+}
+
+function drain(stream: ReadableStream<Uint8Array>): { text: () => string; done: Promise<void>; cancel: () => void } {
+  const chunks: string[] = [];
+  const decoder = new TextDecoder();
+  const reader = stream.getReader();
+  const done = (async () => {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) return;
+      chunks.push(decoder.decode(r.value, { stream: true }));
+    }
+  })().catch(() => {});
+  return { text: () => chunks.join(""), done, cancel: () => void reader.cancel().catch(() => {}) };
 }
 
 /** Local only: bundles the Worker to `outdir` and exits. Needs no credentials. */
@@ -177,13 +234,13 @@ export async function deployWorker(w: Wrangler, configPath: string, name: string
 /** The value goes over stdin, never on a command line or in a log. */
 export async function putSecret(w: Wrangler, configPath: string, name: string, key: string, value: string): Promise<void> {
   assertToolName(name);
-  const r = await w(["secret", "put", key, "--config", configPath, "--name", name], { input: value });
+  const r = await w(["secret", "put", key, "--config", configPath, "--name", name], { input: value, timeoutMs: 2 * 60_000 });
   if (r.code !== 0) throw new Error(`wrangler secret put ${key} failed for ${name}`);
 }
 
 /** Deleting the Worker deletes its Durable Object namespace and every object in it. */
 export async function deleteWorker(w: Wrangler, name: string): Promise<boolean> {
   assertToolName(name);
-  const r = await w(["delete", "--name", name, "--force"]);
+  const r = await w(["delete", "--name", name, "--force"], { timeoutMs: 2 * 60_000 });
   return r.code === 0;
 }
