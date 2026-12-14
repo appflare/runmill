@@ -240,11 +240,16 @@ const scaleDist = (d: Dist, k: number): Dist => ({
 export function defaultProfile(o: ProfileOptions): SimScenario[] {
   const lat = (scale: number) => o.latency && { ...o.latency, scale: o.latency.scale * scale };
   const bare = o.bareLatency ?? o.latency;
-  const cloudLat = bare && { ...bare, fresh: scaleDist(bare.fresh, CLOUD_FRESH_SCALE) };
+  const cloudLat = bare;
   const cloudPhysics: SimPhysics | undefined =
     cloudLat === undefined
       ? undefined
-      : { outputGateMs: o.outputGateMs ?? 1.343, alarmFloorMs: CLOUD_ALARM_FLOOR_MS };
+      : {
+          outputGateMs: o.outputGateMs ?? 1.343,
+          alarmFloorMs: CLOUD_ALARM_FLOOR_MS,
+          maxConcurrentPerIoContext: 6,
+          freshBootMs: 280,
+        };
   const flat = (name: string, scale: number, seed: number): SimScenario => ({
     name,
     queue: "flat",

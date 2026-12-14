@@ -93,10 +93,18 @@ const WRITE_KINDS: ReadonlySet<StatementKind> = new Set([
  * - `alarmFloorMs`: minimum scheduling latency for `setAlarm(at)`, while
  *   `getAlarm()` still reports the logical `at` requested (so repeated overdue
  *   `setAlarm(Date.now() + 1)` calls postpone the firing, as on Cloudflare).
+ * - `maxConcurrentPerIoContext`: Cloudflare's 6 simultaneous outgoing
+ *   subrequests limit per invocation (`IoContext`), shared by any `waitUntil`
+ *   or microtask continuation running under the same incoming request.
+ * - `freshBootMs`: fresh Durable Object cold-start / provisioning time charged
+ *   inside the RPC on an object's first entry (so outbound callers hold an
+ *   in-flight connection slot while the fresh DO boots, as on Cloudflare).
  */
 export interface SimPhysics {
   outputGateMs?: number;
   alarmFloorMs?: number;
+  maxConcurrentPerIoContext?: number;
+  freshBootMs?: number;
 }
 
 export interface MeterEvent {
@@ -144,6 +152,8 @@ interface EntryContext {
   label?: string;
   mark?: string;
   wrote?: boolean;
+  inFlight?: number;
+  waiters?: Array<() => void>;
 }
 
 /** A rewrite of DDL for a throwaway variant run. Returns the SQL to run instead. */
@@ -207,6 +217,14 @@ class Meter {
   #gateAt = new Map<string, number>();
   /** Requested alarm timestamp per object when `simPhysics.alarmFloorMs` is active. */
   logicalAlarm = new Map<string, number | null>();
+  /**
+   * Most recent incoming request context per Durable Object (`workerd`'s
+   * `IoContext::getCurrentIncomingRequest`, matching `depth.ts`'s `newest` rule):
+   * background `waitUntil` work after incoming requests stop shares this context.
+   */
+  currentEntry = new Map<string, EntryContext>();
+  /** Objects that have already paid their cold-start boot in this measurement. */
+  booted = new Set<string>();
 
   record(e: Omit<MeterEvent, "seq" | "at">): MeterEvent {
     const full = { ...e, seq: ++this.#seq, at: Date.now() };
@@ -254,6 +272,8 @@ class Meter {
     this.#dirtyOutside.clear();
     this.#gateAt.clear();
     this.logicalAlarm.clear();
+    this.currentEntry.clear();
+    this.booted.clear();
   }
 
   /** The object's identity: its stored one, or else the one its name gives. */
@@ -536,28 +556,39 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
           label: labelOf(name, args),
         };
         if (!meter.paused) meter.recordEntry({ obj, method: name, entryId: store.entryId });
+        meter.currentEntry.set(obj, store);
         if (name === "alarm") meter.logicalAlarm.delete(obj);
         const done = () => learnIdentity(obj, ctx.storage);
-        const result = als.run(store, () => orig.apply(this, args));
-        if (result instanceof Promise) {
-          return result.then(
-            async (v) => {
-              const gate = meter.flushGate(obj, store);
-              if (gate) await gate;
-              done();
-              return v;
-            },
-            async (err) => {
-              const gate = meter.flushGate(obj, store);
-              if (gate) await gate;
-              done();
-              throw err;
-            }
-          );
+        const bootMs = meter.simPhysics?.freshBootMs;
+        const needBoot =
+          bootMs !== undefined && bootMs > 0 && name !== "alarm" && !meter.booted.has(obj);
+        if (needBoot) meter.booted.add(obj);
+        const invoke = () => {
+          const result = als.run(store, () => orig.apply(this, args));
+          if (result instanceof Promise) {
+            return result.then(
+              async (v) => {
+                const gate = meter.flushGate(obj, store);
+                if (gate) await gate;
+                done();
+                return v;
+              },
+              async (err) => {
+                const gate = meter.flushGate(obj, store);
+                if (gate) await gate;
+                done();
+                throw err;
+              }
+            );
+          }
+          done();
+          const gate = meter.flushGate(obj, store);
+          return gate ? gate.then(() => result) : result;
+        };
+        if (needBoot) {
+          return new Promise<void>((r) => setTimeout(r, bootMs)).then(invoke);
         }
-        done();
-        const gate = meter.flushGate(obj, store);
-        return gate ? gate.then(() => result) : result;
+        return invoke();
       },
     });
   }
@@ -623,6 +654,24 @@ function countingStub(stub: DurableObjectStub, to: string, from: string): Durabl
         // Called on the stub itself: an RPC method taken off it and applied
         // fails to serialize the stub as `this`.
         const send = () => (target as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!(...args);
+        const cap = meter.simPhysics?.maxConcurrentPerIoContext;
+        const ioCtx = meter.currentEntry.get(from) ?? (ec?.obj === from ? ec : undefined);
+        if (cap && ioCtx) {
+          return (async () => {
+            if (gate) await gate;
+            while ((ioCtx.inFlight ?? 0) >= cap) {
+              await new Promise<void>((r) => (ioCtx.waiters ??= []).push(r));
+            }
+            ioCtx.inFlight = (ioCtx.inFlight ?? 0) + 1;
+            try {
+              return await send();
+            } finally {
+              ioCtx.inFlight--;
+              const next = ioCtx.waiters?.shift();
+              if (next) next();
+            }
+          })();
+        }
         return gate ? gate.then(send) : send();
       };
     },
