@@ -46,6 +46,7 @@
  */
 import type { RunId } from "../id";
 import { LANE_RECORD_FLOOR } from "./lanes";
+import { scaledMs } from "../test-hooks";
 
 /**
  * Concurrency lane of a queue item. Every distinct concurrency key is its own
@@ -585,9 +586,9 @@ export const DEFAULT_STUCK_RECOUNT_MS = 1_000;
 
 /** How long a count of the default lane of `n` items stands; see `DEFAULT_RECOUNT_MS`. */
 export function defaultRecountMs(n: number, full: boolean): number {
-  return full
-    ? Math.max(DEFAULT_STUCK_RECOUNT_MS, n)
-    : Math.max(DEFAULT_RECOUNT_MS, DEFAULT_RECOUNT_MS_PER_ITEM * n);
+  return scaledMs(
+    full ? Math.max(DEFAULT_STUCK_RECOUNT_MS, n) : Math.max(DEFAULT_RECOUNT_MS, DEFAULT_RECOUNT_MS_PER_ITEM * n)
+  );
 }
 
 /** A lane the check found wrong, with what its record held and what it now holds. */
