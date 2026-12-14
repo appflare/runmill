@@ -42,8 +42,16 @@ async function idemRows(name: string): Promise<{ total: number; expired: number 
 }
 
 const IDEM = `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`;
-const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at)
-  VALUES (?, 'noop', 'null', ?, ?, ?, ?, ?, 1, ?)`;
+const ITEM = `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, leased_at, seq)
+  VALUES (?, 'noop', 'null', ?, ?, ?, ?, ?, 1, ?, ?)`;
+
+/**
+ * Seed `count` queue items. `seq` (arrival order, NOT NULL since the shard
+ * stopped leaning on the rowid) is numbered here, in seeding order.
+ */
+let itemSeq = 0;
+const seedItems = (name: string, count: number, make: (i: number) => unknown[]) =>
+  seed(name, ITEM, count, (i) => [...make(i), ++itemSeq]);
 
 describe("queue shard cost", () => {
   it("per dispatched run against idem rows", async () => {
@@ -108,11 +116,11 @@ describe("queue shard cost", () => {
         } else if (shape !== "delayed") {
           // Fill the lane(s), so due items stay due.
           const lanes = shape === "due-many-lanes" ? 100 : 1;
-          await seed(name, ITEM, lanes, (i) => [
+          await seedItems(name, lanes, (i) => [
             `run_exec${i}`, now, "executing", 1, now, shape === "due-many-lanes" ? `lane${i}` : null, far,
           ]);
         }
-        await seed(name, ITEM, K, (i) => [
+        await seedItems(name, K, (i) => [
           `run_seed${String(i).padStart(7, "0")}`,
           shape === "delayed" ? far + i : now - K + i,
           "pending",
@@ -161,9 +169,9 @@ describe("queue shard cost", () => {
       const now = Date.now();
       const far = now + 86_400_000;
       const N = 20;
-      await seed(name, ITEM, N, (i) => [`run_fin${i}`, now, "executing", 1, now, `lane${i}`, far]);
+      await seedItems(name, N, (i) => [`run_fin${i}`, now, "executing", 1, now, `lane${i}`, far]);
       if (shape === "behind") {
-        await seed(name, ITEM, N, (i) => [`run_wait${i}`, far + i, "pending", 0, now, `lane${i}`, null]);
+        await seedItems(name, N, (i) => [`run_wait${i}`, far + i, "pending", 0, now, `lane${i}`, null]);
       }
       await s.enqueue({ env: e, queue: q, taskId: "noop", payload: "null", runId: newRunId(), delay: 86_400_000 });
       await instrument(name);
@@ -196,12 +204,12 @@ describe("queue shard cost", () => {
       const now = Date.now();
       const far = now + 86_400_000;
       if (shape === "full-due") {
-        await seed(name, ITEM, L, (i) => [`run_exec${i}`, now, "executing", 1, now, `lane${i}`, far]);
-        await seed(name, ITEM, 2 * L, (i) => [
+        await seedItems(name, L, (i) => [`run_exec${i}`, now, "executing", 1, now, `lane${i}`, far]);
+        await seedItems(name, 2 * L, (i) => [
           `run_seed${String(i).padStart(7, "0")}`, now - 2 * L + i, "pending", 0, now, `lane${i % L}`, null,
         ]);
       } else {
-        await seed(name, ITEM, L, (i) => [
+        await seedItems(name, L, (i) => [
           `run_seed${String(i).padStart(7, "0")}`, far + i, "pending", 0, now, `lane${i}`, null,
         ]);
       }
