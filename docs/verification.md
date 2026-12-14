@@ -76,7 +76,9 @@ latency), `--no-latency`. For `compare`: `--base REF` (default
 `git merge-base HEAD origin/main`), `--base-dir PATH`, `--keep`. Output is
 `sim.json`/`sim.md` or `compare.json`/`compare.md`. Exit code 0 is a pass, 1
 a regression (for `run`: a limit broken), 2 a measurement that could not be
-made.
+made: a side with no results, a file that is not a result, a scenario
+measured on one side only, or no check run. A comparison of nothing is never
+a pass.
 
 `compare` checks the base out into a temporary worktree, copies this
 checkout's harness over it (`vitest.sim.config.ts`, `test/sim/`,

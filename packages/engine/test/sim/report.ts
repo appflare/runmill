@@ -10,6 +10,10 @@
  *   workerd thread saturated, calls that bypassed the latency seam), or a
  *   change worth reading that is inside the noise.
  * - `pass`.
+ *
+ * A comparison that could not be made in full (no results on a side, a
+ * scenario measured on one side only, no check run at all) is never a pass:
+ * `couldNotMeasure` says why, and the CLI exits 2.
  */
 import type { SimResult, Summary } from "./profile";
 
@@ -272,21 +276,25 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
 export interface SimComparison {
   checks: Check[];
   regressions: Check[];
-  missing: string[];
+  /** Why the comparison is not a full one; non-empty means it can never pass. */
+  couldNotMeasure: string[];
 }
 
 export function compareResults(base: SimResult[], cand: SimResult[], t: Thresholds = DEFAULT_THRESHOLDS): SimComparison {
   const checks: Check[] = [];
-  const missing: string[] = [];
+  const couldNotMeasure: string[] = [];
+  if (base.length === 0) couldNotMeasure.push("no base results");
+  if (cand.length === 0) couldNotMeasure.push("no candidate results");
   for (const c of cand) {
     const b = base.find((x) => x.scenario.name === c.scenario.name);
-    if (!b) {
-      missing.push(c.scenario.name);
-      continue;
-    }
-    checks.push(...compareScenario(b, c, t));
+    if (!b) couldNotMeasure.push(`${c.scenario.name} not measured on base`);
+    else checks.push(...compareScenario(b, c, t));
   }
-  return { checks, regressions: checks.filter((c) => c.verdict === "fail"), missing };
+  for (const b of base) {
+    if (!cand.some((x) => x.scenario.name === b.scenario.name)) couldNotMeasure.push(`${b.scenario.name} not measured on the candidate`);
+  }
+  if (checks.length === 0 && base.length > 0 && cand.length > 0) couldNotMeasure.push("no check ran");
+  return { checks, regressions: checks.filter((c) => c.verdict === "fail"), couldNotMeasure };
 }
 
 const mark = (v: Verdict) => (v === "fail" ? "FAIL" : v === "warn" ? "warn" : "ok");
@@ -380,13 +388,13 @@ export function formatComparison(r: SimComparison, base: SimResult[], cand: SimR
       "A pass here does not clear a change for production; Layer 3 (packages/runmill/bench/ab.ts) is the final word, run only with approval.",
     ""
   );
-  lines.push(
-    r.regressions.length
-      ? `**REGRESSION**: ${r.regressions.length} check(s) failed: ${[...new Set(r.regressions.map((c) => `${c.scenario}: ${c.name}`))].join("; ")}.`
-      : "**PASS**: no check beyond its noise threshold.",
-    ""
-  );
-  if (r.missing.length) lines.push(`Not measured on base: ${r.missing.join(", ")}.`, "");
+  if (r.regressions.length) {
+    lines.push(`**REGRESSION**: ${r.regressions.length} check(s) failed: ${[...new Set(r.regressions.map((c) => `${c.scenario}: ${c.name}`))].join("; ")}.`, "");
+  }
+  if (r.couldNotMeasure.length) {
+    lines.push(`**COULD NOT MEASURE**: ${r.couldNotMeasure.join("; ")}. Not a pass, whatever the checks below say.`, "");
+  }
+  if (!r.regressions.length && !r.couldNotMeasure.length) lines.push("**PASS**: no check beyond its noise threshold.", "");
   lines.push(...checkTable(r.checks, true), "");
   lines.push("## Base", "");
   for (const x of base) lines.push(formatResult(x), "");

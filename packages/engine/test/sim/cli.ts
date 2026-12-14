@@ -11,7 +11,9 @@
  * Cloudflare: every scenario runs in the local workerd the engine tests use,
  * one workerd process per scenario.
  *
- * Exit codes: 0 pass, 1 regression (or, for `run`, a limit broken), 2 could not measure.
+ * Exit codes: 0 pass, 1 regression (or, for `run`, a limit broken), 2 could not
+ * measure: no results, a scenario on one side only, or no check run. Never 0
+ * for a comparison that compared nothing.
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -164,6 +166,12 @@ function report(base: SimResult[], cand: SimResult[], out: string, harnessDiffer
   write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions, harnessDiffers }, md);
   console.log(md);
   process.stderr.write(`wrote ${join(out, "compare.json")} and ${join(out, "compare.md")}\n`);
+  // Could-not-measure wins over a regression found in what was measured: the
+  // comparison is not whole either way, and 2 says so.
+  if (result.couldNotMeasure.length > 0) {
+    process.stderr.write(`could not measure: ${result.couldNotMeasure.join("; ")}\n`);
+    return 2;
+  }
   return result.regressions.length > 0 ? 1 : 0;
 }
 
@@ -206,8 +214,12 @@ function diff(opts: Opts): number {
   const to = str(opts, "to");
   if (!from || !to) throw new Error("diff needs --from BASE.json --to CANDIDATE.json");
   const read = (f: string): SimResult[] => {
-    const j = JSON.parse(readFileSync(resolve(f), "utf8")) as { results?: SimResult[]; candidate?: SimResult[] };
-    return j.results ?? j.candidate ?? [];
+    const j = JSON.parse(readFileSync(resolve(f), "utf8")) as { results?: unknown; candidate?: unknown };
+    const list = j?.results ?? j?.candidate;
+    if (!Array.isArray(list) || !list.every((r) => typeof (r as SimResult)?.scenario?.name === "string")) {
+      throw new Error(`${f} is not a sim.json (results) or compare.json (candidate) of simulation results`);
+    }
+    return list as SimResult[];
   };
   return report(read(from), read(to), outOf(opts));
 }
