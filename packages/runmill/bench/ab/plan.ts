@@ -6,8 +6,10 @@
  * Cloudflare, and `run` checks them before it deploys anything. The figures
  * are deliberately pessimistic. A trivial run cost about $10 to $12 per
  * million all-in at list price when the A/B was done by hand; the estimate
- * starts at $15 and multiplies by 1.5, so a run has to cost more than twice
- * the observed figure before the reservation is short.
+ * is $15 per million times 1.5, so a run has to cost more than twice the
+ * observed figure before the reservation is short. The figure is fixed: it is
+ * deducted from the allowance and stays spent, and nothing read afterwards
+ * (analytics included) moves it.
  */
 
 /** Every resource this tool creates is named with this prefix, and nothing else is ever deleted. */
@@ -123,7 +125,8 @@ export interface Estimate {
 
 const cents = (usd: number): number => Math.ceil(usd * 100 - 1e-9) / 100;
 
-export function estimateProfile(profile: Profile, usdPerMillion = BASE_USD_PER_MILLION_RUNS): Estimate {
+export function estimateProfile(profile: Profile): Estimate {
+  const usdPerMillion = BASE_USD_PER_MILLION_RUNS;
   const runs = 2 * runsPerSide(PROFILES[profile]);
   const variableUsd = (runs / 1e6) * usdPerMillion;
   return {
@@ -154,27 +157,6 @@ export function checkCeilings(est: Estimate): void {
   if (est.runs > MAX_RUNS_PER_INVOCATION) {
     throw new Error(`${est.what} plans ${est.runs} runs, over the hard ceiling of ${MAX_RUNS_PER_INVOCATION} per invocation`);
   }
-}
-
-/** One reconciled A/B, as the spend log records it. */
-export interface Reconciled {
-  runs: number;
-  actualUsd: number;
-}
-
-/**
- * The price per million runs to estimate with: the starting figure, raised
- * (never lowered) when a recent reconciled run cost more than it. The 1.2
- * keeps a margin over what was observed, so the 1.5 safety factor stays a
- * safety factor rather than the whole of the headroom.
- */
-export function calibratedUsdPerMillion(recent: Reconciled[]): number {
-  let price = BASE_USD_PER_MILLION_RUNS;
-  for (const r of recent.slice(-5)) {
-    if (r.runs <= 0 || !Number.isFinite(r.actualUsd)) continue;
-    price = Math.max(price, (r.actualUsd / r.runs) * 1e6 * 1.2);
-  }
-  return Math.round(price * 100) / 100;
 }
 
 export function describeEstimate(est: Estimate): string {

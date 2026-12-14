@@ -78,7 +78,7 @@ describe("comparison", () => {
   ];
 
   test("pairs segments across sides and calls each metric", () => {
-    const costs = { base: sideCost(usage(100_000), 11_000), cand: sideCost(usage(130_000), 11_000) };
+    const costs = { base: sideCost(usage(100_000), 11_000), cand: sideCost(usage(130_000), 11_000), settled: true, note: "settled" };
     const byMetric = Object.fromEntries(computeVerdicts(metrics, costs).map((v) => [v.metric, v.call]));
     expect(byMetric["accept/s"]).toBe("better"); // +2.5% in both orderings
     expect(byMetric["completed/s"]).toBe("worse");
@@ -89,9 +89,17 @@ describe("comparison", () => {
     expect(byMetric["$ per run"]).toBe("worse");
   });
 
-  test("cost metrics are labelled when analytics are incomplete, and absent analytics are no data", () => {
-    const incomplete = { base: sideCost({ ...usage(1), doRequests: 0 }, 11_000), cand: sideCost(usage(1), 11_000) };
-    expect(computeVerdicts(metrics, incomplete).some((v) => v.metric === "$ per run (analytics incomplete)")).toBe(true);
+  test("unsettled analytics are labelled possibly incomplete and never make the candidate better", () => {
+    // The candidate's rows are only partly in: it looks 40% cheaper.
+    const partial = { base: sideCost(usage(100_000), 11_000), cand: sideCost(usage(60_000), 11_000), settled: false, note: "possibly incomplete: 1 read(s)" };
+    const vs = computeVerdicts(metrics, partial);
+    const rows = vs.find((v) => v.metric === "rows written per run (analytics possibly incomplete)");
+    expect(rows?.call).toBe("inconclusive");
+    expect(rows?.detail).toMatch(/not settled/);
+    expect(vs.some((v) => v.metric.includes("analytics possibly incomplete") && v.call === "better")).toBe(false);
+    // Settled, the same figures are a real improvement.
+    expect(computeVerdicts(metrics, { ...partial, settled: true }).find((v) => v.metric === "rows written per run")?.call).toBe("better");
+    expect(renderReport({ header: [], metrics, costs: partial, verdicts: vs })).toContain("**Analytics possibly incomplete**");
     expect(computeVerdicts(metrics).find((v) => v.metric === "$ per run")?.call).toBe("no data");
   });
 

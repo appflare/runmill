@@ -8,13 +8,16 @@
  * the runs triggered instead, which at $0.30 per million is a rounding error
  * either way and is labelled as an estimate.
  *
- * Analytics lag minutes to hours. `complete` is the test for whether they
- * have caught up: every accepted trigger reached the namespace at least once,
- * so a request count below the accepted runs means rows are still missing,
- * and a partial figure is never used to give money back.
+ * Analytics lag minutes to hours and arrive piecemeal, and nothing in them
+ * says when a window is complete. So they never move money (the allowance
+ * keeps the pre-flight estimate; see allowance.ts), and the report calls
+ * them settled only when two consecutive reads, both at least
+ * `ANALYTICS_SETTLE_MS` after the window ended, agree. Anything less is
+ * labelled "possibly incomplete", and a cost verdict of "better" is never
+ * drawn from it: missing rows look exactly like a cheaper candidate.
  */
 import type { CloudflareApi } from "./cloudflare";
-import { PRICES } from "./plan";
+import { PRICES, type Side } from "./plan";
 
 export const USAGE_QUERY = `query RunmillAbUsage($accountTag: string!, $ns: [string!], $start: Time!, $end: Time!) {
   viewer {
@@ -94,8 +97,6 @@ export interface SideCost {
   workerRequestsEstimated: number;
   usd: { rowsWritten: number; rowsRead: number; doRequests: number; duration: number; workerRequests: number; total: number };
   perRun: { rowsWritten: number; rowsRead: number; doRequests: number; cpuMs: number; gbSeconds: number; usdPerMillion: number };
-  /** Analytics have caught up for this side. */
-  complete: boolean;
 }
 
 export function sideCost(usage: Usage, runs: number): SideCost {
@@ -123,10 +124,92 @@ export function sideCost(usage: Usage, runs: number): SideCost {
       gbSeconds: per(usage.gbSeconds),
       usdPerMillion: per(usd.total) * 1e6,
     },
-    complete: isComplete(usage, runs),
   };
 }
 
-export function isComplete(usage: Usage, acceptedRuns: number): boolean {
-  return usage.doRequests >= acceptedRuns && usage.gbSeconds > 0 && (acceptedRuns === 0 || usage.rowsWritten > 0);
+/** A read this soon after the window ended may still be missing rows, whatever it says. */
+export const ANALYTICS_SETTLE_MS = 5 * 60_000;
+/** Time between reads while waiting for analytics to settle. */
+export const ANALYTICS_POLL_MS = 2 * 60_000;
+/** Two reads agree when every figure is within this fraction of the other. */
+export const ANALYTICS_AGREE_WITHIN = 0.005;
+
+export type SideUsage = Partial<Record<Side, Usage>>;
+
+export interface UsageRead {
+  atMs: number;
+  usage: SideUsage;
+}
+
+const FIELDS = ["rowsWritten", "rowsRead", "doRequests", "gbSeconds", "cpuTimeUs"] as const;
+
+export function usageAgrees(a: Usage, b: Usage): boolean {
+  return FIELDS.every((k) => Math.abs(a[k] - b[k]) <= ANALYTICS_AGREE_WITHIN * Math.max(Math.abs(a[k]), Math.abs(b[k])));
+}
+
+/**
+ * Settled: the last two reads were both taken `ANALYTICS_SETTLE_MS` or more
+ * after the window ended, both have every side, and they agree.
+ */
+export function analyticsSettled(reads: UsageRead[], windowEndMs: number, sides: Side[]): boolean {
+  if (reads.length < 2) return false;
+  const [a, b] = reads.slice(-2) as [UsageRead, UsageRead];
+  if (a.atMs - windowEndMs < ANALYTICS_SETTLE_MS || b.atMs - windowEndMs < ANALYTICS_SETTLE_MS) return false;
+  return sides.every((s) => {
+    const x = a.usage[s];
+    const y = b.usage[s];
+    return x !== undefined && y !== undefined && usageAgrees(x, y);
+  });
+}
+
+export interface Costs {
+  base?: SideCost;
+  cand?: SideCost;
+  /** Two late reads agreed; see `analyticsSettled`. False means the figures may be missing rows. */
+  settled: boolean;
+  /** How the figures were read, for the report. */
+  note: string;
+}
+
+/**
+ * Read both sides' usage until it settles or `waitMs` runs out, and price
+ * the last read. For the report only: nothing here touches the allowance.
+ */
+export async function collectCosts(
+  deps: { read: () => Promise<SideUsage>; now: () => number; sleep: (ms: number) => Promise<void>; log: (m: string) => void },
+  o: { windowEndMs: number; waitMs: number; accepted: Record<Side, number>; sides: Side[] }
+): Promise<Costs> {
+  const until = deps.now() + o.waitMs;
+  const reads: UsageRead[] = [];
+  let failure: string | undefined;
+  for (;;) {
+    try {
+      reads.push({ atMs: deps.now(), usage: await deps.read() });
+    } catch (err) {
+      failure = String(err);
+      deps.log(`analytics unavailable: ${failure}`);
+      break;
+    }
+    if (analyticsSettled(reads, o.windowEndMs, o.sides)) break;
+    if (deps.now() + ANALYTICS_POLL_MS > until) break;
+    deps.log("analytics not settled yet (two agreeing reads, both 5 min or more after the window, are needed)");
+    await deps.sleep(ANALYTICS_POLL_MS);
+  }
+  const last = reads.at(-1);
+  const settled = analyticsSettled(reads, o.windowEndMs, o.sides);
+  const after = (r: UsageRead | undefined): string => `${r === undefined ? "?" : Math.round((r.atMs - o.windowEndMs) / 6_000) / 10} min`;
+  const out: Costs = {
+    settled,
+    note:
+      last === undefined
+        ? `no analytics read${failure ? `: ${failure}` : ""}`
+        : settled
+          ? `settled: ${reads.length} reads; the last two, ${after(reads.at(-2))} and ${after(last)} after the window ended, agree`
+          : `possibly incomplete: ${reads.length} read(s), the last ${after(last)} after the window ended${failure ? `, then ${failure}` : ""}`,
+  };
+  for (const side of o.sides) {
+    const u = last?.usage[side];
+    if (u !== undefined) out[side] = sideCost(u, o.accepted[side]);
+  }
+  return out;
 }

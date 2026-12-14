@@ -7,14 +7,13 @@ import {
   AllowanceError,
   isSettled,
   LockError,
+  markSpent,
   pathsIn,
   pidAlive,
   readAllowance,
   readSpendLog,
-  reconciledRuns,
   release,
   reserve,
-  settle,
   type CloudPaths,
 } from "./allowance";
 
@@ -38,13 +37,17 @@ describe("allowance", () => {
     expect(existsSync(paths.allowance)).toBe(false);
   });
 
-  test("malformed or negative allowances are refused", () => {
+  test("a malformed allowance is refused as malformed", () => {
     writeFileSync(paths.allowance, "{nope");
     expect(() => readAllowance(paths)).toThrow(/not valid JSON/);
-    grant(-1);
-    expect(() => readAllowance(paths)).toThrow(/non-negative/);
     writeFileSync(paths.allowance, JSON.stringify({ remainingUsd: "5" }));
-    expect(() => readAllowance(paths)).toThrow(/non-negative/);
+    expect(() => readAllowance(paths)).toThrow(/malformed/);
+  });
+
+  test("a negative allowance reads as exhausted, not malformed", () => {
+    grant(-0.3);
+    expect(() => readAllowance(paths)).toThrow(/exhausted: overdrawn by \$0\.30/);
+    expect(() => readAllowance(paths)).not.toThrow(/malformed/);
   });
 
   test("an estimate over the remaining allowance is refused and nothing is deducted", () => {
@@ -73,31 +76,17 @@ describe("allowance", () => {
     expect(isSettled(paths, "r1")).toBe(true);
   });
 
-  test("settling with analytics credits back the difference, once", () => {
+  test("a run that reached Cloudflare keeps its estimate spent, and nothing releases it afterwards", () => {
     grant(5);
     reserve(paths, "r1", "run", 0.6);
-    settle(paths, "r1", "run", 0.6, { usd: 0.25, runs: 22_000 });
-    settle(paths, "r1", "run", 0.6, { usd: 0.25, runs: 22_000 });
-    expect(remaining()).toBeCloseTo(4.75, 10);
-    expect(reconciledRuns(paths)).toEqual([{ runs: 22_000, actualUsd: 0.25 }]);
-  });
-
-  test("an overrun is deducted too, even past zero", () => {
-    grant(0.6);
-    reserve(paths, "r1", "run", 0.6);
-    settle(paths, "r1", "run", 0.6, { usd: 0.9, runs: 22_000 });
-    expect(remaining()).toBeCloseTo(-0.3, 10);
-  });
-
-  test("without analytics the estimate stands, and a later reconcile can still settle", () => {
-    grant(5);
-    reserve(paths, "r1", "run", 0.6);
-    settle(paths, "r1", "run", 0.6, undefined);
+    expect(markSpent(paths, "r1", "run", 0.6, "deployed")).toBeCloseTo(4.4, 10);
     expect(remaining()).toBeCloseTo(4.4, 10);
-    expect(readSpendLog(paths).at(-1)?.phase).toBe("estimate-kept");
-    expect(isSettled(paths, "r1")).toBe(false);
-    settle(paths, "r1", "reconcile", 0.6, { usd: 0.2, runs: 22_000 });
-    expect(remaining()).toBeCloseTo(4.8, 10);
+    expect(readSpendLog(paths).at(-1)).toMatchObject({ runId: "r1", phase: "spent", reservedUsd: 0.6 });
+    // A later release (a second finalizer, a bug) cannot hand the money back.
+    release(paths, "r1", "run", 0.6, "late");
+    markSpent(paths, "r1", "run", 0.6, "again");
+    expect(remaining()).toBeCloseTo(4.4, 10);
+    expect(readSpendLog(paths).filter((e) => e.runId === "r1").map((e) => e.phase)).toEqual(["reserved", "spent"]);
   });
 });
 

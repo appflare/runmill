@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CloudflareApi } from "./cloudflare";
-import { fetchUsage, isComplete, minuteWindow, parseUsage, sideCost, USAGE_QUERY } from "./cost";
+import { analyticsSettled, ANALYTICS_POLL_MS, ANALYTICS_SETTLE_MS, collectCosts, fetchUsage, minuteWindow, parseUsage, sideCost, USAGE_QUERY, type SideUsage, type Usage } from "./cost";
 
 // Shaped like the GraphQL analytics response, two periodic groups and two
 // invocation groups so the sums are exercised.
@@ -46,16 +46,20 @@ describe("cost from analytics", () => {
     expect(c.perRun.cpuMs).toBe(0.3);
     expect(c.perRun.gbSeconds).toBeCloseTo(0.04, 10);
     expect(c.perRun.usdPerMillion).toBeCloseTo(21.51, 6);
-    expect(c.complete).toBe(true);
   });
 
-  test("analytics that have not caught up are incomplete", () => {
+  test("never claims analytics are complete from one early read", () => {
+    // The old test (requests >= accepted runs) passed with a fifth of a run's
+    // requests in. Settled now needs two agreeing reads, both late.
     const u = parseUsage(RESPONSE);
-    expect(isComplete(u, 40_000)).toBe(true);
-    expect(isComplete(u, 40_001)).toBe(false);
-    expect(isComplete({ ...u, gbSeconds: 0 }, 10)).toBe(false);
-    expect(isComplete(parseUsage({}), 1)).toBe(false);
-    expect(sideCost(parseUsage({ viewer: { accounts: [] } }), 5).complete).toBe(false);
+    const end = 1_000_000;
+    const late = end + ANALYTICS_SETTLE_MS;
+    const both = (x: Usage): SideUsage => ({ base: x, cand: x });
+    expect(analyticsSettled([{ atMs: late + 1, usage: both(u) }], end, ["base", "cand"])).toBe(false);
+    expect(analyticsSettled([{ atMs: end + 1000, usage: both(u) }, { atMs: late, usage: both(u) }], end, ["base", "cand"])).toBe(false);
+    expect(analyticsSettled([{ atMs: late, usage: both(u) }, { atMs: late + 60_000, usage: both({ ...u, rowsWritten: u.rowsWritten * 1.1 }) }], end, ["base", "cand"])).toBe(false);
+    expect(analyticsSettled([{ atMs: late, usage: { base: u } }, { atMs: late + 60_000, usage: { base: u } }], end, ["base", "cand"])).toBe(false);
+    expect(analyticsSettled([{ atMs: late, usage: both(u) }, { atMs: late + 60_000, usage: both(u) }], end, ["base", "cand"])).toBe(true);
   });
 
   test("the window is widened to whole minutes", () => {
@@ -80,5 +84,51 @@ describe("cost from analytics", () => {
 
     const bad = async (): Promise<Response> => Response.json({ data: null, errors: [{ message: "not authorized for this account" }] });
     await expect(fetchUsage(new CloudflareApi({ accountId: "a", apiToken: "t" }, bad), ["n"], 0, 1)).rejects.toThrow(/not authorized/);
+  });
+});
+
+describe("collecting costs for the report", () => {
+  const clock = (start: number) => {
+    let t = start;
+    return { now: () => t, sleep: async (ms: number) => void (t += ms) };
+  };
+  const u = parseUsage(RESPONSE);
+
+  test("keeps reading until two late reads agree, then prices the last", async () => {
+    const end = 0;
+    const c = clock(end + 30_000);
+    const growing = [0.2, 0.6, 0.9, 1, 1, 1];
+    let i = 0;
+    const costs = await collectCosts(
+      { read: async () => { const f = growing[Math.min(i++, growing.length - 1)]!; const x = { ...u, rowsWritten: u.rowsWritten * f, doRequests: u.doRequests * f }; return { base: x, cand: x }; }, ...c, log: () => {} },
+      { windowEndMs: end, waitMs: 20 * 60_000, accepted: { base: 10_000, cand: 10_000 }, sides: ["base", "cand"] }
+    );
+    expect(costs.settled).toBe(true);
+    expect(costs.base?.usage.rowsWritten).toBe(u.rowsWritten);
+    expect(c.now() - end).toBeGreaterThanOrEqual(ANALYTICS_SETTLE_MS + ANALYTICS_POLL_MS);
+    expect(costs.note).toMatch(/^settled/);
+  });
+
+  test("gives up at the wait limit and says the figures are possibly incomplete", async () => {
+    const c = clock(10_000);
+    let n = 0;
+    const costs = await collectCosts(
+      { read: async () => { n += 1; const x = { ...u, rowsWritten: n }; return { base: x, cand: x }; }, ...c, log: () => {} },
+      { windowEndMs: 0, waitMs: 6 * 60_000, accepted: { base: 1, cand: 1 }, sides: ["base", "cand"] }
+    );
+    expect(costs.settled).toBe(false);
+    expect(costs.note).toMatch(/^possibly incomplete/);
+    expect(costs.base).toBeDefined();
+  });
+
+  test("an analytics failure keeps the last figures, unsettled", async () => {
+    const c = clock(0);
+    const costs = await collectCosts(
+      { read: async () => { throw new Error("GraphQL analytics: not authorized"); }, ...c, log: () => {} },
+      { windowEndMs: 0, waitMs: 60 * 60_000, accepted: { base: 1, cand: 1 }, sides: ["base", "cand"] }
+    );
+    expect(costs).toMatchObject({ settled: false });
+    expect(costs.base).toBeUndefined();
+    expect(costs.note).toMatch(/not authorized/);
   });
 });

@@ -2,10 +2,9 @@
  * Deployed A/B: the one number about engine performance worth trusting.
  *
  *   bun packages/runmill/bench/ab.ts estimate --profile=quick|full|probe
- *   bun packages/runmill/bench/ab.ts run --profile=quick|full [--base=origin/main] [--out=<dir>] [--dry-run]
+ *   bun packages/runmill/bench/ab.ts run --profile=quick|full [--base=origin/main] [--out-dir=<dir>] [--dry-run]
  *   bun packages/runmill/bench/ab.ts probe --out=<calibration.json> [--dry-run]
  *   bun packages/runmill/bench/ab.ts sweep [--dry-run]
- *   bun packages/runmill/bench/ab.ts reconcile --run-dir=<dir>
  *
  * A local benchmark once showed a change +50-100% faster; deployed side by
  * side on Cloudflare it was 2-10x slower at completing runs under load and
@@ -14,13 +13,14 @@
  * from Cloudflare's analytics, then deleted.
  *
  * `run` and `probe` spend money on a shared account. They refuse to start
- * without a human-granted allowance, reserve their estimate from it before
- * deploying, hold a global lock, stop driving at a hard wall-time ceiling,
+ * without a human-granted allowance, deduct their estimate from it before
+ * deploying (and never credit it back once anything reached Cloudflare),
+ * hold a global lock, stop driving at a hard wall-time ceiling,
  * and tear down on every exit path. `estimate`, `--dry-run`, and the unit
  * tests never touch Cloudflare. See README.md, "Deployed A/B".
  */
 import { randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,11 +32,10 @@ import {
   AllowanceError,
   defaultPaths,
   LockError,
+  markSpent,
   readAllowance,
-  reconciledRuns,
   release,
   reserve,
-  settle,
   type Lock,
 } from "./ab/allowance";
 import {
@@ -65,12 +64,11 @@ import {
   type CfCreds,
   type Wrangler,
 } from "./ab/cloudflare";
-import { fetchUsage, sideCost, type SideCost } from "./ab/cost";
+import { collectCosts, fetchUsage, type Costs, type SideUsage } from "./ab/cost";
 import { driveSegment, missingSegment } from "./ab/drive";
 import { sweepRemote } from "./ab/leftovers";
 import type { SegmentMetrics } from "./ab/metrics";
 import {
-  calibratedUsdPerMillion,
   checkCeilings,
   describeEstimate,
   estimateProbe,
@@ -159,14 +157,6 @@ function firstJs(dir: string): string {
   return readFileSync(join(dir, js), "utf8");
 }
 
-function priceNow(): number {
-  try {
-    return calibratedUsdPerMillion(reconciledRuns(defaultPaths()));
-  } catch {
-    return calibratedUsdPerMillion([]);
-  }
-}
-
 // ---------------------------------------------------------------- estimate
 
 function cmdEstimate(flags: Flags): void {
@@ -174,7 +164,7 @@ function cmdEstimate(flags: Flags): void {
   const profile = str(flags, "profile") ?? "quick";
   let est: Estimate;
   if (profile === "probe") est = estimateProbe();
-  else if (isProfile(profile)) est = estimateProfile(profile, priceNow());
+  else if (isProfile(profile)) est = estimateProfile(profile);
   else throw new Error(`--profile must be quick, full or probe, not ${profile}`);
   console.log(describeEstimate(est));
   if (profile !== "probe") {
@@ -208,9 +198,8 @@ interface Guarded {
   session: Session;
   lock?: Lock;
   reservedUsd: number;
-  /** Set the moment anything is sent to Cloudflare; until then a failure refunds in full. */
+  /** Set the moment anything is sent to Cloudflare; until then a failure refunds in full, after it the estimate stays spent. */
   cloudTouched: boolean;
-  actual?: { usd: number; runs: number };
 }
 
 /**
@@ -246,16 +235,13 @@ function guard(command: string, est: Estimate, flags: Flags, dryRun: boolean): G
   }
   session.finalizer = (interrupted) => {
     try {
-      const left = !g.cloudTouched
-        ? release(paths, runId, command, g.reservedUsd, interrupted ?? "nothing was deployed")
-        : settle(paths, runId, command, g.reservedUsd, interrupted ? undefined : g.actual, interrupted ? `interrupted (${interrupted}); estimate kept, try reconcile` : undefined);
-      log(
-        !g.cloudTouched
-          ? `nothing reached Cloudflare: reservation released, $${left.toFixed(2)} left`
-          : g.actual && !interrupted
-            ? `reconciled at $${g.actual.usd.toFixed(4)} against $${g.reservedUsd.toFixed(2)} reserved; $${left.toFixed(2)} left`
-            : `estimate $${g.reservedUsd.toFixed(2)} kept (analytics not caught up); $${left.toFixed(2)} left. Later: ab.ts reconcile --run-dir=${runDir}`
-      );
+      if (!g.cloudTouched) {
+        const left = release(paths, runId, command, g.reservedUsd, interrupted ?? "nothing was deployed");
+        log(`nothing reached Cloudflare: reservation released, $${left.toFixed(2)} left`);
+      } else {
+        const left = markSpent(paths, runId, command, g.reservedUsd, interrupted ? `interrupted (${interrupted})` : "finished");
+        log(`estimate $${g.reservedUsd.toFixed(2)} stays spent (the allowance is never credited back from analytics); $${left.toFixed(2)} left`);
+      }
     } finally {
       g.lock?.release();
     }
@@ -327,37 +313,6 @@ interface RunState {
   accepted: Record<Side, number>;
 }
 
-async function collectCosts(api: CloudflareApi, state: RunState, waitMs: number, log: (m: string) => void): Promise<{ base?: SideCost; cand?: SideCost }> {
-  if (state.windowStartMs === undefined) return {};
-  const end = state.windowEndMs ?? Date.now();
-  const until = Date.now() + waitMs;
-  let last: { base?: SideCost; cand?: SideCost } = {};
-  for (;;) {
-    try {
-      const out: { base?: SideCost; cand?: SideCost } = {};
-      for (const side of SIDES) {
-        const ns = state.namespaceIds[side];
-        if (ns === undefined || ns.length === 0) continue;
-        out[side] = sideCost(await fetchUsage(api, ns, state.windowStartMs, end), state.accepted[side]);
-      }
-      last = out;
-      if (out.base?.complete && out.cand?.complete) return out;
-      log("analytics have not caught up yet");
-    } catch (err) {
-      log(`analytics unavailable: ${String(err)}`);
-      return last;
-    }
-    if (Date.now() + 60_000 > until) return last;
-    await sleep(60_000);
-  }
-}
-
-function actualOf(costs: { base?: SideCost; cand?: SideCost }): { usd: number; runs: number } | undefined {
-  const { base, cand } = costs;
-  if (!base?.complete || !cand?.complete) return undefined;
-  return { usd: base.usd.total + cand.usd.total, runs: base.runs + cand.runs };
-}
-
 async function cmdRun(flags: Flags): Promise<void> {
   allowFlags(flags, ["profile", "base", "out-dir", "dry-run", "analytics-wait", "expect"]);
   const profile = str(flags, "profile");
@@ -365,14 +320,14 @@ async function cmdRun(flags: Flags): Promise<void> {
   const dryRun = flags["dry-run"] === true;
   const baseRef = str(flags, "base") ?? "origin/main";
   const expect = str(flags, "expect");
-  const waitMin = Number(str(flags, "analytics-wait") ?? "5");
+  const waitMin = Number(str(flags, "analytics-wait") ?? "10");
   if (!Number.isFinite(waitMin) || waitMin < 0 || waitMin > 60) throw new Error("--analytics-wait is minutes, 0 to 60");
   const analyticsWaitMs = waitMin * 60_000;
   // The allowance is checked first, so its refusal is the one an agent sees.
   if (!dryRun) readAllowance(defaultPaths());
   const creds: CfCreds | undefined = dryRun ? undefined : credsFromEnv();
   const startedAt = Date.now();
-  const est = estimateProfile(profile, priceNow());
+  const est = estimateProfile(profile);
   const g = guard("run", est, flags, dryRun);
   const { log, session, runDir, runId } = g;
   const wrangler = wranglerRunner({ bin: wranglerBin(), cwd: runDir, creds, log });
@@ -458,13 +413,32 @@ async function cmdRun(flags: Flags): Promise<void> {
     saveState();
   }
 
-  let costs: { base?: SideCost; cand?: SideCost } = {};
-  if (api !== undefined) {
-    log(`reading analytics (waiting up to ${analyticsWaitMs / 60_000} min for them to catch up)`);
-    costs = await collectCosts(api, state, analyticsWaitMs, log);
-    g.actual = actualOf(costs);
-  }
+  // The allowance is closed before analytics are read: they only feed the report.
   session.finalize(undefined);
+  let costs: Costs | undefined;
+  if (api !== undefined && state.windowStartMs !== undefined) {
+    const cf = api;
+    const windowStartMs = state.windowStartMs;
+    const windowEndMs = state.windowEndMs ?? Date.now();
+    log(`reading analytics for the report (up to ${analyticsWaitMs / 60_000} min, until two reads 5 min or more after the window agree)`);
+    costs = await collectCosts(
+      {
+        read: async () => {
+          const out: SideUsage = {};
+          for (const side of SIDES) {
+            const ns = state.namespaceIds[side];
+            if (ns !== undefined && ns.length > 0) out[side] = await fetchUsage(cf, ns, windowStartMs, windowEndMs);
+          }
+          return out;
+        },
+        now: Date.now,
+        sleep,
+        log,
+      },
+      { windowEndMs, waitMs: analyticsWaitMs, accepted: state.accepted, sides: SIDES }
+    );
+    log(`analytics ${costs.note}`);
+  }
 
   const verdicts = computeVerdicts(metrics, costs);
   const report = renderReport({
@@ -473,7 +447,7 @@ async function cmdRun(flags: Flags): Promise<void> {
       "",
       `- run ${runId}, ${new Date(startedAt).toISOString()}, ${Math.round((Date.now() - startedAt) / 60_000)} min wall`,
       `- base ${baseRef} at ${state.baseSha.slice(0, 10)}; candidate working tree at ${candCommit}`,
-      `- reserved $${g.reservedUsd.toFixed(2)}${g.actual ? `, analytics say $${g.actual.usd.toFixed(4)}` : ", analytics incomplete: estimate kept"}`,
+      `- reserved and spent $${g.reservedUsd.toFixed(2)} (the pre-flight estimate; never credited back from analytics)${costs?.base && costs.cand ? `; analytics say $${(costs.base.usd.total + costs.cand.usd.total).toFixed(4)}${costs.settled ? "" : " (possibly incomplete)"}` : ""}`,
       ...(session.stopped ? [`- **stopped early: ${session.stopped}**`] : []),
     ],
     metrics,
@@ -525,7 +499,6 @@ async function cmdProbe(flags: Flags): Promise<void> {
   } finally {
     await session.teardown();
   }
-  // The probe is a few cents at most; its reservation is kept rather than reconciled.
   session.finalize(undefined);
   if (calibration !== undefined) {
     const text = `${JSON.stringify(calibration, null, 2)}\n`;
@@ -573,34 +546,6 @@ async function cmdSweep(flags: Flags): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------- reconcile
-
-async function cmdReconcile(flags: Flags): Promise<void> {
-  allowFlags(flags, ["run-dir"]);
-  const runDir = str(flags, "run-dir");
-  if (runDir === undefined || !existsSync(join(runDir, "state.json"))) throw new Error("--run-dir=<a run directory with state.json> is required");
-  const state = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as RunState;
-  const api = new CloudflareApi(credsFromEnv());
-  const paths = defaultPaths();
-  const lock = acquireLock(paths, { runId: state.runId, command: "reconcile" });
-  try {
-    const costs = await collectCosts(api, state, 0, console.log);
-    const actual = actualOf(costs);
-    for (const side of SIDES) {
-      const c = costs[side];
-      if (c) console.log(`${side}: $${c.usd.total.toFixed(4)} for ${c.runs} runs ($${c.perRun.usdPerMillion.toFixed(2)}/M), complete ${c.complete}`);
-    }
-    if (actual === undefined) {
-      console.log("analytics still incomplete; nothing changed");
-      return;
-    }
-    const left = settle(paths, state.runId, "reconcile", state.reservedUsd, actual);
-    console.log(`reconciled ${state.runId} at $${actual.usd.toFixed(4)}; $${left.toFixed(2)} left`);
-  } finally {
-    lock.release();
-  }
-}
-
 // ---------------------------------------------------------------- main
 
 const USAGE = `usage: bun packages/runmill/bench/ab.ts <command>
@@ -609,7 +554,6 @@ const USAGE = `usage: bun packages/runmill/bench/ab.ts <command>
   run --profile=quick|full [--base=origin/main] [--out-dir=<dir>] [--expect=<marker>] [--analytics-wait=<min>] [--dry-run]
   probe --out=<calibration.json> [--out-dir=<dir>] [--dry-run]
   sweep [--dry-run]                     delete leftover runmill-ab-* Workers, and nothing else
-  reconcile --run-dir=<dir>             settle a run's reservation once analytics catch up
 
 run and probe spend money. Agents: never run them without the user's explicit
 approval in the conversation (AGENTS.md). --dry-run builds and verifies the
@@ -626,8 +570,6 @@ async function main(): Promise<void> {
       return cmdProbe(flags);
     case "sweep":
       return cmdSweep(flags);
-    case "reconcile":
-      return cmdReconcile(flags);
     default:
       console.log(USAGE);
       if (command !== undefined && command !== "help") process.exitCode = 2;

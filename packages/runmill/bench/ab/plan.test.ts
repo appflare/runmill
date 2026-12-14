@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  calibratedUsdPerMillion,
   checkCeilings,
   estimateProbe,
   estimateProfile,
@@ -30,10 +29,6 @@ describe("estimate", () => {
     expect(e.totalUsd).toBe(3.79);
   });
 
-  test("a higher calibrated price raises the estimate proportionally", () => {
-    expect(estimateProfile("quick", 30).totalUsd).toBe(1.09);
-  });
-
   test("probe is a fixed few cents", () => {
     expect(estimateProbe().totalUsd).toBe(0.05);
     expect(estimateProbe().runs).toBe(0);
@@ -56,27 +51,6 @@ describe("ceilings", () => {
   test("a plan over the run ceiling is refused", () => {
     const e = { ...estimateProfile("full"), runs: MAX_RUNS_PER_INVOCATION + 1 };
     expect(() => checkCeilings(e)).toThrow(/hard ceiling/);
-  });
-});
-
-describe("calibration", () => {
-  test("starts at $15/M with no history", () => {
-    expect(calibratedUsdPerMillion([])).toBe(15);
-  });
-
-  test("never drops below $15/M even when runs came in cheaper", () => {
-    expect(calibratedUsdPerMillion([{ runs: 100_000, actualUsd: 0.5 }])).toBe(15);
-  });
-
-  test("rises to 1.2x an observed run that cost more", () => {
-    // $2.00 for 100k runs is $20/M; x 1.2 = $24/M.
-    expect(calibratedUsdPerMillion([{ runs: 100_000, actualUsd: 2 }])).toBe(24);
-  });
-
-  test("only the last five reconciled runs count", () => {
-    const old = { runs: 100_000, actualUsd: 10 };
-    const cheap = { runs: 100_000, actualUsd: 1 };
-    expect(calibratedUsdPerMillion([old, cheap, cheap, cheap, cheap, cheap])).toBe(15);
   });
 });
 

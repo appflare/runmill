@@ -8,7 +8,7 @@
  * when every segment and both orderings point the same way; when they
  * disagree the call is "inconclusive", never the louder of the two.
  */
-import type { SideCost } from "./cost";
+import type { Costs, SideCost } from "./cost";
 import { errorTotal, type SegmentMetrics } from "./metrics";
 import type { Side } from "./plan";
 import { round, table } from "../lib/stats";
@@ -115,7 +115,7 @@ function pairsOf(rows: PairedRow[], pick: (m: SegmentMetrics) => number | undefi
   return out;
 }
 
-export function computeVerdicts(metrics: SegmentMetrics[], costs?: { base?: SideCost; cand?: SideCost }): Verdict[] {
+export function computeVerdicts(metrics: SegmentMetrics[], costs?: Costs): Verdict[] {
   const rows = pairRows(metrics);
   const out: Verdict[] = [
     verdict("accept/s", "higher", pairsOf(rows, (m) => m.acceptPerSec), NOISE.throughput),
@@ -134,12 +134,20 @@ export function computeVerdicts(metrics: SegmentMetrics[], costs?: { base?: Side
   const b = costs?.base;
   const c = costs?.cand;
   const costPair = (f: (s: SideCost) => number): Pair[] => (b && c ? [{ base: f(b), cand: f(c), firstSide: "base" }] : []);
-  const label = b && c && !(b.complete && c.complete) ? " (analytics incomplete)" : "";
-  out.push(verdict(`$ per run${label}`, "lower", costPair((s) => s.perRun.usdPerMillion), NOISE.cost));
-  out.push(verdict(`rows written per run${label}`, "lower", costPair((s) => s.perRun.rowsWritten), NOISE.cost));
-  out.push(verdict(`DO requests per run${label}`, "lower", costPair((s) => s.perRun.doRequests), NOISE.cost));
-  out.push(verdict(`CPU ms per run${label}`, "lower", costPair((s) => s.perRun.cpuMs), NOISE.cost));
-  out.push(verdict(`GB-s per run${label}`, "lower", costPair((s) => s.perRun.gbSeconds), NOISE.cost));
+  const settled = costs?.settled === true;
+  const label = b && c && !settled ? " (analytics possibly incomplete)" : "";
+  // Rows not yet reported look exactly like a cheaper candidate, so a figure
+  // that has not settled never earns "better".
+  const costVerdict = (metric: string, f: (s: SideCost) => number): Verdict => {
+    const v = verdict(`${metric}${label}`, "lower", costPair(f), NOISE.cost);
+    if (settled || v.call !== "better") return v;
+    return { ...v, call: "inconclusive", detail: `${v.detail}; lower, but analytics had not settled, so it may be rows not yet reported` };
+  };
+  out.push(costVerdict("$ per run", (s) => s.perRun.usdPerMillion));
+  out.push(costVerdict("rows written per run", (s) => s.perRun.rowsWritten));
+  out.push(costVerdict("DO requests per run", (s) => s.perRun.doRequests));
+  out.push(costVerdict("CPU ms per run", (s) => s.perRun.cpuMs));
+  out.push(costVerdict("GB-s per run", (s) => s.perRun.gbSeconds));
   return out;
 }
 
@@ -148,7 +156,7 @@ const n = (x: number | undefined, places = 0): string | number => (x === undefin
 export function renderReport(input: {
   header: string[];
   metrics: SegmentMetrics[];
-  costs?: { base?: SideCost; cand?: SideCost };
+  costs?: Costs;
   verdicts: Verdict[];
 }): string {
   const rows = pairRows(input.metrics);
@@ -188,6 +196,10 @@ export function renderReport(input: {
   if (b || c) {
     const col = (s: SideCost | undefined, f: (s: SideCost) => number | string): string | number => (s ? f(s) : "n/a");
     costLines.push(
+      input.costs?.settled
+        ? `Analytics ${input.costs.note}.`
+        : `**Analytics possibly incomplete** (${input.costs?.note ?? "not read"}): every figure below may be missing rows, so a lower candidate figure is not called better.`,
+      "",
       table(
         ["", "base", "candidate"],
         [
@@ -199,14 +211,13 @@ export function renderReport(input: {
           ["GB-s / run", col(b, (s) => round(s.perRun.gbSeconds, 4)), col(c, (s) => round(s.perRun.gbSeconds, 4))],
           ["$ / million runs", col(b, (s) => round(s.perRun.usdPerMillion, 2)), col(c, (s) => round(s.perRun.usdPerMillion, 2))],
           ["$ total", col(b, (s) => round(s.usd.total, 4)), col(c, (s) => round(s.usd.total, 4))],
-          ["analytics complete", col(b, (s) => (s.complete ? "yes" : "no")), col(c, (s) => (s.complete ? "yes" : "no"))],
         ]
       ),
       "",
       "Worker requests are estimated from runs, not read from analytics; list prices, no free tier."
     );
   } else {
-    costLines.push("Analytics unavailable; see the spend log for the estimate that was kept.");
+    costLines.push(`Analytics unavailable (${input.costs?.note ?? "not read"}). They never affect the allowance, which keeps the pre-flight estimate.`);
   }
 
   return [

@@ -235,7 +235,9 @@ Noise, base against base: see "Calibration of the thresholds" below.
 
 `packages/runmill/bench/README.md`, "Deployed A/B". Both engines deployed as
 separate Workers on Cloudflare, the same load driven against each, both
-orders, cost read from billing analytics, everything deleted afterwards. It
+orders, cost read from billing analytics for the report (labelled possibly
+incomplete until two late reads agree; the allowance keeps the pre-flight
+estimate whatever analytics say), everything deleted afterwards. It
 is the final word, and it costs money: **only with the user's explicit
 approval**, and only for a change that already passes Layers 1 and 2. `ab.ts
 estimate` and `ab.ts run --dry-run` are free and touch nothing.

@@ -2,10 +2,13 @@
  * The human allowance, the spend log, and the global lock.
  *
  * Only a human creates or tops up the allowance file. The tool reads it,
- * refuses when an estimate does not fit, deducts the estimate before it
+ * refuses when an estimate does not fit, and deducts the estimate before it
  * deploys anything (so a crash mid-run cannot spend money nobody accounted
- * for), and settles against analytics afterwards. Every movement is appended
- * to a spend log next to it.
+ * for). Once anything has reached Cloudflare the estimate stays spent: the
+ * allowance is never credited back from analytics, which lag and arrive
+ * piecemeal, so a figure read too early would hand back money that was in
+ * fact spent. Only a run that fails before its first Cloudflare call gets its
+ * reservation back. Every movement is appended to a spend log next to it.
  *
  * The lock lives next to the allowance too, so two agents on one machine
  * cannot run concurrently and cannot sweep each other's live Workers.
@@ -14,7 +17,6 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { Reconciled } from "./plan";
 
 export interface CloudPaths {
   dir: string;
@@ -72,8 +74,14 @@ export function readAllowance(paths: CloudPaths): Allowance {
   }
   const obj = parsed as Record<string, unknown>;
   const remaining = obj?.remainingUsd;
-  if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0) {
-    throw new AllowanceError(`allowance file ${paths.allowance} needs a non-negative number "remainingUsd"`);
+  if (typeof remaining !== "number" || !Number.isFinite(remaining)) {
+    throw new AllowanceError(`allowance file ${paths.allowance} is malformed: it needs a number "remainingUsd"`);
+  }
+  if (remaining < 0) {
+    throw new AllowanceError(
+      `the allowance is exhausted: overdrawn by $${(-remaining).toFixed(2)} in ${paths.allowance}. ` +
+        "Only a human tops it up; ask the user before trying again."
+    );
   }
   const { remainingUsd: _, ...rest } = obj;
   return { remainingUsd: remaining, rest };
@@ -87,7 +95,12 @@ function writeAllowance(paths: CloudPaths, a: Allowance): void {
 
 const round2 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
-export type SpendPhase = "reserved" | "released" | "reconciled" | "estimate-kept";
+/**
+ * `reserved` deducts the estimate; `released` gives it all back (nothing
+ * reached Cloudflare); `spent` closes a run that did reach Cloudflare and
+ * changes nothing: the estimate stays deducted.
+ */
+export type SpendPhase = "reserved" | "released" | "spent";
 
 export interface SpendEntry {
   at: string;
@@ -96,10 +109,6 @@ export interface SpendEntry {
   phase: SpendPhase;
   /** What was reserved for this run. */
   reservedUsd: number;
-  /** What analytics says it cost, when it had caught up. */
-  actualUsd?: number;
-  /** Runs both sides accepted, for calibrating the next estimate. */
-  runs?: number;
   /** The allowance after this entry. */
   remainingUsd: number;
   note?: string;
@@ -123,16 +132,9 @@ export function readSpendLog(paths: CloudPaths): SpendEntry[] {
     });
 }
 
-/** Reconciled runs, oldest first, for `calibratedUsdPerMillion`. */
-export function reconciledRuns(paths: CloudPaths): Reconciled[] {
-  return readSpendLog(paths)
-    .filter((e) => e.phase === "reconciled" && e.actualUsd !== undefined && (e.runs ?? 0) > 0)
-    .map((e) => ({ runs: e.runs!, actualUsd: e.actualUsd! }));
-}
-
-/** True once a run's reservation has been released or reconciled, so it is never credited twice. */
+/** True once a run's reservation has been released or marked spent, so it is never credited afterwards. */
 export function isSettled(paths: CloudPaths, runId: string): boolean {
-  return readSpendLog(paths).some((e) => e.runId === runId && (e.phase === "released" || e.phase === "reconciled"));
+  return readSpendLog(paths).some((e) => e.runId === runId && (e.phase === "released" || e.phase === "spent"));
 }
 
 /**
@@ -153,7 +155,7 @@ export function reserve(paths: CloudPaths, runId: string, command: string, amoun
   return remainingUsd;
 }
 
-/** Give the whole reservation back: nothing reached Cloudflare. */
+/** Give the whole reservation back: the run failed before anything reached Cloudflare. Once only. */
 export function release(paths: CloudPaths, runId: string, command: string, reservedUsd: number, note: string): number {
   if (isSettled(paths, runId)) return readAllowance(paths).remainingUsd;
   const a = readAllowance(paths);
@@ -164,46 +166,14 @@ export function release(paths: CloudPaths, runId: string, command: string, reser
 }
 
 /**
- * Settle a reservation. With an analytics figure the difference is credited
- * back (or, if the run overran its estimate, the overrun is deducted, even
- * past zero, because the money is spent either way). Without one the estimate
- * stands and the entry says so, so a later `reconcile` can still settle it.
+ * Close a reservation that reached Cloudflare. The estimate stays spent and
+ * the allowance is not touched; the entry records that the run ended, and
+ * makes any later `release` of it a no-op.
  */
-export function settle(
-  paths: CloudPaths,
-  runId: string,
-  command: string,
-  reservedUsd: number,
-  actual: { usd: number; runs: number } | undefined,
-  note?: string
-): number {
-  const a = readAllowance(paths);
-  if (isSettled(paths, runId)) return a.remainingUsd;
-  if (actual === undefined) {
-    appendSpend(paths, {
-      at: new Date().toISOString(),
-      runId,
-      command,
-      phase: "estimate-kept",
-      reservedUsd,
-      remainingUsd: round2(a.remainingUsd),
-      note: note ?? "analytics not caught up; the estimate stands",
-    });
-    return a.remainingUsd;
-  }
-  const remainingUsd = a.remainingUsd + reservedUsd - actual.usd;
-  writeAllowance(paths, { ...a, remainingUsd });
-  appendSpend(paths, {
-    at: new Date().toISOString(),
-    runId,
-    command,
-    phase: "reconciled",
-    reservedUsd,
-    actualUsd: round2(actual.usd),
-    runs: actual.runs,
-    remainingUsd: round2(remainingUsd),
-    ...(note === undefined ? {} : { note }),
-  });
+export function markSpent(paths: CloudPaths, runId: string, command: string, reservedUsd: number, note: string): number {
+  const remainingUsd = readAllowance(paths).remainingUsd;
+  if (isSettled(paths, runId)) return remainingUsd;
+  appendSpend(paths, { at: new Date().toISOString(), runId, command, phase: "spent", reservedUsd, remainingUsd: round2(remainingUsd), note });
   return remainingUsd;
 }
 

@@ -201,11 +201,10 @@ bun packages/runmill/bench/ab.ts run --profile=quick --dry-run # free: builds an
 bun packages/runmill/bench/ab.ts run --profile=quick [--base=origin/main] [--out-dir=<dir>] [--expect=<marker>]
 bun packages/runmill/bench/ab.ts probe --out=<calibration.json>
 bun packages/runmill/bench/ab.ts sweep [--dry-run]
-bun packages/runmill/bench/ab.ts reconcile --run-dir=<dir>
 bun test packages/runmill/bench/ab                             # unit tests, no network
 ```
 
-`run`, `probe`, `sweep` and `reconcile` need `CLOUDFLARE_ACCOUNT_ID` and
+`run`, `probe` and `sweep` need `CLOUDFLARE_ACCOUNT_ID` and
 `CLOUDFLARE_API_TOKEN` (Workers Scripts edit, Workers subdomain read, Account
 Analytics read).
 
@@ -227,8 +226,17 @@ Analytics read).
 5. Runs each segment on both sides, alternating which goes first, by running
    `sustained.ts` or `flood.ts` unchanged against each Worker.
 6. Deletes both Workers (and with them their Durable Object namespaces, which
-   it confirms), removes the base checkout, reads cost from GraphQL analytics,
-   settles the allowance, and prints the comparison and a verdict per metric.
+   it confirms), removes the base checkout, closes the allowance (the
+   estimate stays spent), reads cost from GraphQL analytics for the report,
+   and prints the comparison and a verdict per metric.
+
+Analytics lag and arrive piecemeal, and nothing in them says a window is
+complete. The report calls them settled only when two consecutive reads, both
+at least 5 minutes after the load ended, agree (`--analytics-wait`, default 10
+minutes, bounds how long it tries). Otherwise every cost figure is labelled
+"analytics possibly incomplete", and a lower candidate figure is called
+"inconclusive", never "better": missing rows look exactly like a cheaper
+candidate.
 
 | profile | segments | runs (both sides) | reserved |
 | --- | --- | --- | --- |
@@ -245,18 +253,18 @@ is "inconclusive".
 
 - **Allowance.** `~/.config/runmill/cloud-allowance.json`, `{ "remainingUsd": n }`,
   created and topped up only by a human; no flag points the tool elsewhere.
-  The estimate is runs x $15 per million (raised, never lowered, by recent
-  reconciled runs) x 1.5 + $0.10, and a run whose estimate does not fit is
-  refused. The estimate is deducted before anything is deployed. Afterwards
-  the difference is credited back once analytics have caught up (every
-  accepted run visible as a Durable Object request); otherwise the estimate
-  stands and `reconcile` can settle it later. Every movement is appended to
-  `cloud-spend.jsonl` next to it. Nothing deployed means a full refund.
+  The estimate is runs x $15 per million x 1.5 + $0.10, a fixed formula, and
+  a run whose estimate does not fit is refused. The estimate is deducted
+  before anything is deployed and stays spent: the allowance is never
+  credited back from analytics, which arrive late and piecemeal, so a figure
+  read too early would hand back money that was spent. Only a run that fails
+  before its first Cloudflare call gets the whole reservation back. Every
+  movement is appended to `cloud-spend.jsonl` next to it.
 - **Ceilings.** 200,000 runs per invocation and 90 minutes of wall time (10 for
   the probe), as constants. At the wall ceiling driving stops and teardown runs.
-- **Lock.** `cloud-ab.lock` next to the allowance: one `run`, `probe`, `sweep`
-  or `reconcile` at a time. A lock whose process is gone is taken over, under
-  a short-lived `cloud-ab.lock.takeover` and only if it still names the dead
+- **Lock.** `cloud-ab.lock` next to the allowance: one `run`, `probe` or
+  `sweep` at a time. A lock whose process is gone is taken over, under a
+  short-lived `cloud-ab.lock.takeover` and only if it still names the dead
   process, so of several processes taking over the same stale lock exactly
   one holds it; a live one is never broken.
 - **Teardown** runs on return, on error, on SIGINT/SIGTERM/SIGHUP and on an
