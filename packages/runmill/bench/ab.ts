@@ -269,6 +269,9 @@ async function deploy(o: { g: Guarded; wrangler: Wrangler; api: CloudflareApi; n
     if (r.problem !== undefined) g.session.leftover(r.problem);
     else g.log(r.deleted ? `deleted ${name}; the account lists neither it nor its Durable Object namespace` : `${name} was never deployed; nothing to delete`);
   });
+  if (g.session.tearingDown || g.session.stopped !== undefined) {
+    throw new Error(`not deploying ${name}: teardown has begun (${g.session.stopped ?? "teardown"})`);
+  }
   g.cloudTouched = true;
   g.log(`deploying ${name}`);
   await deployWorker(o.wrangler, o.config, name);

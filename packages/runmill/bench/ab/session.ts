@@ -29,6 +29,11 @@ export class Session {
 
   constructor(private readonly log: (m: string) => void) {}
 
+  /** True once teardown has begun; nothing new may be deployed after that. */
+  get tearingDown(): boolean {
+    return this.teardownPromise !== undefined;
+  }
+
   onTeardown(name: string, fn: () => Promise<void> | void): void {
     this.actions.push({ name, fn });
   }
@@ -57,10 +62,20 @@ export class Session {
       if (this.deadlineTimer !== undefined) clearTimeout(this.deadlineTimer);
       // A deploy killed here must be gone before its Worker is deleted, or
       // it could finish after the delete.
+      // SIGTERM first and wait: `node_modules/.bin/wrangler` is a launcher
+      // that forwards SIGTERM to the real CLI, but a SIGKILL would take only
+      // the launcher and leave the deploy running underneath it.
       const killed = [...this.children];
-      for (const c of killed) c.kill("SIGKILL");
-      await Promise.race([Promise.all(killed.map((c) => c.exited)), new Promise((r) => setTimeout(r, 10_000))]);
-      for (const a of [...this.actions].reverse()) {
+      const waitExit = (ms: number) =>
+        Promise.race([Promise.all(killed.map((c) => c.exited)), new Promise((r) => setTimeout(r, ms))]);
+      for (const c of killed) c.kill("SIGTERM");
+      await waitExit(10_000);
+      const alive = killed.filter((c) => c.exitCode === null && c.signalCode === null);
+      for (const c of alive) c.kill("SIGKILL");
+      if (alive.length > 0) await waitExit(5_000);
+      // Newest first, and until none are left: a step the main flow registers
+      // after teardown began (a delete racing a signal) still runs.
+      for (let a = this.actions.pop(); a !== undefined; a = this.actions.pop()) {
         try {
           await a.fn();
         } catch (err) {
@@ -101,7 +116,8 @@ export class Session {
       this.stop(reason);
       void this.teardown().finally(() => {
         this.finalize(reason);
-        process.exit(code);
+        // Exit 3 when teardown left something behind, as a normal end does.
+        process.exit(this.problems.length > 0 ? 3 : code);
       });
     };
     process.on("SIGINT", () => bail("SIGINT", 130));

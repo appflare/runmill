@@ -75,3 +75,32 @@ describe("teardown problems and children", () => {
     expect(order).toEqual(["deploy exited", "delete"]);
   });
 });
+
+describe("teardown races", () => {
+  test("a step registered while teardown runs still runs, and tearingDown is set", async () => {
+    const ran: string[] = [];
+    const s = new Session(() => {});
+    expect(s.tearingDown).toBe(false);
+    s.onTeardown("first", async () => {
+      ran.push("first");
+      // The main flow, racing a signal, registers a delete after teardown began.
+      s.onTeardown("late delete", () => void ran.push("late"));
+    });
+    await s.teardown();
+    expect(s.tearingDown).toBe(true);
+    expect(ran).toEqual(["first", "late"]);
+  });
+
+  test("a child that forwards SIGTERM to its own child gets SIGTERM first, so the grandchild stops too", async () => {
+    // Stands in for node_modules/.bin/wrangler, a launcher that forwards SIGTERM to the real CLI.
+    const marker = `${process.env.TMPDIR ?? "/tmp"}/ab-session-grandchild-${process.pid}-${Date.now()}`;
+    const script = `trap 'kill -TERM $c; wait $c; exit 143' TERM; (sleep 3; touch ${marker}) & c=$!; wait $c`;
+    const s = new Session(() => {});
+    const launcher = Bun.spawn(["bash", "-c", script]);
+    s.children.add(launcher);
+    await Bun.sleep(200);
+    await s.teardown();
+    await Bun.sleep(3_500);
+    expect(await Bun.file(marker).exists()).toBe(false);
+  }, 15_000);
+});
