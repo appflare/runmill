@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { harnessDiff, harnessNotice } from "./compare-tree";
 import type { SimResult, Summary } from "./sim/profile";
-import { compareResults, formatComparison } from "./sim/report";
+import { compareResults, formatComparison, LIMITS_BANNER } from "./sim/report";
 
 describe("harness differs from base", () => {
   let dir: string;
@@ -96,7 +96,11 @@ describe("a load-simulation comparison of nothing is never a pass", () => {
     const r = compareResults([result("flat")], [result("flat")]);
     expect(r.couldNotMeasure).toEqual([]);
     expect(r.regressions).toEqual([]);
-    expect(formatComparison(r, [result("flat")], [result("flat")])).toContain("**PASS**");
+    const md = formatComparison(r, [result("flat")], [result("flat")]);
+    expect(md).toContain("**PASS**");
+    // Every compare carries the measured limits above its verdict.
+    expect(md.indexOf(LIMITS_BANNER[0]!)).toBeLessThan(md.indexOf("**PASS**"));
+    expect(md).toContain("necessary, not sufficient");
   });
 
   test("no results, a scenario on one side only, or no check: could not measure", () => {

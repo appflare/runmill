@@ -356,6 +356,19 @@ export function formatResult(r: SimResult): string {
   return lines.join("\n");
 }
 
+/**
+ * The limits of a Layer 2 result, measured (docs/verification.md, "What it
+ * cannot see"). Printed at the top of every compare so nobody reads a pass
+ * as clearance.
+ */
+export const LIMITS_BANNER = [
+  "> **What this is worth.** Measured 14 December 2026, one laptop; see docs/verification.md, \"What it cannot see\".",
+  "> - The incident's candidate collapsed here in `flat-slow` 5 of 5 times, in `flat` 1 of 5. Base against base, `flat-slow` still failed 4 of 20 pairings (accept latency, `checkDispatch`, requests per run): a `flat-slow` failure on only those may be noise.",
+  "> - `shard8` did not reproduce the deployed eight-shard regression; there a bad candidate can look like a win.",
+  "> - Effective latency is timer lateness on the one workerd thread, not the model: calls to runs asked about 9 ms and slept about 350 ms, and 800 triggers a second offered achieved about 280.",
+  "> - A pass is necessary, not sufficient. Layer 3 (`packages/runmill/bench/ab.ts`, only with the user's approval) is the final word for anything going to main.",
+];
+
 export function formatRun(results: SimResult[], checks: Check[]): string {
   const lines = ["# Load simulation (Layer 2), one engine", ""];
   lines.push(
@@ -382,7 +395,7 @@ function checkTable(checks: Check[], withBase = false): string[] {
 }
 
 export function formatComparison(r: SimComparison, base: SimResult[], cand: SimResult[]): string {
-  const lines = ["# Load simulation (Layer 2): base against candidate", ""];
+  const lines = ["# Load simulation (Layer 2): base against candidate", "", ...LIMITS_BANNER, ""];
   lines.push(
     `Base ${base[0]?.engine ?? "?"}, candidate ${cand[0]?.engine ?? "?"}. Local, in one workerd thread: a proxy for deployed behaviour. ` +
       "A pass here does not clear a change for production; Layer 3 (packages/runmill/bench/ab.ts) is the final word, run only with approval.",

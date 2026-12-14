@@ -199,7 +199,7 @@ Noise, base against base: see "Calibration of the thresholds" below.
 - **Timers in a busy object fire late.** All objects share one thread, and a
   busy object's timers run late, so latency the model asks for
   in a busy caller is slept far longer: on the base engine at 10x, calls the
-  queue shard makes to runs ask about 9 ms and sleep about 300 ms, while
+  queue shard makes to runs ask about 9 ms and sleep about 350 ms, while
   calls runs make to index shards sleep what they ask. The report prints
   asked against slept, by callee role. Read the injected latency as a
   minimum.
@@ -223,6 +223,44 @@ Noise, base against base: see "Calibration of the thresholds" below.
   with a deployed one.
 
 ### What it cannot see
+
+**Read this before trusting a Layer 2 pass.** Every Layer 2 `compare.md`
+carries the same warning at its top.
+
+- **It catches the incident only some of the time.** The incident's candidate
+  against its base, five compares a scenario on one laptop (aarch64, tmpfs,
+  14 December 2026): `flat-slow` showed the collapse **5 times in 5**,
+  `flat` **1 in 5** (the other four ran healthy and four times faster than
+  base). Base against itself, every pairing of five runs: `flat` failed 0
+  of 20; `flat-slow` failed **4 of 20**, all against one base run that
+  happened to run fast (accept latency, `checkDispatch` and requests per
+  run past their thresholds). So a `flat-slow` failure on only those checks
+  may be noise: run it again.
+- **`shard8` did not reproduce the deployed eight-shard regression.** There
+  the incident's candidate looks like a win (drain 2.5 s against 15 s). A
+  candidate that is worse on eight shards deployed can look better here.
+- **Effective latency is timer lateness, not the latency model.** All
+  objects share one workerd thread, and a busy shard's timers fire late: on
+  base, calls the shard makes to runs asked about 9 ms and slept about
+  350 ms, and an open loop offering 800 triggers a second achieved about
+  280. `flat-slow`'s 3x barely moves that (27 ms asked, 330 slept); where it
+  shows is in the calls runs make to index and queue shards, which are not
+  busy and sleep what they ask (4 ms becomes 12, the finish path included).
+  That, not a tripled round trip everywhere, is the measured difference
+  between `flat` and `flat-slow`; that it is what tips the shard into the
+  collapse is the likeliest reading, not a proven one.
+- **A pass is necessary, not sufficient.** Layer 3 is the final word for
+  anything going to `main`.
+
+Other settings tried, five or more compares each, none adopted because none
+kept base against base clean: `flat` at 20x compression showed the
+collapse 8 times in 8, but base against itself failed 6 of 42 pairings (one
+base run's slot hold p99 crossed the 250 ms interval); `flat-slow` at 20x 5
+of 5, base against base 6 of 12; `shard8` at 20x caught the candidate's
+duplicate work 3 of 3 but base against base failed 4 of 12 (base's own slot
+hold sits at the interval); `flat` at an offered 300 a second (so the
+thread is less saturated) 0 of 2, with base against base already failing 2
+of 6. The defaults stay at 10x and 800 a second.
 
 - Real network behaviour: congestion, colo placement, a callee's queue
   under real load. Latency is drawn from idle-object calibration; `flat-slow`
@@ -278,10 +316,11 @@ held for 30 s while completions fell to 0 to 7 a second:
 | rows written per run, under load | 9.7 | 20.8 (+114%) |
 | end-to-end p50 | 9.1 s | 39.0 s |
 
-Its `flat` and `shard8` runs were healthy and much faster than base (drain
-2.5 s against 15 s); its collapse at 1x latency comes and goes from run to
-run, and `flat-slow` exists so a single compare does not depend on catching
-it. The deployed eight-shard regression is not reproduced: locally the
+Its `flat` and `shard8` runs were mostly healthy and much faster than base
+(drain 2.5 s against 15 s); its collapse at 1x latency showed in 1 of 5
+`flat` compares, and `flat-slow` (5 of 5) exists so a single compare does
+not depend on catching it. See "What it cannot see" for those rates and
+base's own noise in `flat-slow`. The deployed eight-shard regression is not reproduced: locally the
 candidate wins there. On the healthy path Layer 1 passes the same candidate as
 cheaper on every scenario: a warm trivial run 8 rows written and 6 requests
 against 6 and 4, the flood 8 and 5 against 6 and 2.15, a 100-run batch 12%
