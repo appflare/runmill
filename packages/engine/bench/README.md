@@ -12,6 +12,10 @@ vitest's default `*.test.*` and `*.spec.*` patterns apply), and the engine
 `tsconfig.json` does not include this folder.
 Output goes to the console only. Do not commit it.
 
+Each file here counts one object. For what a whole run costs on every object
+it touches, in Cloudflare's billing units, and to compare a change against
+its base, use the cost ledger: `test/ledger/README.md`.
+
 ## Running
 
 From this folder:

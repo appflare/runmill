@@ -10,7 +10,10 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "ledger": "bun test/ledger/cli.ts run",
+    "ledger:compare": "bun test/ledger/cli.ts compare",
+    "ledger:budget": "bun test/ledger/cli.ts budget"
   },
   "dependencies": {
     "croner": "11.0.1",

@@ -1,0 +1,65 @@
+{
+  "measured": "caf59a6",
+  "budgets": {
+    "trivial run (cold)": {
+      "rowsWritten": 42,
+      "requests": 7
+    },
+    "trivial run (warm)": {
+      "rowsWritten": 8,
+      "requests": 6
+    },
+    "5 steps (cold)": {
+      "rowsWritten": 47,
+      "requests": 7
+    },
+    "5 steps (warm)": {
+      "rowsWritten": 13,
+      "requests": 6
+    },
+    "token wait (cold)": {
+      "rowsWritten": 65,
+      "requests": 16
+    },
+    "token wait (warm)": {
+      "rowsWritten": 26,
+      "requests": 15
+    },
+    "triggerAndWait (cold)": {
+      "rowsWritten": 97,
+      "requests": 18
+    },
+    "triggerAndWait (warm)": {
+      "rowsWritten": 31,
+      "requests": 16
+    },
+    "batchTriggerAndWait 100 (cold)": {
+      "rowsWritten": 2224,
+      "requests": 522
+    },
+    "batchTriggerAndWait 100 (warm)": {
+      "rowsWritten": 2140,
+      "requests": 520
+    },
+    "schedule tick (cold)": {
+      "rowsWritten": 49,
+      "requests": 8
+    },
+    "schedule tick (warm)": {
+      "rowsWritten": 12,
+      "requests": 7
+    },
+    "trivial run with 0 pending (warm)": {
+      "rowsWritten": 8,
+      "requests": 5.2
+    },
+    "trivial run with 1k pending (warm)": {
+      "rowsWritten": 8,
+      "requests": 5.2
+    },
+    "trivial run with 10k pending (warm)": {
+      "rowsWritten": 8,
+      "requests": 5.2
+    }
+  }
+}

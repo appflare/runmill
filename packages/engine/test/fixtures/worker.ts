@@ -1488,6 +1488,9 @@ export const TestRunmillMeterPrune = metered(
   })
 );
 
+/** The cost ledger's engine (`../ledger/worker.ts`), for its budget in `write-budget.test.ts`. */
+export { LedgerRunmill } from "../ledger/worker";
+
 /**
  * Tasks for the dispatch chain tests (`dispatch-chain.test.ts`): a parent
  * awaiting its children one at a time or batches of two one at a time, and a
