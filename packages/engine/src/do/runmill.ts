@@ -2970,6 +2970,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** True while serving a queue `start`/`resume` whose caller will finish the queue item directly from our reply. */
     #callerFinishes = false;
     #callerIndexes = false;
+    /** True when executing inside `start()` or `resume()` where `#flushInlineIndex`/`#flushInlineFinish` will run before returning. */
+    #allowInlineDuties = false;
     /** True when the run settled with only an `"index"` (or `"index"` + `"finish"`) duty to flush inline before replying (avoids a 3rd KV write). */
     #inlineIndexNeeded = false;
     #inlineFinishNeeded = false;
@@ -4052,10 +4054,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#chain = startOpts.chain ?? 0;
       const prevCallerFinishes = this.#callerFinishes;
       const prevCallerIndexes = this.#callerIndexes;
+      const prevAllowInlineDuties = this.#allowInlineDuties;
       const prevInlineIndexNeeded = this.#inlineIndexNeeded;
       const prevInlineFinishNeeded = this.#inlineFinishNeeded;
       this.#callerFinishes = startOpts.callerFinishes === true;
       this.#callerIndexes = startOpts.callerIndexes === true;
+      this.#allowInlineDuties = true;
       this.#inlineIndexNeeded = false;
       this.#inlineFinishNeeded = false;
       try {
@@ -4063,6 +4067,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } finally {
         this.#callerFinishes = prevCallerFinishes;
         this.#callerIndexes = prevCallerIndexes;
+        this.#allowInlineDuties = prevAllowInlineDuties;
         this.#inlineIndexNeeded = prevInlineIndexNeeded;
         this.#inlineFinishNeeded = prevInlineFinishNeeded;
       }
@@ -4363,10 +4368,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#chain = args?.chain ?? 0;
       const prevCallerFinishes = this.#callerFinishes;
       const prevCallerIndexes = this.#callerIndexes;
+      const prevAllowInlineDuties = this.#allowInlineDuties;
       const prevInlineIndexNeeded = this.#inlineIndexNeeded;
       const prevInlineFinishNeeded = this.#inlineFinishNeeded;
       this.#callerFinishes = args?.callerFinishes === true;
       this.#callerIndexes = args?.callerIndexes === true;
+      this.#allowInlineDuties = true;
       this.#inlineIndexNeeded = false;
       this.#inlineFinishNeeded = false;
       try {
@@ -4393,6 +4400,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } finally {
         this.#callerFinishes = prevCallerFinishes;
         this.#callerIndexes = prevCallerIndexes;
+        this.#allowInlineDuties = prevAllowInlineDuties;
         this.#inlineIndexNeeded = prevInlineIndexNeeded;
         this.#inlineFinishNeeded = prevInlineFinishNeeded;
       }
@@ -5898,12 +5906,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             })
           : undefined;
       const inlineOnlyIndex =
+        this.#allowInlineDuties &&
         rawDuties !== undefined &&
         this.#callerFinishes &&
         !this.#callerIndexes &&
         rawDuties.length === 1 &&
         rawDuties[0] === "index";
       const inlineIndexAndFinish =
+        this.#allowInlineDuties &&
         rawDuties !== undefined &&
         !this.#callerFinishes &&
         !this.#callerIndexes &&
