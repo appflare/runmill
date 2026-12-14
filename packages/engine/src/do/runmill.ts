@@ -2467,6 +2467,17 @@ const ALARM_OVERDUE_REARM_MS = 5_000;
  * adding 0 extra RPCs on non-backlog (`enqueue` direct-admit) workloads.
  */
 const IO_CONTEXT_REFRESH_STRIDE = 2;
+/**
+ * Window after a recent `enqueue()` during which a non-backlog `callerFinishes`
+ * completion may buffer its `DELETE FROM queue_item` to piggyback onto the very
+ * next `enqueue()` transaction (cutting Queue DO SQLite output-gate commits on
+ * single-shard floods in half without adding rows written or DO requests).
+ */
+const DIRECT_DELETE_WINDOW_MS = 20;
+/** Fallback flush interval for buffered direct deletes when enqueues stop. */
+const DIRECT_DELETE_FLUSH_MS = 8;
+/** Maximum buffered direct deletes before forcing an immediate flush. */
+const DIRECT_DELETE_MAX = 16;
 /** Interval between sweeps while a cancellation unwinds a batch. */
 const BATCH_CANCEL_SWEEP_MS = 1_000;
 /**
@@ -2977,6 +2988,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #inlineFinishNeeded = false;
     /** Consecutive `callerFinishes` kicks launched on this queue shard since its last incoming RPC/alarm (`IoContext` refresh counter). */
     #ioCtxKicks = 0;
+    /** Completed direct-admit run ids buffered to piggyback their `DELETE` onto the next `enqueue` tx. */
+    #pendingDirectDeletes: RunId[] = [];
+    #directDeleteTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+    #directDeleteResolve: (() => void) | undefined = undefined;
+    #lastEnqueueAt = 0;
     /** Earliest virtual time when a queue sweep (lost-dispatch, stale lease, parked, pv) is next due. */
     #queueSweepDueAt: number | undefined = undefined;
     /** Run ids currently queued or flushing in `#finishSettled` (deduplicates repeats, bounded by executing slots). */
@@ -3744,6 +3760,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const role = this.#who().role;
       if (role === "queue") {
         this.#chain = 0;
+        this.#flushPendingDirectDeletes();
         await this.#dispatch();
       }
       else if (role === "index") await this.#indexAlarm();
@@ -3920,6 +3937,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const role = this.#who().role;
       if (role === "queue") {
         this.#chain = 0;
+        this.#flushPendingDirectDeletes();
         await this.#dispatch();
       }
       // A schedule runs the wake its alarm was armed for. One whose alarm was
@@ -3971,6 +3989,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const role = this.#who().role;
       if (role === "queue") {
         this.#chain = 0;
+        this.#flushPendingDirectDeletes();
         await this.#dispatch();
       }
       else if (role === "index") await this.#indexAlarm();
@@ -4256,8 +4275,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * discards.
      */
     async #startReply(served: boolean, lease: number | undefined, brief?: boolean): Promise<StartReply> {
-      await this.#flushInlineIndex();
-      await this.#flushInlineFinish();
+      if (this.#inlineIndexNeeded && this.#inlineFinishNeeded) {
+        await Promise.all([this.#flushInlineIndex(), this.#flushInlineFinish()]);
+      } else {
+        await this.#flushInlineIndex();
+        await this.#flushInlineFinish();
+      }
       if (brief) {
         const run = this.#loadRun();
         const status = run?.status ?? "running";
@@ -9398,6 +9421,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (args.items.length === 0 && !this.#hasStorage("queue")) return { runIds: [] };
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
+      this.#flushPendingDirectDeletes();
       this.#chain = args.chain ?? 0;
       const runIds: RunId[] = [];
       const started: Array<{ runId: RunId; lease?: number; score: number; tokenAt?: number; row?: QueueRow; heldKey?: string }> = [];
@@ -9640,7 +9664,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       defaultFull?: boolean;
     } {
       validateRunLabels(item.tags, item.concurrencyKey, item.idempotencyKey);
+      this.#lastEnqueueAt = Date.now();
       const now = this.#now();
+      // If buffered direct deletes would bring the default lane below limit,
+      // flush them before `#startsAtOnce` checks slot capacity.
+      if (
+        this.#pendingDirectDeletes.length > 0 &&
+        item.concurrencyKey === undefined &&
+        this.#defaultExecuting !== undefined &&
+        this.#defaultExecuting >= this.#concurrency()
+      ) {
+        this.#flushPendingDirectDeletes();
+      }
       // A derived run this shard admitted before is the run a repeat of the
       // call that derived it asks for, before any caller's key is read.
       const derivedKey =
@@ -9662,11 +9697,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let lease: number | undefined;
       let existed = false;
       let heldKey: string | undefined;
+      let piggybackDeletes: RunId[] | undefined;
       this.#tx(() => {
         const keys = [item.idempotencyKey, derivedKey]
           .filter((key): key is string => key !== undefined)
           .map((key) => storedIdemKey(item.taskId, key))
           .filter((key, i, all) => all.indexOf(key) === i);
+        if (keys.length === 0 && this.#pendingDirectDeletes.length > 0) {
+          piggybackDeletes = this.#pendingDirectDeletes;
+          this.#drainDirectDeletesInTx(piggybackDeletes);
+        }
         if (keys.length > 0) this.#need("idem");
         for (const key of keys) {
           this.#sql.exec(
@@ -9736,6 +9776,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           lease = now;
         }
       });
+      if (piggybackDeletes !== undefined) {
+        this.#pendingDirectDeletes = [];
+        this.#gauge("pendingDirectDeletes", 0);
+        this.#clearDirectDeleteTimer();
+      }
       if (lease !== undefined) {
         const row: QueueRow = {
           runId,
@@ -9988,6 +10033,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async acquire(runId: RunId): Promise<number | boolean> {
       this.#assertRole("queue", "acquire");
+      this.#flushPendingDirectDeletes();
       this.#ensure("queue");
       const raw = this.#sql
         .exec(`SELECT state, concurrency_key, dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
@@ -10089,6 +10135,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       chain?: number
     ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
+      this.#flushPendingDirectDeletes();
       this.#ensure("queue");
       this.#chain = chain ?? 0;
       const raw = this.#sql
@@ -10434,7 +10481,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let deletedAny = false;
       let fastDispatched = false;
       const dispatchChain = Math.max(chain, this.#chain);
+      const bufferedDeletes = this.#pendingDirectDeletes.length > 0 ? this.#pendingDirectDeletes : undefined;
       this.#tx(() => {
+        if (bufferedDeletes !== undefined) {
+          this.#drainDirectDeletesInTx(bufferedDeletes);
+        }
         if (status !== "completed") this.#releaseCallerKeys(runId);
         const deleted = this.#moving(
           runId,
@@ -10484,6 +10535,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           fastDispatched = true;
         }
       });
+      if (bufferedDeletes !== undefined) {
+        this.#pendingDirectDeletes = [];
+        this.#gauge("pendingDirectDeletes", 0);
+        this.#clearDirectDeleteTimer();
+      }
       for (const { runId: nextId, row, lease } of toKick) {
         this.#kickAdmitted(nextId, row, lease, now, dispatchChain, row.started, undefined, false, true);
       }
@@ -10538,6 +10594,48 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Its own finish has usually landed by then, and with the item gone there
      * is nothing to do; one still on its way finds nothing left to delete.
      */
+    #clearDirectDeleteTimer(): void {
+      if (this.#directDeleteTimer !== undefined) {
+        clearTimeout(this.#directDeleteTimer);
+        this.#directDeleteTimer = undefined;
+      }
+      if (this.#directDeleteResolve !== undefined) {
+        const resolve = this.#directDeleteResolve;
+        this.#directDeleteResolve = undefined;
+        resolve();
+      }
+    }
+
+    /** Execute buffered `DELETE FROM queue_item` inside an already-open `#tx`. */
+    #drainDirectDeletesInTx(batch: readonly RunId[]): void {
+      if (batch.length === 0) return;
+      const placeholders = batch.map(() => "?").join(", ");
+      const deleted = this.#moving(
+        batch[0]!,
+        () =>
+          this.#sql
+            .exec(`DELETE FROM queue_item WHERE run_id IN (${placeholders}) RETURNING state, concurrency_key`, ...batch)
+            .toArray(),
+        (rows) => -rows.filter((r) => r.state === "executing" && r.concurrency_key === null).length
+      );
+      let pendingDeleted = 0;
+      for (const r of deleted) if (r.state === "pending") pendingDeleted++;
+      if (pendingDeleted > 0) this.#bumpPendingCount(-pendingDeleted);
+    }
+
+    /** Flush any buffered direct-admit deletes synchronously in a single `#tx`. */
+    #flushPendingDirectDeletes(): void {
+      if (this.#pendingDirectDeletes.length === 0) {
+        this.#clearDirectDeleteTimer();
+        return;
+      }
+      const batch = this.#pendingDirectDeletes;
+      this.#tx(() => this.#drainDirectDeletesInTx(batch));
+      this.#pendingDirectDeletes = [];
+      this.#gauge("pendingDirectDeletes", 0);
+      this.#clearDirectDeleteTimer();
+    }
+
     async #finishSettled(
       runId: RunId,
       reply: { status?: RunStatus; indexWrite?: IndexWriteSpec; batchNotify?: BatchNotifySpec } | void,
@@ -10549,6 +10647,41 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (reply?.indexWrite === undefined && reply?.batchNotify === undefined) {
         if (!direct) {
           if (this.#sql.exec(`SELECT 1 FROM queue_item WHERE run_id = ?`, runId).toArray().length === 0) return;
+        } else if (
+          status === "completed" &&
+          this.#joinedQueueDir &&
+          !this.#paused() &&
+          this.#laneCheckEmpty() &&
+          this.#counted.pending.at !== undefined &&
+          this.#counted.pending.n === 0 &&
+          this.#defaultExecuting !== undefined &&
+          this.#defaultExecuting < this.#concurrency() - 2 &&
+          Date.now() - this.#lastEnqueueAt < scaledMs(DIRECT_DELETE_WINDOW_MS) &&
+          this.#pendingDirectDeletes.length + 1 < DIRECT_DELETE_MAX
+        ) {
+          const now = this.#now();
+          const leaseTimeoutMs = scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS);
+          const lostDispatchMs = this.#lostDispatchMs(leaseTimeoutMs);
+          if (
+            this.#queueSweepDueAt !== undefined &&
+            now < this.#queueSweepDueAt &&
+            this.#alarmCovers(now + lostDispatchMs - this.#clockOffset)
+          ) {
+            this.#pendingDirectDeletes.push(runId);
+            this.#gauge("pendingDirectDeletes", this.#pendingDirectDeletes.length);
+            if (this.#directDeleteTimer === undefined) {
+              const wait = new Promise<void>((resolve) => {
+                this.#directDeleteResolve = resolve;
+                this.#directDeleteTimer = setTimeout(() => {
+                  this.#directDeleteTimer = undefined;
+                  this.#flushPendingDirectDeletes();
+                  this.#requestDispatch(chain);
+                }, scaledMs(DIRECT_DELETE_FLUSH_MS));
+              });
+              this.ctx.waitUntil(wait);
+            }
+            return;
+          }
         }
         await this.#completeDirectFinish(runId, status, chain, !direct);
         return;
@@ -10933,6 +11066,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A queue that never received work holds nothing to cancel.
       if (!this.#named()) return false;
       this.#assertRole("queue", "cancelPending");
+      this.#flushPendingDirectDeletes();
       const row = this.#loadItem(runId);
       if (!row || row.state === "executing") return false;
       const stub = () => this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi & RunCancelStubApi;
@@ -10987,6 +11121,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       if (!this.#named()) return [];
       this.#assertRole("queue", "queueAdmitted");
+      this.#flushPendingDirectDeletes();
       const found: RunId[] = [];
       for (const runId of args.runIds) {
         const item = this.#sql
@@ -11016,6 +11151,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         };
       }
       this.#assertRole("queue", "stats");
+      this.#flushPendingDirectDeletes();
       // A dashboard polls this on every shard, so no figure reads the
       // backlog on every call. Each figure is paced on its own size, as the
       // depth sample's counts are, and shares their last results: a figure
@@ -11096,6 +11232,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       if (!this.#named()) return [];
       this.#assertRole("queue", "queuePreflight");
+      this.#flushPendingDirectDeletes();
       const params: unknown[] = [];
       let where = "";
       if (args.taskIds && args.taskIds.length > 0) {
@@ -11818,6 +11955,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
+      if (this.#pendingDirectDeletes.length > 0) this.#flushPendingDirectDeletes();
       const admissible = paused || fastDirect || fastBacklogFull ? [] : this.#admitDue(now, keyedEmpty);
       // Taken before anything is awaited, so another pass's admission cannot
       // stand in for this one's (see the recount's wake below).
