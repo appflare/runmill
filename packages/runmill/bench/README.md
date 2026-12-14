@@ -255,8 +255,10 @@ is "inconclusive".
 - **Ceilings.** 200,000 runs per invocation and 90 minutes of wall time (10 for
   the probe), as constants. At the wall ceiling driving stops and teardown runs.
 - **Lock.** `cloud-ab.lock` next to the allowance: one `run`, `probe`, `sweep`
-  or `reconcile` at a time. A lock whose process is gone is taken over; a live
-  one is never broken.
+  or `reconcile` at a time. A lock whose process is gone is taken over, under
+  a short-lived `cloud-ab.lock.takeover` and only if it still names the dead
+  process, so of several processes taking over the same stale lock exactly
+  one holds it; a live one is never broken.
 - **Teardown** runs on return, on error, on SIGINT/SIGTERM/SIGHUP and on an
   uncaught exception. Only SIGKILL skips it, which is what the next two are for.
 - **Expiry.** Each deployed Worker carries `RUNMILL_AB_EXPIRES_AT` (start + wall

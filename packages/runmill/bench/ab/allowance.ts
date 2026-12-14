@@ -10,7 +10,8 @@
  * The lock lives next to the allowance too, so two agents on one machine
  * cannot run concurrently and cannot sweep each other's live Workers.
  */
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Reconciled } from "./plan";
@@ -231,53 +232,120 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+const code = (err: unknown): string | undefined => (err as NodeJS.ErrnoException).code;
+
+function readText(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (err) {
+    if (code(err) === "ENOENT") return undefined;
+    throw err;
+  }
+}
+
+/**
+ * Create `path` holding `text`, or return false if it exists. The text is
+ * written to a private file first and hard-linked into place, which fails if
+ * the name is taken, so the lock never exists empty or half written.
+ */
+function createExclusive(path: string, text: string): boolean {
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  try {
+    linkSync(tmp, path);
+    return true;
+  } catch (err) {
+    if (code(err) === "EEXIST") return false;
+    throw err;
+  } finally {
+    unlinkSync(tmp);
+  }
+}
+
+/** Test seam: runs after a lock is judged stale and before it is taken over. */
+export interface LockHooks {
+  beforeTakeover?: () => void;
+}
+
+const pause = (ms: number): void => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 /**
  * Take the global lock or refuse. A lock whose process is gone is stale and
  * is taken over; a lock whose process is alive is never broken, whatever its
  * age, because breaking it would let a sweep delete a live run's Workers.
+ *
+ * Breaking a stale lock happens only while holding a second, short-lived
+ * file (`<lock>.takeover`), and only if the lock still holds the exact text
+ * judged stale. Without that, two processes that both read the dead holder
+ * could each delete the lock and create their own, the second deleting the
+ * first's fresh lock, and both would believe they held it. A fresh lock is
+ * never deleted by anyone but its holder: its text names a live process.
  */
 export function acquireLock(
   paths: CloudPaths,
   who: { runId: string; command: string },
-  alive: (pid: number) => boolean = pidAlive
+  alive: (pid: number) => boolean = pidAlive,
+  hooks: LockHooks = {}
 ): Lock {
   mkdirSync(paths.dir, { recursive: true });
   const info: LockInfo = { pid: process.pid, runId: who.runId, command: who.command, startedAt: new Date().toISOString() };
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(paths.lock, "wx", 0o600);
-      writeFileSync(fd, JSON.stringify(info));
-      closeSync(fd);
+  const text = JSON.stringify(info);
+  const takeover = `${paths.lock}.takeover`;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (createExclusive(paths.lock, text)) {
       return {
         info,
         release: () => {
           try {
-            const held = JSON.parse(readFileSync(paths.lock, "utf8")) as LockInfo;
-            if (held.pid === info.pid && held.runId === info.runId) unlinkSync(paths.lock);
+            if (readText(paths.lock) === text) unlinkSync(paths.lock);
           } catch {
             // Already gone.
           }
         },
       };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      let held: Partial<LockInfo> = {};
+    }
+    const heldText = readText(paths.lock);
+    if (heldText === undefined) continue;
+    let holder: Partial<LockInfo> = {};
+    try {
+      holder = JSON.parse(heldText) as LockInfo;
+    } catch {
+      // Unreadable. Creation is a hard link of a complete file, so this is
+      // not a writer mid-write: treat it as stale.
+    }
+    if (holder.pid !== undefined && alive(holder.pid)) {
+      throw new LockError(
+        `another cloud A/B holds the lock ${paths.lock}: pid ${holder.pid}, ${holder.command ?? "?"} run ${holder.runId ?? "?"} since ${holder.startedAt ?? "?"}. ` +
+          "Wait for it to finish; never delete the lock while that process is alive."
+      );
+    }
+    hooks.beforeTakeover?.();
+    if (!createExclusive(takeover, JSON.stringify({ pid: process.pid, at: Date.now() }))) {
+      // Someone else is breaking it this instant; their takeover lasts
+      // microseconds. One whose process died mid-takeover blocks every later
+      // one, and only a human can tell it apart from a live one for sure.
+      const t = readText(takeover);
+      let by: { pid?: number; at?: number } = {};
       try {
-        held = JSON.parse(readFileSync(paths.lock, "utf8")) as LockInfo;
+        by = t === undefined ? {} : (JSON.parse(t) as typeof by);
       } catch {
-        // Unreadable: a writer died between create and write. Treat as stale.
+        // Treated as dead below.
       }
-      if (held.pid !== undefined && alive(held.pid)) {
+      if (t !== undefined && !(by.pid !== undefined && alive(by.pid)) && Date.now() - (by.at ?? 0) > 5_000) {
         throw new LockError(
-          `another cloud A/B holds the lock ${paths.lock}: pid ${held.pid}, ${held.command ?? "?"} run ${held.runId ?? "?"} since ${held.startedAt ?? "?"}. ` +
-            "Wait for it to finish; never delete the lock while that process is alive."
+          `a stale-lock takeover was interrupted (${takeover}, pid ${by.pid ?? "?"} is gone). ` +
+            `Check that no cloud A/B is running, then delete ${takeover} and ${paths.lock}.`
         );
       }
-      try {
-        unlinkSync(paths.lock);
-      } catch {
-        // Someone else took it over first; the next attempt finds out.
-      }
+      pause(10);
+      continue;
+    }
+    try {
+      // Only the stale text is deleted: if another process broke it first and
+      // took the lock, the file now names that live process and stays.
+      if (readText(paths.lock) === heldText) unlinkSync(paths.lock);
+    } finally {
+      unlinkSync(takeover);
     }
   }
   throw new LockError(`could not take the lock ${paths.lock}`);
