@@ -2445,6 +2445,16 @@ type DeliveryStep = { finished: true; answer: boolean } | { finished: false };
  * fully linked; past that the batch object is the listing.
  */
 const BATCH_CHILD_RECORD_CAP = 200;
+/** Max runs flushed per coalesced index/tag/batch slice on a queue shard. */
+const FINISH_BATCH_MAX = 32;
+/** Launch another concurrent finish worker immediately once pending finishes reach this count. */
+const FINISH_BATCH_EAGER = 16;
+/** Cap on concurrent finish flush workers per queue shard (prevents head-of-line blocking). */
+const MAX_CONCURRENT_FINISH_FLUSHES = 8;
+/** Delay before a fast-finishing run writes an initial "running" index row. */
+const INITIAL_INDEX_DEFER_MS = 50;
+/** Crash-safety backstop alarm while a newly sealed batch drains its first chunk immediately. */
+const BATCH_SEAL_BACKSTOP_MS = 2_000;
 /** Interval between sweeps while a cancellation unwinds a batch. */
 const BATCH_CANCEL_SWEEP_MS = 1_000;
 /**
@@ -2950,7 +2960,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #callerIndexes = false;
     /** Earliest virtual time when a queue sweep (lost-dispatch, stale lease, parked, pv) is next due. */
     #queueSweepDueAt: number | undefined = undefined;
-    /** Pending non-batch settled runs waiting for serialized coalesced flush (deadlock-free). */
+    /** Run ids currently queued or flushing in `#finishSettled` (deduplicates repeats, bounded by executing slots). */
+    #finishingIds = new Set<RunId>();
+    /** Pending non-batch settled runs waiting for a finish flush worker. */
     #pendingFinishes: Array<{
       runId: RunId;
       status: "completed" | "failed" | "canceled";
@@ -2958,7 +2970,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       indexWrite?: IndexWriteSpec;
       resolve: () => void;
     }> = [];
-    #finishDraining = false;
+    #activeFinishFlushes = 0;
+    #finishMicrotaskScheduled = false;
     /** Pending batch-member settled runs coalesced per macrotask (reentrant-safe for nested batches). */
     #pendingBatchFinishes: Array<{
       runId: RunId;
@@ -2969,6 +2982,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       resolve: () => void;
     }> = [];
     #batchFinishTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+    /** `${runId}:${lease}` keys currently being checked by `#sweepLostDispatch` (single-flight guard). */
+    #checkingDispatch = new Set<string>();
+    /** Coalesced background dispatch state (triggered by finish slices without blocking them). */
+    #dispatchInFlight = false;
+    #dispatchAgain = false;
+    #dispatchScheduled = false;
+    #dispatchNextChain = 0;
     /** Passes this instance is running or settling (see `#passHere`). */
     #passesHere = new Set<number>();
     /**
@@ -4158,7 +4178,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const indexTimer = setTimeout(() => {
           const cur = this.#loadRun();
           if (cur && cur.status === "running") indexed = this.#indexWrite();
-        }, 50);
+        }, scaledMs(INITIAL_INDEX_DEFER_MS));
         try {
           await this.#holdLocalPass((signal) =>
             this.#localPassRun(this.#loadRun()!, task!, signal, startOpts.lease, {
@@ -6607,6 +6627,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#depthRulesCache = undefined;
       this.#batchCountsChecked = false;
       this.#queueSweepDueAt = undefined;
+      this.#finishingIds.clear();
+      this.#checkingDispatch.clear();
     }
 
     /**
@@ -9084,7 +9106,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        */
       chain?: number;
     }): Promise<{ runId: RunId; deduplicated: boolean }> {
-      this.#ensure();
+      this.#ensure("queue");
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
       this.#assertRole("queue", "enqueue");
       const admitted = this.#admit(
@@ -9106,7 +9128,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } else if (admitted.existed) {
         this.#restartLostStart(admitted.runId, item.chain);
       }
-      await this.#dispatch(item.chain, admitted.lease !== undefined ? { nothingDue: true } : undefined);
+      await this.#dispatch(item.chain, {
+        nothingDue: admitted.lease !== undefined,
+        defaultFull: admitted.defaultFull === true,
+        backgroundSweeps: true,
+      });
       return { runId: admitted.runId, deduplicated: admitted.deduplicated };
     }
 
@@ -9272,7 +9298,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const nothingDue =
           again.length === 0 &&
           ((together && started.length > 0) || (args.items.length === 1 && started.length === 1));
-        await this.#dispatch(args.chain, nothingDue ? { nothingDue: true } : undefined);
+        await this.#dispatch(args.chain, { nothingDue, backgroundSweeps: true });
       };
       if (together) {
         // Items started together are stored, and their tokens spent, in one
@@ -9445,6 +9471,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       row?: QueueRow;
       /** Idempotency key held by a directly admitted item, avoiding an `idem` SELECT. */
       heldKey?: string;
+      /** True when a default-lane item was stored pending solely because all default-lane slots are full. */
+      defaultFull?: boolean;
     } {
       validateRunLabels(item.tags, item.concurrencyKey, item.idempotencyKey);
       const now = this.#now();
@@ -9566,7 +9594,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ? { runId, deduplicated: false, lease, tokenAt: now, row, heldKey }
           : { runId, deduplicated: false, lease, row, heldKey };
       }
-      return existed ? { runId, deduplicated: false, existed } : { runId, deduplicated: false };
+      const defaultFull =
+        !direct &&
+        !existed &&
+        item.concurrencyKey === undefined &&
+        score <= now &&
+        this.#defaultExecuting !== undefined &&
+        this.#defaultExecuting >= this.#concurrency() &&
+        !this.#paused();
+      return existed
+        ? { runId, deduplicated: false, existed }
+        : defaultFull
+          ? { runId, deduplicated: false, defaultFull: true }
+          : { runId, deduplicated: false };
     }
 
     /**
@@ -10175,6 +10215,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure("queue");
       if (indexWrite !== undefined) {
         await this.#finishSettled(runId, { status, indexWrite }, chain ?? 0, true);
+        await this.#dispatch(chain);
         return;
       }
       if (status !== "completed") this.#releaseCallerKeys(runId);
@@ -10225,6 +10266,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.finish(runId, status, chain);
         return;
       }
+      if (this.#finishingIds.has(runId)) return;
+      this.#finishingIds.add(runId);
+      this.#gauge("finishingIds", this.#finishingIds.size);
       return new Promise<void>((resolve) => {
         if (reply?.batchNotify !== undefined) {
           this.#pendingBatchFinishes.push({
@@ -10235,6 +10279,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             batchNotify: reply.batchNotify,
             resolve,
           });
+          this.#gauge("pendingBatchFinishes", this.#pendingBatchFinishes.length);
           if (this.#batchFinishTimer === undefined) {
             this.#batchFinishTimer = setTimeout(() => {
               this.#batchFinishTimer = undefined;
@@ -10250,34 +10295,47 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           indexWrite: reply?.indexWrite,
           resolve,
         });
-        if (!this.#finishDraining) {
-          this.#finishDraining = true;
-          queueMicrotask(() => {
-            void this.#drainFinishLoop();
-          });
+        this.#gauge("pendingFinishes", this.#pendingFinishes.length);
+        if (this.#activeFinishFlushes === 0) {
+          this.#scheduleFinishWorker();
+        } else if (
+          this.#pendingFinishes.length >= FINISH_BATCH_EAGER &&
+          this.#activeFinishFlushes < MAX_CONCURRENT_FINISH_FLUSHES
+        ) {
+          void this.#runFinishWorker();
+        }
+      });
+    }
+
+    #scheduleFinishWorker(): void {
+      if (this.#finishMicrotaskScheduled) return;
+      this.#finishMicrotaskScheduled = true;
+      queueMicrotask(() => {
+        this.#finishMicrotaskScheduled = false;
+        if (this.#pendingFinishes.length > 0 && this.#activeFinishFlushes < MAX_CONCURRENT_FINISH_FLUSHES) {
+          void this.#runFinishWorker();
         }
       });
     }
 
     /**
-     * Drain non-batch settled runs in a serialized loop so runs finishing while
-     * an index/tag flush is in flight coalesce into the next batch (often 15-30
-     * runs per RPC/transaction/dispatch). Only calls Index and Tag DOs, which
-     * never call back into this queue shard, so it cannot deadlock.
+     * Drain non-batch settled runs in bounded concurrent slices. Up to
+     * `MAX_CONCURRENT_FINISH_FLUSHES` workers run concurrently so a slow index
+     * or tag shard never stalls slot release for unrelated runs, and no worker
+     * ever awaits `#dispatch()` (dispatch runs coalesced in the background).
      */
-    async #drainFinishLoop(): Promise<void> {
+    async #runFinishWorker(): Promise<void> {
+      this.#activeFinishFlushes += 1;
       try {
         while (this.#pendingFinishes.length > 0) {
-          const batch = this.#pendingFinishes.splice(0, 64);
+          const batch = this.#pendingFinishes.splice(0, FINISH_BATCH_MAX);
+          this.#gauge("pendingFinishes", this.#pendingFinishes.length);
           await this.#flushFinishSlice(batch);
         }
       } finally {
-        this.#finishDraining = false;
-        if (this.#pendingFinishes.length > 0) {
-          this.#finishDraining = true;
-          queueMicrotask(() => {
-            void this.#drainFinishLoop();
-          });
+        this.#activeFinishFlushes -= 1;
+        if (this.#pendingFinishes.length > 0 && this.#activeFinishFlushes === 0) {
+          this.#scheduleFinishWorker();
         }
       }
     }
@@ -10290,6 +10348,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #drainBatchFinishSlice(): Promise<void> {
       const batch = this.#pendingBatchFinishes.splice(0, 64);
+      this.#gauge("pendingBatchFinishes", this.#pendingBatchFinishes.length);
       if (batch.length === 0) return;
       if (this.#pendingBatchFinishes.length > 0 && this.#batchFinishTimer === undefined) {
         this.#batchFinishTimer = setTimeout(() => {
@@ -10298,6 +10357,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }, 0);
       }
       await this.#flushFinishSlice(batch);
+    }
+
+    /** Coalesce background `#dispatch` triggers from concurrent finish slices. */
+    #requestDispatch(chain: number): void {
+      if (chain > this.#dispatchNextChain) this.#dispatchNextChain = chain;
+      if (this.#dispatchInFlight) {
+        this.#dispatchAgain = true;
+        return;
+      }
+      if (this.#dispatchScheduled) return;
+      this.#dispatchScheduled = true;
+      queueMicrotask(() => {
+        this.#dispatchScheduled = false;
+        this.ctx.waitUntil(this.#runCoalescedDispatch());
+      });
+    }
+
+    async #runCoalescedDispatch(): Promise<void> {
+      if (this.#dispatchInFlight) {
+        this.#dispatchAgain = true;
+        return;
+      }
+      this.#dispatchInFlight = true;
+      try {
+        for (;;) {
+          this.#dispatchAgain = false;
+          const chain = this.#dispatchNextChain;
+          this.#dispatchNextChain = 0;
+          await this.#dispatch(chain);
+          if (!this.#dispatchAgain) return;
+        }
+      } catch (err) {
+        console.error(`[runmill] queue ${this.#who().key}: coalesced dispatch failed`, err);
+      } finally {
+        this.#dispatchInFlight = false;
+      }
     }
 
     async #flushFinishSlice(
@@ -10443,10 +10538,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
         });
         if (anyDeleted) {
-          await this.#dispatch(maxChain);
+          this.#requestDispatch(maxChain);
         }
       } finally {
-        for (const item of batch) item.resolve();
+        for (const item of batch) {
+          this.#finishingIds.delete(item.runId);
+          item.resolve();
+        }
+        this.#gauge("finishingIds", this.#finishingIds.size);
       }
     }
 
@@ -11088,8 +11187,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       let deferred: number | undefined;
       let progressed = false;
+      const targets: Array<{ runId: RunId; lease: number; key: string; row: QueueRow }> = [];
       for (const { runId, lease } of overdue) {
+        if (this.#finishingIds.has(runId)) continue;
         const key = `${runId}:${lease}`;
+        if (this.#checkingDispatch.has(key)) continue;
         const backoff = this.#unreadable.get(key);
         if (backoff !== undefined && backoff.retryAt > now) {
           deferred = Math.min(deferred ?? backoff.retryAt, backoff.retryAt);
@@ -11102,116 +11204,132 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           progressed = true;
           continue;
         }
-        const landed = await this.#readDispatch(runId, lease);
-        // The read awaited, and the item may have moved on meanwhile: parked
-        // by its pass, settled, or dispatched again. The answer is about the
-        // dispatch asked after, so it is acted on only while the item still
-        // holds that dispatch unacknowledged. A pass that parked in the gap
-        // answers "no pass" for a dispatch that needs none, and resuming it
-        // would run the run outside admission.
-        if (!this.#owesDispatch(runId, lease)) {
-          this.#unreadable.delete(key);
-          progressed = true;
-          continue;
-        }
-        if (landed === undefined) {
-          const streak = (backoff?.streak ?? 0) + 1;
-          const retryAt = now + Math.min(leaseTimeoutMs, this.#lostDispatchMs(leaseTimeoutMs) * 2 ** (streak - 1));
-          this.#unreadable.set(key, { streak, retryAt });
-          this.#gauge("unreadable", this.#unreadable.size);
-          deferred = Math.min(deferred ?? retryAt, retryAt);
-          continue;
-        }
-        this.#unreadable.delete(key);
-        progressed = true;
-        if (typeof landed === "object") {
-          // The run has settled, so whatever dispatch this lease was for, the
-          // reply that would have cleared the item was lost. Finish it, as a
-          // start or resume reaching a settled run does.
-          this.ctx.waitUntil(
-            this.#finishSettled(
-              runId,
-              { status: landed.settled, indexWrite: landed.indexWrite, batchNotify: landed.batchNotify },
-              chain,
-              true
-            ).catch((err) =>
-              console.error(`[runmill] queue ${this.#who().key}: finishing settled ${runId} failed`, err)
-            )
-          );
-          continue;
-        }
-        if (landed === true) {
-          // The dispatch landed. Record it so this run is never read again,
-          // and leave it to the lease timeout if it later goes quiet.
-          this.#ackDispatch(runId);
-          continue;
-        }
-        if (landed === "idle") {
-          // The run exists and no pass opened for this dispatch: a resume
-          // that never arrived, or a start whose row landed without its
-          // pass. Either way the run needs a pass, which `resume` runs, or
-          // which the run keeps for when the pass in flight yields. The lease is
-          // refreshed so a second loss is caught one interval later, and it
-          // is a new one, which a release from a pass before it cannot park.
-          const fresh = this.#nextLease(runId, now);
-          this.#sql.exec(
-            `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
-            now,
-            fresh,
-            runId
-          );
-          console.warn(
-            `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
-          );
-          noteQueueEvent(this.#who().env, `lost-dispatch:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
-          const kick = retryDOCall(async () => {
-            const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-            await this.#finishSettled(
-              runId,
-              await stub.resume({ lease: fresh, chain: chain + 1, callerFinishes: true, callerIndexes: true }),
-              chain + 2,
-              true
+        this.#checkingDispatch.add(key);
+        targets.push({ runId, lease, key, row });
+      }
+      this.#gauge("checkingDispatch", this.#checkingDispatch.size);
+      if (targets.length === 0) {
+        return overdue.length === LOST_DISPATCH_SWEEP_LIMIT && progressed ? undefined : deferred;
+      }
+      try {
+        await Promise.all(
+          targets.map(async ({ runId, lease, key, row }) => {
+            const landed = await this.#readDispatch(runId, lease);
+            // The read awaited, and the item may have moved on meanwhile: parked
+            // by its pass, settled, or dispatched again. The answer is about the
+            // dispatch asked after, so it is acted on only while the item still
+            // holds that dispatch unacknowledged. A pass that parked in the gap
+            // answers "no pass" for a dispatch that needs none, and resuming it
+            // would run the run outside admission.
+            if (!this.#owesDispatch(runId, lease)) {
+              this.#unreadable.delete(key);
+              progressed = true;
+              return;
+            }
+            if (landed === undefined) {
+              const backoff = this.#unreadable.get(key);
+              const streak = (backoff?.streak ?? 0) + 1;
+              const retryAt = now + Math.min(leaseTimeoutMs, this.#lostDispatchMs(leaseTimeoutMs) * 2 ** (streak - 1));
+              this.#unreadable.set(key, { streak, retryAt });
+              this.#gauge("unreadable", this.#unreadable.size);
+              deferred = Math.min(deferred ?? retryAt, retryAt);
+              return;
+            }
+            this.#unreadable.delete(key);
+            progressed = true;
+            if (typeof landed === "object") {
+              // The run has settled, so whatever dispatch this lease was for, the
+              // reply that would have cleared the item was lost. Finish it, as a
+              // start or resume reaching a settled run does.
+              this.ctx.waitUntil(
+                this.#finishSettled(
+                  runId,
+                  { status: landed.settled, indexWrite: landed.indexWrite, batchNotify: landed.batchNotify },
+                  chain,
+                  true
+                ).catch((err) =>
+                  console.error(`[runmill] queue ${this.#who().key}: finishing settled ${runId} failed`, err)
+                )
+              );
+              return;
+            }
+            if (landed === true) {
+              // The dispatch landed. Record it so this run is never read again,
+              // and leave it to the lease timeout if it later goes quiet.
+              this.#ackDispatch(runId);
+              return;
+            }
+            if (landed === "idle") {
+              // The run exists and no pass opened for this dispatch: a resume
+              // that never arrived, or a start whose row landed without its
+              // pass. Either way the run needs a pass, which `resume` runs, or
+              // which the run keeps for when the pass in flight yields. The lease is
+              // refreshed so a second loss is caught one interval later, and it
+              // is a new one, which a release from a pass before it cannot park.
+              const fresh = this.#nextLease(runId, now);
+              this.#sql.exec(
+                `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+                now,
+                fresh,
+                runId
+              );
+              console.warn(
+                `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
+              );
+              noteQueueEvent(this.#who().env, `lost-dispatch:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
+              const kick = retryDOCall(async () => {
+                const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+                await this.#finishSettled(
+                  runId,
+                  await stub.resume({ lease: fresh, chain: chain + 1, callerFinishes: true, callerIndexes: true }),
+                  chain + 2,
+                  true
+                );
+              });
+              this.ctx.waitUntil(
+                kick.catch((err) =>
+                  console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
+                )
+              );
+              return;
+            }
+            // No object holds this run, so the dispatch was lost between this
+            // queue and it. Starting it again is the whole repair: `start` creates
+            // the run and runs its first pass, exactly as the lost call would
+            // have. Refresh the lease so a second loss is caught one interval
+            // later rather than immediately.
+            const fresh = this.#nextLease(runId, now);
+            this.#sql.exec(
+              `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+              now,
+              fresh,
+              runId
             );
-          });
-          this.ctx.waitUntil(
-            kick.catch((err) =>
-              console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
-            )
-          );
-          continue;
-        }
-        // No object holds this run, so the dispatch was lost between this
-        // queue and it. Starting it again is the whole repair: `start` creates
-        // the run and runs its first pass, exactly as the lost call would
-        // have. Refresh the lease so a second loss is caught one interval
-        // later rather than immediately.
-        const fresh = this.#nextLease(runId, now);
-        this.#sql.exec(
-          `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
-          now,
-          fresh,
-          runId
+            console.warn(
+              `[runmill] queue ${this.#who().key}: dispatch of ${runId} never landed; starting it again`
+            );
+            const kick = retryDOCall(async () => {
+              const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+              const reply = await stub.start({
+                ...this.#startArgs(runId, row, now),
+                lease: fresh,
+                chain: chain + 1,
+                brief: true,
+                callerFinishes: true,
+                callerIndexes: true,
+              });
+              await this.#finishSettled(runId, reply, chain + 2, true);
+            });
+            this.ctx.waitUntil(
+              kick.catch((err) =>
+                console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
+              )
+            );
+          })
         );
-        console.warn(
-          `[runmill] queue ${this.#who().key}: dispatch of ${runId} never landed; starting it again`
-        );
-        const kick = retryDOCall(async () => {
-          const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          const reply = await stub.start({
-            ...this.#startArgs(runId, row, now),
-            lease: fresh,
-            chain: chain + 1,
-            brief: true,
-            callerFinishes: true,
-            callerIndexes: true,
-          });
-          await this.#finishSettled(runId, reply, chain + 2, true);
-        });
-        this.ctx.waitUntil(
-          kick.catch((err) =>
-            console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
-          )
-        );
+      } finally {
+        for (const t of targets) this.#checkingDispatch.delete(t.key);
+        this.#gauge("checkingDispatch", this.#checkingDispatch.size);
       }
       // A full read that got somewhere may have left overdue leases past its
       // limit, which the next dispatch should reach at once.
@@ -11276,66 +11394,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * has it, and the alarm, armed for now, does it from a chain of its own.
      * Nothing is owed in memory, so a reset before the alarm loses nothing.
      */
-    async #dispatch(chain = 0, hint?: { nothingDue?: boolean }): Promise<void> {
+    async #dispatch(
+      chain = 0,
+      hint?: { nothingDue?: boolean; defaultFull?: boolean; backgroundSweeps?: boolean }
+    ): Promise<void> {
       const deep = chain >= DISPATCH_CHAIN_MAX;
       // Only skip the pre-admission checks if we already joined the queue dir
       // (so `#joinQueueDir` will not await and let other events interleave).
       const fastDirect = hint?.nothingDue === true && this.#joinedQueueDir;
-      await this.#joinQueueDir();
-      if (!fastDirect) await this.#checkPendingVersion(this.#now());
+      const keyedEmptyInitial = this.#joinedQueueDir ? this.#laneCheckEmpty() : false;
+      const fastBacklogFull =
+        !fastDirect &&
+        hint?.defaultFull === true &&
+        this.#joinedQueueDir &&
+        keyedEmptyInitial &&
+        !this.#paused();
+      if (!this.#joinedQueueDir) await this.#joinQueueDir();
+      if (!fastDirect && !fastBacklogFull) await this.#checkPendingVersion(this.#now());
       const now = this.#now();
       const rate = this.#rateLimit();
       const paused = this.#paused();
       // Before admission, so a record it corrects is admitted from at once.
-      if (!fastDirect) await this.#checkLanes();
-      const keyedEmpty = this.#laneCheckEmpty();
-      // A paused queue admits nothing. Stale leases and the alarm below still
-      // run so in-flight work keeps its recovery path.
-      const admissible = paused || fastDirect ? [] : this.#admitDue(now, keyedEmpty);
-      // Taken before anything is awaited, so another pass's admission cannot
-      // stand in for this one's (see the recount's wake below).
-      const defaultFull = !paused && !fastDirect && this.#defaultReadFull;
-      if (defaultFull) noteQueueEvent(this.#who().env, "default-full-due");
-      // Admission writes nothing until an item is taken, so a pass too deep
-      // to start the runs leaves them all waiting for the alarm.
-      const due = deep ? [] : admissible;
-      // Nothing is awaited between here and the items below being taken, so
-      // a pass that can start runs leaves none handed off, and a deep one
-      // with any to start hands them off. A paused queue has none to start.
-      this.#handedOff = deep && admissible.length > 0;
-      const kicked = chain + 1;
-      // Only fresh admissions spend tokens. Waking a parked run, admitting an
-      // item whose run has run a pass before, and re-kicking a stale lease
-      // repeat work that was already admitted once.
-      const fresh = due.filter((item) => item.fresh).length;
-      if (rate && fresh > 0) this.#rateSpend(now, fresh, rate);
-      for (const { runId, fresh: spent, raw } of due) {
-        const row = this.#queueRow(raw);
-        const lease = row.dispatchLease !== undefined && row.dispatchLease >= now ? row.dispatchLease + 1 : now;
-        this.#moving(
-          runId,
-          () =>
-            this.#sql.exec(
-              `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
-                   resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
-              now,
-              lease,
-              rate && spent ? now : null,
-              runId
-            ),
-          row.concurrencyKey === undefined ? 1 : 0
-        );
-        this.#kickAdmitted(runId, row, lease, now, chain, row.started);
-      }
+      if (!fastDirect && !fastBacklogFull) await this.#checkLanes();
+      const keyedEmpty = fastBacklogFull ? true : this.#laneCheckEmpty();
       const leaseTimeoutMs = scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS);
       const leaseTimeout = leaseTimeoutMs;
       const lostDispatchMs = this.#lostDispatchMs(leaseTimeout);
 
-      // On a fast direct enqueue where nothing is due, no sweep is overdue,
-      // and this instance already holds an earlier live alarm covering the
-      // newly started item's lost-dispatch window, skip the full snapshot SQL.
+      // Fast path for both direct-admit enqueues and full-default-lane backlog
+      // enqueues when no sweep is overdue and a live alarm already covers the
+      // next recovery window: 0 awaits, 0 extra SQL reads.
       if (
-        fastDirect &&
+        (fastDirect || fastBacklogFull) &&
         !deep &&
         !this.#handedOff &&
         this.#queueSweepDueAt !== undefined &&
@@ -11349,20 +11439,75 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#purgeExpiredKeys();
         this.#checkDepth(
           this.#sampleDepth({
-            pending: 0,
+            pending: fastDirect ? 0 : undefined,
             executing: keyedEmpty && this.#defaultExecuting !== undefined ? this.#defaultExecuting : undefined,
           })
         );
         return;
       }
 
+      // A paused queue admits nothing. Stale leases and the alarm below still
+      // run so in-flight work keeps its recovery path.
+      const admissible = paused || fastDirect || fastBacklogFull ? [] : this.#admitDue(now, keyedEmpty);
+      // Taken before anything is awaited, so another pass's admission cannot
+      // stand in for this one's (see the recount's wake below).
+      const defaultFull = !paused && !fastDirect && (fastBacklogFull || this.#defaultReadFull);
+      if (defaultFull) noteQueueEvent(this.#who().env, "default-full-due");
+      // Admission writes nothing until an item is taken, so a pass too deep
+      // to start the runs leaves them all waiting for the alarm.
+      const due = deep ? [] : admissible;
+      // Nothing is awaited between here and the items below being taken, so
+      // a pass that can start runs leaves none handed off, and a deep one
+      // with any to start hands them off. A paused queue has none to start.
+      this.#handedOff = deep && admissible.length > 0;
+      const kicked = chain + 1;
+      // Only fresh admissions spend tokens. Waking a parked run, admitting an
+      // item whose run has run a pass before, and re-kicking a stale lease
+      // repeat work that was already admitted once.
+      if (due.length > 0) {
+        const fresh = due.filter((item) => item.fresh).length;
+        const toKick: Array<{ runId: RunId; row: QueueRow; lease: number }> = [];
+        this.#tx(() => {
+          if (rate && fresh > 0) this.#rateSpend(now, fresh, rate);
+          for (const { runId, fresh: spent, raw } of due) {
+            const row = this.#queueRow(raw);
+            const lease = row.dispatchLease !== undefined && row.dispatchLease >= now ? row.dispatchLease + 1 : now;
+            this.#moving(
+              runId,
+              () =>
+                this.#sql.exec(
+                  `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
+                       resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
+                  now,
+                  lease,
+                  rate && spent ? now : null,
+                  runId
+                ),
+              row.concurrencyKey === undefined ? 1 : 0
+            );
+            toKick.push({ runId, row, lease });
+          }
+        });
+        for (const { runId, row, lease } of toKick) {
+          this.#kickAdmitted(runId, row, lease, now, chain, row.started);
+        }
+      }
+
       // Single consolidated SQL snapshot for leases, parked, waiting, and pv_check_at.
       let snap = dispatchSnapshot(this.#sql, now, fastDirect, keyedEmpty);
       let unreadableRetryAt: number | undefined;
       if (!deep && snap.unacked !== undefined && snap.unacked <= now - lostDispatchMs) {
-        unreadableRetryAt = await this.#sweepLostDispatch(now, leaseTimeoutMs, chain);
-        // `#sweepLostDispatch` awaits cross-DO calls, so re-read snapshot after it.
-        snap = dispatchSnapshot(this.#sql, now, false, this.#laneCheckEmpty());
+        if (hint?.backgroundSweeps) {
+          this.ctx.waitUntil(
+            this.#sweepLostDispatch(now, leaseTimeoutMs, chain).catch((err) =>
+              console.error(`[runmill] queue ${this.#who().key}: background lost-dispatch sweep failed`, err)
+            )
+          );
+        } else {
+          unreadableRetryAt = await this.#sweepLostDispatch(now, leaseTimeoutMs, chain);
+          // `#sweepLostDispatch` awaits cross-DO calls, so re-read snapshot after it.
+          snap = dispatchSnapshot(this.#sql, now, false, this.#laneCheckEmpty());
+        }
       }
       let leases: { oldest?: number; unacked?: number } = { oldest: snap.oldest, unacked: snap.unacked };
       const stale =
@@ -11476,7 +11621,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         defaultRecount,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
-        await this.#armQueueAlarm(Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset));
+        const targetAlarm = Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset);
+        if (
+          !(
+            this.#alarmArmedHere &&
+            this.#alarmAt !== null &&
+            this.#alarmAt !== undefined &&
+            this.#alarmAt > Date.now() &&
+            this.#alarmAt <= targetAlarm
+          )
+        ) {
+          await this.#armQueueAlarm(targetAlarm);
+        }
       }
       this.#purgeExpiredKeys();
       const depthHint = {
@@ -12206,7 +12362,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            prune_at = COALESCE(index_run.prune_at, excluded.prune_at)
          WHERE excluded.updated_at >= index_run.updated_at
            AND (index_run.status NOT IN ('completed', 'canceled', 'failed')
-                OR excluded.status IN ('completed', 'canceled', 'failed'))`,
+                OR excluded.status IN ('completed', 'canceled', 'failed'))
+           AND NOT (index_run.status IN ('completed', 'canceled', 'failed')
+                AND excluded.status = index_run.status
+                AND excluded.updated_at = index_run.updated_at
+                AND (index_run.prune_at IS NOT NULL OR excluded.prune_at IS NULL))`,
         r.runId,
         r.taskId,
         r.status,
@@ -15745,7 +15905,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Arm a 2s crash-safety backstop and kick the first create slice right
         // away in `waitUntil` so `sealBatch` returns immediately while children
         // start with zero alarm latency.
-        await this.#armAlarmAt(Date.now() + 2_000);
+        await this.#armAlarmAt(Date.now() + scaledMs(BATCH_SEAL_BACKSTOP_MS));
         this.ctx.waitUntil(
           this.#kickBatchCreate().catch((err) =>
             console.error(`[runmill] batch ${args.batchId}: immediate create failed`, err)
