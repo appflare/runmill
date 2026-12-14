@@ -2,7 +2,7 @@
  * Deployed A/B: the one number about engine performance worth trusting.
  *
  *   bun packages/runmill/bench/ab.ts estimate --profile=quick|full|probe
- *   bun packages/runmill/bench/ab.ts run --profile=quick|full [--base=main] [--out=<dir>] [--dry-run]
+ *   bun packages/runmill/bench/ab.ts run --profile=quick|full [--base=origin/main] [--out=<dir>] [--dry-run]
  *   bun packages/runmill/bench/ab.ts probe --out=<calibration.json> [--dry-run]
  *   bun packages/runmill/bench/ab.ts sweep [--dry-run]
  *   bun packages/runmill/bench/ab.ts reconcile --run-dir=<dir>
@@ -363,7 +363,7 @@ async function cmdRun(flags: Flags): Promise<void> {
   const profile = str(flags, "profile");
   if (profile === undefined || !isProfile(profile)) throw new Error("--profile=quick|full is required");
   const dryRun = flags["dry-run"] === true;
-  const baseRef = str(flags, "base") ?? "main";
+  const baseRef = str(flags, "base") ?? "origin/main";
   const expect = str(flags, "expect");
   const waitMin = Number(str(flags, "analytics-wait") ?? "5");
   if (!Number.isFinite(waitMin) || waitMin < 0 || waitMin > 60) throw new Error("--analytics-wait is minutes, 0 to 60");
@@ -606,7 +606,7 @@ async function cmdReconcile(flags: Flags): Promise<void> {
 const USAGE = `usage: bun packages/runmill/bench/ab.ts <command>
 
   estimate --profile=quick|full|probe   print the pre-flight estimate; touches nothing
-  run --profile=quick|full [--base=main] [--out-dir=<dir>] [--expect=<marker>] [--analytics-wait=<min>] [--dry-run]
+  run --profile=quick|full [--base=origin/main] [--out-dir=<dir>] [--expect=<marker>] [--analytics-wait=<min>] [--dry-run]
   probe --out=<calibration.json> [--out-dir=<dir>] [--dry-run]
   sweep [--dry-run]                     delete leftover runmill-ab-* Workers, and nothing else
   reconcile --run-dir=<dir>             settle a run's reservation once analytics catch up

@@ -197,7 +197,7 @@ See AGENTS.md.
 ```bash
 bun packages/runmill/bench/ab.ts estimate --profile=quick     # free, touches nothing
 bun packages/runmill/bench/ab.ts run --profile=quick --dry-run # free: builds and verifies both bundles locally
-bun packages/runmill/bench/ab.ts run --profile=quick [--base=main] [--out-dir=<dir>] [--expect=<marker>]
+bun packages/runmill/bench/ab.ts run --profile=quick [--base=origin/main] [--out-dir=<dir>] [--expect=<marker>]
 bun packages/runmill/bench/ab.ts probe --out=<calibration.json>
 bun packages/runmill/bench/ab.ts sweep [--dry-run]
 bun packages/runmill/bench/ab.ts reconcile --run-dir=<dir>

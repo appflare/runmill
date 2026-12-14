@@ -31,7 +31,7 @@ minutes: each scenario waits, if need be, for a clock minute it fits in
 
 `compare` options:
 
-- `--base REF`: the base commit. Default `git merge-base HEAD main`.
+- `--base REF`: the base commit. Default `git merge-base HEAD origin/main`; local `main` can lag far behind.
 - `--base-dir PATH`: where the base is checked out. Default: a temporary git
   worktree under the OS temp directory, removed afterwards (`--keep` keeps
   it). A path that already holds a checkout of the base is used as it is.

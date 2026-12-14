@@ -156,7 +156,7 @@ const outOf = (opts: Map<string, string | true>) =>
 function compare(opts: Map<string, string | true>): number {
   thresholdOf(opts);
   const only = opts.get("only") as string | undefined;
-  const ref = typeof opts.get("base") === "string" ? (opts.get("base") as string) : git(ROOT, "merge-base", "HEAD", "main");
+  const ref = typeof opts.get("base") === "string" ? (opts.get("base") as string) : git(ROOT, "merge-base", "HEAD", "origin/main");
   const sha = git(ROOT, "rev-parse", ref);
   const given = typeof opts.get("base-dir") === "string" ? resolve(opts.get("base-dir") as string) : undefined;
   // Without --base-dir, a temporary worktree; with one that does not exist,
