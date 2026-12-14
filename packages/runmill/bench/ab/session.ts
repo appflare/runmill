@@ -1,0 +1,95 @@
+/**
+ * Teardown that happens however the process ends: normal return, a thrown
+ * error, SIGINT/SIGTERM/SIGHUP, an uncaught exception, or the wall ceiling.
+ *
+ * Cleanup actions are registered before the resource exists (a delete of a
+ * Worker that was never deployed is harmless; a deployed Worker with no
+ * registered delete is not) and run once, newest first. Then the finalizer
+ * settles the allowance and releases the lock. Only SIGKILL skips all of
+ * this, and that case is what the fixture's expiry and `sweep` are for.
+ */
+import type { Subprocess } from "bun";
+
+export class Session {
+  readonly children = new Set<Subprocess>();
+  /** Why driving stopped early, if it did. */
+  stopped: string | undefined;
+  private readonly actions: Array<{ name: string; fn: () => Promise<void> | void }> = [];
+  private teardownPromise: Promise<void> | undefined;
+  private finalized = false;
+  private deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Settles money and releases the lock; given the reason when the run did not end normally. */
+  finalizer: ((interrupted: string | undefined) => void) | undefined;
+
+  constructor(private readonly log: (m: string) => void) {}
+
+  onTeardown(name: string, fn: () => Promise<void> | void): void {
+    this.actions.push({ name, fn });
+  }
+
+  /** Stop driving: kill every driver subprocess. Teardown still has to be awaited. */
+  stop(reason: string): void {
+    if (this.stopped === undefined) {
+      this.stopped = reason;
+      this.log(`stopping: ${reason}`);
+    }
+    for (const c of this.children) c.kill("SIGTERM");
+  }
+
+  armDeadline(ms: number): void {
+    this.deadlineTimer = setTimeout(() => this.stop("wall-time ceiling reached"), Math.max(0, ms));
+  }
+
+  teardown(): Promise<void> {
+    this.teardownPromise ??= (async () => {
+      if (this.deadlineTimer !== undefined) clearTimeout(this.deadlineTimer);
+      for (const c of this.children) c.kill("SIGKILL");
+      for (const a of [...this.actions].reverse()) {
+        try {
+          await a.fn();
+        } catch (err) {
+          this.log(`teardown step "${a.name}" failed: ${String(err)}. Run \`bun packages/runmill/bench/ab.ts sweep\`.`);
+        }
+      }
+    })();
+    return this.teardownPromise;
+  }
+
+  finalize(interrupted: string | undefined): void {
+    if (this.finalized) return;
+    this.finalized = true;
+    try {
+      this.finalizer?.(interrupted);
+    } catch (err) {
+      this.log(`finalize failed: ${String(err)}`);
+    }
+  }
+
+  /** Signals and uncaught errors tear down, finalize, and exit. */
+  installHandlers(): void {
+    let exiting = false;
+    const bail = (reason: string, code: number): void => {
+      if (exiting) {
+        this.log(`${reason} again: teardown is still running. SIGKILL abandons it; then run \`ab.ts sweep\`.`);
+        return;
+      }
+      exiting = true;
+      this.stop(reason);
+      void this.teardown().finally(() => {
+        this.finalize(reason);
+        process.exit(code);
+      });
+    };
+    process.on("SIGINT", () => bail("SIGINT", 130));
+    process.on("SIGTERM", () => bail("SIGTERM", 143));
+    process.on("SIGHUP", () => bail("SIGHUP", 129));
+    process.on("uncaughtException", (err) => {
+      this.log(`uncaught: ${String(err)}`);
+      bail("uncaught exception", 1);
+    });
+    process.on("unhandledRejection", (err) => {
+      this.log(`unhandled rejection: ${String(err)}`);
+      bail("unhandled rejection", 1);
+    });
+  }
+}

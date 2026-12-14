@@ -1,0 +1,284 @@
+/**
+ * The human allowance, the spend log, and the global lock.
+ *
+ * Only a human creates or tops up the allowance file. The tool reads it,
+ * refuses when an estimate does not fit, deducts the estimate before it
+ * deploys anything (so a crash mid-run cannot spend money nobody accounted
+ * for), and settles against analytics afterwards. Every movement is appended
+ * to a spend log next to it.
+ *
+ * The lock lives next to the allowance too, so two agents on one machine
+ * cannot run concurrently and cannot sweep each other's live Workers.
+ */
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { Reconciled } from "./plan";
+
+export interface CloudPaths {
+  dir: string;
+  allowance: string;
+  spendLog: string;
+  lock: string;
+}
+
+/**
+ * Fixed under the home directory on purpose. No flag or environment variable
+ * points the tool at a different allowance: a file an agent could choose is a
+ * file an agent could create.
+ */
+export function defaultPaths(): CloudPaths {
+  return pathsIn(join(homedir(), ".config", "runmill"));
+}
+
+export function pathsIn(dir: string): CloudPaths {
+  return {
+    dir,
+    allowance: join(dir, "cloud-allowance.json"),
+    spendLog: join(dir, "cloud-spend.jsonl"),
+    lock: join(dir, "cloud-ab.lock"),
+  };
+}
+
+export class AllowanceError extends Error {}
+
+export function missingAllowanceMessage(paths: CloudPaths): string {
+  return [
+    `no allowance file at ${paths.allowance}.`,
+    "",
+    "This tool deploys to Cloudflare and spends real money, so it only runs against",
+    "an allowance a human has granted. Only a human creates or tops up that file:",
+    "an agent must not create it, edit it, or ask for it to be raised without the",
+    "user's explicit approval in the conversation. The format is",
+    "",
+    '  { "remainingUsd": 5 }',
+  ].join("\n");
+}
+
+export interface Allowance {
+  remainingUsd: number;
+  /** Every other field in the file, kept as written. */
+  rest: Record<string, unknown>;
+}
+
+export function readAllowance(paths: CloudPaths): Allowance {
+  if (!existsSync(paths.allowance)) throw new AllowanceError(missingAllowanceMessage(paths));
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(paths.allowance, "utf8"));
+  } catch (err) {
+    throw new AllowanceError(`allowance file ${paths.allowance} is not valid JSON: ${String(err)}`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  const remaining = obj?.remainingUsd;
+  if (typeof remaining !== "number" || !Number.isFinite(remaining) || remaining < 0) {
+    throw new AllowanceError(`allowance file ${paths.allowance} needs a non-negative number "remainingUsd"`);
+  }
+  const { remainingUsd: _, ...rest } = obj;
+  return { remainingUsd: remaining, rest };
+}
+
+function writeAllowance(paths: CloudPaths, a: Allowance): void {
+  const tmp = `${paths.allowance}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify({ ...a.rest, remainingUsd: round2(a.remainingUsd) }, null, 2)}\n`);
+  renameSync(tmp, paths.allowance);
+}
+
+const round2 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+export type SpendPhase = "reserved" | "released" | "reconciled" | "estimate-kept";
+
+export interface SpendEntry {
+  at: string;
+  runId: string;
+  command: string;
+  phase: SpendPhase;
+  /** What was reserved for this run. */
+  reservedUsd: number;
+  /** What analytics says it cost, when it had caught up. */
+  actualUsd?: number;
+  /** Runs both sides accepted, for calibrating the next estimate. */
+  runs?: number;
+  /** The allowance after this entry. */
+  remainingUsd: number;
+  note?: string;
+}
+
+function appendSpend(paths: CloudPaths, entry: SpendEntry): void {
+  appendFileSync(paths.spendLog, `${JSON.stringify(entry)}\n`);
+}
+
+export function readSpendLog(paths: CloudPaths): SpendEntry[] {
+  if (!existsSync(paths.spendLog)) return [];
+  return readFileSync(paths.spendLog, "utf8")
+    .split("\n")
+    .filter((l) => l.trim().length > 0)
+    .flatMap((l) => {
+      try {
+        return [JSON.parse(l) as SpendEntry];
+      } catch {
+        return [];
+      }
+    });
+}
+
+/** Reconciled runs, oldest first, for `calibratedUsdPerMillion`. */
+export function reconciledRuns(paths: CloudPaths): Reconciled[] {
+  return readSpendLog(paths)
+    .filter((e) => e.phase === "reconciled" && e.actualUsd !== undefined && (e.runs ?? 0) > 0)
+    .map((e) => ({ runs: e.runs!, actualUsd: e.actualUsd! }));
+}
+
+/** True once a run's reservation has been released or reconciled, so it is never credited twice. */
+export function isSettled(paths: CloudPaths, runId: string): boolean {
+  return readSpendLog(paths).some((e) => e.runId === runId && (e.phase === "released" || e.phase === "reconciled"));
+}
+
+/**
+ * Deduct `amountUsd` before anything is deployed, or refuse. Returns the
+ * allowance left afterwards.
+ */
+export function reserve(paths: CloudPaths, runId: string, command: string, amountUsd: number): number {
+  const a = readAllowance(paths);
+  if (amountUsd > a.remainingUsd) {
+    throw new AllowanceError(
+      `estimate $${amountUsd.toFixed(2)} exceeds the remaining allowance $${a.remainingUsd.toFixed(2)} in ${paths.allowance}. ` +
+        "Only a human tops it up; ask the user before trying again."
+    );
+  }
+  const remainingUsd = a.remainingUsd - amountUsd;
+  writeAllowance(paths, { ...a, remainingUsd });
+  appendSpend(paths, { at: new Date().toISOString(), runId, command, phase: "reserved", reservedUsd: amountUsd, remainingUsd: round2(remainingUsd) });
+  return remainingUsd;
+}
+
+/** Give the whole reservation back: nothing reached Cloudflare. */
+export function release(paths: CloudPaths, runId: string, command: string, reservedUsd: number, note: string): number {
+  if (isSettled(paths, runId)) return readAllowance(paths).remainingUsd;
+  const a = readAllowance(paths);
+  const remainingUsd = a.remainingUsd + reservedUsd;
+  writeAllowance(paths, { ...a, remainingUsd });
+  appendSpend(paths, { at: new Date().toISOString(), runId, command, phase: "released", reservedUsd, remainingUsd: round2(remainingUsd), note });
+  return remainingUsd;
+}
+
+/**
+ * Settle a reservation. With an analytics figure the difference is credited
+ * back (or, if the run overran its estimate, the overrun is deducted, even
+ * past zero, because the money is spent either way). Without one the estimate
+ * stands and the entry says so, so a later `reconcile` can still settle it.
+ */
+export function settle(
+  paths: CloudPaths,
+  runId: string,
+  command: string,
+  reservedUsd: number,
+  actual: { usd: number; runs: number } | undefined,
+  note?: string
+): number {
+  const a = readAllowance(paths);
+  if (isSettled(paths, runId)) return a.remainingUsd;
+  if (actual === undefined) {
+    appendSpend(paths, {
+      at: new Date().toISOString(),
+      runId,
+      command,
+      phase: "estimate-kept",
+      reservedUsd,
+      remainingUsd: round2(a.remainingUsd),
+      note: note ?? "analytics not caught up; the estimate stands",
+    });
+    return a.remainingUsd;
+  }
+  const remainingUsd = a.remainingUsd + reservedUsd - actual.usd;
+  writeAllowance(paths, { ...a, remainingUsd });
+  appendSpend(paths, {
+    at: new Date().toISOString(),
+    runId,
+    command,
+    phase: "reconciled",
+    reservedUsd,
+    actualUsd: round2(actual.usd),
+    runs: actual.runs,
+    remainingUsd: round2(remainingUsd),
+    ...(note === undefined ? {} : { note }),
+  });
+  return remainingUsd;
+}
+
+export class LockError extends Error {}
+
+export interface LockInfo {
+  pid: number;
+  runId: string;
+  command: string;
+  startedAt: string;
+}
+
+export interface Lock {
+  info: LockInfo;
+  release(): void;
+}
+
+/** Whether a process exists. EPERM means it exists and belongs to someone else. */
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Take the global lock or refuse. A lock whose process is gone is stale and
+ * is taken over; a lock whose process is alive is never broken, whatever its
+ * age, because breaking it would let a sweep delete a live run's Workers.
+ */
+export function acquireLock(
+  paths: CloudPaths,
+  who: { runId: string; command: string },
+  alive: (pid: number) => boolean = pidAlive
+): Lock {
+  mkdirSync(paths.dir, { recursive: true });
+  const info: LockInfo = { pid: process.pid, runId: who.runId, command: who.command, startedAt: new Date().toISOString() };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(paths.lock, "wx", 0o600);
+      writeFileSync(fd, JSON.stringify(info));
+      closeSync(fd);
+      return {
+        info,
+        release: () => {
+          try {
+            const held = JSON.parse(readFileSync(paths.lock, "utf8")) as LockInfo;
+            if (held.pid === info.pid && held.runId === info.runId) unlinkSync(paths.lock);
+          } catch {
+            // Already gone.
+          }
+        },
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      let held: Partial<LockInfo> = {};
+      try {
+        held = JSON.parse(readFileSync(paths.lock, "utf8")) as LockInfo;
+      } catch {
+        // Unreadable: a writer died between create and write. Treat as stale.
+      }
+      if (held.pid !== undefined && alive(held.pid)) {
+        throw new LockError(
+          `another cloud A/B holds the lock ${paths.lock}: pid ${held.pid}, ${held.command ?? "?"} run ${held.runId ?? "?"} since ${held.startedAt ?? "?"}. ` +
+            "Wait for it to finish; never delete the lock while that process is alive."
+        );
+      }
+      try {
+        unlinkSync(paths.lock);
+      } catch {
+        // Someone else took it over first; the next attempt finds out.
+      }
+    }
+  }
+  throw new LockError(`could not take the lock ${paths.lock}`);
+}
