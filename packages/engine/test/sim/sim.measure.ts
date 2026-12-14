@@ -281,9 +281,10 @@ it("simulates sustained load", async () => {
       accepts: acc[t]!,
       completions: done[t]!,
       dispatches: disp[t]!,
-      inSystem: accBy - doneBy,
+      inSystem: Math.max(0, accBy - doneBy),
       holding: dispBy - doneBy,
-      pending: accBy - dispBy,
+      // An accept is timed when the harness's reply lands, which can be after the run's first start.
+      pending: Math.max(0, accBy - dispBy),
       lagMs: lagBySecond[t] ?? 0,
     });
   }
