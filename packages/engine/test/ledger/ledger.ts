@@ -208,6 +208,49 @@ async function backlogRuns(ns: Ns, backlog: number, runs: number): Promise<Measu
   };
 }
 
+/** Runs in the flood scenario, and triggers in flight at once. */
+export const FLOOD = { runs: 200, inFlight: 32, concurrency: 200 };
+
+/**
+ * A flood of trivial runs, as the deployed benchmark makes one: `runs`
+ * triggers with `inFlight` of them outstanding at a time, on a queue of
+ * `concurrency` slots that a first run and every index shard have warmed.
+ * Counted from the first trigger until every run has armed retention and the
+ * queue's alarm has fired. Which runs wait in line and which start at once
+ * depends on timing, so its figures move a little from one run to the next.
+ */
+async function floodRuns(ns: Ns): Promise<Measurement> {
+  const e = freshEnv("flood");
+  const queue = "ledger-flood";
+  await stub<{ configureQueue(a: unknown): Promise<void> }>(ns, queueDOName(e, queue)).configureQueue({
+    env: e,
+    queue,
+    config: { concurrency: FLOOD.concurrency },
+  });
+  await simpleRun("meter-trivial", null, { queue })(e, ns, 0);
+  await warmIndexShards(e, ns);
+  meter.reset();
+  let next = 0;
+  const worker = async () => {
+    while (next < FLOOD.runs) {
+      next++;
+      await trigger(ns, e, "meter-trivial", null, { queue });
+    }
+  };
+  await Promise.all(Array.from({ length: FLOOD.inFlight }, worker));
+  await settle(e, (rows) => retained(rows) >= FLOOD.runs, "flood", 500, 60_000 + FLOOD.runs * 100);
+  await fireQueueAlarms(e, ns);
+  const rows = meter.rows(e);
+  return {
+    scenario: "flood",
+    temp: "warm",
+    rows,
+    entries: meter.entryRows(e),
+    calls: meter.callRows(e),
+    probes: await probeAll(ns, rows),
+  };
+}
+
 /** A parent awaiting a batch of `n` trivial children, cold then warm. */
 const batchOf = (ns: Ns, n: number) =>
   coldWarm(
@@ -271,6 +314,11 @@ export const LEDGER_SCENARIOS: LedgerScenario[] = [
       measure: async (ns) => [{ m: await backlogRuns(ns, backlog, BACKLOG_RUNS), units: BACKLOG_RUNS }],
     })
   ),
+  {
+    name: "flood",
+    unit: "run",
+    measure: async (ns) => [{ m: await floodRuns(ns), units: FLOOD.runs }],
+  },
 ];
 
 /** Longest a scenario takes, seeding included; it starts no later than this before a minute turns. */

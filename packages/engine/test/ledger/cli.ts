@@ -109,7 +109,10 @@ function budget(): void {
   const file = join(ENGINE, "test/ledger/budget.json");
   const budgets: Record<string, Record<string, number>> = {};
   for (const s of ledger.scenarios) {
-    budgets[keyOf(s)] = { rowsWritten: s.total.rowsWritten, requests: s.total.requests };
+    // Up to the next hundredth: a mean over many runs (the flood) may land a
+    // queue alarm more or less, a few thousandths of a request a run.
+    const up = (n: number) => Math.ceil(n * 100 - 1e-9) / 100;
+    budgets[keyOf(s)] = { rowsWritten: up(s.total.rowsWritten), requests: up(s.total.requests) };
   }
   writeFileSync(file, `${JSON.stringify({ measured: ledger.engine, budgets }, null, 2)}\n`);
   console.log(formatLedger(ledger));

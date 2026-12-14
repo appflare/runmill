@@ -441,7 +441,9 @@ describe("cost ledger budget", () => {
         .join("\n  ");
       expect.soft(s.total.rowsWritten, `${keyOf(s)} wrote ${s.total.rowsWritten} rows\n  ${roles}`).toBeLessThanOrEqual(b.rowsWritten);
       expect.soft(s.total.requests, `${keyOf(s)} made ${s.total.requests} requests\n  ${roles}`).toBeLessThanOrEqual(b.requests);
-      if (s.total.rowsWritten < b.rowsWritten || s.total.requests < b.requests) {
+      // Budgets are kept to the hundredth, rounded up (see `budget` in `ledger/cli.ts`).
+      const up = (n: number) => Math.ceil(n * 100 - 1e-9) / 100;
+      if (up(s.total.rowsWritten) < b.rowsWritten || up(s.total.requests) < b.requests) {
         under.push(`${keyOf(s)}: ${s.total.rowsWritten} rows, ${s.total.requests} requests`);
       }
     }

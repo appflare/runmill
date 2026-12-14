@@ -60,6 +60,10 @@
     "trivial run with 10k pending (warm)": {
       "rowsWritten": 8,
       "requests": 5.2
+    },
+    "flood (warm)": {
+      "rowsWritten": 8,
+      "requests": 5.01
     }
   }
 }

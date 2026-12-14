@@ -59,7 +59,8 @@ the two with `run` from each tree and use `diff` instead.
 
 Every figure is per unit: a run, or what the scenario names (a parent and
 its child, a tick and its run). The backlog scenarios are the mean of five
-runs.
+runs, the flood the mean of 200: triggered 32 at a time onto a queue with 200
+slots, the shape of the deployed benchmark.
 
 | column | what it counts |
 |---|---|
@@ -118,22 +119,47 @@ ledger:budget` and commit it with the cut.
 - Latency, throughput, or where a single object saturates: the counts are the
   same however fast or slow the runtime is. That is the next layer.
 - Memory or CPU time, and so duration charges: also later layers.
-- The cost of traffic shapes it does not run. A flood, where runs wait in
-  line on their queue, costs a run more queue rows than these scenarios do,
-  and shares the queue's alarm among many runs.
-- Anything about a deployment that the local runtime does not reproduce. The
-  cursor counts have matched Cloudflare's billed rows; requests are counted
-  by the rule that every RPC call and alarm is one, which matches Cloudflare
-  analytics for a trivial run (below) but is not otherwise checked.
+- The cost of traffic shapes it does not reproduce. Locally an object
+  answers in well under a millisecond, so the flood never builds a line on
+  its queue: every run starts as it is stored. Deployed, runs wait, and a
+  run that waits writes about two more queue rows.
+- Anything that depends on deployed timing: network latency between
+  objects, a new object's start, timers that race work. Code whose cost
+  depends on such a race (deferring a write by a timer and skipping it if
+  the run ends first, coalescing calls that arrive in one turn) takes its
+  cheap path every time here. A change like that can be cheaper in the
+  ledger and dearer deployed; one was (below). Confirm such a change on a
+  deployment.
+- The cursor counts have matched Cloudflare's billed rows; requests are
+  counted by the rule that every RPC call and alarm is one, which matches
+  Cloudflare analytics for a trivial run (below) but is not otherwise
+  checked.
 
 ## Against Cloudflare
 
 Measured on Cloudflare for a flood of trivial runs: 9.8 rows written and 5.5
-Durable Object requests per run. The ledger's warm trivial run: 8 rows
-written and 6 requests, alone on its queue. The 6 includes the queue's
-lost-dispatch alarm, which fires once the queue goes quiet: runs back to back
-share it (5.2 per run in the backlog scenarios), and in a flood it is shared
-by many, so 5 requests plus a share of the alarm, as on Cloudflare. A run that
-waits in line on a busy queue writes about two more queue rows (stored
-waiting, then admitted, instead of stored executing; see the busy budgets in
-`write-budget.test.ts`), which puts a flood between 8 and 10.
+Durable Object requests per run. The ledger's flood: 8 rows written and 5
+requests (enqueue, the run's start, two index writes, the queue's finish),
+the queue's lost-dispatch alarm shared by all 200. Alone on its queue a run
+costs 6 requests, as that alarm fires once the queue goes quiet. The 0.5
+request gap is most likely that alarm firing more often deployed, where the
+queue stays busy longer. The 1.8 row gap fits runs waiting in line: a run that waits
+writes about two more queue rows (stored waiting, then admitted, instead of
+stored executing; see the busy budgets in `write-budget.test.ts`), which the
+local flood never does.
+
+A change that made a trivial run cost 10.4 rows and 6.3 requests on
+Cloudflare, up from 8.8 and 5.3, comes out cheaper here in every scenario,
+the flood included (6 rows and 2.1 requests). It defers a run's first index
+write by a 50 ms timer, sends the run's final index write and the queue's
+finish back in the reply to the queue's start call, and coalesces settled
+batch members per turn. Each of those is cheaper only when the run ends
+inside its window, which here it always does. The ledger cannot see what
+happens when it does not; a deployment can.
+
+An earlier deployment billed 53 rows for a cold 5-step run. The ledger
+counts 50: 47, and 3 depth rows. It also counts 3 alarms set, and with those
+as rows the two agree. Either that deployment billed the alarms, which the
+meter's own note says Cloudflare did not on 13 December 2026, or the engine
+it ran wrote 3 more rows than this one. Worth checking on the next deployed
+run.
