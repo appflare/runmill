@@ -31,7 +31,7 @@ import {
   type RunId,
 } from "../src/index";
 import { appControl, meterHolds } from "./fixtures/worker";
-import { meter, type MeterRow } from "./meter";
+import { meter, type CallRow, type EntryRow, type MeterRow } from "./meter";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -62,22 +62,26 @@ export interface Measurement {
   /** For a busy measurement, the runs it prices (see `pricePerRun`). */
   priced?: RunId[];
   rows: MeterRow[];
+  /** Entries into the scenario's objects (requests), where the scenario keeps them. */
+  entries?: EntryRow[];
+  /** Calls the scenario's objects made on one another, where the scenario keeps them. */
+  calls?: CallRow[];
   /** For a warm measurement, the cold round before it in the same environment. */
   before?: MeterRow[];
   /** Size and contents of each object the scenario touched, after it. */
   probes: Map<string, Probe>;
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let envSeq = 0;
 // A scenario's environment. Storage outlives a test file, and each file
 // loads this module afresh, so the names carry a prefix of their own: two
 // files never share an object.
 const envPrefix = Math.random().toString(36).slice(2, 7);
-const freshEnv = (tag: string) => `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
+export const freshEnv = (tag: string) => `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
 
 /** Wait until `done` holds over the environment's events and it has been quiet for `quietMs`. */
-async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300, waitMs = 30_000) {
+export async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300, waitMs = 30_000) {
   const deadline = Date.now() + waitMs;
   for (;;) {
     const rows = meter.rows(e);
@@ -100,10 +104,10 @@ export const commitsDuties = (r: MeterRow): boolean =>
   (r.table === "run" && r.kind === "put" && r.before !== undefined && r.before.duties === undefined && r.after?.duties !== undefined);
 
 /** Runs whose retention alarm is armed, which is the last duty of a settled run. */
-const retained = (rows: MeterRow[]) =>
+export const retained = (rows: MeterRow[]) =>
   new Set(rows.filter((r) => r.role === "run" && setsPruneAt(r)).map((r) => r.obj)).size;
 
-function stub<T>(ns: Ns, name: string): T {
+export function stub<T>(ns: Ns, name: string): T {
   return ns.get(ns.idFromName(name)) as unknown as T;
 }
 
@@ -112,7 +116,7 @@ interface QueueStub {
 }
 
 /** Trigger the way the Worker's `tasks.trigger` does: mint the id, enqueue on the task's queue. */
-async function trigger(ns: Ns, e: string, taskId: string, payload: unknown, extra: Record<string, unknown> = {}) {
+export async function trigger(ns: Ns, e: string, taskId: string, payload: unknown, extra: Record<string, unknown> = {}) {
   const runId = (extra.runId as RunId | undefined) ?? newRunId();
   const queue = (extra.queue as string | undefined) ?? taskId;
   await stub<QueueStub>(ns, queueDOName(e, queue)).enqueue({
@@ -134,7 +138,7 @@ function runIdOnShard(shard: number): RunId {
   }
 }
 
-async function probeAll(ns: Ns, rows: MeterRow[]): Promise<Map<string, Probe>> {
+export async function probeAll(ns: Ns, rows: MeterRow[]): Promise<Map<string, Probe>> {
   const probes = new Map<string, Probe>();
   for (const obj of new Set(rows.map((r) => r.obj))) {
     const s = ns.get(ns.idFromString(obj)) as unknown as { __meterProbe(): Promise<Probe> };
@@ -148,7 +152,7 @@ async function probeAll(ns: Ns, rows: MeterRow[]): Promise<Map<string, Probe>> {
  * `body` gets the run index (0 for cold, 1 for warm) and returns when its
  * run has settled.
  */
-async function coldWarm(
+export async function coldWarm(
   scenario: string,
   body: (e: string, ns: Ns, round: number) => Promise<void>,
   ns: Ns = env.RUNMILL_METER
@@ -161,7 +165,8 @@ async function coldWarm(
     await body(e, ns, round);
     await fireQueueAlarms(e, ns);
     const rows = meter.rows(e);
-    out.push({ scenario, temp, rows, before: out[0]?.rows, probes: await probeAll(ns, rows) });
+    const counted = { entries: meter.entryRows(e), calls: meter.callRows(e) };
+    out.push({ scenario, temp, rows, ...counted, before: out[0]?.rows, probes: await probeAll(ns, rows) });
   }
   return out;
 }
@@ -171,7 +176,7 @@ async function coldWarm(
  * each, uncounted. A warm run whose id the test cannot choose (a child, a
  * scheduled run) then finds its shard warm too.
  */
-async function warmIndexShards(e: string, ns: Ns): Promise<void> {
+export async function warmIndexShards(e: string, ns: Ns): Promise<void> {
   meter.reset();
   for (let shard = 0; shard < DEFAULT_INDEX_SHARDS; shard++) {
     await trigger(ns, e, "meter-trivial", null, { runId: runIdOnShard(shard) });
@@ -184,7 +189,7 @@ async function warmIndexShards(e: string, ns: Ns): Promise<void> {
  * check), and nothing disarms it when the run finishes first, so on a quiet
  * queue it fires once per run. Fire it now rather than wait, and count it.
  */
-async function fireQueueAlarms(e: string, ns: Ns): Promise<void> {
+export async function fireQueueAlarms(e: string, ns: Ns): Promise<void> {
   const queues = new Set(meter.rows(e).filter((r) => r.role === "queue").map((r) => r.obj));
   for (const obj of queues) {
     const s = ns.get(ns.idFromString(obj));
@@ -197,7 +202,7 @@ async function fireQueueAlarms(e: string, ns: Ns): Promise<void> {
 
 /** The shard the cold run's index row went to, for the warm run to reuse. */
 const coldShard = new Map<string, number>();
-const runIdFor = (e: string, round: number): RunId => {
+export const runIdFor = (e: string, round: number): RunId => {
   if (round === 0) {
     const id = newRunId();
     coldShard.set(e, shardOf(id, DEFAULT_INDEX_SHARDS));
@@ -207,11 +212,30 @@ const runIdFor = (e: string, round: number): RunId => {
 };
 
 /** Trigger one run of `taskId` and wait until it has settled and armed retention. */
-const simpleRun = (taskId: string, payload: unknown, extra: Record<string, unknown> = {}) =>
+export const simpleRun = (taskId: string, payload: unknown, extra: Record<string, unknown> = {}) =>
   async (e: string, ns: Ns, round: number) => {
     await trigger(ns, e, taskId, payload, { ...extra, runId: runIdFor(e, round) });
     await settle(e, (rows) => retained(rows) >= 1, `${taskId} run`);
   };
+
+/** Park on a token, then complete it the way the Worker's `wait.completeToken` does. */
+export async function tokenWaitRun(e: string, ns: Ns, round: number): Promise<void> {
+  const token = `tok-${round}`;
+  const runId = runIdFor(e, round);
+  await trigger(ns, e, "meter-token", { token }, { runId });
+  await settle(e, (rows) => rows.some((r) => r.role === "run" && r.mark === "park" && r.entry !== "completeTokenById"), "token park");
+  await stub<{ completeTokenById(a: Record<string, unknown>): Promise<boolean> }>(
+    ns,
+    tokenDOName(e, token)
+  ).completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
+  await settle(e, (rows) => retained(rows) >= 1, "token run");
+}
+
+/** A parent that awaits one trivial child (`meter-parent`). */
+export async function parentChildRun(e: string, ns: Ns, round: number): Promise<void> {
+  await trigger(ns, e, "meter-parent", null, { runId: runIdFor(e, round) });
+  await settle(e, (rows) => retained(rows) >= 2, "parent and child");
+}
 
 export const scenarios: Record<string, () => Promise<Measurement[]>> = {
   "trivial run": () => coldWarm("trivial run", simpleRun("meter-trivial", null)),
@@ -220,24 +244,9 @@ export const scenarios: Record<string, () => Promise<Measurement[]>> = {
   // One step, a one-second sleep on the run's own alarm, one more step.
   "wait.for sleep": () => coldWarm("wait.for sleep", simpleRun("meter-sleep", { ms: 1000 })),
   // Park on a token, then complete it the way the Worker's `wait.completeToken` does.
-  "token wait": () =>
-    coldWarm("token wait", async (e, ns, round) => {
-      const token = `tok-${round}`;
-      const runId = runIdFor(e, round);
-      await trigger(ns, e, "meter-token", { token }, { runId });
-      await settle(e, (rows) => rows.some((r) => r.role === "run" && r.mark === "park" && r.entry !== "completeTokenById"), "token park");
-      await stub<{ completeTokenById(a: Record<string, unknown>): Promise<boolean> }>(
-        ns,
-        tokenDOName(e, token)
-      ).completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
-      await settle(e, (rows) => retained(rows) >= 1, "token run");
-    }),
+  "token wait": () => coldWarm("token wait", tokenWaitRun),
   // A parent that awaits one trivial child; parent and child are both role `run`.
-  triggerAndWait: () =>
-    coldWarm("triggerAndWait", async (e, ns, round) => {
-      await trigger(ns, e, "meter-parent", null, { runId: runIdFor(e, round) });
-      await settle(e, (rows) => retained(rows) >= 2, "parent and child");
-    }),
+  triggerAndWait: () => coldWarm("triggerAndWait", parentChildRun),
   // Two tags on the trigger, metadata set twice and one log line in the body.
   "tags + metadata": () => coldWarm("tags + metadata", simpleRun("meter-labels", null, { tags: ["team-a", "urgent"] })),
   // A dynamic schedule ticking every two seconds: cold is its first tick, warm its second.
@@ -557,8 +566,7 @@ export async function bulkTicksOf(n: number, ns: Ns = env.RUNMILL_METER): Promis
  * A dynamic schedule's ticks, counted one at a time. The configure call is
  * counted with the cold tick (the schedule object is created there).
  */
-async function scheduleTicks(): Promise<Measurement[]> {
-  const ns = env.RUNMILL_METER;
+export async function scheduleTicks(ns: Ns = env.RUNMILL_METER): Promise<Measurement[]> {
   const e = freshEnv("sched");
   const s = stub<{
     configureSchedule(a: Record<string, unknown>): Promise<unknown>;
@@ -578,6 +586,7 @@ async function scheduleTicks(): Promise<Measurement[]> {
   });
   await settle(e, () => true, "schedule configure");
   const configured = meter.rows(e);
+  const configuredCounts = { entries: meter.entryRows(e), calls: meter.callRows(e) };
   for (const temp of ["cold", "warm"] as const) {
     if (temp === "warm") await warmIndexShards(e, ns);
     meter.reset();
@@ -592,11 +601,12 @@ async function scheduleTicks(): Promise<Measurement[]> {
     await settle(e, whole, `schedule ${temp} tick`, 300);
     await fireQueueAlarms(e, ns);
     const rows = meter.rows(e);
-    out.push({ scenario: "schedule tick", temp, rows, probes: await probeAll(ns, [...configured, ...rows]) });
+    const counted = { entries: meter.entryRows(e), calls: meter.callRows(e) };
+    out.push({ scenario: "schedule tick", temp, rows, ...counted, probes: await probeAll(ns, [...configured, ...rows]) });
   }
   await s.deleteSchedule();
   // Configure costs are reported as their own measurement.
-  out.unshift({ scenario: "schedule configure", temp: "cold", rows: configured, probes: new Map() });
+  out.unshift({ scenario: "schedule configure", temp: "cold", rows: configured, ...configuredCounts, probes: new Map() });
   return out;
 }
 

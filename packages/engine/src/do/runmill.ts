@@ -108,6 +108,9 @@ import {
   chaosArmed,
   chaosWrap,
   coupledWriteInjector,
+  gaugesArmed,
+  noteGauge,
+  scaledMs,
   deadAlarmAt,
   directStartIsOff,
   formatRefusalEnv,
@@ -1907,7 +1910,7 @@ const ALARM_GIVE_UP_WINDOW_MS = 600_000;
 const ALARM_GIVE_UP_KEY = "runmill:alarm_give_up";
 /** How far out the alarm goes after `giveUps` give-ups in a row before this one. */
 function alarmGiveUpDelay(giveUps: number): number {
-  return Math.min(ALARM_GIVE_UP_MS * 2 ** Math.min(giveUps, 10), ALARM_GIVE_UP_MAX_MS);
+  return scaledMs(Math.min(ALARM_GIVE_UP_MS * 2 ** Math.min(giveUps, 10), ALARM_GIVE_UP_MAX_MS));
 }
 const FORMAT_RETRY_MAX_MS = 900_000;
 /**
@@ -1924,7 +1927,7 @@ const FORMAT_RETRY_KEY = "runmill:format_retry";
 
 /** How far out the alarm goes after `refusals` refusals in a row before this one. */
 function formatRetryDelay(refusals: number): number {
-  return Math.min(FORMAT_RETRY_MS * 2 ** Math.min(refusals, 10), FORMAT_RETRY_MAX_MS);
+  return scaledMs(Math.min(FORMAT_RETRY_MS * 2 ** Math.min(refusals, 10), FORMAT_RETRY_MAX_MS));
 }
 /**
  * How long an app pass may go without a frame before it counts as lost. The
@@ -2501,7 +2504,7 @@ const BATCH_NOTIFY_CEIL_MS = 600_000;
  * its way into the `Math.min`.
  */
 const batchNotifyBackoff = (attempts: number, ceilMs: number): number =>
-  Math.min(BATCH_NOTIFY_BASE_MS * 2 ** Math.min(Math.max(attempts, 0), 20), ceilMs);
+  scaledMs(Math.min(BATCH_NOTIFY_BASE_MS * 2 ** Math.min(Math.max(attempts, 0), 20), ceilMs));
 /**
  * Cadence of the reconcile a sealed batch runs against its own members, in real
  * milliseconds: the first pass, then doubling to a ceiling.
@@ -2530,7 +2533,7 @@ const BATCH_RECONCILE_MAX_MS = 300_000;
 const BATCH_RECONCILE_CHUNK = 100;
 /** Reconcile delay for the number of passes that have found nothing. */
 const batchReconcileBackoff = (base: number, attempts: number): number =>
-  Math.min(base * 2 ** Math.min(attempts, 5), BATCH_RECONCILE_MAX_MS);
+  scaledMs(Math.min(base * 2 ** Math.min(attempts, 5), BATCH_RECONCILE_MAX_MS));
 /**
  * Enqueue attempts a batch makes for one member before it will call the member
  * dead.
@@ -2558,7 +2561,7 @@ const BATCH_CREATE_ATTEMPTS = 6;
 const BATCH_CREATE_BACKOFF_MS = [50, 100, 250, 500, 1_000, 2_000];
 
 const batchCreateBackoff = (attempts: number): number =>
-  BATCH_CREATE_BACKOFF_MS[Math.min(Math.max(attempts, 1), BATCH_CREATE_BACKOFF_MS.length) - 1]!;
+  scaledMs(BATCH_CREATE_BACKOFF_MS[Math.min(Math.max(attempts, 1), BATCH_CREATE_BACKOFF_MS.length) - 1]!);
 /**
  * Backoff for the two run-side self-heal alarms: the resume retry a run arms
  * when its wake could not reach the queue (or, for a `pending-version` run,
@@ -2579,7 +2582,7 @@ const batchCreateBackoff = (attempts: number): number =>
 const RUN_RETRY_BACKOFF_MS = [200, 500, 1_000, 5_000, 15_000, 60_000, 300_000];
 
 const runRetryBackoff = (attempts: number): number =>
-  RUN_RETRY_BACKOFF_MS[Math.min(Math.max(attempts, 1), RUN_RETRY_BACKOFF_MS.length) - 1]!;
+  scaledMs(RUN_RETRY_BACKOFF_MS[Math.min(Math.max(attempts, 1), RUN_RETRY_BACKOFF_MS.length) - 1]!);
 
 /**
  * The ladder a queue shard climbs while it holds `pending-version` runs: first
@@ -2751,8 +2754,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   const batchAppendChunk = opts.batch?.appendChunk ?? BATCH_APPEND_CHUNK;
   const batchCreateChunk = opts.batch?.createChunk ?? BATCH_CREATE_CHUNK;
-  const batchReconcileMs = opts.batch?.reconcileMs ?? BATCH_RECONCILE_BASE_MS;
-  const batchNotifyCeilMs = opts.batch?.notifyCeilMs ?? BATCH_NOTIFY_CEIL_MS;
+  const batchReconcileMs = opts.batch?.reconcileMs ?? BATCH_RECONCILE_BASE_MS; // scaled where used
+  const batchNotifyCeilMs = opts.batch?.notifyCeilMs ?? BATCH_NOTIFY_CEIL_MS; // scaled where used
   for (const [name, value] of [
     ["appendChunk", batchAppendChunk],
     ["createChunk", batchCreateChunk],
@@ -2785,8 +2788,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   const pvFirstCheck = opts.pendingVersion?.firstCheck;
   const pvMaxCheck = opts.pendingVersion?.maxCheck;
   const pvFirstCheckMs =
-    pvFirstCheck === undefined ? PENDING_VERSION_FIRST_CHECK_MS : parseDuration(pvFirstCheck);
-  const pvMaxCheckMs = pvMaxCheck === undefined ? PENDING_VERSION_MAX_CHECK_MS : parseDuration(pvMaxCheck);
+    pvFirstCheck === undefined ? PENDING_VERSION_FIRST_CHECK_MS : parseDuration(pvFirstCheck); // scaled where used
+  const pvMaxCheckMs = pvMaxCheck === undefined ? PENDING_VERSION_MAX_CHECK_MS : parseDuration(pvMaxCheck); // scaled where used
   for (const [name, value] of [
     ["firstCheck", pvFirstCheckMs],
     ["maxCheck", pvMaxCheckMs],
@@ -2797,7 +2800,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   /** Interval a queue shard waits at `rung` of its pending-version ladder, from 0. */
   const pvCheckDelay = (rung: number): number =>
-    Math.min(pvMaxCheckMs, pvFirstCheckMs * 2 ** Math.min(Math.max(rung, 0), 30));
+    scaledMs(Math.min(pvMaxCheckMs, pvFirstCheckMs * 2 ** Math.min(Math.max(rung, 0), 30)));
   const destroyTickCalls = opts.destroy?.tickCalls ?? DESTROY_TICK_CALLS;
   if (!Number.isInteger(destroyTickCalls) || destroyTickCalls < 1) {
     throw new EngineError(
@@ -2808,7 +2811,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   const shardsOf = (queue: string) => opts.queues?.[queue]?.shards ?? 1;
   const appFetch: (url: string, init: RequestInit) => Promise<Response> =
     opts.apps?.fetch ?? ((url, init) => fetch(url, init));
-  const sessionGraceMs = opts.apps?.sessionGraceMs ?? DEFAULT_SESSION_GRACE_MS;
+  const sessionGraceMs = opts.apps?.sessionGraceMs ?? DEFAULT_SESSION_GRACE_MS; // scaled where used
   const alertChannels: Record<string, AlertChannel> = opts.alerts?.channels ?? {};
   validateAlertRules(opts.alerts?.rules ?? []);
   const alertRules = (opts.alerts?.rules ?? []).map((rule) => ({
@@ -3489,6 +3492,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return chaosWrap(name, stub as object, parsed.env, parsed.role);
     }
 
+    /**
+     * Note the size of an in-memory collection that just grew, for a load
+     * test's gauges (see `noteGauge`). Every collection on this class that
+     * can grow with load notes itself here; one boolean read in production.
+     */
+    #gauge(name: string, size: number): void {
+      if (!gaugesArmed()) return;
+      let env: string;
+      try {
+        env = this.#who().env;
+      } catch {
+        return;
+      }
+      noteGauge(env, this.ctx.id.toString(), name, size);
+    }
+
     #assertRole(role: ParsedDOName["role"], method: string): void {
       if (!this.#ready) this.#ensure(role);
       if (this.#who().role !== role) {
@@ -3584,6 +3603,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const value = await object.text();
       this.#spilled.set(ref.key, value);
+      this.#gauge("spilled", this.#spilled.size);
       return value;
     }
 
@@ -3654,7 +3674,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const last = await this.ctx.storage.get<{ n: number; at: number }>(ALARM_GIVE_UP_KEY);
         const now = Date.now();
         const n =
-          last !== undefined && now - last.at <= alarmGiveUpDelay(last.n - 1) + ALARM_GIVE_UP_WINDOW_MS ? last.n : 0;
+          last !== undefined && now - last.at <= alarmGiveUpDelay(last.n - 1) + scaledMs(ALARM_GIVE_UP_WINDOW_MS) ? last.n : 0;
         const delay = alarmGiveUpDelay(n);
         await this.ctx.storage.put(ALARM_GIVE_UP_KEY, { n: n + 1, at: now });
         await this.#setAlarm(now + delay);
@@ -3768,7 +3788,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #formatRefusals(): Promise<number> {
       const last = await this.ctx.storage.get<{ n: number; at: number }>(FORMAT_RETRY_KEY);
       if (last === undefined) return 0;
-      return Date.now() - last.at <= 2 * formatRetryDelay(last.n - 1) + FORMAT_RETRY_MS ? last.n : 0;
+      return Date.now() - last.at <= 2 * formatRetryDelay(last.n - 1) + scaledMs(FORMAT_RETRY_MS) ? last.n : 0;
     }
 
     /**
@@ -6958,6 +6978,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #passHere<T>(pass: number, body: () => Promise<T>): Promise<T> {
       this.#passesHere.add(pass);
+      this.#gauge("passesHere", this.#passesHere.size);
       try {
         return await body();
       } finally {
@@ -7863,6 +7884,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }, timeoutMs);
         list.push(settle);
         this.#waiters.set(args.key, list);
+        this.#gauge("waiters", this.#waiters.size);
       });
     }
 
@@ -7982,7 +8004,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * pool when it runs out, which costs one call and changes nothing.
      */
     #sessionGrace(s: SessionRow): number {
-      return s.state === "queued" ? sessionGraceMs * 20 : sessionGraceMs;
+      return scaledMs(s.state === "queued" ? sessionGraceMs * 20 : sessionGraceMs);
     }
 
     /**
@@ -8337,7 +8359,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #renewLease(run: RunRow): void {
       const now = this.#now();
-      const lease = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
+      const lease = scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS);
       if (now - this.#leaseRenewedAt < lease / 3) return;
       this.#leaseRenewedAt = now;
       const queue = this.#queueStub();
@@ -8354,8 +8376,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * half grace, so a busy stream does not write the alarm on every frame.
      */
     async #armSessionWatchdog(nowVirtual: number): Promise<void> {
-      const due = nowVirtual + sessionGraceMs;
-      if (this.#sessionAlarmAt !== undefined && due < this.#sessionAlarmAt + sessionGraceMs / 2) return;
+      const due = nowVirtual + scaledMs(sessionGraceMs);
+      if (this.#sessionAlarmAt !== undefined && due < this.#sessionAlarmAt + scaledMs(sessionGraceMs) / 2) return;
       this.#sessionAlarmAt = due;
       await this.#armAlarmAt(due - this.#clockOffset);
     }
@@ -8468,7 +8490,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const now = this.#now();
       for (const r of rows) {
         const instance = String(r.instance);
-        if (!live.has(instance) || Number(r.last_seen_at) + RUNNER_SILENCE_MS < now) {
+        if (!live.has(instance) || Number(r.last_seen_at) + scaledMs(RUNNER_SILENCE_MS) < now) {
           this.#forgetRunner(instance);
           continue;
         }
@@ -9119,6 +9141,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()[0] as { leased_at: number; lease: number } | undefined;
       if (owed === undefined || Number(owed.leased_at) - this.#clockOffset >= this.#bornAt) return;
       this.#restarted.add(runId);
+      this.#gauge("restarted", this.#restarted.size);
       const row = this.#loadItem(runId)!;
       this.#kickAdmitted(runId, row, Number(owed.lease), Number(owed.leased_at), chain ?? 0, false);
     }
@@ -9727,7 +9750,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // again from where this one ended. A short one took everything that
       // can go for now.
       const full = candidates.length === IDEM_PURGE_BATCH;
-      this.#idemPurgeAfter = full ? 0 : real + IDEM_PURGE_INTERVAL_MS;
+      this.#idemPurgeAfter = full ? 0 : real + scaledMs(IDEM_PURGE_INTERVAL_MS);
       this.#idemPurgeFrom = full ? Number(candidates[candidates.length - 1]!.expires_at) : 0;
     }
 
@@ -10576,7 +10599,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           (this.#stubFor(queueDirDOName(env)) as QueueDirStubApi).queueDirAdd({ env, shardKey: key })
         );
       } catch (err) {
-        this.#queueDirRetryAt = this.#now() + QUEUE_DIR_RETRY_MS;
+        this.#queueDirRetryAt = this.#now() + scaledMs(QUEUE_DIR_RETRY_MS);
         console.warn(`[runmill] queue ${key} could not join the queue directory; trying again`, err);
         return;
       }
@@ -10977,7 +11000,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * own clock units.
      */
     #lostDispatchMs(leaseTimeoutMs: number): number {
-      return Math.max(LOST_DISPATCH_MIN_MS, Math.floor(leaseTimeoutMs / LOST_DISPATCH_DIVISOR));
+      return Math.max(scaledMs(LOST_DISPATCH_MIN_MS), Math.floor(leaseTimeoutMs / LOST_DISPATCH_DIVISOR));
     }
 
     /** Whether `runId` is executing on dispatch `lease`, not yet acknowledged. */
@@ -11095,6 +11118,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const streak = (backoff?.streak ?? 0) + 1;
           const retryAt = now + Math.min(leaseTimeoutMs, this.#lostDispatchMs(leaseTimeoutMs) * 2 ** (streak - 1));
           this.#unreadable.set(key, { streak, retryAt });
+          this.#gauge("unreadable", this.#unreadable.size);
           deferred = Math.min(deferred ?? retryAt, retryAt);
           continue;
         }
@@ -11303,7 +11327,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         this.#kickAdmitted(runId, row, lease, now, chain, row.started);
       }
-      const leaseTimeoutMs = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
+      const leaseTimeoutMs = scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS);
       const leaseTimeout = leaseTimeoutMs;
       const lostDispatchMs = this.#lostDispatchMs(leaseTimeout);
 
@@ -11398,7 +11422,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (stale.length > 0) leases = this.#oldestLeases();
 
       let minParked = snap.minParked;
-      if (!deep && minParked !== undefined && minParked <= now - PARKED_GRACE_MS) {
+      const parkedGraceMs = scaledMs(PARKED_GRACE_MS);
+      if (!deep && minParked !== undefined && minParked <= now - parkedGraceMs) {
         await this.#sweepParked(now, chain);
         const parked = this.#sql
           .exec(
@@ -11414,7 +11439,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const waiting = { nextScore: snap.nextScore, anyDue: snap.anyDue };
       const nextScore = waiting.nextScore;
       const nextLease = leases.oldest === undefined ? undefined : leases.oldest + leaseTimeout;
-      const nextParked = minParked !== undefined ? minParked + PARKED_GRACE_MS : undefined;
+      const nextParked = minParked !== undefined ? minParked + parkedGraceMs : undefined;
       let nextUnacked =
         leases.unacked === undefined ? undefined : leases.unacked + lostDispatchMs;
       if (nextUnacked !== undefined && nextUnacked <= now && unreadableRetryAt !== undefined) {
@@ -11562,7 +11587,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #checkLanes(): Promise<void> {
       if (!this.#laneCheckDue()) return;
       const real = Date.now();
-      this.#laneCheckAt = real + LANE_CHECK_MS;
+      this.#laneCheckAt = real + scaledMs(LANE_CHECK_MS);
       this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       await this.ctx.storage.sync();
       const after = this.#meta("lane_check_cursor");
@@ -11579,8 +11604,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else this.#setMeta("lane_check_cursor", next);
       this.#laneCheckAt =
         next === undefined
-          ? Date.now() + LANE_CHECK_MS
-          : Date.now() + Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW);
+          ? Date.now() + scaledMs(LANE_CHECK_MS)
+          : Date.now() + scaledMs(Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW));
       this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       if (fixed.length === 0) return;
       this.#raiseLaneFault(
@@ -11645,7 +11670,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const real = Date.now();
       if (real < this.#laneEmptyUntil) return true;
       if (this.#laneCheckHolds()) return false;
-      this.#laneEmptyUntil = real + LANE_CHECK_MS;
+      this.#laneEmptyUntil = real + scaledMs(LANE_CHECK_MS);
       return true;
     }
 
@@ -11709,7 +11734,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // the oldest parked item and stops at the first one that is not yet due,
       // which is the difference between a queue with thousands of healthy
       // parked runs paying for the overdue ones and paying for all of them.
-      const dueBefore = now - PARKED_GRACE_MS;
+      const dueBefore = now - scaledMs(PARKED_GRACE_MS);
       const overdue = this.#sql
         .exec(
           `SELECT run_id FROM queue_item
@@ -11854,7 +11879,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #paced(held: PacedCount, count: () => number, fresh = false): number {
       const real = Date.now();
-      if (!fresh && held.at !== undefined && held.n > 0 && real - held.at < held.n) {
+      if (!fresh && held.at !== undefined && held.n > 0 && real - held.at < scaledMs(held.n)) {
         return held.n;
       }
       held.n = count();
@@ -12789,6 +12814,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // leaves no copy behind for good: the alarm deletes it. While this
       // call is out, the alarm leaves it alone.
       this.#spillInFlight.add(key);
+      this.#gauge("spillInFlight", this.#spillInFlight.size);
       this.#owePayloadDrop(stored);
       try {
         await this.#armScheduleAlarm();
@@ -12822,7 +12848,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#spilled.delete(ref.key);
       const owed = this.#loadDirOwed() ?? { ops: {}, a: 0 };
       owed.ops[`spill:${ref.key}`] = { op: "drop", v: 0 };
-      const at = Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS;
+      const at = Date.now() + scaledMs(SCHEDULE_DIR_FIRST_RETRY_MS);
       this.#saveDirOwed({ ...owed, at: owed.at === undefined ? at : Math.min(owed.at, at) });
     }
 
@@ -12850,6 +12876,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!object) return undefined;
       const value = await object.text();
       this.#spilled.set(ref.key, value);
+      this.#gauge("spilled", this.#spilled.size);
       return value;
     }
 
@@ -13322,7 +13349,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (before !== undefined && before !== spec.externalId) {
         owed.ops[`owner:${before}`] = { op: "del", taskId: spec.taskId, id: spec.id!, v };
       }
-      this.#saveDirOwed({ ...owed, a: 0, at: Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS });
+      this.#saveDirOwed({ ...owed, a: 0, at: Date.now() + scaledMs(SCHEDULE_DIR_FIRST_RETRY_MS) });
     }
 
     /** Owe the directories this schedule's removal. Inside the delete's transaction. */
@@ -13331,7 +13358,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const del = { op: "del" as const, taskId: spec.taskId, id: spec.id!, v };
       owed.ops.shard = del;
       if (spec.externalId !== undefined) owed.ops[`owner:${spec.externalId}`] = del;
-      this.#saveDirOwed({ ...owed, a: 0, at: Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS });
+      this.#saveDirOwed({ ...owed, a: 0, at: Date.now() + scaledMs(SCHEDULE_DIR_FIRST_RETRY_MS) });
     }
 
     #loadDirOwed(): ScheduleDirOwed | undefined {
@@ -13817,6 +13844,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           : ALERT_SEEN_MS;
       const delivery = this.#deliverOccurrence(args.env, args.event, occurrence, seen, keepMs);
       this.#alertsInFlight.set(occurrence, delivery);
+      this.#gauge("alertsInFlight", this.#alertsInFlight.size);
       try {
         await delivery;
       } finally {
@@ -14309,7 +14337,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               console.error(`[runmill] re-arming schedule "${key}" timed out`);
               timedOut = true;
               resolve(undefined);
-            }, SCHEDULE_KICK_TIMEOUT_MS);
+            }, scaledMs(SCHEDULE_KICK_TIMEOUT_MS));
           }),
         ]);
       } catch (err) {
@@ -14794,7 +14822,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#writeTokenDelivery(delivery, args.resultJson);
       // Nothing resumes a delivery its caller abandoned but this alarm. One
       // due sooner (an owed offer's retry) does that as well, and stays.
-      await this.#armAlarmAt(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
+      await this.#armAlarmAt(Date.now() + scaledMs(TOKEN_DELIVERY_BACKSTOP_MS));
       const step = await this.#stepDelivery(TOKEN_DELIVERY_BATCH, {
         delivery,
         result: args.resultJson,
@@ -15267,7 +15295,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()) {
         const entry = { ...(JSON.parse(String(row.head)) as KeptHead), metaKey: String(row.key) };
         const over =
-          entry.at + TOKEN_BUFFER_TTL_MS <= now || (entry.handed !== undefined && now - entry.handed >= TOKEN_HANDED_BACK_MS);
+          entry.at + TOKEN_BUFFER_TTL_MS <= now || (entry.handed !== undefined && now - entry.handed >= scaledMs(TOKEN_HANDED_BACK_MS));
         if (over) this.#dropKept(entry.metaKey);
         else live.push(entry);
       }
@@ -16570,8 +16598,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let at: number | undefined;
       let keepEarlier = false;
       if (meta.canceling && (hasPending || outstanding > 0)) {
-        at = Date.now() + BATCH_CANCEL_SWEEP_MS;
+        at = Date.now() + scaledMs(BATCH_CANCEL_SWEEP_MS);
       } else if (hasPending) {
+        // A member that has never failed an enqueue is created on the next
+        // tick, so the batch keeps its fast march through the pending set. One
+        // that is being retried waits: the retry exists because a queue shard
+        // just refused a call, and hammering it every millisecond turns a
+        // transient refusal into a hot loop for as long as it lasts.
         const attempts = Number(
           this.#sql
             .exec(
@@ -17479,7 +17512,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Outcomes this tick wrote, added to the record's counters once when the
       // tick ends rather than once per target (see `#recordBulkOutcome`).
       const counted: Record<BulkOutcome, number> = { done: 0, skipped: 0, failed: 0 };
-      const until = Date.now() + BULK_TICK_MS;
+      const until = Date.now() + scaledMs(BULK_TICK_MS);
       let next = 0;
       let stopped = false;
       // The lowest member whose call failed transiently this tick.
@@ -17491,7 +17524,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             // Given up on only when this member is the one that has been
             // blocking the action, for long enough.
             const giveUp =
-              blocked !== undefined && blocked.ordinal === ordinal && this.#now() - blocked.since >= BULK_GIVE_UP_MS;
+              blocked !== undefined && blocked.ordinal === ordinal && this.#now() - blocked.since >= scaledMs(BULK_GIVE_UP_MS);
             const acted = await this.#bulkTargetOutcome(meta, runId, giveUp);
             if (acted.fault !== undefined) {
               stopped = true;
@@ -17531,7 +17564,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const now = this.#now();
       const since = blocked?.ordinal === fault.ordinal ? blocked.since : now;
       this.#setMeta(BULK_BLOCKED_KEY, JSON.stringify({ ...fault, since } satisfies BulkBlocked));
-      return Math.min(BULK_RETRY_WAIT_MAX_MS, Math.max(BULK_RETRY_WAIT_MIN_MS, now - since));
+      return Math.min(scaledMs(BULK_RETRY_WAIT_MAX_MS), Math.max(scaledMs(BULK_RETRY_WAIT_MIN_MS), now - since));
     }
 
     /** The target this action is waiting on, if any (see `BULK_BLOCKED_KEY`). */
@@ -18301,7 +18334,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#destroyTicking = true;
       const budget: DestroyBudget = {
         calls: destroyTickCalls,
-        until: Date.now() + DESTROY_TICK_MS,
+        until: Date.now() + scaledMs(DESTROY_TICK_MS),
       };
       try {
         while (destroyBudgetLeft(budget)) {
@@ -18331,10 +18364,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             `[runmill] destroy of ${this.#who().env}: tick ${attempts} failed, retrying`,
             err
           );
-          const backoff =
+          const backoff = scaledMs(
             DESTROY_FAIL_BACKOFF_MS[
               Math.min(attempts - 1, DESTROY_FAIL_BACKOFF_MS.length - 1)
-            ]!;
+            ]!
+          );
           await this.#setAlarm(now + backoff);
           return;
         }

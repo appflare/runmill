@@ -1,0 +1,51 @@
+{
+  "schema": "runmill-cloud-calibration/1",
+  "measuredAt": "2026-12-14T08:52:20.377Z",
+  "workerColo": "FRA",
+  "doColo": "AMS",
+  "unit": "ms",
+  "clock": "Date.now() inside Workers: advances only across I/O, millisecond resolution; means carry the sub-millisecond part",
+  "measurements": {
+    "workerToDo": {
+      "n": 300,
+      "p50": 2,
+      "p90": 3,
+      "p99": 5,
+      "mean": 2.48,
+      "min": 1,
+      "max": 5
+    },
+    "doToDoWarm": {
+      "n": 300,
+      "p50": 2,
+      "p90": 3,
+      "p99": 4,
+      "mean": 2.437,
+      "min": 1,
+      "max": 4
+    },
+    "doToDoFresh": {
+      "n": 300,
+      "p50": 45,
+      "p90": 134,
+      "p99": 154,
+      "mean": 63.043,
+      "min": 32,
+      "max": 305
+    },
+    "sqlWriteThenRpc": {
+      "n": 300,
+      "p50": 4,
+      "p90": 5,
+      "p99": 6,
+      "mean": 3.78,
+      "min": 3,
+      "max": 7
+    }
+  },
+  "derived": {
+    "outputGateMeanMs": 1.343,
+    "outputGateP50Ms": 2,
+    "freshObjectMeanMs": 60.606
+  }
+}

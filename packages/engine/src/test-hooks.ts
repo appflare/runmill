@@ -373,6 +373,9 @@ interface ChaosState {
 
 const chaosByEnv = new Map<string, ChaosState>();
 let armed = false;
+const rearm = () => {
+  armed = chaosByEnv.size > 0 || latencyByEnv.size > 0;
+};
 
 /**
  * Deterministic PRNG. Mulberry32 is a single 32-bit state word, which is what
@@ -410,7 +413,7 @@ export function setChaosInjector(env: string, config: ChaosConfig | undefined): 
       peak: new Map(),
     });
   }
-  armed = chaosByEnv.size > 0;
+  rearm();
 }
 
 /** Faults injected in this environment so far, oldest first. */
@@ -511,8 +514,8 @@ const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
  */
 export function chaosWrap<T extends object>(name: string, stub: T, env: string, role: string): T {
   const armedState = chaosByEnv.get(env);
-  if (armedState === undefined) return stub;
-  const state: ChaosState = armedState;
+  const latency = latencyByEnv.get(env);
+  if (armedState === undefined && latency === undefined) return stub;
   return new Proxy(stub, {
     get(target, prop) {
       // The receiver is deliberately the stub and not the proxy. A Durable
@@ -529,7 +532,6 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
       if (prop === "then" || prop === "catch" || prop === "finally") return value;
       const method = prop;
       return (...args: unknown[]) => {
-        const fault = decide(state, name, role, method);
         // Re-read the property and call it as a method on the stub. This is
         // the exact operation the call site would have performed without the
         // proxy in the way, which matters: a stub's property is a fresh
@@ -537,6 +539,12 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         // explicit receiver is not the same call.
         const call = () =>
           (target as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+        if (armedState === undefined) return delayed(latency!, name, role, call);
+        const chaotic = () => chaosCall(armedState, call, method);
+        return latency === undefined ? chaotic() : delayed(latency, name, role, chaotic);
+      };
+      function chaosCall(state: ChaosState, call: () => unknown, method: string): unknown {
+        const fault = decide(state, name, role, method);
         const invoke = !REFUSAL_NOTED.has(method)
           ? call
           : () =>
@@ -553,9 +561,9 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         state.inFlight.set(key, out);
         state.peak.set(key, Math.max(state.peak.get(key) ?? 0, out));
         const answered = () => state.inFlight.set(key, (state.inFlight.get(key) ?? 1) - 1);
-        return faulted(fault, invoke).finally(answered);
-      };
-      function faulted(fault: ChaosFault, invoke: () => unknown): Promise<unknown> {
+        return faulted(state, fault, invoke).finally(answered);
+      }
+      function faulted(state: ChaosState, fault: ChaosFault, invoke: () => unknown): Promise<unknown> {
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
         if (fault.mode === "overloaded") {
@@ -596,6 +604,276 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
       }
     },
   });
+}
+
+// Latency at the cross-Durable-Object call boundary.
+//
+// Locally every object answers in well under a millisecond, so code that
+// waits on other objects in series looks free. Deployed, each of those waits
+// is a network round trip, and the first call to an object that is not
+// running yet also pays for starting it. A latency model arms the same seam
+// chaos uses (`#stubFor` hands every stub to `chaosWrap`), so it reaches every
+// call one engine object makes to another; calls from outside the engine (a
+// Worker, the harness) are the caller's to delay.
+
+/**
+ * One measured round-trip distribution, in milliseconds, as percentiles. A
+ * draw interpolates linearly between them: (0, min), (0.5, p50), (0.9, p90),
+ * (0.99, p99), (1, max).
+ */
+export interface LatencyDistribution {
+  min: number;
+  p50: number;
+  p90: number;
+  p99: number;
+  max: number;
+}
+
+export interface LatencyModel {
+  /** Round trip of a call to an object that has been called before in this environment. */
+  warm: LatencyDistribution;
+  /** Round trip of the first call to an object in this environment, which starts it. */
+  fresh: LatencyDistribution;
+  /** Multiplies every draw. 1 is the measured network; 10 is ten times slower. Defaults to 1. */
+  scale?: number;
+  /** With probability `p`, a call waits `ms` more on its way out: a rare stall. */
+  tail?: { p: number; ms: number };
+  /** PRNG seed for the draws. Defaults to 1. */
+  seed?: number;
+}
+
+/** What a latency model has done in one environment, for a harness to report. */
+export interface LatencyStats {
+  /** Calls delayed. */
+  calls: number;
+  /** Of those, first calls to an object (the fresh distribution). */
+  fresh: number;
+  /** Round trip the model asked for, summed over every call. */
+  wantedMs: number;
+  /** Round trip actually spent sleeping: timers fire late on a busy thread. */
+  realizedMs: number;
+  /** How late each sleep fired, in ms, a sample of up to 4,096 sleeps. */
+  lateMs: number[];
+  /**
+   * The same counts by the callee's role. Sleeps run in the caller, and an
+   * object's timers fire only when it is free, so a busy caller shows here
+   * as its callees' role running long.
+   */
+  byRole: Record<string, { calls: number; wantedMs: number; realizedMs: number }>;
+}
+
+interface LatencyState {
+  model: LatencyModel;
+  next: () => number;
+  seen: Set<string>;
+  stats: LatencyStats;
+  /** Sleeps observed, for the reservoir in `stats.lateMs`. */
+  sleeps: number;
+}
+
+const latencyByEnv = new Map<string, LatencyState>();
+const LATE_SAMPLE = 4_096;
+
+/**
+ * Delay every cross-object call one environment's engine objects make, with
+ * round trips drawn from `model`. `undefined` disarms it. Independent of
+ * `setChaosInjector`: either, both or neither may be armed, and production
+ * arms neither, so the seam stays one boolean read.
+ */
+export function setLatencyModel(env: string, model: LatencyModel | undefined): void {
+  if (model === undefined) latencyByEnv.delete(env);
+  else {
+    latencyByEnv.set(env, {
+      model,
+      next: mulberry32(model.seed ?? 1),
+      seen: new Set(),
+      stats: { calls: 0, fresh: 0, wantedMs: 0, realizedMs: 0, lateMs: [], byRole: {} },
+      sleeps: 0,
+    });
+  }
+  rearm();
+}
+
+/** What the latency model armed for `env` has done so far, or undefined. */
+export function latencyStats(env: string): LatencyStats | undefined {
+  const s = latencyByEnv.get(env)?.stats;
+  return s === undefined
+    ? undefined
+    : {
+        ...s,
+        lateMs: s.lateMs.slice(),
+        byRole: Object.fromEntries(Object.entries(s.byRole).map(([k, v]) => [k, { ...v }])),
+      };
+}
+
+/** A draw from `d` at quantile `u` in [0, 1). */
+export function latencyQuantile(d: LatencyDistribution, u: number): number {
+  const points: Array<[number, number]> = [
+    [0, d.min],
+    [0.5, d.p50],
+    [0.9, d.p90],
+    [0.99, d.p99],
+    [1, d.max],
+  ];
+  for (let i = 1; i < points.length; i++) {
+    const [q1, v1] = points[i]!;
+    if (u <= q1) {
+      const [q0, v0] = points[i - 1]!;
+      return v0 + ((u - q0) / (q1 - q0)) * (v1 - v0);
+    }
+  }
+  return d.max;
+}
+
+/**
+ * Run `call` behind a round trip from the model: half of a warm draw on the
+ * way out and half on the way back. A first call to `name` also waits out the
+ * rest of a fresh draw on the way out, before the target runs, which is where
+ * starting an object costs. The tail, when drawn, is added on the way out.
+ */
+function delayed(state: LatencyState, name: string, role: string, call: () => unknown): Promise<unknown> {
+  const { model, stats } = state;
+  const scale = model.scale ?? 1;
+  const fresh = !state.seen.has(name);
+  if (fresh) state.seen.add(name);
+  const warm = latencyQuantile(model.warm, state.next()) * scale;
+  let out = warm / 2;
+  if (fresh) out = Math.max(out, latencyQuantile(model.fresh, state.next()) * scale - warm / 2);
+  if (model.tail && state.next() < model.tail.p) out += model.tail.ms;
+  const back = warm / 2;
+  stats.calls += 1;
+  if (fresh) stats.fresh += 1;
+  stats.wantedMs += out + back;
+  const mine = (stats.byRole[role] ??= { calls: 0, wantedMs: 0, realizedMs: 0 });
+  mine.calls += 1;
+  mine.wantedMs += out + back;
+  const nap = (ms: number) => {
+    const at = Date.now();
+    return sleep(ms).then(() => {
+      const spent = Date.now() - at;
+      stats.realizedMs += spent;
+      mine.realizedMs += spent;
+      const late = Math.max(0, spent - ms);
+      // Reservoir sample, so a long run keeps a fair spread in bounded memory.
+      const n = ++state.sleeps;
+      if (stats.lateMs.length < LATE_SAMPLE) stats.lateMs.push(late);
+      else {
+        const j = Math.floor(state.next() * n);
+        if (j < LATE_SAMPLE) stats.lateMs[j] = late;
+      }
+    });
+  };
+  return nap(out)
+    .then(call)
+    .then(
+      (value) => nap(back).then(() => value),
+      (err: unknown) => nap(back).then(() => Promise.reject(err))
+    );
+}
+
+// Time compression.
+//
+// The engine's recovery and pacing intervals (the lease, the lost-dispatch
+// check, retry backoffs, sweeps, alarm-driven pacing) are minutes and seconds
+// long. A local load test lasts tens of seconds and a few thousand runs, so
+// without help it never holds a slot long enough to cross them, and code that
+// only goes wrong past one of them looks healthy. Compressing time divides
+// every such interval by a factor, so a short local run crosses the same
+// thresholds a long deployed one does.
+//
+// The rule: every duration that governs recovery or pacing goes through
+// `scaledMs` where the engine uses it. `timing-constants.test.ts` fails when a
+// named `_MS` constant in `src` is used without it and is not on its list of
+// exemptions (data lifetimes, metric buckets, calendar windows).
+
+let compression = 1;
+
+/**
+ * Divide every recovery and pacing interval by `factor` (see above). 1, the
+ * default, is production. Module-wide, not per environment, because the
+ * intervals are module constants: a harness sets it before its first object
+ * wakes and clears it after.
+ */
+export function setTimeCompression(factor: number): void {
+  if (!(factor >= 1)) throw new Error(`time compression must be at least 1, got ${factor}`);
+  compression = factor;
+}
+
+export function timeCompression(): number {
+  return compression;
+}
+
+/**
+ * A recovery or pacing duration, compressed by `setTimeCompression`. In
+ * production it returns `ms` unchanged. A positive interval never compresses
+ * below 1 ms, so nothing becomes a busy loop.
+ */
+export function scaledMs(ms: number): number {
+  if (compression === 1 || !(ms > 0)) return ms;
+  return Math.max(1, Math.round(ms / compression));
+}
+
+// Gauges of in-memory collections.
+//
+// Storage is counted by the meter; memory is not counted anywhere. An object
+// that keeps a list, map or set in memory which grows with load rather than
+// with its concurrency can pass every functional test and then exhaust the
+// 128 MB isolate under a backlog. Every such collection notes its size here
+// when it grows (`noteGauge`), and a load test reads the peak per object.
+// Production never arms gauges, so a note costs one map-size read.
+
+/** Peak sizes in one environment: by object id, then by collection name. */
+export type GaugePeaks = Record<string, Record<string, number>>;
+
+interface GaugeState {
+  peaks: Map<string, Map<string, number>>;
+  /** Largest size per collection per second since arming, across objects. */
+  seconds: Map<string, number[]>;
+  since: number;
+}
+
+const gaugesByEnv = new Map<string, GaugeState>();
+
+/** Start (or stop, discarding them) keeping gauges for one environment. */
+export function setGauges(env: string, on: boolean): void {
+  if (on) gaugesByEnv.set(env, { peaks: new Map(), seconds: new Map(), since: Date.now() });
+  else gaugesByEnv.delete(env);
+}
+
+/** True when any environment keeps gauges; lets a caller skip computing a size. */
+export function gaugesArmed(): boolean {
+  return gaugesByEnv.size > 0;
+}
+
+/**
+ * An in-memory collection called `name` on object `object` of environment
+ * `env` holds `size` entries now. Call it where the collection grows.
+ */
+export function noteGauge(env: string, object: string, name: string, size: number): void {
+  if (gaugesByEnv.size === 0) return;
+  const g = gaugesByEnv.get(env);
+  if (g === undefined) return;
+  let per = g.peaks.get(object);
+  if (per === undefined) g.peaks.set(object, (per = new Map()));
+  if (size > (per.get(name) ?? 0)) per.set(name, size);
+  const sec = Math.floor((Date.now() - g.since) / 1000);
+  let series = g.seconds.get(name);
+  if (series === undefined) g.seconds.set(name, (series = []));
+  if (sec < 86_400 && size > (series[sec] ?? 0)) series[sec] = size;
+}
+
+/** Peak size per object and collection in `env` since gauges were armed. */
+export function gaugePeaks(env: string): GaugePeaks {
+  const g = gaugesByEnv.get(env);
+  if (g === undefined) return {};
+  return Object.fromEntries([...g.peaks].map(([obj, per]) => [obj, Object.fromEntries(per)]));
+}
+
+/** Largest size per collection in each second since gauges were armed (0 where none was noted). */
+export function gaugeSeconds(env: string): Record<string, number[]> {
+  const g = gaugesByEnv.get(env);
+  if (g === undefined) return {};
+  return Object.fromEntries([...g.seconds].map(([name, xs]) => [name, Array.from(xs, (x) => x ?? 0)]));
 }
 
 const envOverrides = new Map<string, unknown>();
