@@ -19,6 +19,7 @@
  */
 import {
   destroyerDOName,
+  queueDirDOName,
   DESTROY_DEFAULT_WINDOW,
   DEFAULT_INDEX_BUCKET_MS,
   EngineError,
@@ -29,6 +30,7 @@ import {
   type DestroyProgress,
   type SinceInput,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -45,7 +47,7 @@ export interface DestroyEnvironmentOptions {
   /**
    * How far back to walk run index buckets: a duration window ending now, or
    * an absolute start as a `Date` or datetime string. Defaults to `"90d"`.
-   * Runs that last changed before this point are not found.
+   * Runs listed (`listedAt`) before this point are not found.
    *
    * A wide window is no longer expensive to ask for. It used to decide whether
    * the call returned at all, because the walk had to reach the end of the
@@ -86,19 +88,29 @@ function assertConfirmed(envName: string, confirm: string): void {
 }
 
 /**
- * Every queue shard this deployment can dispatch through, by shard key.
+ * Every queue shard this deployment can dispatch through, by shard key, and
+ * every shard the environment's queue directory lists, which includes queues
+ * an earlier deployment used and this one no longer names.
  *
- * Only the deployment's own registry knows which queues exist, so the caller
- * hands the list to the walk rather than the walk guessing at it.
+ * Only the deployment's own registry and the directory know which queues
+ * exist, so the caller hands the list to the walk rather than the walk
+ * guessing at it.
  */
-function queueKeysOf(): string[] {
-  const keys: string[] = [];
+async function queueKeysOf(ns: DurableObjectNamespace, envName: string): Promise<string[]> {
+  const keys = new Set<string>();
   for (const queue of knownQueues()) {
     for (let shard = 0; shard < queueShardsOf(queue); shard++) {
-      keys.push(queueShardKey(queue, shard));
+      keys.add(queueShardKey(queue, shard));
     }
   }
-  return keys;
+  const listed = await retryDOCall(() => {
+    const dir = ns.get(ns.idFromName(queueDirDOName(envName))) as unknown as {
+      queueDirList(args: { env: string }): Promise<string[]>;
+    };
+    return dir.queueDirList({ env: envName });
+  });
+  for (const key of listed) keys.add(key);
+  return [...keys];
 }
 
 /**
@@ -146,15 +158,16 @@ export async function destroyEnvironment(
   const { ns } = resolveTarget(opts.env, "destroyEnvironment");
   const now = Date.now();
   // Runs on a virtual clock write index rows ahead of real time.
-  const until = now + DEFAULT_INDEX_BUCKET_MS;
+  const until = now + (sdkConfig().index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS);
   const since = parseSince(opts.since ?? DESTROY_DEFAULT_WINDOW, now);
   const stub = ns.get(ns.idFromName(destroyerDOName(envName))) as unknown as DestroyerStub;
+  const queueKeys = await queueKeysOf(ns, envName);
   return retryDOCall(() =>
     stub.startDestroy({
       env: envName,
       since,
       until,
-      queueKeys: queueKeysOf(),
+      queueKeys,
       scheduleKeys: allRegisteredSchedules().map((handle) => handle.id),
     })
   );

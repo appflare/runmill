@@ -1,13 +1,20 @@
 import type { RunId } from "./id";
 import type { DurationInput } from "./duration";
 import { EngineError } from "./errors";
+import type { ReplayDriftKind } from "./replay/types";
 
 /**
  * The engine emits alert events, groups or throttles them, and records each
  * delivery attempt. Alert channels are `{ send }` objects created by the SDK.
  * The alert Durable Object calls those channels directly.
  */
-export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth";
+export type AlertEventType =
+  | "run.failed"
+  | "schedule.missed"
+  | "queue.depth"
+  | "run.drifted"
+  | "task.missing"
+  | "engine.fault";
 
 export type AlertEvent =
   | {
@@ -29,6 +36,13 @@ export type AlertEvent =
       lastMissedAt: number;
       /** Time past the tick, set when the alert hub's watchdog found it. */
       overdueMs?: number;
+      /**
+       * Why the ticks fired nothing, when the schedule knows. `payload-missing`:
+       * the schedule's payload copy in R2 is gone, and every tick fires nothing
+       * until the schedule is updated with a payload. Reported once per lost
+       * copy.
+       */
+      reason?: "payload-missing";
       at: number;
     }
   | {
@@ -39,6 +53,50 @@ export type AlertEvent =
       depth: number;
       /** Depth this shard had to reach. Shards divide the rule's threshold. */
       threshold: number;
+      at: number;
+    }
+  | {
+      type: "run.drifted";
+      taskId: string;
+      runId: RunId;
+      /** What the pass saw. See `ReplayDriftKind`. */
+      kind: ReplayDriftKind;
+      /** Step ids involved, capped like the run's own record. */
+      stepIds: string[];
+      /** Replay pass that first saw it. */
+      pass: number;
+      /** Code version id that pass ran on, when it reported one. */
+      codeVersion?: string;
+      /**
+       * Code version id the run ran on before its latest version change up
+       * to that pass, when known. Equal to `codeVersion` when the run had
+       * seen only that version.
+       */
+      previousCodeVersion?: string;
+      at: number;
+    }
+  | {
+      type: "task.missing";
+      /** Task whose runs park because nothing deployed serves it. */
+      taskId: string;
+      /** Queue the runs park on, without a shard suffix. */
+      queue: string;
+      /** The run whose park marked the task on that queue shard. */
+      runId: RunId;
+      at: number;
+    }
+  | {
+      /**
+       * The engine found its own state inconsistent and put it right. It is
+       * never expected: each occurrence means an engine bug, worth reporting.
+       */
+      type: "engine.fault";
+      /** What was wrong. `queue.lane-record`: a queue shard's lane record. */
+      kind: "queue.lane-record";
+      /** Queue name without a shard suffix. */
+      queue: string;
+      /** What was found and what it was corrected to. */
+      detail: string;
       at: number;
     }
   | { type: "test"; at: number };
@@ -73,6 +131,8 @@ export interface AlertRule {
    * Grouping window for a task id and error fingerprint. The first occurrence
    * sends an alert immediately. Later occurrences are combined into one digest
    * when the window closes. Omit this field to send every occurrence.
+   * `run.drifted` groups by task id and drift kind instead, and
+   * `task.missing` by task id.
    *
    * `queue.depth` ignores this field: it fires on the crossing itself and
    * stays quiet until the depth falls back below the threshold.
@@ -131,9 +191,35 @@ export function alertGroupKey(event: AlertEvent): string {
       return event.scheduleId;
     case "queue.depth":
       return `queue.depth:${event.queue}`;
+    // One deploy that removes a step drifts every parked run of that task at
+    // once, as each one wakes. Grouping by task and kind is what lets a
+    // throttle turn that into one alert and one digest.
+    case "run.drifted":
+      return `${event.taskId}:${event.kind}`;
+    // Each queue shard that holds runs of the task says so once, and a task
+    // on a sharded queue, or on several queues, would otherwise alert once
+    // per shard.
+    case "task.missing":
+      return `task.missing:${event.taskId}`;
+    case "engine.fault":
+      return `engine.fault:${event.kind}:${event.queue}`;
     case "test":
       return "test";
   }
+}
+
+/**
+ * The identity of one occurrence, for an event its sender can send twice.
+ *
+ * A run emits `run.failed` from its terminal duty list, which is at least
+ * once: two drives of the list can overlap (a queue lease that expires while
+ * the run is failing sends a `resume`, and a terminal run answers one by
+ * driving its duties), and an alert call whose reply is lost is sent again.
+ * The hub drops a repeat of a key it has already taken. Other events are
+ * paced or grouped where they are raised and carry no key.
+ */
+export function alertOccurrenceKey(event: AlertEvent): string | undefined {
+  return event.type === "run.failed" ? `run.failed:${event.runId}` : undefined;
 }
 
 /** Reject rule shapes the engine cannot act on. Runs when the engine is built. */

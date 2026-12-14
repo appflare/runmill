@@ -7,7 +7,16 @@ import type { RunId } from "@runmill/engine";
  * because the WebSocket constructor cannot set an Authorization header.
  */
 import superjson from "superjson";
-import type { IndexRow, MemoEntry, RunStatus, SerializedError } from "@runmill/engine";
+import type {
+  IndexRow,
+  MemoEntry,
+  RunCodeVersions,
+  RunDriftRecord,
+  RunInterruptedPass,
+  RunPendingVersionInfo,
+  RunStatus,
+  SerializedError,
+} from "@runmill/engine";
 
 /** Run data after SuperJSON decoding. */
 export interface PublicRun<O = unknown> {
@@ -22,6 +31,23 @@ export interface PublicRun<O = unknown> {
   steps: MemoEntry[];
   /** Run this one replays, set when the run was started by a replay. */
   replayOf?: RunId;
+  /**
+   * Code the run's passes ran on: the first, the latest, and every change in
+   * between. Absent when no pass reported a version.
+   */
+  version?: RunCodeVersions;
+  /** Replay drift findings, oldest first. Absent when no pass drifted. */
+  drift?: RunDriftRecord[];
+  /**
+   * Since when a `pending-version` run has waited for its task to be served
+   * again. Absent for every other status.
+   */
+  pendingVersion?: RunPendingVersionInfo;
+  /**
+   * Passes that ended without settling, oldest first. Absent for a run with
+   * none.
+   */
+  interrupted?: RunInterruptedPass[];
 }
 
 export interface RunSubscriptionState<O = unknown> {
@@ -95,6 +121,10 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     tags: string[];
     steps: MemoEntry[];
     replayOf?: RunId;
+    version?: RunCodeVersions;
+    drift?: RunDriftRecord[];
+    pendingVersion?: RunPendingVersionInfo;
+    interrupted?: RunInterruptedPass[];
   };
   const metadata: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(snap.metadata ?? {})) metadata[k] = tryParse(v);
@@ -108,6 +138,11 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     tags: snap.tags ?? [],
     steps: snap.steps ?? [],
     replayOf: snap.replayOf,
+    // Plain JSON on the wire, so they pass through as they are.
+    ...(snap.version === undefined ? {} : { version: snap.version }),
+    ...(snap.drift === undefined ? {} : { drift: snap.drift }),
+    ...(snap.pendingVersion === undefined ? {} : { pendingVersion: snap.pendingVersion }),
+    ...(snap.interrupted === undefined ? {} : { interrupted: snap.interrupted }),
   };
 }
 
@@ -265,7 +300,8 @@ export class TagSubscription extends Subscription<TagSubscriptionState> {
       const row = event.run as IndexRow;
       const rest = this.state.runs.filter((r) => r.runId !== row.runId);
       rest.push(row);
-      rest.sort((a, b) => b.updatedAt - a.updatedAt);
+      // Newest listed first, as the tag's listing and snapshot are.
+      rest.sort((a, b) => b.listedAt - a.listedAt || (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0));
       this.emit({ ...this.state, runs: rest });
       return;
     }

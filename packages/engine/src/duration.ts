@@ -57,6 +57,19 @@ export function parseDuration(input: DurationInput): number {
 }
 
 /**
+ * A whole number of milliseconds as the duration string that `parseDuration`
+ * reads back to the same number: the largest of days, hours, minutes and
+ * seconds that divides it, or milliseconds. `3_600_000` is `"1h"`, `90_000`
+ * is `"90s"`, `1_500` is `"1500ms"`.
+ */
+export function formatDuration(ms: number): string {
+  for (const [unit, size] of [["d", 86_400_000], ["h", 3_600_000], ["m", 60_000], ["s", 1_000]] as const) {
+    if (ms > 0 && ms % size === 0) return `${ms / size}${unit}`;
+  }
+  return `${ms}ms`;
+}
+
+/**
  * Resolve a `since` value to epoch milliseconds. A duration counts back from
  * `now`; a `Date` or a datetime string is the instant itself. A string is
  * tried as a duration first, so `"24h"` is always a window, never a time, and

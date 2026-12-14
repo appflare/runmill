@@ -11,18 +11,18 @@
  * and park its parent forever, because a batch waiting on children arms no
  * alarm and nothing else ever revisits it.
  *
- * Three layers are covered here. Each coupled pair now runs inside
- * `transactionSync`, so a throw rolls both statements back and leaves the work
- * retryable. Transient SQLite memory pressure is classified as retryable, so
- * `retryDOCall` absorbs it rather than turning it into an outcome. And the
- * counters are recounted from the members before anything is finalized and
- * again when a record is read, so they can never be the only copy of what
- * happened.
+ * Three layers are covered here. A batch's coupled pairs, and a bulk
+ * action's abort sweep, run inside `transactionSync`, so a throw rolls both
+ * statements back and leaves the work retryable. A bulk member's outcome is a
+ * single write, and the action's counters are a cache of its members: moved
+ * once a tick and recounted before anything is finalized, so they are never
+ * the only copy of what happened. And transient SQLite memory pressure is
+ * classified as retryable, so `retryDOCall` absorbs it rather than turning it
+ * into an outcome.
  *
  * The injector fires between the two halves of each pair. It can throw, which
- * is the transient fault, or it can drop the dependent write, which is the
- * damage older builds left behind and the only way to reach the heal-on-read
- * paths now that a live drift is repaired the moment it appears.
+ * is the transient fault, or it can drop the dependent write, which the
+ * settle-time recount repairs.
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
@@ -223,47 +223,16 @@ describe("retryable error classification", () => {
 });
 
 describe("bulk coupled writes", () => {
-  it("rolls a member outcome back with its counter bump", { timeout: 60_000 }, async () => {
-    // One member's counter bump throws. Before the transaction the member row
-    // kept the outcome it had just been given while the bump was lost, so the
-    // counters described a member that did not exist. The discriminating
-    // assertion is not that the counters sum, which they did even when broken,
-    // but that they agree with the members themselves.
+  it("leaves a member whose outcome write throws pending, and acts on it again", { timeout: 60_000 }, async () => {
+    // One member's outcome write meets a storage fault. That is a fault in the
+    // action's own storage, not the target's outcome, so nothing records it:
+    // the write never happened, the tick throws, and the retried tick acts on
+    // the member again. The discriminating assertions are that nothing is
+    // recorded failed and that the counters agree with the members.
     const runIds = [await parked("a"), await parked("b"), await parked("c")];
     let thrown = 0;
     inject(({ site, ordinal }) => {
       if (site === "bulk-outcome" && ordinal === 1 && thrown === 0) {
-        thrown++;
-        return nomem();
-      }
-      return undefined;
-    });
-    const bulkId = await startBulk("cancel", runIds);
-    const record = await finished(bulkId);
-    expect(thrown).toBe(1);
-
-    const counts = histogram(await membersOf(bulkId));
-    expect(counts.pending).toBe(0);
-    expect(record.matched).toBe(3);
-    expect(record.done + record.skipped + record.failed).toBe(record.matched);
-    expect(record.done).toBe(counts.done);
-    expect(record.skipped).toBe(counts.skipped);
-    expect(record.failed).toBe(counts.failed);
-    // The fault was absorbed into that one member: the transaction put it back
-    // to pending, so the recovery path recorded it as failed for real.
-    expect(record.failed).toBe(1);
-    expect(record.done).toBe(2);
-  });
-
-  it("re-acts a member whose tick threw all the way out", { timeout: 60_000 }, async () => {
-    // Two throws: one on the outcome the action reached, one on the failure it
-    // tried to record instead. That takes the fault out of the tick entirely,
-    // which is what happened in the field. Both transactions rolled back, so
-    // the member is still pending and the next tick acts on it again.
-    const runIds = [await parked("a"), await parked("b"), await parked("c")];
-    let thrown = 0;
-    inject(({ site, ordinal }) => {
-      if (site === "bulk-outcome" && ordinal === 1 && thrown < 2) {
         thrown++;
         return nomem();
       }
@@ -277,7 +246,7 @@ describe("bulk coupled writes", () => {
       },
       (r) => r !== undefined && r.status === "completed"
     );
-    expect(thrown).toBe(2);
+    expect(thrown).toBe(1);
 
     const record = (await recordOf(bulkId))!;
     const page = await membersOf(bulkId);
@@ -285,64 +254,39 @@ describe("bulk coupled writes", () => {
     expect(counts.pending).toBe(0);
     expect(record.matched).toBe(3);
     expect(record.pending).toBe(0);
-    expect(record.done + record.skipped + record.failed).toBe(record.matched);
     expect(record.done).toBe(counts.done);
     expect(record.skipped).toBe(counts.skipped);
     expect(record.failed).toBe(counts.failed);
-
-    // Re-acted rather than written off. Nothing was recorded failed, so the
-    // storage fault never became a member outcome, and no member carries it.
     expect(record.failed).toBe(0);
-    for (const member of page.members) {
-      expect(member.error).toBeUndefined();
-      expect(member.state === "done" || member.state === "skipped").toBe(true);
-    }
-    // A retried tick re-issues the cancel it already issued, and the run is
-    // terminal by then, so the second pass reports it skipped for that reason
-    // rather than inventing a new outcome. Either way the target was reached.
-    for (const member of page.members) {
-      if (member.state === "skipped") expect(member.reason).toBe("already-terminal");
-    }
+    // The member acted on twice is done, not skipped as already terminal:
+    // the run names this action as the canceler it heard from first.
+    expect(record.done).toBe(3);
+    for (const member of page.members) expect(member.error).toBeUndefined();
+    // Every run was reached, the one acted on twice included.
+    for (const runId of runIds) expect((await snapshotOf(runId)).status).toBe("canceled");
   });
 
-  it("heals counters on read for a record damaged by an older build", { timeout: 60_000 }, async () => {
-    // Reproduce the record the field left behind: the last member's bump is
-    // dropped rather than thrown, and the settle-time recount is suppressed, so
-    // the action finishes with every member done and one of them uncounted.
+  it("repairs a count the tick lost before the action completes", { timeout: 60_000 }, async () => {
+    // The member is written and its count dropped, as a tick cut off before
+    // its counter write would leave it. The recount the action makes before it
+    // completes finds the members and the counters apart and puts the
+    // counters right.
     const runIds = [await parked("a"), await parked("b"), await parked("c")];
+    let skipped = 0;
     inject(({ site, ordinal }) => {
-      if (site === "bulk-repair") return "skip";
-      if (site === "bulk-outcome" && ordinal === 2) return "skip";
+      if (site === "bulk-outcome" && ordinal === 1 && skipped === 0) {
+        skipped++;
+        return "skip";
+      }
       return undefined;
     });
     const bulkId = await startBulk("cancel", runIds);
-    const damaged = await finished(bulkId);
+    const record = await finished(bulkId);
+    expect(skipped).toBe(1);
     const counts = histogram(await membersOf(bulkId));
-    expect(counts.done).toBe(3);
     expect(counts.pending).toBe(0);
-    // Exactly the shape the operator saw: matched ahead of the outcomes, a
-    // phantom pending, and no member to account for it.
-    expect(damaged.matched).toBe(3);
-    expect(damaged.done).toBe(2);
-    expect(damaged.failed).toBe(0);
-    expect(damaged.pending).toBe(1);
-
-    // Opening the record is the repair. Nothing else can be: the action is
-    // finished, so no alarm is armed and no drain will ever run again.
-    setCoupledWriteInjector(undefined);
-    const healed = (await recordOf(bulkId))!;
-    expect(healed.done).toBe(3);
-    expect(healed.pending).toBe(0);
-    expect(healed.done + healed.skipped + healed.failed).toBe(healed.matched);
-    expect(healed.status).toBe("completed");
-
-    // A finished action republishes, so the listing agrees with the detail view.
-    const listed = await waitFor(
-      () =>
-        stub<BulkDirectoryStub>(bulkDirDOName(testEnv)).listBulk({ env: testEnv, limit: 50 }),
-      (rows) => rows.some((row) => row.bulkId === bulkId && row.done === 3)
-    );
-    expect(listed.find((row) => row.bulkId === bulkId)!.done).toBe(3);
+    expect([record.done, record.skipped, record.failed]).toEqual([counts.done, counts.skipped, counts.failed]);
+    expect(record.done).toBe(3);
   });
 });
 
@@ -417,50 +361,4 @@ describe("batch coupled writes", () => {
     expect(output.succeeded).toBe(rows.length);
   });
 
-  it("wakes a parent parked by an older build, on the progress read", { timeout: 60_000 }, async () => {
-    // A batch stranded in the wild: the last bump was lost and the build that
-    // lost it had no recount. Every member is terminal, `settled` is one short
-    // of `total`, no alarm is armed, and no settle call is ever coming. The
-    // progress read is the one reachable touch left.
-    const rows = [1, 2, 3];
-    let calls = 0;
-    inject(({ site }) => {
-      if (site === "batch-repair") return "skip";
-      if (site === "batch-outcome" && ++calls === rows.length) return "skip";
-      return undefined;
-    });
-    const parentId = await start("batch-echo", { rows }, "batch-echo");
-    const batchId = await batchOf(parentId);
-    const batch = () => stub<BatchStub>(batchDOName(testEnv, batchId));
-
-    // Every member reported back.
-    await waitFor(
-      () => batch().batchOutcomes({ env: testEnv, batchId, limit: 50 }),
-      (page) => page.outcomes.length === rows.length
-    );
-    const stranded = (await batch().batchProgress({ env: testEnv, batchId }))!;
-    expect(stranded.total).toBe(rows.length);
-    expect(stranded.settled).toBe(rows.length - 1);
-    expect(stranded.done).toBe(false);
-    expect(stranded.settledAt).toBeUndefined();
-    // Parked, with nothing left that would have woken it.
-    expect((await snapshotOf(parentId)).status).toBe("waiting");
-
-    setCoupledWriteInjector(undefined);
-    const healed = (await batch().batchProgress({ env: testEnv, batchId }))!;
-    expect(healed.settled).toBe(rows.length);
-    expect(healed.succeeded).toBe(rows.length);
-    expect(healed.done).toBe(true);
-
-    // The read did not just correct a number, it drove the settle the lost bump
-    // never triggered, which is what finally completes the parent.
-    const snapshot = await waitFor(
-      () => snapshotOf(parentId),
-      (s) => s.status === "completed" || s.status === "failed" || s.status === "canceled"
-    );
-    expect(snapshot.status).toBe("completed");
-    const output = superjson.parse(snapshot.output!) as { total: number; succeeded: number };
-    expect(output.total).toBe(rows.length);
-    expect(output.succeeded).toBe(rows.length);
-  });
 });

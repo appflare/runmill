@@ -14,7 +14,8 @@ import {
 } from "../src/worker";
 import { configureSdk, sdkConfig } from "../src/config";
 import { resolvePayloadSettings } from "../src/payloads";
-import { receipts, sendReceipt, doomed, slowGreet } from "./fixtures/worker";
+import { MAX_INLINE_BYTES, shardIndexFor } from "@runmill/engine";
+import { receipts, sendReceipt, doomed, slowGreet, bulkNoop, batchLeaf, spreadNoop } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -117,6 +118,43 @@ describe("idempotency", () => {
     expect(receipts.filter((r) => r.startsWith("o-idem")).length).toBe(1);
   });
 
+  it("scopes a key to its task: two tasks on one queue each get a run", async () => {
+    const key = `order:${crypto.randomUUID()}`;
+    // Both tasks share the `bulk` queue, which has one shard.
+    const a = await bulkNoop.trigger(undefined as void, { env: testVars(), idempotencyKey: key });
+    const b = await batchLeaf.trigger({ row: 1 }, { env: testVars(), idempotencyKey: key });
+    expect(b.runId).not.toBe(a.runId);
+    expect(b.deduplicated).toBe(false);
+    expect(await b.result()).toEqual({ doubled: 2 });
+    const again = await batchLeaf.trigger({ row: 2 }, { env: testVars(), idempotencyKey: key });
+    expect(again.runId).toBe(b.runId);
+    expect(again.deduplicated).toBe(true);
+  });
+
+  it("deduplicates on a sharded queue only among triggers that reach the same shard", async () => {
+    // A trigger with a concurrency key routes by it, not by its idempotency
+    // key, so one key sent with two concurrency keys on different shards is
+    // two runs. This pins the documented rule; changing it is a decision.
+    const key = `shard:${crypto.randomUUID()}`;
+    let other = 0;
+    while (shardIndexFor(`lane-${other}`, 2) === shardIndexFor("lane-a", 2)) other++;
+    const first = await spreadNoop.trigger(
+      { tag: "x" },
+      { env: testVars(), idempotencyKey: key, concurrencyKey: "lane-a" }
+    );
+    const sameLane = await spreadNoop.trigger(
+      { tag: "y" },
+      { env: testVars(), idempotencyKey: key, concurrencyKey: "lane-a" }
+    );
+    expect(sameLane.runId).toBe(first.runId);
+    const otherShard = await spreadNoop.trigger(
+      { tag: "z" },
+      { env: testVars(), idempotencyKey: key, concurrencyKey: `lane-${other}` }
+    );
+    expect(otherShard.runId).not.toBe(first.runId);
+    expect(otherShard.deduplicated).toBe(false);
+  });
+
   it("releases an idempotency key after failure", async () => {
     const first = await doomed.trigger({ key: "k1" }, { env: testVars(), idempotencyKey: "doom-1" });
     await expect(first.result()).rejects.toThrow(RunFailedError);
@@ -143,7 +181,9 @@ describe("payloads config", () => {
       threshold: 4096,
     });
     expect(() => resolvePayloadSettings({ spillTo: "" })).toThrow(/payloads\.spillTo/);
-    for (const threshold of [0, -1, 1.5]) {
+    // Above the inline limit, a value under the threshold would stay in the
+    // run's record, which cannot hold it.
+    for (const threshold of [0, -1, 1.5, MAX_INLINE_BYTES + 1]) {
       expect(() => resolvePayloadSettings({ spillTo: "R2_PAYLOADS", threshold })).toThrow(
         /payloads\.threshold/
       );
@@ -153,6 +193,14 @@ describe("payloads config", () => {
     expect(() =>
       createRunmill({ tasks: [], payloads: { spillTo: "R2_PAYLOADS", threshold: 0 } })
     ).toThrow(EngineError);
+    // So does an index layout no listing could read, one with more shards in
+    // a bucket than a request reads, which would otherwise fail every
+    // `runs.list` and `GET /api/runs` at runtime.
+    const layoutBefore = sdkConfig().index;
+    expect(() => createRunmill({ tasks: [], index: { shards: 801 } })).toThrow(
+      /Lower index\.shards to at most 800, or on the Workers Paid plan raise index\.maxQueryTargets/
+    );
+    expect(sdkConfig().index).toEqual(layoutBefore);
 
     // A valid option builds the class. `createRunmill` replaces the SDK
     // config for the whole isolate, so the fixture Worker's config is put
@@ -176,7 +224,8 @@ async function pollRuns(
   const win = { since: Date.now() - 3_600_000, until: Date.now() + 3_600_000 };
   const deadline = Date.now() + 20_000;
   for (;;) {
-    const rows = await queryRuns(env.RUNMILL, { env: "sdktest", ...win });
+    // The fixture's index layout is not the default, so a direct read says it.
+    const rows = await queryRuns(env.RUNMILL, { env: "sdktest", ...win }, sdkConfig().index);
     if (pred(rows)) return rows;
     if (Date.now() > deadline) throw new Error(`runs never converged: ${JSON.stringify(rows)}`);
     await new Promise((r) => setTimeout(r, 15));

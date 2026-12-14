@@ -49,17 +49,34 @@ environment you are pointed at, and what you can press.
 
 ## Runs
 
-A dense table over one page of the run index, with a count in the header, a
-live marker, and a refresh button. Foreground polling refreshes every 12
-seconds, and a running or waiting row pulses its status dot. Load more grows the
-window by 100 rows at a time, to a ceiling of 1000.
+A dense table over one page of the run index, newest listed first, with the
+number of rows loaded in the header, a live marker, and a refresh button.
+Foreground polling refreshes every 12 seconds, and a running or waiting row
+pulses its status dot. Scrolling to the foot reads 300 more rows from where the
+list stopped, to a ceiling of 10,000. A run keeps its place as it changes. A
+poll reads the newest page again, where new runs appear, and reads by itself
+each running or waiting row on screen below that page; it does not read the
+rest of what is loaded again, so a list scrolled thousands of rows deep costs a
+poll what its first page costs. When more runs were listed between two polls
+than that page holds, the poll reads on, up to two pages of 300, until it meets
+the rows it had; past that it keeps only what it read, the header says how many
+older rows it let go, and scrolling reads the rest again. A loaded row further
+down whose run has since left the filter (a run that finished, under a Running
+filter) is corrected when it scrolls into view, and is counted in the header
+until then. A run below the newest page that has since entered the filter (a
+run that failed, under a Failed filter) shows when the list is refreshed or
+scrolled to it.
 
-The filter bar carries status (multi-select), task, queue, tag, and a time
-range of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
-another run triggered.
+The filter bar carries status (multi-select), task, queue, tag, and a range
+of when runs were listed of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
+another run triggered and a **Drifted** toggle that keeps only runs with
+[replay drift](/docs/concepts/steps-and-waits#replay-drift). A drifted run
+also carries a **Drift** badge next to its task name, so a deploy that changed
+a task under parked runs shows up in the list without opening each one.
 
 Filters the run index can answer travel with the request: one status, task,
-tag, root-only, concurrency key, schedule origin, and batch. Two or more
+tag, root-only, drifted, code version, concurrency key, schedule origin, and
+batch. Two or more
 statuses and the queue name are matched over the fetched page instead, and
 those controls carry a `client` marker that explains the narrower scope. A tag
 query reads the tag object, which is not bucketed by time, so the range does
@@ -73,13 +90,23 @@ not narrow it.
   you type as a batch id and only a whole one reaches the query, so a
   half-pasted id narrows nothing and says why.
 - **Concurrency key.** Exact match on the fairness lane.
+- **Code version.** Exact match on the version the run's latest pass ran on:
+  a Worker version id, or an app's deployment id. Runs record a version only
+  when the Worker has the version metadata binding (see
+  [Deploying](/docs/guides/deploy#deploying-under-running-runs)) or the app
+  names its deployment.
 - **Idempotency key.** Disabled, because the key is stored on the run rather
   than on the index row. Open the run by id to read it.
 
-**Columns** toggles the optional columns: Created, Queue time, Duration, Queue,
-Lane, Batch, Error, and Updated. Run, Task, and Status are locked on, and Lane
-and Batch stay hidden until the picker turns them on. A Batch cell links to the
-rest of that batch, so the table stays dense and the id is one toggle away.
+**Columns** toggles the optional columns: Version, Created, Queue time,
+Duration, Queue, Lane, Batch, Error, and Updated. Run, Task, and Status are
+locked on, and Lane and Batch stay hidden until the picker turns them on. A
+Batch cell links to the rest of that batch, so the table stays dense and the id
+is one toggle away. Version is the code the run's latest pass ran on: the tag
+the deploy set, when it set one, and the start of the version id. Clicking it
+filters the list to that version. It is blank for runs without a
+[version binding](/docs/guides/deploy#deploying-under-running-runs), and shows
+the id alone when the deploy set no tag.
 
 ### The bulk bar
 
@@ -99,8 +126,8 @@ ceiling at all.
 
 The affordance is honest about its scope. A bulk action resolves its targets by
 walking the run index, so it answers exactly the filters the index is keyed by:
-one status, task, root-only, concurrency key, schedule, batch, and the time
-range as a `since`. The queue name, the tag, the run id box, more than one
+one status, task, root-only, drifted, code version, concurrency key, schedule,
+batch, and the time range as a `since`. The queue name, the tag, the run id box, more than one
 status, and the idempotency key narrow this page but cannot be sent, and the bar
 replaces the two buttons with an **unavailable** marker naming them rather than
 quietly sweeping wider than the screen shows.
@@ -130,10 +157,32 @@ The rows, in the order they nest:
 - Wait spans, hatched and framed as parked: the run holds no slot, and the
   inspector reports `0ms parked` for them.
 - Retry backoff between attempts, drawn as a dashed gap.
+- Interrupted passes, hatched red: a pass that ended without settling, from
+  its start to the moment it was found cut off. See
+  [Interrupted passes](/docs/concepts/observability#interrupted-passes).
 - Child run spans, expandable to a summary row that resolves the child's task
   and status and links to it.
 - Log lines, interleaved under the span that was covering them, each with a
   tick on the axis. The `logs` / `errors` / `off` control decides how many.
+
+### Replay drift
+
+A run with replay drift gets an amber banner above the trace. It says that a
+later pass took a different path through the run's recorded steps and that the
+run kept going on the new path. Expanding it lists each finding: whether steps
+were reordered or skipped, the step ids, the pass that first saw it (and the
+last pass that saw it again), how many entries it covers, and the code version
+it ran on next to the one the run ran on before its latest deploy up to that
+pass. A finding stores at most 20 step ids; past that the banner says so. A
+finding on a run that had run on one version only is flagged as code that is
+not deterministic rather than a deploy.
+
+### Pending version
+
+A `pending-version` run gets a banner above the trace saying that no deployed
+code serves its task, since when it has been parked, and that it resumes on its
+own once a deploy or an app serves the task again. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### The inspector
 
@@ -144,9 +193,11 @@ a span can be cleared back to it. The three tabs bind to keys `1`, `2`, and
 - **Overview.** For the run: status, attempts, wall clock, billed compute, the
   lifecycle strip, the error, one line per failed attempt, and payload and
   output panels. For a span: start and end offsets, duration, the attempt it
-  ran under, the parked note, a link to the child run, and its result and
-  properties.
-- **Detail.** Run id, task, queue, concurrency and idempotency keys, tags,
+  ran under, the code version of its pass, the parked note, a link to the
+  child run, and its result and properties.
+- **Detail.** Run id, task, queue, code version (the first pass's, the latest
+  pass's when a deploy landed in between, and each change by pass),
+  concurrency and idempotency keys, tags,
   retry policy, parent and root run, replay origin, environment, and trigger
   time.
 - **Context.** The run as one JSON document: metadata, steps, stream names, and
@@ -179,20 +230,28 @@ cannot be resumed afterwards, only replayed.
 
 ## Metrics
 
-A range control of 6h, 12h, or 24h governs the page. Under the header, a live
-strip carries counts of runs still running and still waiting, failures in the
-range, the p95 of the busiest task, total runs, the queue count, a sparkline of
-runs per bucket, and whether the polls are streaming or paused with a hidden
-tab.
+A range control of 6h, 12h, or 24h governs the page. Every run count on it is
+of runs listed in a window, by their status now: the run index files a run
+under the time it was listed, which for a delayed or queued run is when it
+started (see [The order of a listing](/docs/reference/http-api#the-order-of-a-listing)),
+so a run listed before the window is in none of them, however
+recently it changed. Under the header, a live strip carries the runs listed in
+the last 24 hours that are running and waiting now (a run listed earlier is
+not counted, however long it has been running), the runs listed in the range
+that failed, the p95 of the busiest task, the runs listed in the range, the queue count, a sparkline of runs per bucket, and
+whether the polls are streaming or paused with a hidden tab.
 
 Below it:
 
 - **Runs by status.** A stacked area over the range. Each run counts once, in
-  the bucket holding its last status change.
+  the bucket it was listed in, by its status now.
 - **Stat tiles.** Completed, failed, canceled, success rate, busiest task, and
-  the peak bucket.
+  the peak bucket, over the runs listed in the range.
 - **Duration per task.** p50 and p95 bars for the busiest tasks, with run and
-  sample counts. A task sampled past the cap says so.
+  sample counts. The percentiles sample finished runs listed in the range, so
+  a run listed before it, or still running, is not in them: a task whose runs
+  last longer than the range shows no samples. A task sampled past the cap says
+  so.
 - **Queue depth.** Pending and executing sparklines per queue, on one scale
   inside a queue. Shards sample as they dispatch, so the rightmost number is
   the newest sample rather than a live reading.
@@ -224,14 +283,32 @@ the depth metrics and lags behind them.
 
 ## Schedules
 
-Each registered recurrence with its task, cadence, timezone, armed state, next
-tick, and last run. The last run is read from the run index by schedule origin
-over a seven day window. **Kick** runs the tick and re-arms the alarm, the same
-recovery the alert watchdog performs; a schedule whose next tick is still ahead
-re-arms without producing a run.
+Code-defined schedules and [dynamic schedules](/docs/concepts/schedules#dynamic-schedules)
+in one list, code-defined first, each row marked **code** or **dynamic**, with
+its task, id, owner (`externalId`), recurrence and timezone, status, next run,
+and last run. The list is read 50 rows at a time through the API's cursor, so
+an environment with tens of thousands of dynamic schedules pages with
+**Previous** and **Next** rather than loading them all. The task and owner
+filters are applied by the API; clicking an owner shows that owner's
+schedules. An owner filter lists dynamic schedules only, because a schedule
+defined in code has no owner.
 
-A schedule reads as inactive until your Worker reconciles it in that
-environment.
+A dynamic schedule's last run is the last tick its own object recorded, read
+once when the page loads and again after an action on that row, since that
+read carries the schedule's whole payload. A code-defined schedule's is read
+from the run index by schedule origin over a one day window, every 30
+seconds. **Kick** runs the tick and re-arms the alarm, the same recovery
+the alert watchdog performs; a schedule whose next tick is still ahead re-arms
+without producing a run.
+
+A dynamic row can be paused, resumed, and deleted (after a confirmation), and
+its id opens a detail sheet with its tags, concurrency key, stored payload,
+last and next run, its recent runs, and a link to every run it created. The
+dashboard does not create or edit dynamic schedules: your app owns them
+through `schedules.create`.
+
+A code-defined schedule reads as inactive until your Worker reconciles it in
+that environment.
 
 ## Batches
 
@@ -247,8 +324,8 @@ no time window: the newest batches are the newest batches whenever they ran. The
 directory is written when a batch seals, is canceled, and settles, not on every
 tick, so a row's counters are as of the last transition and a batch still
 creating children reads behind itself. It polls every 8 seconds and keeps the
-newest 2,000 batches. A batch recorded before engine storage v15 registered
-nothing and never appears here, though it still opens by id.
+newest 2,000 batches. A batch whose directory writes all failed never appears
+here, though it still opens by id.
 
 ### Batch detail
 
@@ -273,8 +350,8 @@ list for the full member set with the list's own filters.
 A settled batch object is pruned on the completed-run retention period. Its
 directory row is not, so the page still opens: it shows the final counters and
 says the object is gone, and the per-member outcomes are no longer there. A
-batch from before storage v15 opens too, counted from the member runs still in
-the index.
+batch whose object and directory row are both gone (or could not be read)
+opens too, counted from the member runs still in the index.
 
 ## Bulk actions
 
@@ -301,7 +378,7 @@ the remainder pending. Skipped is not failure, and the caption says so: a cancel
 of a run that had already finished did what was asked of it. Under it sit the
 kind, whether the targets came from a selection or a filter, the created and
 finished times, and, for a filter action, the filter in words plus the exact
-`updatedAt` window it actually swept.
+`listedAt` window it actually swept.
 
 The targets table lists one row per run in resolve order: the target run id, its
 task, an outcome chip, and a detail column that carries either the skip reason
@@ -317,8 +394,9 @@ Two buttons live in the header while the action is unfinished.
   that the count was resolved from the index rather than estimated.
 - **Abort** is available while the action is resolving, awaiting confirmation,
   or acting. Its dialog says which of the two things it will do: before the
-  action acts it discards it outright, and while it is acting it stops issuing
-  new operations at the next target and records the rest as skipped. Operations
+  action acts it discards it outright, and while it is acting it starts no new
+  operation, lets the ones already in flight finish, and records the rest as
+  skipped. Operations
   already issued are not undone, because a bulk action drives ordinary runs and
   there is nothing to roll back.
 
@@ -373,13 +451,14 @@ checkboxes and a page window stays out of the URL.
 | Screen | Keys |
 | --- | --- |
 | Shell | `env` |
-| Runs list | `status`, `task`, `queue`, `tag`, `range`, `root`, `morefilters`, `colpicker`, `hide`, `runid`, `schedule`, `batch`, `ckey`, `ikey` |
+| Runs list | `status`, `task`, `queue`, `tag`, `range`, `root`, `drifted`, `version`, `morefilters`, `colpicker`, `hide`, `runid`, `schedule`, `batch`, `ckey`, `ikey` |
 | Run detail | `tab`, `span`, `logs`, `expand`, `replay` |
 | Metrics | `mrange` |
 | Batches | `status` |
 | Bulk actions | `kind`, `status` |
 | Bulk action detail | `outcome` |
-| Queues, schedules, tasks | `q`, plus `trigger` on tasks |
+| Queues, tasks | `q`, plus `trigger` on tasks |
+| Schedules | `task`, `owner`, plus `stask` and `sid` for the open detail sheet |
 | Tokens | `token` |
 
 A key left at its default stays out of the address. An unknown span id or a

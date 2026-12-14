@@ -117,8 +117,11 @@ A concurrency key effectively creates a copy of the queue for each unique key
 value, each copy carrying the queue's full concurrency limit. It never raises
 or lowers the limit itself, it only chooses which lane the run competes in.
 
-Deduplication is unaffected: an `idempotencyKey` matches across the whole
-queue, whatever concurrency keys the triggers carried.
+On a queue with one shard, deduplication is unaffected: an `idempotencyKey`
+matches whatever concurrency keys the triggers carried. On a sharded queue a
+trigger routes by its concurrency key when it has one (see
+[Routing](#routing)), so an idempotency key deduplicates only among triggers
+that carry the same concurrency key, or none.
 
 ## Rate limits
 
@@ -153,6 +156,14 @@ Two things deliberately do not consume the limit:
 - **Recovering a stale lease.** Re-dispatching a run whose Durable Object reset
   continues work that was already admitted.
 
+A start that finds no deployed code for the run's task runs none of your code,
+so it does not count either: the run parks as
+[`pending-version`](/docs/guides/deploy#how-pending-version-runs-recover) and its
+start goes back to the window. The run takes a start like a new run when its
+task is served again, so a backlog that built up behind a missing task comes
+back at the configured rate. That includes a run that had already started and
+found its task missing on a later resume.
+
 Use the limit for a downstream API quota, and use `concurrency` for how much
 work may be in flight at once. They compose: `concurrency: 1` with
 `rateLimit: { max: 10, per: "1s" }` still runs one at a time.
@@ -184,9 +195,11 @@ Each trigger picks its shard by hashing the first value it has of
 
 - **A concurrency key always lands on the same shard.** A lane never spans
   shards, so lane fairness still holds inside the shard that owns the lane.
-- **An idempotency key always lands on the same shard.** Deduplication keeps
-  working because the shard that holds the key is the shard every trigger
-  carrying that key reaches.
+- **An idempotency key lands on the same shard when the concurrency key does.**
+  Among triggers with no concurrency key, or the same one, the shard that holds
+  the idempotency key is the shard every trigger carrying it reaches, so
+  deduplication works. The same idempotency key sent with two different
+  concurrency keys may reach two shards and start two runs.
 
 Runs with neither key route by run id, which spreads them evenly. Child runs
 from `triggerAndWait` and `batch.triggerAndWait` route by their own internal
@@ -216,7 +229,10 @@ time.
 
 `queues.list()` reports a sharded queue as one row with its shards summed.
 `lanes` counts the default lane once per shard that holds unkeyed work, so it
-can read higher than the number of distinct keys. `paused` is true only when
+can read higher than the number of distinct keys, and a lane whose runs are
+all parked is not counted. Each shard counts lanes up to 1,000, and a figure
+can be as many milliseconds old as it is large (see
+[`GET /api/queues`](/docs/reference/http-api#get-apiqueues)). `paused` is true only when
 every shard is paused, and `queues.pause` and `queues.resume` broadcast to all
 of them.
 
@@ -284,6 +300,16 @@ export const Runmill = createRunmill({
 Set this value higher than the longest expected step execution time. A shorter
 timeout can dispatch a healthy long-running step again.
 
+Each dispatch takes a new lease, and the run hands its lease back when it parks.
+A park sent under an older lease, such as a retried copy delivered after the
+queue already let the run in again, is ignored, so it cannot free the slot of
+the pass that is running now. A dispatch after a stale lease is also checked
+like a new one (see below), so if it is lost too, the run is found within
+seconds rather than after another full lease timeout. That holds whether the
+slow pass has ended by the time the queue checks or is still running: a pass
+still running takes the new lease when the queue asks about it, so the park it
+sends later lands under that lease and frees the slot at once.
+
 ## Recovering a dispatch that never landed
 
 A queue leases an item and then starts its run without waiting for the call to
@@ -300,16 +326,29 @@ completes for most of a minute, and then everything arrives at once.
 
 So a queue also checks leases it has no acknowledgement for. A lease still
 unacknowledged **one twelfth of the lease timeout** after it was taken, five
-seconds at the default, is read once. If the run object is there, the queue
-records that and never reads it again, leaving it to the stale-lease sweep
-above. If nothing holds the run, the dispatch was lost, and starting it again is
-the whole repair.
+seconds at the default, is checked once: the queue asks the run whether a pass
+opened for that dispatch. If one did, the queue records that and never asks
+again, leaving the run to the stale-lease sweep above. If nothing holds the run,
+the dispatch was lost, and starting it again is the whole repair. If the run
+exists but no pass opened for the dispatch, the queue resumes it.
+
+That last case is two failures with the same cure. A run woken while its lane
+was full waits in line and is resumed when a slot frees, and that resume can be
+lost like a first start; the run existed all along, so existence proves nothing
+about the resume. And a start of an app's task can land its run record without
+its first pass, if the object resets in between; a repeated start then runs
+that pass. Both are recovered in the same five seconds as a lost first start,
+not after the full lease timeout. A task the Worker serves itself has no such
+gap: its run is stored with the first pass already open. A reset after that
+write leaves a pass nothing runs, which the check treats as not landed, so it
+is resumed in the same five seconds, and a repeated start runs it at once.
 
 A queue whose dispatches are landing does no work here at all. Runs that finish
 or park inside that window are gone from the table before the check can see
 them, so it selects nothing and makes no calls. A run that genuinely executes
-for minutes without suspending costs exactly one extra read, once, for its
-whole life: parking, resuming, and being read all count as the run reporting in.
+for minutes without suspending costs exactly one extra check per dispatch:
+parking, asking for its slot back, renewing an app pass's lease, and being
+checked all count as the run reporting in.
 
 Nothing is configurable here on its own. The interval is derived from
 `leaseTimeoutMs`, so a deployment that shortens its lease shortens this with

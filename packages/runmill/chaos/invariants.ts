@@ -22,21 +22,90 @@
  * injected faults some soft loss is the documented behaviour rather than a
  * finding.
  */
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import {
   isTerminalStatus,
   queueShardDOName,
+  scheduleDOName,
+  runDOName,
   type BatchProgress,
   type BulkRecord,
   type ChaosFault,
+  type IndexRow,
   type QueueStats,
+  type RunsCursor,
   type RunId,
   type RunSnapshot,
 } from "@runmill/engine";
 import type { TestEngine } from "../src/test";
-import { batches, bulk, queues, runs, waitpoints } from "../src/index";
-import { knownBatches } from "./generator";
+import { batches, bulk, queues, runs, schedules, waitpoints, type DynamicSchedule } from "../src/index";
+
+/**
+ * Every run the index lists in the last day, read page by page: one listing
+ * returns at most 1,000 rows and reads at most the read budget of index
+ * objects. A run keeps its row's place, so each comes back once.
+ */
+async function listAllRuns(env: unknown): Promise<IndexRow[]> {
+  const rows: IndexRow[] = [];
+  let after: RunsCursor | undefined;
+  for (;;) {
+    const page = await runs.list({ env, limit: 1_000, since: "24h", after });
+    rows.push(...page.runs);
+    if (page.next === undefined) return rows;
+    after = page.next;
+  }
+}
+import { DYN_SCHEDULE_OWNERS, knownBatches } from "./generator";
 import { summarizeModel, type ChaosModel } from "./model";
+import { CX_QUEUES, cxAlerts } from "./worker";
+
+/**
+ * How long the alert check waits for a delivery still on its way before it
+ * asks the run whether one is still owed. A failed run's alert is a duty the
+ * run retries on its own alarm, and the last retry the workload's faults
+ * pushed it to can still be pending when the drain ends.
+ */
+const ALERT_WAIT_MS = 30_000;
+
+/**
+ * The longest a run's duty retry is ever armed ahead (the top of the engine's
+ * retry ladder), and the time a retry that has come due gets to land. A run
+ * that still owes its alert past its next retry, with chaos disarmed, is not
+ * retrying its way there: it is stuck.
+ */
+const DUTY_RETRY_CEILING_MS = 300_000;
+const DUTY_RETRY_SLACK_MS = 15_000;
+
+/**
+ * How long the directory check waits for a dynamic schedule that still owes
+ * its directories a write. The schedule retries on its own alarm, in real
+ * time, and a few faults in a row push that retry minutes out, so the check
+ * fires the alarm of each schedule still owing rather than waiting for it:
+ * the faults are off by then, and the alarm sends everything owed whenever
+ * it runs. A write still owed after that is a schedule that cannot drain.
+ */
+const SCHEDULE_DIR_WAIT_MS = 20_000;
+
+/**
+ * How many times a read a hard check depends on is tried before its failure
+ * counts. Chaos is off by the time the checks run, so a read that keeps
+ * failing is a broken read path, and a broken read must not pass for a clean
+ * check: it fails the episode as `check-read-failed`.
+ */
+const CHECK_READ_ATTEMPTS = 4;
+const CHECK_READ_BACKOFF_MS = 250;
+
+async function readForCheck<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (err) {
+      if (attempt >= CHECK_READ_ATTEMPTS) throw err;
+      await new Promise((r) => setTimeout(r, CHECK_READ_BACKOFF_MS * 2 ** (attempt - 1)));
+    }
+  }
+}
 
 export type Severity = "hard" | "soft";
 
@@ -218,6 +287,63 @@ export async function checkInvariants(
     );
   }
 
+  // 1b. A run that failed owes the hub its `run.failed` alert, as a duty it
+  //     retries until the hub takes it, and the hub delivers every
+  //     occurrence of an unthrottled rule. So every such run's alert reaches
+  //     the capture channel, at least once.
+  const owed = [...model.runs.values()].filter(
+    (r) => r.expectAlert === true && r.error === undefined && snapshots.get(r.runId)?.status === "failed"
+  );
+  const alerted = () =>
+    new Set(cxAlerts.filter((a) => a.type === "run.failed").map((a) => a.runId));
+  //
+  //     Elapsed time alone cannot decide this: after enough failed drives the
+  //     duty's next retry is minutes away, and a wait shorter than that calls
+  //     a run that is still retrying a loss. So once the plain wait is over,
+  //     each run still missing its alert is asked, from its stored duty list
+  //     and alarm, whether delivery is still owed and a retry is coming. The
+  //     wait goes on until that retry has come due and had time to land, and
+  //     no further: chaos is disarmed by now, so a retry that comes due
+  //     delivers. What remains is a real loss, and the detail says which:
+  //     the duty was discharged and nothing arrived, the duty is owed with no
+  //     retry armed, or the retry came and went.
+  let undelivered = owed.filter((r) => !alerted().has(r.runId));
+  const alertStart = Date.now();
+  let alertDeadline = alertStart + ALERT_WAIT_MS;
+  const alertCeiling = alertStart + ALERT_WAIT_MS + DUTY_RETRY_CEILING_MS + DUTY_RETRY_SLACK_MS;
+  for (;;) {
+    undelivered = undelivered.filter((r) => !alerted().has(r.runId));
+    if (undelivered.length === 0) break;
+    if (Date.now() >= alertDeadline) {
+      let retryDue = 0;
+      for (const record of undelivered) {
+        const duty = await alertDutyState(engine, record.runId);
+        if (duty?.retryAt !== undefined) retryDue = Math.max(retryDue, duty.retryAt + DUTY_RETRY_SLACK_MS);
+      }
+      if (retryDue <= Date.now() || Date.now() >= alertCeiling) break;
+      alertDeadline = Math.min(retryDue, alertCeiling);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  for (const record of undelivered) {
+    const duty = await alertDutyState(engine, record.runId);
+    const why =
+      duty === undefined
+        ? "its duty list could not be read"
+        : !duty.owed
+          ? "its alert duty was discharged and nothing arrived"
+          : duty.alarmAt === null
+            ? "its alert duty is still owed and no retry is armed"
+            : duty.retryAt === undefined
+              ? `its alert duty is still owed and the run's alarm is ${duty.alarmAt - Date.now()}ms away, past any retry`
+              : "its alert duty is still owed after its retry came due";
+    checks.fail(
+      "alert-undelivered",
+      `run ${record.runId} (${record.taskId}) failed and its run.failed alert never reached a channel: ${why}`,
+      { runId: record.runId, duty, run: dumpRun(snapshots.get(record.runId)) }
+    );
+  }
+
   // 2. Idempotency: a duplicated key produced exactly one run.
   for (const [key, seen] of model.idempotency) {
     if (seen.length < 2) continue;
@@ -258,6 +384,123 @@ export async function checkInvariants(
       continue;
     }
     checkOneBatch(checks, record, progress, snapshots);
+  }
+
+  // 3b. Awaited children: a completed parent has no child it did not wait on.
+  //
+  // A `cx-chain` parent awaits its children one at a time, each through a
+  // `$spawn` step whose memo entry is written after the queue answers. A
+  // lost answer, or a parent reset before the write, sends the next pass
+  // into the spawn again, and it must ask for the child that already exists
+  // rather than make a second one. A second one shows up as a run naming the
+  // parent that the parent's memo never waits on: the customer's task ran
+  // twice. Only completed parents are judged, because a parent that was
+  // canceled or failed mid-spawn can leave one behind legitimately.
+  //
+  // The children come from the index, which is best effort, so a lost row
+  // can hide a duplicate but never invent one. A row is written only by a run
+  // that exists, so every row this flags is a real extra run.
+  //
+  // A `cx-fork` parent waits on two children from two branches whose calls a
+  // later pass can reach in another order than the pass that spawned them, so
+  // the same holds for it, and each branch must have got its own child back:
+  // a branch holding the other's output is a call that lost its child.
+  const chainParents = new Map<RunId, Set<string>>();
+  for (const [runId, record] of model.runs) {
+    if (record.taskId !== "cx-chain" && record.taskId !== "cx-fork") continue;
+    const snapshot = snapshots.get(runId);
+    if (snapshot?.status !== "completed") continue;
+    chainParents.set(
+      runId,
+      new Set(
+        snapshot.steps
+          .filter((e) => e.kind === "token" && e.tokenId?.startsWith("$child:"))
+          .map((e) => e.tokenId!.slice("$child:".length))
+      )
+    );
+    if (record.taskId === "cx-fork") {
+      let out: unknown;
+      try {
+        out = snapshot.output === undefined ? undefined : superjson.parse(snapshot.output);
+      } catch {
+        out = snapshot.output;
+      }
+      const { a, b } = (out ?? {}) as { a?: number; b?: number };
+      if (a !== 0 || b !== 2) {
+        checks.fail(
+          "child-crossed",
+          `completed cx-fork ${runId} reports ${JSON.stringify(out)}: a branch did not get the ` +
+            `child it asked for, so its call lost its child to the other branch`,
+          { parent: dumpRun(snapshot) }
+        );
+      }
+    }
+  }
+  // 3c. Fire-and-forget children: a completed parent has one child per
+  // trigger it made.
+  //
+  // A `cx-fire` parent starts its children with a plain `trigger` and waits
+  // after each, so every trigger line is replayed on later passes. The memo
+  // records each call's child under a `$trigger:` entry, and a replay, a lost
+  // enqueue reply, or a reset before the entry was written must all come back
+  // to that child. A run naming the parent that no entry records is a trigger
+  // that made a second child. The same index caveat as above applies.
+  const fireParents = new Map<RunId, Set<string>>();
+  for (const [runId, record] of model.runs) {
+    if (record.taskId !== "cx-fire") continue;
+    const snapshot = snapshots.get(runId);
+    if (snapshot?.status !== "completed") continue;
+    const recorded = new Set<string>();
+    for (const e of snapshot.steps) {
+      if (!e.id.startsWith("$trigger:") || e.result === undefined) continue;
+      try {
+        recorded.add((superjson.parse(e.result) as { runId: string }).runId);
+      } catch {
+        // An unreadable entry records nothing; its child is then flagged.
+      }
+    }
+    fireParents.set(runId, recorded);
+  }
+  if (chainParents.size > 0 || fireParents.size > 0) {
+    let listed: IndexRow[] = [];
+    try {
+      listed = await readForCheck(() => listAllRuns(env));
+    } catch (err) {
+      checks.fail(
+        "check-read-failed",
+        `the run listing the child checks read threw ${CHECK_READ_ATTEMPTS} times, so no child was checked: ${String(err)}`,
+        { parents: [...chainParents.keys(), ...fireParents.keys()].slice(0, 25) }
+      );
+    }
+    for (const row of listed) {
+      if (row.parentRunId === undefined) continue;
+      const waited = chainParents.get(row.parentRunId);
+      if (waited !== undefined && !waited.has(row.runId)) {
+        checks.fail(
+          "child-not-awaited",
+          `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain or cx-fork), ` +
+            `which never waited on it: a spawn made a second child`,
+          {
+            child: row,
+            parent: dumpRun(snapshots.get(row.parentRunId)),
+            waited: [...waited],
+          }
+        );
+      }
+      const fired = fireParents.get(row.parentRunId);
+      if (fired !== undefined && !fired.has(row.runId)) {
+        checks.fail(
+          "child-not-recorded",
+          `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-fire), ` +
+            `whose memo records no trigger of it: a trigger made a second child`,
+          {
+            child: row,
+            parent: dumpRun(snapshots.get(row.parentRunId)),
+            recorded: [...fired],
+          }
+        );
+      }
+    }
   }
 
   // 4. Bulk actions.
@@ -323,7 +566,7 @@ export async function checkInvariants(
 
   // 5. Queues: nothing executing, nothing due, no lane accounting left behind.
   for (const name of model.queues) {
-    const shards = await shardStats(engine, name);
+    const shards = await shardStats(checks, engine, name);
     for (const [shard, stats] of shards.entries()) {
       if (!stats) continue;
       if (stats.executing > 0) {
@@ -354,7 +597,29 @@ export async function checkInvariants(
           { queue: name, shard, stats }
         );
       }
+      // The lane records admission reads (`queue_lane`) agree with the items.
+      // A count too high starves a lane and one too low runs it over its
+      // limit, so a disagreement is a correctness failure even when the
+      // drain happened to finish.
+      const lanes = await laneRecords(checks, engine, queueShardDOName(engine.internalEnv, name, shard));
+      if (lanes && JSON.stringify(lanes.stored) !== JSON.stringify(lanes.expected)) {
+        checks.fail(
+          "queue-lane-records",
+          `queue "${name}" shard ${shard} holds lane records that disagree with its items`,
+          { queue: name, shard, stored: lanes.stored, expected: lanes.expected }
+        );
+      }
     }
+  }
+
+  // The queue checks run after every action (see `checkQueuesMidFlight`):
+  // a lane over its limit, or lane records that disagreed with the items,
+  // at any moment of the episode.
+  for (const v of model.midFlight.violations) checks.fail(v.invariant, v.message, v.detail);
+  // Every default-lane count the shards recounted and found wrong. The
+  // campaign has each ask recount, so a drift is found at the next ask.
+  for (const drift of model.queueWatch?.drifts ?? []) {
+    checks.fail("queue-default-lane-drift", `a queue shard's default-lane count drifted: ${drift}`, { drift });
   }
 
   // 6. Waitpoints: a completed token is no longer listed as outstanding.
@@ -378,12 +643,23 @@ export async function checkInvariants(
     );
   }
 
+  // Dynamic schedules: each schedule object, once it owes its directories
+  // nothing, agrees with both of them. The shard directory lists exactly the
+  // schedules whose object holds one, with the object's owner and state, and
+  // each owner directory lists exactly the schedules labelled with that
+  // owner. A schedule still owing a write after the wait is reported, not
+  // failed: its alarm is what delivers it, and the check cannot tell a retry
+  // armed a minute out from one that is lost.
+  if (model.dynSchedules.size > 0) {
+    await checkDynamicSchedules(checks, engine, model);
+  }
+
   // Soft sweep. Nothing below can fail an episode.
   let indexRows = 0;
   try {
-    const listed = await runs.list({ env, limit: 10_000, since: "24h" });
-    indexRows = listed.length;
+    const listed = await listAllRuns(env);
     const indexed = new Set(listed.map((row) => row.runId));
+    indexRows = indexed.size;
     const expected = [...model.runs.keys()].filter(
       (id) => model.runs.get(id)!.error === undefined
     );
@@ -437,7 +713,7 @@ export async function checkInvariants(
   for (const tag of tagSample) {
     try {
       const listed = await runs.list({ env, tag, limit: 100 });
-      if (listed.length === 0) tagMisses += 1;
+      if (listed.runs.length === 0) tagMisses += 1;
     } catch {
       tagMisses += 1;
     }
@@ -475,6 +751,126 @@ export async function checkInvariants(
       workloadErrors: model.workloadErrors.length,
     },
   };
+}
+
+interface DynObjectState {
+  active: boolean;
+  id?: string;
+  externalId?: string;
+  everyMs?: number;
+  directoryPending?: boolean;
+}
+
+async function checkDynamicSchedules(
+  checks: Checks,
+  engine: TestEngine,
+  model: ChaosModel
+): Promise<void> {
+  const env = engine.bindings;
+  const ns = engine.namespace;
+  const stubOf = (id: string) => ns.get(ns.idFromName(scheduleDOName(engine.internalEnv, `cx-dyn::${id}`)));
+  const readObject = (id: string): Promise<DynObjectState> =>
+    (stubOf(id) as unknown as { scheduleState(): Promise<DynObjectState> }).scheduleState();
+
+  const objects = new Map<string, DynObjectState>();
+  const deadline = Date.now() + SCHEDULE_DIR_WAIT_MS;
+  for (;;) {
+    for (const id of model.dynSchedules.keys()) {
+      try {
+        objects.set(id, await readObject(id));
+      } catch (err) {
+        checks.fail("dynamic-schedule-unreadable", `schedule "${id}" threw on read: ${String(err)}`);
+        return;
+      }
+    }
+    const pending = [...objects].filter(([, o]) => o.directoryPending).map(([id]) => id);
+    if (pending.length === 0 || Date.now() >= deadline) break;
+    for (const id of pending) await runDurableObjectAlarm(stubOf(id)).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const listAll = async (opts: { externalId?: string }): Promise<DynamicSchedule[]> => {
+    const rows: DynamicSchedule[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await schedules.list({ env, task: "cx-dyn", limit: 500, cursor, ...opts });
+      rows.push(...page.schedules);
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+    return rows;
+  };
+  let everything: DynamicSchedule[];
+  const byOwner = new Map<string, DynamicSchedule[]>();
+  try {
+    everything = await listAll({});
+    for (const owner of DYN_SCHEDULE_OWNERS) byOwner.set(owner, await listAll({ externalId: owner }));
+  } catch (err) {
+    checks.fail("dynamic-schedule-list-failed", `schedules.list threw: ${String(err)}`);
+    return;
+  }
+  const listed = new Map(everything.map((row) => [row.id, row]));
+
+  for (const [id, object] of objects) {
+    const record = model.dynSchedules.get(id)!;
+    const present = object.id !== undefined;
+    // The model is the campaign's own account. Where it is certain, the
+    // object has to match it whatever the directories say.
+    if (record.certain) {
+      const wrong =
+        record.present !== present ||
+        (present &&
+          (record.active !== object.active || record.externalId !== object.externalId));
+      if (wrong) {
+        checks.fail(
+          "dynamic-schedule-disagrees-with-model",
+          `schedule "${id}" is ${JSON.stringify(object)} but the campaign left it ${JSON.stringify(record)}`,
+          { id, object, record }
+        );
+      }
+    }
+    if (object.directoryPending) {
+      checks.fail(
+        "dynamic-schedule-directory-pending",
+        `schedule "${id}" still owes its directories a write ${SCHEDULE_DIR_WAIT_MS} ms after the drain, with its alarm fired`,
+        { id, object }
+      );
+      continue;
+    }
+    const row = listed.get(id);
+    const rowWrong = present
+      ? row === undefined ||
+        row.active !== object.active ||
+        row.externalId !== object.externalId ||
+        row.everyMs !== object.everyMs
+      : row !== undefined;
+    if (rowWrong) {
+      checks.fail(
+        "dynamic-schedule-shard-disagrees",
+        `schedule "${id}" is ${JSON.stringify(object)} but its shard directory lists ${JSON.stringify(row)}`,
+        { id, object, row }
+      );
+    }
+    for (const [owner, rows] of byOwner) {
+      const ownerRow = rows.find((r) => r.id === id);
+      const should = present && object.externalId === owner;
+      if (should !== (ownerRow !== undefined) || (ownerRow && ownerRow.active !== object.active)) {
+        checks.fail(
+          "dynamic-schedule-owner-disagrees",
+          `schedule "${id}" is ${JSON.stringify(object)} but owner "${owner}" lists ${JSON.stringify(ownerRow)}`,
+          { id, owner, object, ownerRow }
+        );
+      }
+    }
+  }
+  for (const row of everything) {
+    if (!objects.has(row.id)) {
+      checks.fail(
+        "dynamic-schedule-unknown-row",
+        `the shard directory lists "${row.id}", which the campaign never created`,
+        { row }
+      );
+    }
+  }
 }
 
 /** Batch invariants, split out because there are several of them per batch. */
@@ -566,28 +962,245 @@ function checkOneBatch(
   }
 }
 
+/**
+ * Whether a failed run still owes its `run.failed` alert, read from the run
+ * object's own storage. Read in place rather than through `getState`, which
+ * re-drives an owed duty list and would make the checker the thing that
+ * delivers it. `retryAt` is the run's alarm when the alert is owed and the
+ * alarm is close enough to be the duty's retry; an alarm further out than the
+ * retry ladder ever arms is something else, such as retention.
+ */
+async function alertDutyState(
+  engine: TestEngine,
+  runId: RunId
+): Promise<{ owed: boolean; attempts: number; alarmAt: number | null; retryAt?: number } | undefined> {
+  const stub = engine.namespace.get(
+    engine.namespace.idFromName(runDOName(engine.internalEnv, runId))
+  ) as unknown as DurableObjectStub;
+  try {
+    return await runInDurableObject(stub, async (_instance, state) => {
+      // The duty list is a field of the run record, in the run object's
+      // key-value storage (see the engine's `run-store.ts`).
+      const record = state.storage.kv.get<{ duties?: { p: string[]; a: number } }>("run")?.duties;
+      const owed = record?.p.includes("alert") ?? false;
+      const alarmAt = await state.storage.getAlarm();
+      const retryAt =
+        owed && alarmAt !== null && alarmAt <= Date.now() + DUTY_RETRY_CEILING_MS ? alarmAt : undefined;
+      return { owed, attempts: record?.a ?? 0, alarmAt, retryAt };
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The queue checks run after every action, with chaos armed: on each shard of
+ * each queue the episode used, inside the shard, so the reading is one
+ * moment of its storage. No lane may hold more executing items than the
+ * shard's limit, a lane's own (each concurrency key has the queue's full
+ * limit, and so does the default lane); and the lane records admission reads
+ * must agree with the items at every moment, not only after the drain.
+ * Either failing is a hard violation, kept on the model for the sweep. The
+ * same reading counts the lanes found at their limit with a due item waiting
+ * in them, which is the contention the keyed-lane actions are there to make.
+ */
+export async function checkQueuesMidFlight(engine: TestEngine, model: ChaosModel, step: number, action: string): Promise<void> {
+  const flight = model.midFlight;
+  for (const name of model.queues) {
+    const def = CX_QUEUES.find((q) => q.name === name)?.def;
+    const shards = def?.shards ?? 1;
+    for (let shard = 0; shard < shards; shard++) {
+      const doName = queueShardDOName(engine.internalEnv, name, shard);
+      const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
+      let seen:
+        | {
+            limit: number | undefined;
+            executing: Array<{ lane: string; n: number }>;
+            fullWithDue: string[];
+            records: { stored: LaneRow[]; expected: LaneRow[] } | undefined;
+          }
+        | undefined;
+      try {
+        seen = await runInDurableObject(stub, async (_instance, state) => {
+          const sql = state.storage.sql;
+          const tables = new Set(
+            sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray().map((r) => String(r.name))
+          );
+          if (!tables.has("queue_item")) return undefined;
+          const meta = (key: string) =>
+            tables.has("_rm_meta")
+              ? (sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0]?.value as string | undefined)
+              : undefined;
+          const config = JSON.parse(meta("queue_config") ?? "null") as { concurrency?: number; shards?: number } | null;
+          const total = config?.concurrency ?? def?.concurrency;
+          const limit = total === undefined ? undefined : Math.ceil(total / (config?.shards ?? def?.shards ?? 1));
+          const executing = sql
+            .exec(`SELECT concurrency_key, COUNT(*) AS n FROM queue_item WHERE state = 'executing' GROUP BY 1`)
+            .toArray()
+            .map((r) => ({ lane: r.concurrency_key === null ? "" : `.${String(r.concurrency_key)}`, n: Number(r.n) }));
+          const now = Date.now() + Number(meta("clock_offset") ?? 0);
+          const due = new Set(
+            sql
+              .exec(`SELECT DISTINCT concurrency_key AS k FROM queue_item WHERE state = 'pending' AND score <= ?`, now)
+              .toArray()
+              .map((r) => (r.k === null ? "" : `.${String(r.k)}`))
+          );
+          const fullWithDue = limit === undefined ? [] : executing.filter((e) => e.n >= limit && due.has(e.lane)).map((e) => e.lane);
+          return { limit, executing, fullWithDue, records: tables.has("queue_lane") ? laneRecordsIn(sql) : undefined };
+        });
+      } catch {
+        // A shard that cannot be read now, under faults, is read again after
+        // the next action; the sweep after the drain reads it for certain.
+        continue;
+      }
+      if (seen === undefined) continue;
+      flight.snapshots++;
+      for (const lane of seen.fullWithDue) {
+        if (lane === "") flight.fullWithDue.default++;
+        else flight.fullWithDue.keyed++;
+      }
+      const over = seen.limit === undefined ? [] : seen.executing.filter((e) => e.n > seen!.limit!);
+      if (over.length > 0) {
+        flight.violations.push({
+          invariant: "queue-lane-over-limit",
+          message: `after action ${step} (${action}), queue "${name}" shard ${shard} ran a lane over its limit of ${seen.limit}`,
+          detail: { queue: name, shard, step, action, limit: seen.limit, executing: seen.executing },
+        });
+      }
+      const records = seen.records;
+      if (records && JSON.stringify(records.stored) !== JSON.stringify(records.expected)) {
+        flight.violations.push({
+          invariant: "queue-lane-records-mid-flight",
+          message: `after action ${step} (${action}), queue "${name}" shard ${shard} held lane records that disagree with its items`,
+          detail: { queue: name, shard, step, action, stored: records.stored, expected: records.expected },
+        });
+      }
+    }
+  }
+}
+
 interface StatsStub {
   stats(): Promise<QueueStats>;
+}
+
+interface LaneRow {
+  lane: string;
+  executing: number;
+  head: number | null;
+  rhead: number | null;
+}
+
+/**
+ * A queue shard's lane records next to the ones its items call for, worked
+ * out from `queue_item` rather than by the engine's own check.
+ */
+function laneRecordsIn(sql: SqlStorage): { stored: LaneRow[]; expected: LaneRow[] } {
+  const byLane = (a: LaneRow, b: LaneRow) => (a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : 0);
+  const expected = new Map<string, LaneRow>();
+  for (const r of sql
+    .exec(`SELECT concurrency_key AS k, state, score, started, metered FROM queue_item`)
+    .toArray()) {
+    if (r.state !== "pending" && r.state !== "executing") continue;
+    const lane = r.k === null ? "" : `.${String(r.k)}`;
+    let row = expected.get(lane);
+    if (!row) expected.set(lane, (row = { lane, executing: 0, head: null, rhead: null }));
+    const score = Number(r.score);
+    if (r.state === "executing") row.executing++;
+    else {
+      if (row.head === null || score < row.head) row.head = score;
+      if (Number(r.started) === 1 && r.metered === null && (row.rhead === null || score < row.rhead)) {
+        row.rhead = score;
+      }
+    }
+  }
+  const stored = sql
+    .exec(`SELECT lane, executing, head, rhead FROM queue_lane`)
+    .toArray()
+    .map((r) => ({
+      lane: String(r.lane),
+      executing: Number(r.executing),
+      head: r.head === null ? null : Number(r.head),
+      rhead: r.rhead === null ? null : Number(r.rhead),
+    }));
+  // The engine keeps a record for a keyed lane only, and only while it
+  // has a waiting item or two or more executing (`LANE_TRIGGERS`); the
+  // default lane never has one.
+  const kept = [...expected.values()].filter((r) => r.lane !== "" && (r.head !== null || r.executing >= 2));
+  return { stored: stored.sort(byLane), expected: kept.sort(byLane) };
+}
+
+/**
+ * A queue shard's lane records next to the ones its items call for, worked
+ * out here from `queue_item` rather than by the engine's own check. Undefined
+ * for a shard with no lane table, and for one that cannot be read, which is
+ * failed as `check-read-failed`.
+ */
+async function laneRecords(
+  checks: Checks,
+  engine: TestEngine,
+  doName: string
+): Promise<{ stored: LaneRow[]; expected: LaneRow[] } | undefined> {
+  try {
+    return await readForCheck(() => {
+      const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
+      return runInDurableObject(stub, async (_instance, state) => {
+        const sql = state.storage.sql;
+        const table = sql
+          .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_lane'`)
+          .toArray();
+        return table.length === 0 ? undefined : laneRecordsIn(sql);
+      });
+    });
+  } catch (err) {
+    checks.fail(
+      "check-read-failed",
+      `the lane records of ${doName} threw ${CHECK_READ_ATTEMPTS} times, so they were not checked: ${String(err)}`,
+      { doName }
+    );
+    return undefined;
+  }
 }
 
 /**
  * Per-shard stats for one queue, read straight from the shard objects. The SDK
  * listing sums across shards, and a lane leak on one shard is easier to read
- * when the shards are apart.
+ * when the shards are apart. A shard whose stats cannot be read is undefined,
+ * and failed as `check-read-failed`.
  */
 async function shardStats(
+  checks: Checks,
   engine: TestEngine,
   name: string
 ): Promise<Array<QueueStats | undefined>> {
-  const info = (await queues.list({ env: engine.bindings })).find((q) => q.name === name);
-  const shards = info?.shards ?? 1;
+  let shards: number;
+  try {
+    const listed = await readForCheck(() => queues.list({ env: engine.bindings }));
+    shards = listed.find((q) => q.name === name)?.shards ?? 1;
+  } catch (err) {
+    checks.fail(
+      "check-read-failed",
+      `the queue listing threw ${CHECK_READ_ATTEMPTS} times, so queue "${name}" was not checked: ${String(err)}`,
+      { queue: name }
+    );
+    return [];
+  }
   const out: Array<QueueStats | undefined> = [];
   for (let shard = 0; shard < shards; shard++) {
     const doName = queueShardDOName(engine.internalEnv, name, shard);
-    const stub = engine.namespace.get(
-      engine.namespace.idFromName(doName)
-    ) as unknown as StatsStub;
-    out.push(await stub.stats().catch(() => undefined));
+    try {
+      out.push(
+        await readForCheck(() =>
+          (engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as StatsStub).stats()
+        )
+      );
+    } catch (err) {
+      checks.fail(
+        "check-read-failed",
+        `the stats of ${doName} threw ${CHECK_READ_ATTEMPTS} times, so it was not checked: ${String(err)}`,
+        { queue: name, shard }
+      );
+      out.push(undefined);
+    }
   }
   return out;
 }

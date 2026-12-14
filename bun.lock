@@ -45,10 +45,10 @@
         "runmill": "workspace:*",
       },
       "devDependencies": {
-        "@cloudflare/workers-types": "^4.20250801.0",
+        "@cloudflare/workers-types": "^4.20250904.0",
         "@types/node": "^22.0.0",
         "typescript": "^5.6.0",
-        "wrangler": "^4.0.0",
+        "wrangler": "^4.35.0",
       },
     },
     "examples/basic": {
@@ -59,9 +59,9 @@
         "zod": "^4.4.3",
       },
       "devDependencies": {
-        "@cloudflare/workers-types": "^4.20250801.0",
+        "@cloudflare/workers-types": "^4.20250904.0",
         "typescript": "^5.6.0",
-        "wrangler": "^4.0.0",
+        "wrangler": "^4.35.0",
       },
     },
     "packages/dashboard": {
@@ -104,12 +104,12 @@
       "name": "@runmill/engine",
       "version": "0.0.0",
       "dependencies": {
-        "croner": "^10.0.1",
-        "superjson": "^2.2.2",
+        "croner": "11.0.1",
+        "superjson": "2.2.6",
       },
       "devDependencies": {
-        "@cloudflare/vitest-pool-workers": "^0.8.19",
-        "@cloudflare/workers-types": "^4.20250801.0",
+        "@cloudflare/vitest-pool-workers": "^0.8.71",
+        "@cloudflare/workers-types": "^4.20250904.0",
         "typescript": "^5.6.0",
         "vitest": "~3.2.0",
       },
@@ -122,11 +122,11 @@
       },
       "dependencies": {
         "@runmill/engine": "workspace:*",
-        "superjson": "^2.2.2",
+        "superjson": "2.2.6",
       },
       "devDependencies": {
-        "@cloudflare/vitest-pool-workers": "^0.8.19",
-        "@cloudflare/workers-types": "^4.20250801.0",
+        "@cloudflare/vitest-pool-workers": "^0.8.71",
+        "@cloudflare/workers-types": "^4.20250904.0",
         "@types/react": "^19.0.0",
         "react": "^19.0.0",
         "typescript": "^5.6.0",
@@ -795,7 +795,7 @@
 
     "copy-anything": ["copy-anything@4.1.0", "", {}, "sha512-ufbM3smX/Jbnpk5wcQjzd1MgBpzmqfNETUAyZNrGwU9foRlyHoGzMMBBCRzEhQLBjZfFDE1W2ufPXX2vdWkV8Q=="],
 
-    "croner": ["croner@10.0.1", "", {}, "sha512-ixNtAJndqh173VQ4KodSdJEI6nuioBWI0V1ITNKhZZsO0pEMoDxz539T4FTTbSZ/xIOSuDnzxLVRqBVSvPNE2g=="],
+    "croner": ["croner@11.0.1", "", {}, "sha512-/fmHcoczPy5cMcmJ6ex7J7LAwb545V1dNmRrdDGP3hwStg/06IYP56YgBySCSdWGDz2PJYQyDukaR8b8R5o2HA=="],
 
     "cross-spawn": ["cross-spawn@7.0.6", "", { "dependencies": { "path-key": "^3.1.0", "shebang-command": "^2.0.0", "which": "^2.0.1" } }, "sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA=="],
 

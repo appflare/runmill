@@ -11,6 +11,7 @@
     "retention",
     "large-payloads",
     "deploy",
-    "environments"
+    "environments",
+    "coming-from-trigger-dev"
   ]
 }

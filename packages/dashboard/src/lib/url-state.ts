@@ -47,7 +47,7 @@ export type LogMode = (typeof LOG_MODES)[number];
  * key is one of them: most runs carry none, so a column of blanks would cost
  * row density for nothing.
  */
-export const DEFAULT_HIDDEN_COLUMNS = ["version", "concurrencyKey", "batch"];
+export const DEFAULT_HIDDEN_COLUMNS = ["concurrencyKey", "batch"];
 
 /** `all` reads as unfiltered for the single-value filters. */
 export const ANY = "all";
@@ -89,6 +89,12 @@ export const createdToParser = parseAsString.withDefault("");
 /** `root`: hide runs that were triggered by another run. */
 export const rootOnlyParser = parseAsBoolean.withDefault(false);
 
+/** `drifted`: only runs whose replay was seen to drift from their history. */
+export const driftedOnlyParser = parseAsBoolean.withDefault(false);
+
+/** `version`: code version (Worker version id or app deployment id) of the latest pass. */
+export const codeVersionFilterParser = parseAsString.withDefault("");
+
 /** `morefilters`: the secondary filter row is open. */
 export const moreFiltersParser = parseAsBoolean.withDefault(false);
 
@@ -125,6 +131,8 @@ export const runsListParsers = {
   from: createdFromParser,
   to: createdToParser,
   root: rootOnlyParser,
+  drifted: driftedOnlyParser,
+  version: codeVersionFilterParser,
   morefilters: moreFiltersParser,
   colpicker: columnPickerParser,
   hide: hiddenColumnsParser,
@@ -212,12 +220,32 @@ export const bulkOutcomeFilterParser = parseAsString.withDefault(ANY);
 /* ------------------------------------------------ queues, tasks, schedules */
 
 /**
- * `q`: the one free text box the short list pages carry. Queues, schedules,
- * and tasks are all small enough that a substring match over the fetched list
- * is the whole filter story, so they share the key rather than inventing one
- * each.
+ * `q`: the one free text box the short list pages carry. Queues and tasks
+ * are small enough that a substring match over the fetched list is the whole
+ * filter story, so they share the key rather than inventing one each.
+ * Schedules are not: dynamic ones can number in the tens of thousands, so
+ * that page filters through the route instead.
  */
 export const searchParser = parseAsString.withDefault("");
+
+/* --------------------------------------------------------------- schedules */
+
+/**
+ * `owner`: owner label (`externalId`) the schedules list is filtered by. The
+ * route applies it, and it returns dynamic schedules only, because a schedule
+ * defined in code has no owner. The task filter reuses `task`.
+ */
+export const ownerFilterParser = parseAsString.withDefault("");
+
+/**
+ * `stask` and `sid`: the dynamic schedule whose detail sheet is open, by its
+ * task and id. Two keys rather than the joined `<task>::<id>` key, because
+ * either half may itself contain the separator.
+ */
+export const scheduleSheetParsers = {
+  stask: parseAsString,
+  sid: parseAsString,
+};
 
 /** `trigger`: task id whose trigger sheet is open on the tasks page. */
 export const triggerTaskParser: ParserBuilder<string> = parseAsString;

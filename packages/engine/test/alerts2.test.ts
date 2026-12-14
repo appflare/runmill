@@ -50,6 +50,8 @@ interface ScheduleStub {
   }): Promise<ScheduleState>;
   scheduleState(): Promise<ScheduleState>;
   kickSchedule(): Promise<ScheduleState>;
+  dropAlarm(): Promise<boolean>;
+  advanceClock(ms: number): Promise<void>;
 }
 
 interface AlertHubStub {
@@ -330,7 +332,7 @@ describe("durable alert delivery", () => {
 });
 
 describe("dead schedule watchdog", () => {
-  it("reports and re-arms an overdue schedule once per sweep", async () => {
+  it("reports and re-arms a schedule whose alarm was lost, once", async () => {
     const envName = "alert-watchdog";
     const hub = hubStub(envName);
     const schedule = scheduleStub(envName, "wd-pulse");
@@ -343,9 +345,11 @@ describe("dead schedule watchdog", () => {
       active: true,
     });
 
-    // Only the hub's clock moves, so its registry row for a live schedule
-    // looks like a schedule whose own alarm never fired.
-    await hub.advanceClock(HOUR + 1000);
+    // The schedule loses its alarm, and two hours pass for it and for the
+    // hub: its lease (an hour) and the grace run out, and a sweep finds it.
+    expect(await schedule.dropAlarm()).toBe(true);
+    await schedule.advanceClock(2 * HOUR);
+    await hub.advanceClock(2 * HOUR);
     const swept = await until(
       () => forEnv(envName),
       (d) => d.length === 2
@@ -357,11 +361,13 @@ describe("dead schedule watchdog", () => {
     >;
     expect(event.scheduleId).toBe("wd-pulse");
     expect(event.taskId).toBe("tick-log");
-    expect(event.overdueMs).toBeGreaterThanOrEqual(parseDuration("45m"));
+    // Eight quarter hours: the kick fired the last and expired seven.
+    expect(event.missedTicks).toBe(8);
+    expect(event.overdueMs).toBeGreaterThanOrEqual(parseDuration("105m"));
     // The kick left the schedule armed.
     expect(await schedule.scheduleState()).toMatchObject({ active: true, taskId: "tick-log" });
 
-    // The sweep moved the registry row forward, so the next sweep is quiet.
+    // The kick renewed its lease, so the next sweeps are quiet.
     await hub.advanceClock(HOUR + 1000);
     await settle();
     expect(forEnv(envName)).toHaveLength(2);

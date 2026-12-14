@@ -1,21 +1,22 @@
 /**
  * Read and start batches from application code.
  *
- * Since storage v15 a batch is an object of its own: `${env}:batch:<batchId>`
+ * A batch is an object of its own: `${env}:batch:<batchId>`
  * holds its member specs, creates the child runs from its own alarm loop, and
  * collects their outcomes. `batches.get` reads that object for live progress
  * and `batches.outcomes` pages its member outcomes.
  *
- * Since storage v17 the listing reads the environment's batch directory,
- * `${env}:batchdir:hub`, instead of grouping index rows by `batch_key`. The
+ * The listing reads the environment's batch directory,
+ * `${env}:batchdir:hub`, rather than grouping index rows by `batch_key`. The
  * directory is one row per batch, written best effort when the batch is sealed,
  * canceled, or settled, so a listing costs one read of one table whatever the
  * batches hold, and it says nothing about a time window: the newest batches are
  * the newest batches. Two consequences are worth stating plainly.
  *
- * - A batch an engine before v15 created never registered, so it does not
- *   appear in the listing at all. Opening it by id still works: the detail read
- *   falls back to counting its member index rows.
+ * - A batch whose directory writes all failed, or whose row was trimmed past
+ *   the newest `BATCH_DIRECTORY_CAP`, does not appear in the listing. Opening
+ *   it by id still works: the detail read asks its object, and once that is
+ *   pruned too, falls back to counting its member index rows.
  * - A settled batch object is pruned on the `retention.completedRuns` period.
  *   Its directory row is not, so the batch keeps listing and keeps opening; what
  *   is gone after the prune is the per-member outcomes.
@@ -28,8 +29,10 @@ import {
   batchDOName,
   decodeBatchOutcome,
   newBatchId,
-  queryRuns,
+  queryRunsPage,
   retryDOCall,
+  EngineError,
+  MAX_LIST_LIMIT,
   BATCH_APPEND_CHUNK,
   BATCH_TASK_SAMPLE,
   isFormatRefusal,
@@ -46,6 +49,7 @@ import {
   type SinceInput,
   type IndexRow,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 
 // Response shapes live in the engine so the Worker SDK and the browser client
@@ -76,12 +80,15 @@ export interface BatchesListOptions {
 }
 
 export interface BatchGetOptions {
-  /** Member runs to return with the headline. Defaults to 100. */
+  /**
+   * Member runs to return with the headline, newest listed first. Defaults
+   * to 100, at most 1,000 (`MAX_LIST_LIMIT`), like a run listing. Page every
+   * member with `runs.list({ batchKey })`.
+   */
   runs?: number;
   /**
-   * How far back to look for member runs when the batch has neither an object
-   * nor a directory row, which is the shape of a batch from before storage v15.
-   * Defaults to `"24h"`; also accepts an absolute start as a `Date` or a
+   * How far back to look for member runs when neither the batch's object nor a
+   * directory row answers (see `BatchDetailSource`). Defaults to `"24h"`; also accepts an absolute start as a `Date` or a
    * datetime string. Ignored for every other batch, because a batch that
    * registered carries its own stamps and the window comes from those.
    */
@@ -104,16 +111,18 @@ export interface BatchOutcomesOptions {
  *
  * `object` is the batch's own object, which is live. `directory` is the row the
  * batch left behind: its object has been pruned by retention, so the counters
- * are final and the member outcomes are gone. `index` is a batch that never
- * registered at all, an engine before storage v15 created it, and the headline
- * was counted from the member index rows in the window.
+ * are final and the member outcomes are gone. `index` is a batch for which
+ * neither answered: its object was pruned and its row was never written or was
+ * trimmed from the directory (which keeps the newest `BATCH_DIRECTORY_CAP`),
+ * or a read of either failed. The headline was counted from the member index
+ * rows in the window.
  */
 export type BatchDetailSource = "object" | "directory" | "index";
 
 /** One batch with its headline, its member runs, and its live progress. */
 export interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows in the window, newest activity first. */
+  /** Member index rows in the window, newest listed first. */
   runs: IndexRow[];
   /** Live state from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;
@@ -150,8 +159,8 @@ const batchDirStub = (ns: DurableObjectNamespace, envName: string): BatchDirecto
   ns.get(ns.idFromName(batchDirDOName(envName))) as unknown as BatchDirectoryStub;
 
 /**
- * Describe a batch nothing registered from its member index rows, which is the
- * only thing a batch older than storage v15 leaves behind. The counts describe
+ * Describe a batch with neither an object nor a directory row from its member
+ * index rows, which are all it has left. The counts describe
  * the rows in the window rather than the batch for all time, so a member that
  * has aged out of the index is not counted.
  */
@@ -243,11 +252,17 @@ export const batches = {
    * Three shapes come back, told apart by `source`. A live batch answers from
    * its own object. A batch whose object retention has pruned answers from its
    * directory row, with final counters and no outcomes left to page. A batch
-   * from before storage v15 registered nothing and is counted from its member
-   * index rows inside `since`.
+   * with neither is counted from its member index rows inside `since`.
    */
   async get(batchId: BatchId, opts: BatchGetOptions = {}): Promise<BatchDetail | undefined> {
     const { envName, ns } = resolveTarget(opts.env, "batches.get");
+    const limit = opts.runs ?? 100;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+      throw new EngineError(
+        `batches.get runs must be a whole number from 1 to ${MAX_LIST_LIMIT} (got ${limit}); ` +
+          `page every member with runs.list({ batchKey })`
+      );
+    }
     // A batch object that cannot answer falls through to the directory row,
     // which is the whole point of the row outliving the object. A version
     // refusal is not that case: the object is there and readable by a newer
@@ -277,13 +292,15 @@ export const batches = {
     const until = headline
       ? (headline.settledAt ?? Math.max(headline.updatedAt, now)) + MEMBER_WINDOW_SLACK_MS
       : now + MEMBER_WINDOW_SLACK_MS;
-    const runs = await queryRuns(ns, {
+    // One page under the read budget: a batch whose members span more than
+    // that returns the newest it reached.
+    const { runs } = await queryRunsPage(ns, {
       env: envName,
       since,
       until,
       batchKey: batchId,
-      limit: opts.runs ?? 100,
-    });
+      limit,
+    }, sdkConfig().index);
 
     if (progress) return { batch: batchDirectoryRow(progress), runs, progress, source: "object" };
     if (stored) return { batch: stored, runs, source: "directory" };

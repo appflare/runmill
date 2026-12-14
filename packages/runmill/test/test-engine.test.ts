@@ -48,6 +48,24 @@ describe("createTestEngine", () => {
     expect(await run.result()).toBe("rejected");
   });
 
+  it("hands an early completion on a used id to a run created after virtual time moved", async () => {
+    const engine = await createTestEngine();
+    const first = await engine.trigger(expense, { key: "expense-reused", amount: 1 });
+    await engine.settle();
+    await engine.completeWaitpoint("expense-reused", { approved: true, by: "a" });
+    await engine.settle();
+    expect(first.status).toBe("completed");
+
+    await engine.advance("1h");
+    const next = await engine.trigger(expense, { key: "expense-reused", amount: 2 }, { delay: "10m" });
+    // Its own completion, before it parks.
+    await engine.completeWaitpoint("expense-reused", { approved: true, by: "b" });
+    await engine.advance("10m");
+    await engine.settle();
+    expect(next.status).toBe("completed");
+    expect(await next.result()).toBe("approved by b");
+  });
+
   it("honors enabled predicates under env name \"test\"", async () => {
     const engine = await createTestEngine();
     await expect(engine.trigger(prodOnly, undefined as void)).rejects.toBeInstanceOf(

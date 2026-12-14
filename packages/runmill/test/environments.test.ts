@@ -4,9 +4,16 @@ import type { RunId } from "@runmill/engine";
  * touches the shared `sdktest` fixtures, then destroys it and checks that the
  * runs, tags, waitpoint tokens, schedules, queues, and index are empty.
  */
-import { env, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { scheduleDOName, type ScheduleState } from "@runmill/engine";
+import {
+  runDOName,
+  scheduleDOName,
+  scheduleOwnerDOName,
+  scheduleShardDOName,
+  SCHEDULE_DIR_SHARDS,
+  type ScheduleState,
+} from "@runmill/engine";
 import {
   awaitEnvironmentDestroy,
   batches,
@@ -103,9 +110,20 @@ async function seed(envName: string): Promise<Seeded> {
 
   await heartbeat.reconcile(vars);
   await schedules.create(sendDigest, {
-    externalId: "nightly",
+    id: "nightly",
+    externalId: "owner-1",
     every: "1h",
     payload: { userId: "u1" },
+    env: vars,
+  });
+  // A paused schedule is not on the alert hub's registry: only the directory
+  // shards name it to the destroyer.
+  await schedules.create(sendDigest, {
+    id: "paused",
+    externalId: "owner-2",
+    every: "1h",
+    payload: { userId: "u2" },
+    active: false,
     env: vars,
   });
   expect((await queues.pause("emails", { env: vars }))?.paused).toBe(true);
@@ -121,11 +139,36 @@ async function seed(envName: string): Promise<Seeded> {
   };
 }
 
+/** Whether an object still holds any engine state. */
+const holdsState = (name: string) =>
+  runInDurableObject(
+    env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as DurableObjectStub,
+    async (_i, state) =>
+      // A run object keeps everything it has behind its `run` key.
+      [...state.storage.kv.list({ limit: 1 })].length > 0 ||
+      (state.storage.sql
+        .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
+        .toArray().length > 0 &&
+        // The object's record: the `object` column of its format row.
+        state.storage.sql
+          .exec(`SELECT * FROM _rm_meta WHERE key = 'format_version'`)
+          .toArray()
+          .some((r) => r.object !== undefined && r.object !== null))
+  );
+
 describe("destroyEnvironment", () => {
   it("wipes runs, tags, tokens, schedules, queues, and the index", async () => {
     const envName = freshEnv();
     const seeded = await seed(envName);
     const { vars } = seeded;
+    // The schedule directories hold state now, so their wipe below is seen.
+    const owners = [scheduleOwnerDOName(envName, "owner-1"), scheduleOwnerDOName(envName, "owner-2")];
+    const shards = Array.from({ length: SCHEDULE_DIR_SHARDS }, (_, i) => scheduleShardDOName(envName, i));
+    for (const name of owners) expect(await holdsState(name)).toBe(true);
+    expect((await Promise.all(shards.map(holdsState))).some(Boolean)).toBe(true);
+    // Run objects: their run, format and name in key-value storage.
+    const runObjects = [seeded.completedRunId, seeded.parkedRunId].map((id) => runDOName(envName, id as RunId));
+    for (const name of runObjects) expect(await holdsState(name)).toBe(true);
 
     const final = await awaitEnvironmentDestroy(envName, {
       confirm: envName,
@@ -139,17 +182,17 @@ describe("destroyEnvironment", () => {
     expect(summary.runs).toBeGreaterThanOrEqual(3);
     expect(summary.tags).toBeGreaterThanOrEqual(1);
     expect(summary.tokens).toBeGreaterThanOrEqual(2);
-    // The static schedule reconciled above plus the dynamic one.
-    expect(summary.schedules).toBeGreaterThanOrEqual(2);
+    // The static schedule reconciled above plus the two dynamic ones.
+    expect(summary.schedules).toBeGreaterThanOrEqual(3);
     expect(summary.queues).toBeGreaterThanOrEqual(2);
     expect(summary.indexBuckets).toBeGreaterThan(0);
     // The walk names every run it destroys before it destroys it, so the two
     // agree unless something was already gone.
     expect(final.matched).toBeGreaterThanOrEqual(summary.runs);
 
-    expect(await runs.list({ env: vars, since: "2h", limit: 100 })).toEqual([]);
+    expect((await runs.list({ env: vars, since: "2h", limit: 100 })).runs).toEqual([]);
     expect(await runs.get(seeded.completedRunId, { env: vars })).toBeUndefined();
-    expect(await runs.list({ env: vars, tag: seeded.tag })).toEqual([]);
+    expect((await runs.list({ env: vars, tag: seeded.tag })).runs).toEqual([]);
 
     // Batch objects are reached through the directory, and the directory goes
     // with them, so neither the listing nor the batch itself survives.
@@ -157,9 +200,15 @@ describe("destroyEnvironment", () => {
     expect(await batches.get(seeded.batchId, { env: vars, since: "2h" })).toBeUndefined();
 
     expect(await scheduleStateOf(envName, "heartbeat")).toEqual({ active: false });
-    expect(
-      await schedules.get(sendDigest, { externalId: "nightly", env: vars })
-    ).toBeUndefined();
+    expect(await schedules.get(sendDigest, { id: "nightly", env: vars })).toBeUndefined();
+    expect(await schedules.get(sendDigest, { id: "paused", env: vars })).toBeUndefined();
+    // The directories went with them.
+    expect((await schedules.list({ env: vars })).schedules).toEqual([]);
+    expect((await schedules.list({ externalId: "owner-1", env: vars })).schedules).toEqual([]);
+    expect((await schedules.list({ externalId: "owner-2", env: vars })).schedules).toEqual([]);
+    for (const name of [...owners, ...shards, ...runObjects]) {
+      expect(await holdsState(name)).toBe(false);
+    }
 
     // The token directory forgot the run it held, so a late completion has
     // nothing to resume.

@@ -24,12 +24,10 @@
  */
 import { mkdirSync, rmSync } from "node:fs";
 import { Api } from "./lib/api";
+import { APP, SCRATCH, WRANGLER } from "./lib/paths";
 import { killAndWait, startDev, type DevServer } from "./lib/proc";
 
-const REPO = "/home/mendy/runmill";
-const APP = `${REPO}/packages/runmill/durability/app`;
-const WRANGLER = `${REPO}/node_modules/.bin/wrangler`;
-const DIR = "/tmp/runmill-dur/touch-control";
+const DIR = `${SCRATCH}/touch-control`;
 const PORT = 8881;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -49,8 +47,8 @@ async function statusOf(api: Api, runId: string): Promise<string> {
 
 /** Status from the index only. Reading the index does not touch the run's own object. */
 async function indexStatus(api: Api, runId: string): Promise<string> {
-  const res = await api.runs("limit=2000&since=24h");
-  if (!res.ok) return `error:${res.error}`;
+  const res = await api.allRuns("since=24h");
+  if (!res.ok) throw new Error(`the run index could not be listed: ${res.error}`);
   return res.body.runs.find((r) => r.runId === runId)?.status ?? "absent";
 }
 

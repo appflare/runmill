@@ -21,6 +21,9 @@ export const Runmill = createRunmill({
       { on: "run.failed",      channels: ["ops"], throttle: "1h" },
       { on: "schedule.missed", channels: ["ops", "team"] },
       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+      { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
+      { on: "task.missing",    channels: ["ops"], throttle: "1h" },
+      { on: "engine.fault",    channels: ["ops"], throttle: "1h" },
     ],
   },
 });
@@ -112,6 +115,12 @@ can use it to produce the same text.
 - `schedule.missed`: `[runmill:production] schedule "nightly-report" missed 2 tick(s). Last missed <ISO time>`
 - `schedule.missed` from the watchdog adds ` and is 45m overdue` after the tick count.
 - `queue.depth`: `[runmill:production] queue "emails" has 512 pending run(s), at or above 500`
+- `run.drifted`: `[runmill:production] replay drift: "checkout" no longer reaches "charge" after the code changed from <old> to <new>. Pass 3 of run <id>.`
+- `run.drifted` when the run had run on one version only: `... no longer reaches "charge" on version <id>, the only code this run had run on: look for a step id or branch that depends on time, randomness, or an outside read. Pass 3 of run <id>.`
+- `run.drifted` digest: `[runmill:production] 4 more "checkout" run(s) drifted (missing) in the last 1h (latest: run <id>)`
+- `task.missing`: `[runmill:production] runs of "send-receipt" on queue "emails" are parked as pending-version: nothing deployed serves the task. They resume when a deploy or an app serves it again.`
+- `task.missing` digest: `[runmill:production] "send-receipt" went missing on 3 more queue shard(s) in the last 1h (latest: queue "emails")`
+- `engine.fault`: `[runmill:production] engine fault on queue "emails" (queue.lane-record), corrected: 1 lane record(s) disagreed with the queue and were corrected: ... This should never happen; please report it.`
 - `test`: `[runmill:production] test alert. This channel is configured correctly.`
 
 ## Writing a custom channel
@@ -162,16 +171,22 @@ channels and the rules that route events to them.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, or `"queue.depth"`. |
+| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, `"queue.depth"`, `"run.drifted"`, `"task.missing"`, or `"engine.fault"`. |
 | `channels` | `string[]` | required | Names into `AlertsConfig.channels`. |
-| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name into one digest. `queue.depth` ignores it. |
+| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name (for `run.drifted`, the same task id and drift kind; for `task.missing`, the same task id; for `engine.fault`, the same kind and queue) into one digest. `queue.depth` ignores it. |
 | `queue` | `string` | every queue | `queue.depth` only. Queue to watch, without a shard suffix. |
 | `threshold` | `number` | required for `queue.depth` | Pending items that fire the rule. A whole number of at least 1, or `createRunmill` throws `EngineError`. A queue with `shards: N` applies `ceil(threshold / N)` per shard. |
 
 ### AlertEventType
 
 ```ts
-type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth";
+type AlertEventType =
+  | "run.failed"
+  | "schedule.missed"
+  | "queue.depth"
+  | "run.drifted"
+  | "task.missing"
+  | "engine.fault";
 ```
 
 ### AlertEvent
@@ -197,6 +212,12 @@ type AlertEvent =
       lastMissedAt: number;
       /** Time past the tick, set when the watchdog found the schedule. */
       overdueMs?: number;
+      /**
+       * Why the ticks fired nothing, when known. "payload-missing": the
+       * schedule's payload copy in R2 is gone, and its ticks fire nothing
+       * until it is updated with a payload. Reported once per lost copy.
+       */
+      reason?: "payload-missing";
       at: number;
     }
   | {
@@ -207,6 +228,49 @@ type AlertEvent =
       depth: number;
       /** Depth this shard had to reach. Shards divide the rule's threshold. */
       threshold: number;
+      at: number;
+    }
+  | {
+      type: "run.drifted";
+      taskId: string;
+      runId: string;
+      kind: "reordered" | "missing";
+      /** Step and wait ids involved, at most 20. */
+      stepIds: string[];
+      /** Pass that saw the drift. */
+      pass: number;
+      /** Code version id that pass ran on, when recorded. */
+      codeVersion?: string;
+      /**
+       * Code version id the run ran on before its latest version change up
+       * to that pass, when known. Equal to `codeVersion` when the run had
+       * run on only that version.
+       */
+      previousCodeVersion?: string;
+      at: number;
+    }
+  | {
+      type: "task.missing";
+      /** Task whose runs park because nothing deployed serves it. */
+      taskId: string;
+      /** Queue the runs park on, without a shard suffix. */
+      queue: string;
+      /** The run whose park marked the task on that queue shard. */
+      runId: string;
+      at: number;
+    }
+  | {
+      /**
+       * The engine found its own state inconsistent and put it right. Never
+       * expected: each one is an engine bug, worth reporting.
+       */
+      type: "engine.fault";
+      /** `queue.lane-record`: a queue shard's lane record disagreed with its items. */
+      kind: "queue.lane-record";
+      /** Queue name without a shard suffix. */
+      queue: string;
+      /** What was found and what it was corrected to. */
+      detail: string;
       at: number;
     }
   | { type: "test"; at: number };

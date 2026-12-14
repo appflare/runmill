@@ -28,9 +28,13 @@ The command adds these entries:
   "durable_objects": {
     "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
   },
-  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }],
+  "version_metadata": { "binding": "CF_VERSION_METADATA" }
 }
 ```
+
+The version metadata binding lets each run record which deployed version of
+your Worker it ran on. See [Deploying](/docs/guides/deploy#deploying-under-running-runs).
 
 The CLI edits `wrangler.jsonc` or `wrangler.json` in place and creates
 `wrangler.jsonc` if neither file exists. If the existing JSON config contains

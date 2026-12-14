@@ -144,7 +144,9 @@ const token = await run.publicToken({ expiresIn: "15m" }); // mint another JWT
   error carries `runId`, `errorName`, and the message. Use this in tests and CLIs.
   Frontends should use realtime subscriptions instead.
 - `publicAccessToken` is a read-only JWT limited to this run. Every trigger
-  mints one with `RUNMILL_SIGNING_KEY` or the `RUNMILL_API_KEY` fallback.
+  outside a task body mints one with `RUNMILL_SIGNING_KEY` or the
+  `RUNMILL_API_KEY` fallback; inside a task body, call
+  `await run.publicToken()` instead.
   Return it from your backend route alongside `runId`,
   and the browser can use it against the runs API and the live-tail
   WebSocket. `publicTokenExpiresIn` controls its lifetime and defaults to 15
@@ -164,12 +166,27 @@ a.runId === b.runId; // true
 b.deduplicated;      // true
 ```
 
-While a key is fresh, triggering with the same key returns the original run's
-handle with `deduplicated: true`. Runmill does not create a new run. Keys are
-scoped per environment and expire after 30 days.
+While a key is fresh, triggering the same task with the same key returns the
+original run's handle with `deduplicated: true`. Runmill does not create a new
+run. A key belongs to one task in one environment: two tasks that both use
+`order:o_123` each get a run of their own, even on a shared queue. Keys expire
+after 30 days.
+
+The key is held by the queue shard the trigger reaches, so it deduplicates
+among triggers that reach the same shard. A trigger that overrides `queue`
+deduplicates against that queue's keys, not the task's own queue. On a sharded
+queue a trigger with a `concurrencyKey` routes by that key, so the same
+idempotency key sent with two different concurrency keys can reach two shards
+and start two runs; use the same concurrency key, or none, on every trigger
+that shares an idempotency key (see [Sharding](/docs/concepts/queues#routing)).
+
+Keys that start with `child:`, `sched:` or `task:` are reserved for the engine
+and refused with `ReservedIdempotencyKeyError` (a 400 over HTTP).
 
 A failed run clears its idempotency key, so re-triggering after a
 failure starts a fresh run. Completed runs keep their key for the full TTL.
+After that the queue shard deletes the expired key in the background, a
+bounded batch at a time, so stored keys do not pile up on a busy queue.
 
 ## Environment gating with `enabled`
 

@@ -138,7 +138,7 @@ JSON returns `400`.
 |---|---|---|---|
 | `payload` | any JSON | No | The task payload |
 | `payloadSuperjson` | string | No | SuperJSON-encoded payload used by `runmill/client`. It preserves values such as `Date`, `Map`, and `BigInt` and takes precedence over `payload`. |
-| `idempotencyKey` | string | No | Deduplication key. A repeat trigger with a key that already produced a run returns that run with `deduplicated: true`. Failed runs clear their key |
+| `idempotencyKey` | string | No | Deduplication key. A repeat trigger of the same task with a key that already produced a run returns that run with `deduplicated: true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). Failed runs clear their key. A key starting `child:`, `sched:` or `task:` is a 400 |
 | `delay` | string | No | Duration before the run starts, such as `"30s"`, `"10m"`, or `"2 days"` |
 | `tags` | string[] | No | Tags used to filter runs and maintain live tag lists |
 | `concurrencyKey` | string | No | Fairness lane on the queue. Runs sharing a key share one concurrency budget, and every distinct key gets the queue's full limit. 1 to 128 characters |
@@ -173,6 +173,8 @@ Errors:
 - `403`. The task's `enabled` predicate rejects this environment and `force`
   is false.
 - `404`. The task id is not in the deployment registry.
+- `413`. The payload is over 1 MiB serialized and the deployment has no
+  `payloads.spillTo`.
 
 ## POST /api/tasks/:id/batch-trigger
 
@@ -232,7 +234,9 @@ members with [`GET /api/runs?batch=<id>`](#get-apiruns).
 
 ## GET /api/runs
 
-Lists runs by newest activity first. Admin credentials may use any filters. A
+Lists runs newest listed first: in the order runs first appeared in the
+listing (`listedAt`, see [the order of a listing](#the-order-of-a-listing)).
+Admin credentials may use any filters. A
 `tag:<tag>` token may list only its own tag, and the request must include the
 matching `?tag=` value. An unfiltered list or a different tag requires the
 admin key.
@@ -243,23 +247,32 @@ Query parameters:
 |---|---|---|---|
 | `task` | string | No | Filter by task id |
 | `status` | string | No | One of `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
-| `since` | string | No | Window over last activity, such as `"30s"`, `"24h"`, or `"2 days"`, or an absolute start as a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Tag queries ignore this option and return the retained tag list. URL-encode a `+` timezone offset as `%2B`, or use `Z`. |
-| `until` | string | No | Where the window ends: a duration back from now or an absolute datetime, like `since`. Defaults to an hour past now so runs on a virtual clock still list. Ignored for tag queries |
+| `since` | string | No | Window over listing time (`listedAt`), such as `"30s"`, `"24h"`, or `"30d"`, or an absolute start as a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Any window is accepted; a start more than 366 days before the end is read as 366 days. Tag queries ignore this option and return the retained tag list. URL-encode a `+` timezone offset as `%2B`, or use `Z`. |
+| `until` | string | No | Where the window of listing times ends: a duration back from now or an absolute datetime, like `since`. Defaults to an hour past now so runs on a virtual clock still list. Ignored for tag queries |
 | `tag` | string | No | Filter by tag. Runmill returns that tag's retained live list |
 | `root` | string | No | Set `root=1` to keep only runs that no other run triggered. Any other value leaves parentage unfiltered |
 | `ckey` | string | No | Exact `concurrencyKey` the run dispatched through |
-| `schedule` | string | No | Exact id of the schedule that produced the run |
+| `schedule` | string | No | Runs one schedule produced, by its key: a code-defined schedule's id, or a dynamic schedule's `key`, `<task id>::<id>` (on `ctx.schedule.key` and every schedule row). A dynamic schedule's bare `id` matches nothing; use `scheduleTask` and `scheduleId` for that |
+| `scheduleTask`, `scheduleId` | string | No | Runs one dynamic schedule produced, by its task id and `id`. Both or neither, and not with `schedule` |
 | `batch` | string | No | Batch id whose members to list: the runs one `batch.triggerAndWait` call started |
-| `limit` | number | No | Max rows. Default `100` |
+| `drifted` | string | No | Set `drifted=1` (or `true`) to keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `codeVersion` | string | No | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. A tag does not match |
+| `limit` | number | No | Max rows, from 1 to 1,000. Default `100`. Any other value returns `400` |
+| `after` | string | No | The `next` of the page before, to read the rows after it. Either `<listedAt>:<runId>`, a row, or `<listedAt>` alone, a time: the rows listed before it. Anything else returns `400` saying to list again without `after` |
 
-`root`, `ckey`, and `schedule` read index columns that arrived in storage
-format v11. A run recorded before that format matches none of the three. The
-same three filters apply to a `tag` query, which narrows the tag's retained
-list rather than the time-windowed index.
+A schedule filter that cannot match any run is a `400` rather than an empty
+list: `schedule` with `scheduleTask`, one of `scheduleTask` and `scheduleId`
+without the other, or a schedule of a task other than `task`.
 
-`batch` reads a column that arrived in storage format v14 and behaves the same
-way, so a run recorded before that format matches no batch. A value that is not
-a well-formed batch id returns `400`:
+Every filter but `since` and `until` also applies to a `tag` query (`task`,
+`status`, `root`, `ckey`, the schedule filters, `batch`, `drifted` and
+`codeVersion`), which narrows the tag's retained list rather than the
+time-windowed index.
+
+A run stays listed until it is deleted; see
+[Retention](/docs/guides/retention#listing).
+
+A `batch` value that is not a well-formed batch id returns `400`:
 
 ```json
 { "error": "malformed batch id \"batch_nope\"" }
@@ -282,6 +295,7 @@ Response `200` contains index rows:
       "queue": "send-email",
       "errorName": "FetchError",
       "createdAt": 1756250000000,
+      "listedAt": 1756250000012,
       "updatedAt": 1756250004321
     }
   ]
@@ -295,15 +309,59 @@ Response `200` contains index rows:
 | `status` | string | Run status |
 | `queue` | string? | Queue name, when the run went through one |
 | `errorName` | string? | Error class name of the final failure |
-| `createdAt` | number | Epoch ms |
+| `createdAt` | number | Epoch ms the run was triggered |
+| `listedAt` | number | Epoch ms the run first entered the listing, which orders it and which `since`, `until` and `after` go by. Fixed from then on |
 | `updatedAt` | number | Epoch ms, last status change |
-| `startedAt` | number? | Epoch ms of the first replay pass. Absent for a run that never executed, and for rows written before storage format v10 |
-| `finishedAt` | number? | Epoch ms of the first terminal status. Absent while the run is live, and for rows written before storage format v10 |
-| `tags` | string[]? | Tags the run was triggered with. Absent for an untagged run, and for rows written before storage format v12 |
-| `attempts` | number? | Task body attempts the run opened, counting one in flight. Absent for rows written before storage format v12 |
-| `batchKey` | string? | Batch that started the run. Absent for a run no batch trigger started, and for rows written before storage format v14 |
+| `startedAt` | number? | Epoch ms of the first replay pass. Absent for a run that never executed |
+| `finishedAt` | number? | Epoch ms of the first terminal status. Absent while the run is live |
+| `tags` | string[]? | Tags the run was triggered with. Absent for an untagged run |
+| `attempts` | number? | Task body attempts the run opened, counting one in flight |
+| `batchKey` | string? | Batch that started the run. Absent for a run no batch trigger started |
+| `drifted` | boolean? | `true` when the run recorded replay drift |
+| `codeVersion` | string? | Code version id of the run's latest pass. Absent when it reported none |
+| `codeTag` | string? | Tag of that version, when the Worker deploy set one with `--tag`. Absent for an untagged version and an app deployment |
+
+| `next` | string? | On the response, beside `runs`: present when the page is full. Pass it as `after` |
 
 A tag that has never been attached to a run returns `{ "runs": [] }`.
+
+### The order of a listing
+
+A listing is ordered by when each run first appeared in it, `listedAt`, newest
+first. For a run that starts at once that is within milliseconds of when it
+was triggered (`createdAt`). A run that was delayed, or waited in a
+backlogged or paused queue, appears when it starts, at the top, though it was
+created earlier; a run canceled before it started appears when the cancel
+was applied. `since` and `until` bound `listedAt`, so a window finds a run by
+when it appeared, not by when it was triggered.
+
+### Paging and what one request costs
+
+A response carries `next` when there is more to read: pass it back as `after`
+with the same filters. Its absence means the listing is over.
+
+One request reads at most 800 index objects (`index.maxQueryTargets`), newest
+bucket first, and stops as soon as the page is full. On the default layout (4
+shards, 1 hour buckets) a first page on a busy deployment reads 8 objects
+whatever the window. When the window holds fewer matching runs than the page
+asks for, the request reads on until the budget is spent: it then answers the
+rows it found, possibly none, and a `next` that is a time, where it stopped.
+A sparse filter over 30 days on the default layout (2,888 objects) takes four
+requests of at most 800 objects each. A tag query reads one object and
+ignores the window.
+
+A run keeps its place in the listing as it changes, so paging reads each run
+once: a run that changed between two requests is on the page that reaches its
+`listedAt`, with its status then. A run that appears while you page is at the
+top of a new listing, not on a later page. Its row reaches the index a moment
+after its `listedAt` is set, and later if that write has to be retried, so a
+row can land just behind a `next` you already hold: list again from the top to
+see every run.
+
+A run parked for a long time, waiting two weeks on an approval token for
+example, lists under the time it first appeared. Find it with a window that
+reaches back that far and `status=waiting`, and follow `next` to the end; or
+tag runs you will look for and list by `tag`, which ignores the window.
 
 ## GET /api/runs/:id
 
@@ -359,6 +417,10 @@ The `run` object has these `RunSnapshot` fields:
 | `tags` | string[] | Trigger-time tags |
 | `streams` | object | Map of stream names to arrays of persisted chunks in index order |
 | `replayOf` | string? | Source run id, present when the run was started by `POST /api/runs/:id/replay` |
+| `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
+| `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. `version` is the code the pass ran on, and `previousVersion` the code the run ran on before its latest version change up to that pass, equal to `version` when the run had run on one version only. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `pendingVersion` | object? | Present while the run is `pending-version`: `{ since }`, when it parked. Its queue shard checks for the task, so the run has no check time of its own to report. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
+| `interrupted` | object[]? | Replay passes that ended without settling, oldest first and at most the latest 10: `{ pass, attempt, startedAt, foundAt }`, from the pass opening to when it was first found cut off: by a read of the run, by the next pass opening, or by the write that ended the run. Most often the run's object was reset while the pass ran (a deploy, an eviction, a crash) or the app running it went away; an error in the engine before the settle leaves one too. Absent for a run with none. See [Interrupted passes](/docs/concepts/observability#interrupted-passes) |
 
 The `steps` array contains `MemoEntry` objects:
 
@@ -367,7 +429,7 @@ The `steps` array contains `MemoEntry` objects:
 | `key` | string | Hashed step id and occurrence counter. It remains stable when code moves. |
 | `id` | string | Plain step id |
 | `kind` | string | `step` \| `sleep` \| `token` |
-| `seq` | number | Encounter order when created |
+| `seq` | number | Encounter order when created. `-1` for a child or batch wait created ahead of its await; `2^30` plus the position for an entry created while the body ran operations concurrently, whose position is not compared for [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `status` | string | `completed` \| `failed` \| `pending` |
 | `attempts` | number | Attempt count |
 | `result` | string? | SuperJSON-encoded step result. Present only when completed |
@@ -434,8 +496,9 @@ Response `200`:
 ```
 
 `truncated` is `true` when the run passed the span cap (`trace.keep`, 20,000 by
-default) and the oldest span rows were dropped. The spans that remain are the
-newest, so the waterfall is complete only at its right edge.
+default) and the oldest span rows were dropped, or found more than 10
+interrupted passes and dropped the oldest of those. What remains is the newest,
+so the waterfall is complete only at its right edge.
 
 The `trace.run` object carries the run header:
 
@@ -457,7 +520,7 @@ version can add a level without breaking the shape.
 |---|---|---|
 | `id` | string | Stable within this trace only. No other route accepts it |
 | `parentId` | string? | Span this one sits under. Root spans omit it |
-| `kind` | string | `queue` \| `attempt` \| `retry-gap` \| `step` \| `wait` \| `child` |
+| `kind` | string | `queue` \| `attempt` \| `retry-gap` \| `dispatch` \| `interrupted` \| `step` \| `wait` \| `child` |
 | `name` | string | Step id, wait label, or attempt label |
 | `startedAt` | number | Epoch ms |
 | `endedAt` | number? | Epoch ms. Absent while the span is open, which is how a parked wait reads |
@@ -466,7 +529,10 @@ version can add a level without breaking the shape.
 | `error` | object? | `{ name, message, stack? }` that ended the span |
 | `resultJson` | string? | SuperJSON-encoded result of a completed step. Decode with `superjson.parse` |
 | `childRunId` | string? | Run id for a `child` span |
-| `meta` | object? | Facts only some kinds carry: `memoKey`, `execution`, `pass`, `resumeAt`, `tokenId`, `internal` |
+| `meta` | object? | Facts only some kinds carry: `memoKey`, `execution`, `pass`, `resumeAt`, `tokenId`, `internal`, and `codeVersion`, the code version id of the span's pass when it reported one |
+
+The trace also carries `versions`: the same `{ pass, at, version? }` changes as
+the snapshot's `version.history`, empty for a run that recorded none.
 
 `logs` holds the same `LogLine` objects as `GET /api/runs/:id?logs=1`, newest
 last, so a client can interleave them with the spans by timestamp.
@@ -487,6 +553,13 @@ not a run id returns `400`. An authentication failure returns `401`.
 
 A run of an app-served task has one `dispatch` span per pass, from the engine's
 request to the app's first frame, under the attempt it belongs to.
+
+A pass that ended without settling has one `interrupted` span, `failed`, from
+the pass opening to when it was first found cut off, under the attempt it ran
+in, with its number in `meta.pass`. It carries no step: the step the pass was in
+is not stored. A pass that follows an interrupted one stores each step's start,
+so if it is cut off too, the step it was in stays in the trace as a `running`
+`step` span. See [Interrupted passes](/docs/concepts/observability#interrupted-passes).
 
 ## POST /api/runs/:id/cancel
 
@@ -541,8 +614,14 @@ The new run records the source in its `replayOf` field and dispatches through
 the task's current queue, which may differ from the queue the source run used.
 
 Without an override, the stored payload is enqueued as it was recorded, so a
-task with a schema does not validate it a second time and a spilled payload is
-reused rather than copied.
+task with a schema does not validate it a second time. A payload the source
+kept in R2 is copied for the new run. When that object is gone, or the
+deployment has no `payloads` option, the replay starts no run and returns
+`409`; a replay with an override still works:
+
+```json
+{ "error": "[runmill_replay_payload_unavailable] the payload to replay is gone from R2 binding \"R2_PAYLOADS\" (\"runmill/spill/...\"); replay with a payload of your own instead" }
+```
 
 With an override, the value takes the trigger path. It is validated against the
 task's schema exactly as `POST /api/tasks/:id/trigger` validates a trigger, so a
@@ -659,8 +738,8 @@ curl https://example.com/admin/runmill/api/waitpoints/approval-42 \
 }
 ```
 
-`buffered` is true when a completion is being held for the first run that parks
-on the id. A `404` means the directory does not list the id, which is also what
+`buffered` is true when a completion is being held for a run that has not
+parked on the id yet. A `404` means the directory does not list the id, which is also what
 a completed, timed out, or never registered token looks like. Completing by id
 does not depend on this route.
 
@@ -684,13 +763,29 @@ curl -X POST https://example.com/admin/runmill/api/waitpoints/approval-42/comple
 
 Response:
 
-- `200 { "completed": true }` means the completion was accepted. Either a run
-  was waiting and resumed, or no run has parked on the id yet and the token
-  directory stored the result for the first run that does. A stored result is
-  single use and expires after 30 days.
-- `404 { "completed": false }` means the id already produced a result: a run
-  consumed it, a stored completion is already holding it, or the waitpoint
-  timed out.
+- `200 { "completed": true }` means the completion was accepted. Either every
+  run waiting on the id resumes with it, or no run was waiting and the token
+  object stored it. On an id no run has waited on, the first run that parks
+  there gets the oldest stored completion. On an id runs have waited on
+  before, a run gets the oldest stored completion that arrived after the run
+  was created, so a stored duplicate is not handed to a run created after it.
+  A duplicate that arrives while a later run is parked on the id resumes that
+  run, like any completion.
+  Up to ten completions are stored per id, each single use and kept for 30
+  days. Completing an id whose completion a run already consumed answers
+  `200` and stores it.
+- `404 { "completed": false }` means the completion was refused and changed
+  nothing: ten completions of the id are stored already, or a different
+  completion of the id is being handed to the runs waiting on it right now.
+  Waiting runs always get a new completion, whatever is stored.
+
+Two answers are not what they seem. A `200` can be followed by the completion
+being let go: when its delivery outlived the request (more than 50 runs were
+waiting, or the request was retried mid-delivery), no run took it, and ten are
+stored already. And a completion with the same body as one being delivered
+right now is taken for a retry of that request: it answers `200` and is not a
+second completion. A sender that cannot tolerate this ambiguity should use a
+token id per wait (for example `approval-42-attempt-2`).
 
 ## POST /api/alerts/test
 
@@ -866,8 +961,15 @@ Apps are processes that serve task code over HTTP. See
 Registers an app from its manifest. Admin key. The body is
 `{ "manifest": <manifest>, "bypassSecret"?: string }`, where the manifest is
 what the app's route answers to `GET`. Queue limits and schedules in the
-manifest take effect. Responds `{ registered: true, changed, app, tasks }`, or
-`409` when a task id belongs to another app or to the Worker.
+manifest take effect. When the manifest changed, runs of its tasks that parked
+as `pending-version` go back in line, on every shard of each task's own queue.
+This wake is best effort and happens once: runs it misses, and runs parked on
+another queue through a queue override at trigger time, are picked up by their
+shard's own check instead, within the hour. If pushing the queue limits or
+arming the schedules fails, the request errors and the next registration of
+the app does those again, even with the same manifest. Responds
+`{ registered: true, changed, app, tasks }`, or `409` when a task id belongs to
+another app or to the Worker.
 
 ### GET /api/apps
 
@@ -877,7 +979,9 @@ protection bypass secret is on file. Admin key.
 ### DELETE /api/apps/:name
 
 Forgets an app. Runs of its tasks park as `pending-version` until something
-serves them again.
+serves them again: registering the app again wakes them, and the queue shard
+each one is parked on also checks on a timer, at most an hour apart. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### GET /api/connect
 
@@ -921,13 +1025,104 @@ curl https://example.com/admin/runmill/api/environment \
 Response `200`:
 
 ```json
-{ "name": "production", "isProduction": true }
+{ "name": "production", "isProduction": true, "storageFormat": 1 }
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | Resolved environment name. Runmill checks `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, then uses `"production"` |
 | `isProduction` | boolean | `true` when `name` is `"production"` |
+| `storageFormat` | number | Storage format this engine writes Durable Objects in. A deploy that raises it cannot be rolled back past; see [Storage format](/docs/guides/deploy#storage-format) |
+
+## GET /api/preflight
+
+Reports, per task, the runs that have not finished: the runs in flight, which
+their queue has dispatched and which replay the deployed code on their next
+pass, so a change to a task's body can reach them, and apart from those the
+runs their queue has never dispatched. Run it before a deploy; `runmill
+preflight` prints the same report. Authentication requires admin credentials.
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `task` | string | No | Only these task ids. Repeat the param or pass a comma-separated list |
+| `cursor` | string | No | Continue after a previous page: its `next` |
+| `limit` | number | No | Queue shards to read in this request, 1 to 1,000. Default `40`. Anything else is a `400` |
+
+```bash
+curl "https://example.com/admin/runmill/api/preflight?task=send-receipt" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200`:
+
+```json
+{
+  "env": "production",
+  "checkedAt": 1756229100000,
+  "tasks": [
+    {
+      "taskId": "send-receipt",
+      "inFlight": 3,
+      "running": 1,
+      "waiting": 2,
+      "pendingVersion": 0,
+      "drifted": 0,
+      "versions": [
+        { "codeVersion": "8f3c1a2e-5b7d-4e21-9a0c-6f2b1d3e4c5a", "codeTag": "v41", "runs": 2, "drifted": 0 },
+        { "runs": 1, "drifted": 0 }
+      ],
+      "lastResumeAt": 1756416300000,
+      "openWaits": 1,
+      "oldestOpenWaitAt": 1756218300000,
+      "notStarted": 12
+    }
+  ],
+  "totals": { "inFlight": 3, "drifted": 0, "notStarted": 12 },
+  "knownTasks": ["send-receipt"],
+  "shards": 9
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `env` | string | Environment checked |
+| `checkedAt` | number | Epoch ms of the check |
+| `tasks` | object[] | One entry per task with a run that has not finished, most runs in flight first |
+| `tasks[].inFlight` | number | Runs dispatched and not finished: `running + waiting + pendingVersion`. A dispatched run counts here even if it never recorded a step |
+| `tasks[].running` | number | Runs holding a queue slot, which includes a run executing its first pass |
+| `tasks[].waiting` | number | Runs parked on a sleep, a waitpoint, a child, or a retry delay, or waiting for a slot to resume |
+| `tasks[].pendingVersion` | number | Runs parked because no deployed code serves the task |
+| `tasks[].drifted` | number | Runs in flight that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `tasks[].versions` | object[] | Runs in flight by the code version of their latest pass, as each run last reported it when it parked: `{ codeVersion?, codeTag?, runs, drifted }`, most runs first. `codeVersion` is absent for runs that have not reported one: a run still in its first pass, or a pass with no version metadata |
+| `tasks[].lastResumeAt` | number? | Epoch ms when the latest timed wait among the task's runs in flight resumes |
+| `tasks[].openWaits` | number | Runs in flight parked on a wait with no end time, such as a token with no timeout |
+| `tasks[].oldestOpenWaitAt` | number? | Epoch ms when the oldest of those parked |
+| `tasks[].notStarted` | number | Runs their queue has never dispatched: delayed, waiting for a slot or the rate limit, or on a paused queue. Not counted in `inFlight`: they have no run object and nothing recorded, so no change to the body can break them, but they will run on whatever is deployed when they start |
+| `totals` | object | `inFlight`, `drifted`, and `notStarted` summed over `tasks` |
+| `knownTasks` | string[]? | Present when the request named tasks: those of them the deployment serves, through the Worker's own tasks or a registered app. A requested id missing here and from `tasks` is most likely misspelled |
+| `shards` | number | Queue shards this page read |
+| `next` | string? | Present when more queue shards remain. Pass it as `cursor` for the next page, and add the pages up. A response with `next` is not the whole environment |
+| `storageFormat` | number | Storage format the deployed engine writes, as on `GET /api/environment` |
+
+The check reads the queues and never opens a run. Every run that has not
+finished holds an item on the queue shard that dispatched it until it settles,
+and each shard answers with a few grouped rows, so one request costs one call
+to the environment's queue directory plus one call per shard on the page. The
+default page of 40 keeps a request inside the Workers Free plan's limit of 50
+subrequests. The shards are those of every queue the Worker configures, plus
+every shard the queue directory lists, so a queue that configuration no longer
+names, such as the default queue of a removed task, is still read. A shard
+that never held a run is read without being created.
+
+The report is a snapshot, not a lock: a run triggered after its shard was read
+is not in it. A queue shard joins the directory on the dispatch after it
+admits its first run, so a directory outage never fails a trigger; a shard
+whose join failed retries every 10 seconds, and until it lands its runs are
+missed if nothing in the configuration names its queue. A shard on code older
+than this endpoint cannot answer, and the request fails rather than return a
+partial count. See
+[Checking runs in flight before a deploy](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy).
+
 
 ## GET /api/queues
 
@@ -961,16 +1156,25 @@ A sharded queue is one row whose counts are summed over its shards.
 | `name` | string | Queue name |
 | `pending` | number | Items admitted to the queue but not started, including delayed ones |
 | `executing` | number | Runs holding a concurrency slot |
-| `parked` | number | Runs waiting on a sleep, waitpoint, retry delay, or child runs |
-| `lanes` | number | Distinct lanes holding items, summed over shards. Runs without a key form one lane per shard |
+| `parked` | number | Runs waiting on a sleep, waitpoint, retry delay, child runs, or a task no deployed code serves |
+| `lanes` | number | Distinct lanes holding a waiting or executing item, summed over shards. Runs without a key form one lane per shard; a lane whose runs are all parked is not counted |
 | `paused` | boolean | Whether the queue admits work. True only when every shard is paused |
 | `concurrency` | number | Configured concurrency limit for the whole queue, `100` by default |
 | `rateLimit` | object? | `{ max, per }` with `per` in milliseconds, when configured |
 | `shards` | number | Durable Objects the queue spreads across, `1` by default |
 
+Each figure a shard reports is counted again once it is as many milliseconds
+old as it is large, and a figure of zero is counted on every read: a count of 3
+is at most 3 ms old, one of 10,000 up to 10 seconds. Each figure keeps its own
+pace, so the figures of one read can come from different moments and need not
+add up. `lanes` is counted up to 1,000 per shard, and past that it is a floor.
+Polling this endpoint therefore costs reads that do not grow with the backlog
+or with how often it is polled.
+
 ## POST /api/queues/:name/pause
 
-Stops admissions on the queue and returns its fresh stats. Triggers still
+Stops admissions on the queue and returns its stats, as fresh as
+[`GET /api/queues`](#get-apiqueues) reads them. Triggers still
 enqueue and deduplicate, executing runs finish, and parked runs may still
 resume. A sharded queue is paused on every shard. Authentication requires admin
 credentials.
@@ -993,8 +1197,8 @@ credentials. An unknown queue returns status `404`.
 
 ## GET /api/metrics/runs
 
-Returns runs by status over time plus per-task duration percentiles.
-Authentication requires admin credentials.
+Returns the runs listed in a window ([`listedAt`](#the-order-of-a-listing)) by their status now, over time, plus
+per-task duration percentiles. Authentication requires admin credentials.
 
 The window ends now and is aligned to the bucket grid, so the newest bucket is
 a whole one and two requests seconds apart return the same bucket starts. Every
@@ -1048,7 +1252,7 @@ Response `200`:
 | `series` | object[] | 24 buckets, oldest first, zero-filled |
 | `totals` | object | Status counts over the whole window |
 | `tasks` | object[] | Per-task counts and percentiles, busiest first |
-| `sampleCap` | number | Newest finished runs per task that percentiles may use |
+| `sampleCap` | number | Newest listed finished runs per task that percentiles may use |
 | `truncated` | boolean | `true` when a cap dropped duration samples, so percentiles come from a subset. Counts stay exact either way |
 
 Each `series` entry:
@@ -1056,12 +1260,12 @@ Each `series` entry:
 | Field | Type | Description |
 |---|---|---|
 | `at` | number | Bucket start in epoch ms. The bucket covers `[at, at + bucketMs)` |
-| `counts` | object | Runs whose last status change landed in the bucket, keyed by every run status |
+| `counts` | object | Runs listed in the bucket, by their status now, keyed by every run status |
 | `total` | number | Sum of `counts` |
 
-A run appears in the bucket holding its most recent status change, so a run
-that starts in one bucket and finishes in another is counted once, under its
-newest status.
+A run appears in the bucket it was listed in, so a run that starts in one
+bucket and finishes in another is counted once, under its status now. A run
+listed before the window is not counted, however recently it changed.
 
 Each `tasks` entry:
 
@@ -1074,9 +1278,12 @@ Each `tasks` entry:
 | `p95` | number? | 95th percentile execution duration in ms. Absent with no samples |
 
 Durations measure execution: the first replay pass to the first terminal
-status, excluding queue time. Runs that finished before the deployment upgraded
-to storage format v10 carry no stamps. They are counted in `runs` and left out
-of `sampled` and the percentiles.
+status, excluding queue time. They sample finished runs listed in the range,
+so a run that is still running, or one listed before the range, is not in
+them: a task whose runs last longer than the range has no samples. A run that
+finished without executing, such as one canceled before it started, has no
+duration: it is counted in `runs` and left out of `sampled` and the
+percentiles.
 
 Each index shard aggregates its own rows and returns capped duration samples,
 so the response size does not grow with the number of runs in the window.
@@ -1157,7 +1364,15 @@ whole window returns an empty `points` array. Read a gap as "nothing happened",
 not as zero depth.
 
 Readings inside one bucket collapse onto their peak, so a burst that arrives
-and drains within the same minute still shows its height. Each shard keeps its
+and drains within the same minute still shows its height. A shard holds the
+peak in memory and stores it when the bucket opens, when a reading doubles
+what is stored, when the shard holds nothing waiting or running, and when the
+next bucket opens, rather than on every reading that raises it. The series
+reads the peak in memory, so it is exact unless the shard's instance is lost
+before it stores the bucket's last peak: inside the bucket, or after the
+bucket ends and before the shard's next dispatch (a deploy, or an eviction
+while work is waiting or running). The point then shows at least half of the
+peak it reached. Each shard keeps its
 newest 288 samples. A busy shard therefore holds about five hours of history
 and a quiet one holds far more, because its samples are sparse.
 
@@ -1181,8 +1396,8 @@ plainly.
   therefore shows the totals it was sealed with. Open it for live counters.
 - The directory keeps the newest 2,000 rows and is written best effort, so treat
   it as a view rather than a ledger.
-- A batch an engine before storage format v15 created never registered and does
-  not appear here. It still opens by id.
+- A batch whose directory writes all failed does not appear here. It still
+  opens by id.
 
 Query parameters:
 
@@ -1248,7 +1463,7 @@ Query parameters:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `limit` | number | No | Max member runs. Default `100` |
+| `limit` | number | No | Max member runs, newest listed first. Default `100`, at most `1000`; any other value returns `400`. Page every member with [`GET /api/runs?batch=<id>`](#get-apiruns) |
 | `since` | string | No | How far back to look for member runs, such as `"7d"` or a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Read only when `source` is `index`; every other batch carries its own stamps and the member window comes from those |
 
 ```bash
@@ -1326,7 +1541,7 @@ available:
 |---|---|
 | `object` | The batch object is still there. `progress` is live and `/outcomes` pages the members |
 | `directory` | Retention has pruned the object on the `retention.completedRuns` period. The directory row holds the final counters, `progress` is absent, and `/outcomes` answers an empty page. The member runs still list while their own retention keeps them |
-| `index` | A batch from before storage format v15, which registered nothing. The headline is counted from the member index rows inside `since`, so it describes the members still in the index rather than the batch for all time |
+| `index` | Neither the object nor a directory row answered: the object was pruned and its row was never written or was trimmed from the directory, which keeps the newest 2,000, or a read of either failed. The headline is counted from the member index rows inside `since`, so it describes the members still in the index rather than the batch for all time |
 
 The extra fields on `progress`, beyond the headline's counters:
 
@@ -1437,13 +1652,13 @@ window:
 
 | Name | Type | Description |
 |---|---|---|
-| `since` | number | Inclusive lower bound on `updatedAt`, epoch ms. Defaults to 24 hours ago |
-| `until` | number | Inclusive upper bound on `updatedAt`, epoch ms. Defaults to a little past now, so a run on a virtual clock ahead of the server is still swept |
+| `since` | number | Inclusive lower bound on `listedAt`, epoch ms. Defaults to 24 hours ago |
+| `until` | number | Inclusive upper bound on `listedAt`, epoch ms. Defaults to a little past now, so a run on a virtual clock ahead of the server is still swept |
 | `status` | string | One of `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
 | `taskId` | string | Exact task id |
 | `rootOnly` | boolean | Keep only runs no other run triggered |
 | `concurrencyKey` | string | Exact fairness lane |
-| `scheduleKey` | string | Exact id of the schedule that produced the run |
+| `scheduleKey` | string | Key of the schedule that produced the run: a code-defined schedule's id, or a dynamic schedule's `<task id>::<id>` |
 | `batchKey` | string | Exact batch id |
 
 ```bash
@@ -1620,9 +1835,10 @@ Response `200`:
 | `source` | string | `selection` when the action named its run ids, `filter` when it resolved them |
 | `filter` | object? | The filter a filter action resolved from. Absent for a selection |
 | `pending` | number | Targets with no outcome yet: `matched - done - skipped - failed` |
-| `resolvedSince` | number? | Inclusive `updatedAt` lower bound the action actually swept. Absent for a selection |
-| `resolvedUntil` | number? | Inclusive `updatedAt` upper bound the action actually swept. Absent for a selection |
+| `resolvedSince` | number? | Inclusive `listedAt` lower bound the action actually swept. Absent for a selection |
+| `resolvedUntil` | number? | Inclusive `listedAt` upper bound the action actually swept. Absent for a selection |
 | `finishedAt` | number? | Epoch ms the action first reached `completed` or `aborted` |
+| `retrying` | object? | `{ runId, since, error }`: the target the action is waiting on because its call keeps failing with a transient error, since when (epoch ms) and the last `{ name, message }`. The action is backing off, not stuck, and records the target `failed` once it has been failing for four minutes. Absent when nothing is blocking it |
 
 Each `members` entry:
 
@@ -1634,6 +1850,7 @@ Each `members` entry:
 | `state` | string | `pending` \| `done` \| `skipped` \| `failed` |
 | `outcome` | string? | `done` \| `skipped` \| `failed`. Absent while the target is `pending` |
 | `reason` | string? | `already-terminal` \| `run-not-found` \| `aborted` |
+| `detail` | string? | `canceled-before-start` on a done cancel of a run that had no object yet: a cancellation record was planted, which its first dispatch honours |
 | `error` | object? | `{ name, message }` of a target whose operation failed after its retries |
 | `createdRunId` | string? | Run a replay created for this target |
 | `updatedAt` | number | Epoch ms |
@@ -1642,7 +1859,8 @@ Each `members` entry:
 Skipping is not failure. A cancel of a run that had already settled did what was
 asked of it (`already-terminal`), and a run id no object holds cannot be acted
 on at all (`run-not-found`). `aborted` marks a target the action never reached
-because a human stopped it.
+because a human stopped it, or one it had acted on when its object restarted
+(see [abort](#post-apibulkidabort)).
 
 A malformed id returns `400` and an unknown one `404`:
 
@@ -1670,8 +1888,9 @@ Response `200` is the action's fresh record, in the `bulk` shape above:
 { "bulk": { "bulkId": "bulk_01k9w4p9y1g3bc8de0fhi5klno", "status": "acting", "matched": 3241, "...": "..." } }
 ```
 
-Confirming an action that is not awaiting confirmation is a no-op that returns
-its record unchanged, so a double click costs nothing. A malformed id returns
+Confirming an action that is not awaiting confirmation changes nothing and
+returns its record, so a double click costs nothing: on an action already
+acting it only restores the alarm if one was lost. A malformed id returns
 `400` and an unknown one `404`.
 
 ## POST /api/bulk/:id/abort
@@ -1682,12 +1901,17 @@ While resolving or awaiting confirmation this discards the action outright:
 nothing has been acted on, so every target it had resolved is recorded as
 skipped for the reason `aborted` and the action finishes as `aborted`.
 
-While acting, abort stops the action from issuing new cancels or replays at the
-next target boundary, and no later than the next tick. Operations already issued
-are not undone: a run that was canceled stays canceled and a replay that was
+While acting, abort stops the action from issuing new cancels or replays as
+soon as it lands: no target is started after it, and the targets already in
+flight, at most `bulk.actConcurrency` (16 by default), finish and keep their
+outcome. Operations already issued are not undone: a run that was canceled stays canceled and a replay that was
 enqueued keeps running, because a bulk action drives ordinary runs and there is
 nothing to roll back. Whatever was never reached is recorded as skipped, so the
 counters still add up to `matched`.
+
+A restart of the action's object while targets are in flight loses what those
+calls came to, so the targets stay pending; an abort before the next tick
+records them as `aborted` although their cancel or replay may have happened.
 
 ```bash
 curl -X POST "https://example.com/admin/runmill/api/bulk/bulk_01k9w4p9y1g3bc8de0fhi5klno/abort" \
@@ -1698,28 +1922,187 @@ Response `200` is the action's fresh record. Aborting a finished action changes
 nothing and returns it as it stands. A malformed id returns `400` and an unknown
 one `404`.
 
+## POST /api/bulk/:id/kick
+
+Runs one tick of the action now, the tick its alarm would run, and answers with
+the record as that tick left it. Authentication requires admin credentials.
+
+A tick resolves the next slice of a filter or acts on the next chunk of
+targets, then settles and re-arms the alarm. The route is the recovery for an
+action whose alarm was lost, which a local `wrangler dev` restart does to every
+persisted alarm: the action keeps its place and reads as busy with nothing to
+move it. It is safe at any time, so it takes no confirmation. A kick that
+arrives while a tick is running waits for that tick and answers with its
+record. On an action waiting on a failing target (`retrying`) it is one more
+attempt now and cannot bring forward the point at which the target is given up
+on. On an action awaiting confirmation or finished it changes nothing.
+
+```bash
+curl -X POST "https://example.com/admin/runmill/api/bulk/bulk_01k9w4p9y1g3bc8de0fhi5klno/kick" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200` is the action's fresh record, as `{ "bulk": BulkRecord }`. A
+malformed id returns `400` and an unknown one `404`.
+
 ## GET /api/schedules
 
-Returns registered schedules with their current Durable Object state.
-Authentication requires admin credentials.
+Lists schedules defined in code and dynamic schedules together, one page at a
+time. Authentication requires admin credentials.
+
+| Query | Description |
+|---|---|
+| `task` | Only this task's schedules. |
+| `externalId` | Only the dynamic schedules with this owner label. Code-defined schedules have no owner, so none are listed. |
+| `kind` | `code` for schedules defined in code only, `dynamic` for runtime-created ones only. Anything else answers `400`. |
+| `limit` | Rows per page, 1 to 500. Default 100. |
+| `cursor` | The `cursor` of the previous page. |
+
+Code-defined schedules come first, in id order, then dynamic schedules in
+task id and schedule id order. Each page reads every code-defined schedule's
+object it lists, and at most sixteen directory objects for the dynamic rows.
+
+```bash
+curl "https://example.com/admin/runmill/api/schedules?externalId=user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200`:
 
 ```json
 {
   "schedules": [
-    { "id": "nightly-report", "taskId": "nightly-report", "cron": "0 3 * * *", "timezone": "UTC", "active": true, "nextTick": 1756263600000 }
-  ]
+    {
+      "kind": "dynamic", "id": "digest-user_42", "key": "send-digest::digest-user_42",
+      "taskId": "send-digest", "externalId": "user_42", "every": "1d", "everyMs": 86400000,
+      "active": true, "nextTick": 1756263600000, "nextRunAt": 1756263600000,
+      "createdAt": 1756177200000, "updatedAt": 1756177200000
+    }
+  ],
+  "cursor": "d.WyJzZW5kLWRpZ2VzdCIsImRpZ2VzdC11c2VyXzQyIl0"
 }
 ```
 
+`cursor` is absent on the last page.
+
 | Field | Type | Description |
 |---|---|---|
-| `id` | string | Schedule id. It is the same as the task id |
+| `kind` | `"code"` \| `"dynamic"` | Defined in code with `schedule()`, or created with `schedules.create` |
+| `id` | string | Schedule id. A code-defined schedule's id is its task id |
+| `key` | string | Name of the schedule's object, which `POST /api/schedules/:id/kick` takes: the id for code-defined, `taskId::id` for dynamic |
 | `taskId` | string | Task id |
+| `externalId` | string? | Owner label, dynamic only |
 | `cron` | string? | Cron expression, when cron-based |
+| `every` | string? | Interval as a duration string, such as `"1d"`, that `PUT` takes back, when interval-based |
 | `everyMs` | number? | Interval in ms, when interval-based |
 | `timezone` | string? | Timezone for cron evaluation |
-| `active` | boolean | Whether the schedule Durable Object is ticking. A schedule that has not been reconciled in this environment reports `active: false` with no `nextTick` |
-| `nextTick` | number? | Epoch ms of the next fire |
+| `active` | boolean | Whether the schedule fires. A code-defined schedule this environment has not reconciled reports `false` with no `nextTick`. A paused dynamic schedule reports `false` |
+| `nextTick` | number? | Epoch ms of the next fire. For dynamic rows it is worked out from the recurrence when the page is read |
+| `nextRunAt` | number? | Same as `nextTick` |
+| `createdAt`, `updatedAt` | number? | Epoch ms, dynamic only |
+
+An out-of-range `limit`, an empty `externalId` or a cursor this route did not
+return answers `400`.
+
+Before dynamic schedules had their own directories, this route returned every
+code-defined schedule in one response with no `kind`, `key` or `cursor`. The
+rows it returned then keep their fields, so a reader of the old shape still
+works until a deployment has more than 100 schedules.
+
+## GET /api/schedules/:task/:id
+
+Returns one dynamic schedule with its payload. Authentication requires admin
+credentials.
+
+```bash
+curl "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200` is `{ "schedule": … }`: a row as `GET /api/schedules` lists it,
+with `nextTick` the time the schedule's alarm is set for, plus:
+
+| Field | Type | Description |
+|---|---|---|
+| `payload` | unknown | Payload each tick enqueues, as JSON |
+| `payloadSuperjson` | string | The same payload in SuperJSON, which keeps dates, maps and sets |
+| `tags` | string[] | Tags on every run the schedule creates |
+| `concurrencyKey` | string? | Concurrency key on every run the schedule creates |
+| `lastScheduledAt` | number? | Epoch ms the last tick that fired was scheduled for (its run's `ctx.schedule.scheduledAt`) |
+
+An unknown schedule answers `404`.
+
+## PUT /api/schedules/:task/:id
+
+Creates a dynamic schedule, or replaces the one with that id, as
+[`schedules.create`](/docs/reference/sdk/runmill#schedulescreate) does.
+Authentication requires admin credentials.
+
+```bash
+curl -X PUT "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "externalId": "user_42", "every": "1d", "payload": { "userId": "user_42" }, "concurrencyKey": "user_42" }'
+```
+
+| Body field | Type | Description |
+|---|---|---|
+| `payload` | unknown | Payload each tick enqueues |
+| `payloadSuperjson` | string? | SuperJSON payload, used in place of `payload` when present |
+| `externalId` | string? | Owner label. Leaving it out clears it |
+| `cron` | string? | Cron expression. Send exactly one of `cron` or `every` |
+| `every` | string? | Interval such as `"15m"`, at least the instance's `schedules.minInterval` |
+| `timezone` | string? | Timezone for cron evaluation |
+| `active` | boolean? | `false` pauses, `true` resumes. Left out, an existing schedule keeps its state and a new one is active |
+| `tags` | string[]? | Tags on every run |
+| `concurrencyKey` | string? | Concurrency key on every run |
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. A field of
+the wrong type, a payload the task's schema rejects (with `issues`), or a
+schedule `schedules.create` refuses answers `400`. A payload over 1 MiB on a
+deployment without `payloads.spillTo` answers `413`. An unknown task answers
+`404`. A task served by an app has no schema here, so its payload is stored
+without validation.
+
+## PATCH /api/schedules/:task/:id
+
+Changes the fields the body names and keeps the rest, as
+[`schedules.update`](/docs/reference/sdk/runmill#schedulesupdate) does.
+Authentication requires admin credentials. The body takes the fields `PUT`
+takes, all optional; `null` clears `externalId`, `timezone` and
+`concurrencyKey`, and `cron` or `every` replaces the recurrence. The payload
+is kept unless the body names one: `"payload": null` stores `null`, and a
+`payloadSuperjson` that encodes `undefined` keeps it.
+
+```bash
+curl -X PATCH "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "every": "12h", "timezone": null }'
+```
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. The errors
+are `PUT`'s, and a schedule that does not exist answers `404`.
+
+## POST /api/schedules/:task/:id/pause
+
+## POST /api/schedules/:task/:id/resume
+
+Pauses or resumes one dynamic schedule. Authentication requires admin
+credentials. The routes have no request body. A paused schedule fires nothing
+and reports no missed ticks; resuming schedules the next tick after now.
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. An unknown
+schedule answers `404`. A schedule defined in code is paused with its
+`enabled` option, not here.
+
+## DELETE /api/schedules/:task/:id
+
+Deletes one dynamic schedule. Authentication requires admin credentials.
+
+Response `200` is `{ "deleted": true }`. A schedule that did not exist answers
+`404` with `{ "error": "unknown schedule … of task …" }`, as the other
+schedule routes do.
 
 ## POST /api/schedules/:id/kick
 
@@ -1841,8 +2224,10 @@ How far that walk has got. Authentication requires admin credentials.
 message in `error` with its cursor intact. `phase` runs through `pausing`,
 `runs`, `tokens`, `tags`, `schedules`, `queues`, `index`, `objects`, and `done`.
 `matched` is how many run ids the index walk has named. Every count in
-`destroyed` is the number of Durable Objects that held state and were wiped,
-except `indexBuckets`, which counts every index object in the walked window.
+`destroyed` is the number of Durable Objects that held state and were wiped.
+An index object whose hour the window covers is wiped. A tag object, or an
+index object that a window edge falls in, loses only the rows listed in the
+window, and is wiped only when no row is left.
 
 Status `404` when nobody has ever asked to destroy this environment, which is a
 different answer from a walk that found nothing:
@@ -1887,10 +2272,13 @@ non-GET requests outside the API.
 ## WebSocket protocols
 
 Both streams are read-only and ignore client messages. Every server frame has
-a monotonically increasing `seq`. Runmill stores the sequence for each run or
-tag so it survives hibernation. The initial snapshot contains the current
-value, and each delta increments it. Clients should ignore deltas received
-before the initial snapshot.
+a `seq`, and a connection's `seq` only increases: the initial snapshot carries
+the current value, and each delta increments it. Runmill stores the sequence
+for each run or tag while someone is connected, so it survives hibernation.
+A number is never sent with two different states, but numbers can be skipped:
+after the object restarts, a new connection's snapshot carries the next number
+even when nothing changed. Clients should ignore deltas received before the
+initial snapshot.
 
 ### Run stream
 
@@ -1967,11 +2355,11 @@ the rest because an earlier replay pass may have sent a longer stale tail.
 
 `GET /api/tags/:tag/stream` sends a live list of runs with one tag.
 
-The first frame is a `snapshot` with up to 100 rows ordered by newest activity.
+The first frame is a `snapshot` with up to 100 rows, newest listed first.
 It contains an empty array when no run has the tag.
 
 ```json
-{ "type": "snapshot", "seq": 3, "runs": [ { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "running", "createdAt": 1756250000000, "updatedAt": 1756250000000 } ] }
+{ "type": "snapshot", "seq": 3, "runs": [ { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "running", "createdAt": 1756250000000, "listedAt": 1756250000000, "updatedAt": 1756250000000 } ] }
 ```
 
 Each element has the same index-row fields returned by `GET /api/runs`.
@@ -1979,10 +2367,10 @@ Each element has the same index-row fields returned by `GET /api/runs`.
 #### Delta messages
 
 `run` adds or updates one row when a tagged run starts or changes status.
-Replace the row with the same `runId`, then sort by `updatedAt` descending:
+Replace the row with the same `runId`, then sort by `listedAt` descending:
 
 ```json
-{ "seq": 4, "type": "run", "run": { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "completed", "queue": "send-email", "createdAt": 1756250000000, "updatedAt": 1756250004321 } }
+{ "seq": 4, "type": "run", "run": { "runId": "9f2c1e0a-...", "taskId": "send-email", "status": "completed", "queue": "send-email", "createdAt": 1756250000000, "listedAt": 1756250000000, "updatedAt": 1756250004321 } }
 ```
 
 `remove` reports that retention deleted a run. Remove it from the list:

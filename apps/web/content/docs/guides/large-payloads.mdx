@@ -32,6 +32,9 @@ Runmill measures the serialized size of each value and spills the ones above
 the threshold:
 
 - trigger payloads, measured in the queue before the run is created,
+- dynamic schedule payloads, measured when the schedule is created or
+  updated and kept in R2 under the schedule until it is changed or deleted
+  (each tick's run stores its own copy, like a trigger payload),
 - run outputs, and
 - step results from `step.do`.
 
@@ -45,7 +48,9 @@ stream, and metadata is meant for small progress values. The `logs` and
 A deployment without `payloads` stores every value inline. A value larger than
 1 MiB then fails loudly rather than corrupting the run:
 
-- an oversized trigger payload rejects the trigger, and
+- an oversized trigger payload rejects the trigger (HTTP 413),
+- an oversized schedule payload rejects `schedules.create` with
+  `PayloadTooLargeError` (HTTP 413), and
 - an oversized output or step result fails the run.
 
 Both errors are `EngineError` and name the `payloads` option. Smaller values
@@ -68,11 +73,15 @@ Spilled objects are keyed `runmill/spill/{env}/{runId}/{kind}-{suffix}`, where
 run's prefix when it deletes the run, so the bucket follows the same schedule as
 the runs themselves. See [Retention](/docs/guides/retention). If you also
 configure `retention.archiveTo`, the archived summary contains resolved values,
-not references.
+not references, except for a value it cannot read, which it keeps as a
+reference and lists under `unreadable`.
 
-`runs.replay` reuses the source run's payload object instead of copying it, so
-replaying costs no extra storage. Replay a run before retention deletes it: once
-the source run expires, its payload object is gone.
+`runs.replay` copies the source run's payload object for the new run, which
+owns its copy, so pruning the source does not take the replay's payload with
+it. Replay a run before retention deletes it: once the source run expires, its
+payload object is gone. A replay whose source payload object is gone, or made
+on a deployment without the `payloads` option, throws
+`ReplayPayloadUnavailableError` and starts no run.
 
 ## The trigger path
 

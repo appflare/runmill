@@ -193,6 +193,16 @@ function groupSummary(group: AlertGroupRow): string {
   }
   if (event?.type === "schedule.missed" && event.scheduleId !== undefined) return event.scheduleId;
   if (event?.type === "queue.depth" && event.queue !== undefined) return event.queue;
+  if (event?.type === "run.drifted") {
+    // Grouped per task and kind, so the step ids name what this group is about.
+    const steps = (event.stepIds ?? []).slice(0, 3).join(", ");
+    return [event.taskId, event.kind === "reordered" ? "steps reordered" : "steps skipped", steps]
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (event?.type === "task.missing" && event.taskId !== undefined) {
+    return `${event.taskId} not served`;
+  }
   return group.key.slice(group.key.indexOf(":") + 1);
 }
 

@@ -7,9 +7,12 @@
  */
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { type RunId,
   alertDOName,
+  chaosFaults,
+  chaosMethodCounts,
+  setChaosInjector,
   parseDuration,
   queueDOName,
   scheduleDOName,
@@ -101,6 +104,44 @@ describe("alerting", () => {
     expect(failures[0]!.delivery.kind).toBe("alert");
   });
 
+  it("task.missing fires once when a queue shard first parks runs of a task nothing serves", async () => {
+    const envName = "alert-missing";
+    const taskId = "never-deployed";
+    const warned: string[] = [];
+    const spy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warned.push(args.map(String).join(" "));
+    });
+    try {
+      const first = await queueStub(envName, "gone").enqueue({
+        env: envName,
+        queue: "gone",
+        taskId,
+        payload: superjson.stringify(null),
+      });
+      const got = await until(
+        () => forEnv(envName),
+        (d) => d.some((x) => x.delivery.event.type === "task.missing")
+      );
+      expect(got.map((x) => x.delivery.event)).toEqual([
+        { type: "task.missing", taskId, queue: "gone", runId: first.runId, at: expect.any(Number) },
+      ]);
+      // A second run of the same task on the same shard is not news.
+      await queueStub(envName, "gone").enqueue({
+        env: envName,
+        queue: "gone",
+        taskId,
+        payload: superjson.stringify(null),
+      });
+      await new Promise((r) => setTimeout(r, 600));
+      expect(forEnv(envName).filter((x) => x.delivery.event.type === "task.missing")).toHaveLength(1);
+      const warnings = warned.filter((w) => w.includes(`"${taskId}"`) && w.includes("pending-version"));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("gone");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("delivers the first event immediately and later events in one digest", async () => {
     const envName = "alert-digest";
     const q = queueStub(envName, "boomq");
@@ -136,6 +177,56 @@ describe("alerting", () => {
       () => forEnv(envName).filter((x) => x.delivery.kind === "alert"),
       (a) => a.length === 2
     );
+  });
+
+  it("run.failed is delivered once when a lease expires while the run is failing", async () => {
+    // The digest test's intermittent count. A run that fails drives its duty
+    // list: index, queue finish, parent notify, alert, retention. If the
+    // queue finish is slow, the queue still holds the run as executing, its
+    // 1 s lease expires, and it re-dispatches the run. A settled run answers
+    // the re-dispatch by driving its duties again, and the first drive is
+    // still out, so both send the alert. Holding the finish call is what
+    // makes the drive slow here; machine load did it in the flaky run.
+    const envName = `alert-lease-${Date.now()}`;
+    setChaosInjector(envName, {
+      seed: 1,
+      rate: 1,
+      methods: ["finish"],
+      modes: ["delay"],
+      delayMs: 2_500,
+      maxFaults: 1,
+    });
+    try {
+      await queueStub(envName, "boomq").enqueue({
+        env: envName,
+        queue: "boomq",
+        taskId: "boom",
+        payload: superjson.stringify({ n: 1 }),
+      });
+      await until(() => chaosFaults(envName), (f) => f.length === 1);
+      // Well before the held finish call is sent, the queue reaches the
+      // settled run again: its lost-dispatch read finds the run settled, or
+      // the lease expires and the re-dispatch's start does. Either way the
+      // queue finishes the item itself and sends no resume.
+      await until(
+        () => chaosMethodCounts(envName),
+        (seen) => (seen["run.start"] ?? 0) >= 2 || (seen["run.checkDispatch"] ?? 0) >= 1,
+        8_000
+      );
+      // Past the held finish, the first drive's own alert, and the 400 ms
+      // throttle window, so a duplicate would show up as a digest.
+      await new Promise((r) => setTimeout(r, 3_500));
+      const failed = forEnv(envName).filter((x) => x.delivery.event.type === "run.failed");
+      expect(failed.map((x) => x.delivery.kind)).toEqual(["alert"]);
+      // The re-dispatch did not run the duty list again beside the first
+      // drive: the hub was asked once and the queue was finished once. The
+      // hub's occurrence key used to be what hid the second ask.
+      const calls = chaosMethodCounts(envName);
+      expect(calls["alert.notifyAlert"]).toBe(1);
+      expect(calls["queue.finish"]).toBe(1);
+    } finally {
+      setChaosInjector(envName, undefined);
+    }
   });
 
   it("schedule.missed reports expired ticks to every rule channel", async () => {

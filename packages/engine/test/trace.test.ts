@@ -292,7 +292,7 @@ describe("children of a run", () => {
 
 describe("buildTrace", () => {
   const header = {
-    id: "run_old" as RunId,
+    id: "run_trace" as RunId,
     taskId: "simple",
     status: "completed" as const,
     createdAt: 1_000,
@@ -300,39 +300,6 @@ describe("buildTrace", () => {
     startedAt: 1_200,
     finishedAt: 1_900,
   };
-
-  it("falls back to the run's own stamps when no rows were recorded", () => {
-    const trace = buildTrace({ run: header, attempts: [], spans: [], logs: [], children: [] });
-    expect(trace.spans.map((s) => s.id)).toEqual(["queue", "attempt:1"]);
-    const attempt = trace.spans[1]!;
-    expect(attempt.startedAt).toBe(1_200);
-    expect(attempt.endedAt).toBe(1_900);
-    expect(attempt.status).toBe("completed");
-  });
-
-  it("parents orphaned span rows onto the fallback attempt", () => {
-    const trace = buildTrace({
-      run: header,
-      attempts: [],
-      spans: [
-        {
-          seq: 1,
-          kind: "step",
-          memoKey: "abc#0",
-          name: "work",
-          execution: 1,
-          attempt: 4,
-          pass: 1,
-          startedAt: 1_300,
-          endedAt: 1_400,
-          status: "completed",
-        },
-      ],
-      logs: [],
-      children: [],
-    });
-    expect(trace.spans.find((s) => s.id === "span:1")!.parentId).toBe("attempt:1");
-  });
 
   it("inserts a retry gap between attempts and orders spans by start", () => {
     const trace = buildTrace({

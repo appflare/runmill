@@ -24,6 +24,7 @@ export default defineWorkersConfig({
           compatibilityFlags: ["nodejs_compat"],
           durableObjects: {
             RUNMILL: { className: "Runmill", useSQLite: true },
+            RUNMILL_CHAIN: { className: "RunmillChain", useSQLite: true },
           },
           bindings: {
             RUNMILL_ENV: "sdktest",

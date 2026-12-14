@@ -1,0 +1,83 @@
+/**
+ * Every write in `runmill.ts` that can move a queue item into or out of
+ * `executing` goes through `#moving`, which keeps the shard's in-memory count
+ * of the default lane's executing items (see `#defaultExecuting`). A write
+ * that went around it would leave the count wrong until the next recount,
+ * and no test that drives the engine would see that unless it happened to
+ * hit the lane at its limit in that window. So this reads the source: every
+ * statement that inserts or deletes a `queue_item` row, or writes its
+ * `state`, sits inside a `this.#moving(...)` call, or in a method on the
+ * short list below, each with the reason it cannot move the count.
+ */
+/// <reference types="vite/client" />
+import { describe, expect, it } from "vitest";
+
+const source = (
+  import.meta.glob("../src/do/runmill.ts", { query: "?raw", import: "default", eager: true }) as Record<string, string>
+)["../src/do/runmill.ts"]!;
+
+/** Writes of `state` that cannot move an item into or out of `executing`, by the method they are in. */
+const NOT_MOVING: Record<string, string> = {
+  "#requeuePendingVersion": "moves `parked` items to `pending`; none is executing before or after",
+  "#setPending": "moves an item that is not executing (its WHERE says so) to `pending`",
+};
+
+/** The source with comments blanked to spaces, so positions stay and prose is not a hit. */
+function code(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " "))
+    .replace(/^(\s*)\/\/.*$/gm, (line, lead: string) => lead + " ".repeat(line.length - lead.length));
+}
+
+/** The spans of the arguments of every `this.#moving(` call. */
+function movingSpans(text: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  for (const m of text.matchAll(/this\.#moving\(/g)) {
+    const start = m.index! + m[0].length;
+    let depth = 1;
+    let i = start;
+    for (; i < text.length && depth > 0; i++) {
+      if (text[i] === "(") depth++;
+      else if (text[i] === ")") depth--;
+    }
+    spans.push([start, i]);
+  }
+  return spans;
+}
+
+/** Each statement that adds or removes a `queue_item` row or writes its `state`, with where it is. */
+function itemWrites(text: string): Array<{ at: number; sql: string }> {
+  const found: Array<{ at: number; sql: string }> = [];
+  for (const m of text.matchAll(/\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+queue_item\b|\bDELETE\s+FROM\s+queue_item\b/gi)) {
+    found.push({ at: m.index!, sql: m[0] });
+  }
+  for (const m of text.matchAll(/\bUPDATE\s+(?:OR\s+\w+\s+)?queue_item\s+SET\b([\s\S]*?)(?:\bWHERE\b|`)/gi)) {
+    if (/(?:^|[\s,])state\s*=/i.test(m[1]!)) found.push({ at: m.index!, sql: m[0].replace(/\s+/g, " ").slice(0, 80) });
+  }
+  return found;
+}
+
+/** The class method a position is in: the nearest member declaration above it. */
+function methodAt(text: string, at: number): string {
+  const before = text.slice(0, at);
+  const decls = [...before.matchAll(/^ {4}(?:async\s+|static\s+|get\s+)*(#?\w+)\s*(?:<[^>\n]*>)?\(/gm)];
+  return decls.at(-1)?.[1] ?? "(top level)";
+}
+
+describe("the default lane's executing count", () => {
+  it("is moved by every write in runmill.ts that can move an item into or out of executing", () => {
+    const text = code(source);
+    const spans = movingSpans(text);
+    const writes = itemWrites(text);
+    const inside = writes.filter((w) => spans.some(([s, e]) => w.at >= s && w.at < e));
+    const outside = writes
+      .filter((w) => !inside.includes(w))
+      .map((w) => ({ method: methodAt(text, w.at), sql: w.sql }));
+    // The insert, the grant in `acquire`, the park, admission's start and
+    // the delete in `finish`: if the scan stops seeing them it reads nothing.
+    expect(inside.length).toBeGreaterThanOrEqual(5);
+    expect(outside.filter((w) => !(w.method in NOT_MOVING))).toEqual([]);
+    // A method that no longer writes state comes off the list.
+    expect([...new Set(outside.map((w) => w.method))].sort()).toEqual(Object.keys(NOT_MOVING).sort());
+  });
+});

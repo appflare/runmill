@@ -189,24 +189,24 @@ async function level(
 }
 
 /**
- * One index read per task rather than one per level. The runs list has no
- * cursor, so every read costs a fan-out across index shards proportional to
- * the window, and reading it five times to answer the same question would put
- * more load on the index plane than the flood did.
+ * One paged index read per task rather than one per level. Every page costs a
+ * fan-out across the index shards of the window, and reading the window five
+ * times to answer the same question would put more load on the index plane
+ * than the flood did.
  */
 async function attachLatencies(
   taskId: string,
   levels: LevelResult[],
   idsByLevel: Map<number, Set<string>>
 ): Promise<void> {
-  const res = await api.runs(`task=${taskId}&since=3h&limit=40000`, "runs-list-harvest");
+  const res = await api.runsAll(`task=${taskId}&since=3h`, "runs-list-harvest");
   if (!res.ok || res.body === undefined) {
     log(`  harvest for ${taskId} failed: ${res.kind}`);
     return;
   }
   const byId = new Map<string, IndexRow>();
   for (const row of res.body.runs) byId.set(row.runId, row);
-  log(`  harvested ${res.body.runs.length} index rows for ${taskId} in ${round(res.ms)}ms`);
+  log(`  harvested ${res.body.runs.length} index rows for ${taskId} in ${res.body.pages} pages, ${round(res.ms)}ms`);
 
   for (const lvl of levels) {
     const ids = idsByLevel.get(lvl.concurrency);
@@ -242,7 +242,7 @@ async function attachLatencies(
 }
 
 async function main(): Promise<void> {
-  log(`origin ${h.origin}, ${RUNS} runs per level, levels ${LEVELS.join(",")}`);
+  log(`origin ${h.originLabel}, ${RUNS} runs per level, levels ${LEVELS.join(",")}`);
 
   log("control: /bench/health flood, no Durable Object on the path");
   const control: Array<{ concurrency: number; perSec: number; p: Percentiles }> = [];

@@ -1,0 +1,620 @@
+/**
+ * Write meter: attributes every billed storage write of an engine object to
+ * the object, the table, and the phase of the run that caused it.
+ *
+ * Cloudflare bills a SQLite-backed Durable Object by rows written, and the SQL
+ * cursor's own `rowsWritten` matched billing analytics exactly on a deployed
+ * build. So this counts with the cursor: a subclass of an engine class wraps
+ * `ctx.storage.sql.exec` before the engine captures it, keeps every cursor,
+ * and reads each one's `rowsWritten` and `rowsRead` when a report is taken
+ * (a cursor's counters grow as it is consumed, so they are read late). It
+ * also counts `setAlarm` (as one row written, though Cloudflare billed no
+ * row for one on 13 December 2026), `deleteAlarm`, and
+ * `deleteAll`, and how many rows a `deleteAll` dropped, since the cursor never
+ * sees those.
+ *
+ * Key-value storage has no cursor. A `put` is counted as one row written,
+ * which is what Cloudflare billed for one on 13 December 2026 (a fresh object:
+ * one `ctx.storage.kv.put` wrote 1 row, five wrote 5). A `delete` of a key
+ * that was there is counted as one row written, which the pricing page says
+ * ("deletes are counted as rows written") but nobody has measured; a delete
+ * of a missing key as none, also unmeasured. A `get` that finds its key
+ * reads one row, and a `list` one per key it yields. The key names the
+ * "table": the run record is `run`, a step is `memo`, and a run object's
+ * `_rm_meta` keys are `_rm_meta` with their key.
+ *
+ * The asynchronous `ctx.storage.put` and `delete`, which only the alarm's
+ * refusal counters use (`runmill:` keys), are counted the same way, a row
+ * per key: a `put` as measured for the synchronous one (assumed to bill
+ * alike), and a `delete` as one row whether or not the key was there, which
+ * nobody has measured either.
+ *
+ * Attribution:
+ * - the object: its id, resolved to the engine's role and key from a run
+ *   object's run record, or from `_rm_meta` on any other;
+ * - the statement: its kind (DDL, INSERT, UPDATE, DELETE, SELECT) and table,
+ *   parsed from the SQL text, and for `_rm_meta` the key it writes;
+ * - the phase: the RPC method or alarm the object was entered through (an
+ *   `AsyncLocalStorage` context set by the subclass), a label taken from the
+ *   call's arguments where one call serves several phases, and a mark the task
+ *   body sets with `meterMark` so a pass can be split step by step.
+ *
+ * Production code is untouched: the subclass exists only in the test worker.
+ * Each counted object belongs to the global `meter`, which a test resets and
+ * reads; objects are told apart by id, and scenarios by environment name.
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+
+export type StatementKind =
+  | "DDL"
+  | "INSERT"
+  | "UPDATE"
+  | "DELETE"
+  | "SELECT"
+  | "OTHER"
+  | "setAlarm"
+  | "deleteAlarm"
+  | "deleteAll"
+  | "put"
+  | "delete"
+  | "get"
+  | "list";
+
+/** Key-value operations (see the header). */
+export const KV_KINDS: ReadonlySet<StatementKind> = new Set(["put", "delete", "get", "list"]);
+
+export interface MeterEvent {
+  seq: number;
+  /** Durable Object id, as a string. */
+  obj: string;
+  /** Entry point: RPC method name or `alarm`. */
+  entry: string;
+  /** One number per entry into an object, so the events of one call group together. */
+  entryId: number;
+  /** Detail of the entry, from its arguments (an index row's status, a finish status). */
+  label?: string;
+  /** Mark the task body set last in this entry, see `meterMark`. */
+  mark?: string;
+  /** True while the object is creating its schema. */
+  schema: boolean;
+  kind: StatementKind;
+  /** Table written, index name for `CREATE INDEX`, or `(alarm)`/`(storage)`. */
+  table: string;
+  /** For DDL: what it creates or alters (`table`, `index`, `trigger`, `alter`). */
+  ddl?: string;
+  /** The `_rm_meta` key an INSERT or DELETE on `_rm_meta` touched. */
+  metaKey?: string;
+  sql: string;
+  /** The statement's bindings, for replaying it under another schema. */
+  bindings?: unknown[];
+  cursor?: SqlStorageCursor<Record<string, SqlStorageValue>>;
+  /** For `deleteAll`: the table and index rows it dropped, and the keys. */
+  dropped?: number;
+  /** For a key-value operation: the rows it wrote and read (a `list` counts as it is read). */
+  kv?: { written: number; read: number };
+  /** For a `put` of the run record: the record before it and the record it wrote. */
+  before?: Record<string, unknown>;
+  after?: Record<string, unknown>;
+  at: number;
+}
+
+interface EntryContext {
+  self: object;
+  obj: string;
+  entry: string;
+  entryId: number;
+  label?: string;
+  mark?: string;
+}
+
+/** A rewrite of DDL for a throwaway variant run. Returns the SQL to run instead. */
+export type DdlRewrite = (sql: string) => string;
+
+const als = new AsyncLocalStorage<EntryContext>();
+let entrySeq = 0;
+
+export interface ObjectInfo {
+  obj: string;
+  env?: string;
+  role?: string;
+  key?: string;
+}
+
+class Meter {
+  events: MeterEvent[] = [];
+  objects = new Map<string, ObjectInfo>();
+  /** Objects creating their schema: between their first DDL and their `format_version` write. */
+  schemaOpen = new Set<string>();
+  #seq = 0;
+  /** True while the meter itself reads storage, which is not counted. */
+  paused = false;
+  /** DDL rewrite for a variant run, applied by every metered object. */
+  ddlRewrite: DdlRewrite | undefined;
+
+  record(e: Omit<MeterEvent, "seq" | "at">): MeterEvent {
+    const full = { ...e, seq: ++this.#seq, at: Date.now() };
+    this.events.push(full);
+    return full;
+  }
+
+  /** Forget every event so far. Object identities are kept. */
+  reset(): void {
+    this.events = [];
+  }
+
+  /** Events of objects in `env`, read from their cursors now. */
+  rows(env?: string): MeterRow[] {
+    return this.events
+      .filter((e) => env === undefined || this.objects.get(e.obj)?.env === env)
+      .map((e) => {
+        const info = this.objects.get(e.obj);
+        let written = 0;
+        let read = 0;
+        if (e.cursor) {
+          written = e.cursor.rowsWritten;
+          read = e.cursor.rowsRead;
+        } else if (e.kv) {
+          written = e.kv.written;
+          read = e.kv.read;
+        } else if (e.kind === "setAlarm") {
+          written = 1;
+        }
+        return { ...e, role: info?.role ?? "?", key: info?.key ?? "?", written, read };
+      });
+  }
+
+  /** Time of the newest event in `env`. */
+  lastAt(env: string): number {
+    for (let i = this.events.length - 1; i >= 0; i--) {
+      const e = this.events[i]!;
+      if (this.objects.get(e.obj)?.env === env) return e.at;
+    }
+    return 0;
+  }
+}
+
+export interface MeterRow extends MeterEvent {
+  role: string;
+  key: string;
+  /** Rows written as billed: the cursor's count, or 1 for `setAlarm`. */
+  written: number;
+  read: number;
+}
+
+export const meter = new Meter();
+
+/**
+ * Name the part of the task body that runs next, for the writes it causes.
+ * Called from task code inside a pass; a no-op anywhere else.
+ */
+export function meterMark(mark: string): void {
+  const ctx = als.getStore();
+  if (ctx) ctx.mark = mark;
+}
+
+/** Statement kind, table, and DDL target, from the SQL text. */
+export function classifySql(sql: string): { kind: StatementKind; table: string; ddl?: string } {
+  const s = sql.replace(/--[^\n]*\n/g, " ").replace(/\s+/g, " ").trim();
+  let m = /^CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?(\w+) ON (\w+)/i.exec(s);
+  if (m) return { kind: "DDL", table: m[2]!, ddl: `index ${m[1]}` };
+  m = /^CREATE TABLE (?:IF NOT EXISTS )?(\w+)/i.exec(s);
+  if (m) return { kind: "DDL", table: m[1]!, ddl: "table" };
+  m = /^CREATE VIEW (?:IF NOT EXISTS )?(\w+)/i.exec(s);
+  if (m) return { kind: "DDL", table: m[1]!, ddl: "view" };
+  m = /^CREATE TRIGGER (?:IF NOT EXISTS )?(\w+) .*? ON (\w+)/i.exec(s);
+  if (m) return { kind: "DDL", table: m[2]!, ddl: `trigger ${m[1]}` };
+  m = /^ALTER TABLE (\w+)/i.exec(s);
+  if (m) return { kind: "DDL", table: m[1]!, ddl: "alter" };
+  m = /^DROP (?:TABLE|INDEX|TRIGGER|VIEW) (?:IF EXISTS )?(\w+)/i.exec(s);
+  if (m) return { kind: "DDL", table: m[1]!, ddl: "drop" };
+  // The first write verb names the table, also after a CTE.
+  m = /\b(INSERT(?: OR \w+)? INTO|REPLACE INTO|DELETE FROM|UPDATE(?: OR \w+)?) (\w+)/i.exec(s);
+  if (m && !/^SELECT\b/i.test(s)) {
+    const verb = m[1]!.toUpperCase();
+    const kind: StatementKind = verb.startsWith("DELETE")
+      ? "DELETE"
+      : verb.startsWith("UPDATE")
+        ? "UPDATE"
+        : "INSERT";
+    return { kind, table: m[2]! };
+  }
+  m = /\bFROM (\w+)/i.exec(s);
+  if (/^(SELECT|WITH)\b/i.test(s)) return { kind: "SELECT", table: m?.[1] ?? "(none)" };
+  return { kind: "OTHER", table: "(none)" };
+}
+
+/** A label for entries that serve more than one phase, from their arguments. */
+function labelOf(entry: string, args: unknown[]): string | undefined {
+  const a0 = args[0] as Record<string, unknown> | undefined;
+  if (entry === "upsertIndexRun" || entry === "upsertTagRun") {
+    const row = a0?.row as { status?: string } | undefined;
+    return row?.status;
+  }
+  if (entry === "finish") return typeof args[1] === "string" ? args[1] : undefined;
+  return undefined;
+}
+
+/** Rows a `deleteAll` is about to drop: every table row and every index entry. */
+function countStoredRows(sql: SqlStorage): number {
+  let total = 0;
+  const objects = sql
+    .exec(`SELECT name, type, tbl_name FROM sqlite_master WHERE type IN ('table', 'index')`)
+    .toArray() as Array<{ name: string; type: string; tbl_name: string }>;
+  for (const o of objects) {
+    if (o.name.startsWith("_cf_") || o.name === "sqlite_sequence") continue;
+    // An index holds one entry per row it covers; count the rows the table
+    // holds for a full index, which is an upper bound for a partial one.
+    if (o.type === "index") continue;
+    const n = Number(sql.exec(`SELECT COUNT(*) AS n FROM "${o.name}"`).one().n);
+    const indexes = objects.filter((x) => x.type === "index" && x.tbl_name === o.name).length;
+    total += n * (1 + indexes);
+  }
+  return total;
+}
+
+/** The "table" a key-value key belongs to, and the `_rm_meta` key it holds (see the header). */
+function kvTable(key: string): { table: string; metaKey?: string } {
+  if (key === "run") return { table: "run" };
+  if (key.startsWith("memo:")) return { table: "memo" };
+  if (key.startsWith("meta:")) return { table: "_rm_meta", metaKey: key.slice("meta:".length) };
+  return { table: "(kv)" };
+}
+
+/**
+ * Wrap an engine class so every object of it reports to `meter`. The wrap
+ * patches the object's own storage before the engine's constructor reads it.
+ */
+export function metered<T extends new (ctx: DurableObjectState, env: any) => object>(Base: T): T {
+  const Metered = class extends (Base as new (ctx: DurableObjectState, env: unknown) => object) {
+    constructor(ctx: DurableObjectState, env: unknown) {
+      instrument(ctx);
+      super(ctx, env);
+    }
+
+    /** Size, identity, and pending alarm of this object, read without counting. */
+    async __meterProbe(): Promise<{
+      size: number;
+      alarm: number | null;
+      role?: string;
+      key?: string;
+      env?: string;
+      tables: Record<string, number>;
+    }> {
+      const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
+      meter.paused = true;
+      try {
+        const sql = ctx.storage.sql;
+        const tables: Record<string, number> = {};
+        const names = sql
+          .exec(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+          .toArray()
+          .map((r) => String(r.name));
+        for (const name of names) {
+          if (name.startsWith("_cf_")) continue;
+          const n = Number(sql.exec(`SELECT COUNT(*) AS n FROM "${name}"`).one().n);
+          if (n > 0) tables[name] = n;
+        }
+        const keys = [...ctx.storage.kv.list()].length;
+        if (keys > 0) tables["(kv)"] = keys;
+        const ident = identityOf(ctx.storage);
+        return { size: sql.databaseSize, alarm: await ctx.storage.getAlarm(), tables, ...ident };
+      } finally {
+        meter.paused = false;
+      }
+    }
+
+    /**
+     * Run `statements` on this (fresh, unused) object and report the rows each
+     * one wrote. For pricing a schema layout without building an engine for it.
+     */
+    async __meterDdlProbe(statements: string[]): Promise<{ rows: number[]; size: number }> {
+      const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
+      meter.paused = true;
+      try {
+        const rows: number[] = [];
+        ctx.storage.transactionSync(() => {
+          for (const s of statements) {
+            const cur = ctx.storage.sql.exec(s);
+            cur.toArray();
+            rows.push(cur.rowsWritten);
+          }
+        });
+        return { rows, size: ctx.storage.sql.databaseSize };
+      } finally {
+        meter.paused = false;
+      }
+    }
+
+    /**
+     * On a fresh, unused object: create `schema`, run `prefill` uncounted,
+     * then run `dml` and report the rows each statement wrote. Prices a schema
+     * layout against the exact write stream a real object saw.
+     */
+    async __meterReplay(args: {
+      schema: string[];
+      prefill: Array<{ sql: string; bindings: unknown[] }>;
+      dml: Array<{ sql: string; bindings: unknown[] }>;
+    }): Promise<{ ddl: number[]; dml: number[]; errors: string[]; size: number }> {
+      const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
+      const sql = ctx.storage.sql;
+      meter.paused = true;
+      const errors: string[] = [];
+      const run = (s: { sql: string; bindings: unknown[] }) => {
+        try {
+          const cur = sql.exec(s.sql, ...s.bindings);
+          cur.toArray();
+          return cur.rowsWritten;
+        } catch (err) {
+          errors.push(`${String(err).slice(0, 160)} :: ${s.sql.replace(/\s+/g, " ").slice(0, 80)}`);
+          return 0;
+        }
+      };
+      try {
+        const ddl = args.schema.map((s) => run({ sql: s, bindings: [] }));
+        for (const s of args.prefill) run(s);
+        const dml = args.dml.map(run);
+        return { ddl, dml, errors, size: sql.databaseSize };
+      } finally {
+        meter.paused = false;
+      }
+    }
+
+    /** The CREATE statements this object's schema holds now, in creation order. */
+    async __meterSchema(): Promise<Array<{ type: string; name: string; tbl: string; sql: string }>> {
+      const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
+      meter.paused = true;
+      try {
+        return ctx.storage.sql
+          .exec(`SELECT type, name, tbl_name AS tbl, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid`)
+          .toArray() as Array<{ type: string; name: string; tbl: string; sql: string }>;
+      } finally {
+        meter.paused = false;
+      }
+    }
+  };
+  const proto = (Base as unknown as { prototype: Record<string, unknown> }).prototype;
+  for (const name of Object.getOwnPropertyNames(proto)) {
+    if (name === "constructor") continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, name);
+    if (!desc || typeof desc.value !== "function") continue;
+    const orig = desc.value as (...a: unknown[]) => unknown;
+    Object.defineProperty(Metered.prototype, name, {
+      configurable: true,
+      writable: true,
+      value: function (this: object, ...args: unknown[]) {
+        const outer = als.getStore();
+        if (outer && outer.self === this) return orig.apply(this, args);
+        const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
+        const obj = ctx.id.toString();
+        const store: EntryContext = {
+          self: this,
+          obj,
+          entry: name,
+          entryId: ++entrySeq,
+          label: labelOf(name, args),
+        };
+        const done = () => learnIdentity(obj, ctx.storage);
+        const result = als.run(store, () => orig.apply(this, args));
+        if (result instanceof Promise) return result.finally(done);
+        done();
+        return result;
+      },
+    });
+  }
+  return Metered as unknown as T;
+}
+
+function identityOf(storage: DurableObjectStorage): { env?: string; role?: string; key?: string } {
+  try {
+    // A run object is named by its run record (see `RUN_KEY`).
+    const run = storage.kv.get<{ id?: string; env?: string }>("run");
+    if (run !== undefined) return run.id === undefined ? {} : { env: run.env, role: "run", key: run.id };
+    // Every other object's identity is JSON on its format row.
+    const format = storage.sql.exec(`SELECT * FROM _rm_meta WHERE key = 'format_version'`).toArray()[0]?.object;
+    if (format === undefined || format === null) return {};
+    const o = JSON.parse(String(format)) as { env?: string; role?: string; key?: string };
+    return o.env === undefined ? {} : { env: o.env, role: o.role, key: o.key };
+  } catch {
+    return {};
+  }
+}
+
+/** Read and keep an object's identity once it has one, uncounted. */
+function learnIdentity(obj: string, storage: DurableObjectStorage): void {
+  const known = meter.objects.get(obj);
+  if (known?.role !== undefined) return;
+  meter.paused = true;
+  try {
+    const ident = identityOf(storage);
+    if (ident.role !== undefined) meter.objects.set(obj, { obj, ...ident });
+  } catch {
+    // Storage deleted or unreadable: identity stays unknown.
+  } finally {
+    meter.paused = false;
+  }
+}
+
+function instrument(ctx: DurableObjectState): void {
+  const obj = ctx.id.toString();
+  const storage = ctx.storage as unknown as Record<string, unknown>;
+  const sql = ctx.storage.sql as unknown as Record<string, unknown>;
+  const exec = (sql.exec as (...a: unknown[]) => SqlStorageCursor<Record<string, SqlStorageValue>>).bind(sql);
+  const context = () => als.getStore();
+  Object.defineProperty(sql, "exec", {
+    configurable: true,
+    value: (query: string, ...bindings: unknown[]) => {
+      if (meter.paused) return exec(query, ...bindings);
+      const c = classifySql(query);
+      if (c.kind === "DDL" && meter.ddlRewrite) query = meter.ddlRewrite(query);
+      // Creating an object starts with `_rm_meta` and ends with the version
+      // write; everything
+      // between is schema creation. A lazy table created later is DDL, which
+      // counts as schema on its own.
+      if (c.kind === "DDL" && c.ddl === "table" && c.table === "_rm_meta") {
+        meter.schemaOpen.add(obj);
+      }
+      // `metaSet` and `DELETE ... WHERE key = ?` bind the key first; a key
+      // written as a literal is read from the text.
+      const metaKey =
+        c.table !== "_rm_meta" || (c.kind !== "INSERT" && c.kind !== "DELETE")
+          ? undefined
+          : /VALUES \(\?|key = \?/i.test(query) && typeof bindings[0] === "string"
+            ? (bindings[0] as string)
+            : (/'(\w+)'/.exec(query)?.[1] ?? undefined);
+      const schema = meter.schemaOpen.has(obj) || c.kind === "DDL";
+      const cursor = exec(query, ...bindings);
+      const ec = context();
+      meter.record({
+        obj,
+        entry: ec?.obj === obj ? ec.entry : "(outside)",
+        entryId: ec?.obj === obj ? ec.entryId : 0,
+        label: ec?.obj === obj ? ec.label : undefined,
+        mark: ec?.obj === obj ? ec.mark : undefined,
+        schema,
+        kind: c.kind,
+        table: c.table,
+        ddl: c.ddl,
+        metaKey,
+        sql: query,
+        bindings,
+        cursor,
+      });
+      if (metaKey === "format_version") meter.schemaOpen.delete(obj);
+      return cursor;
+    },
+  });
+  instrumentKv(ctx, obj, context);
+  instrumentAsyncKv(ctx, obj, context);
+  for (const op of ["setAlarm", "deleteAlarm", "deleteAll"] as const) {
+    const fn = (storage[op] as (...a: unknown[]) => Promise<unknown>).bind(storage);
+    Object.defineProperty(storage, op, {
+      configurable: true,
+      value: (...args: unknown[]) => {
+        const ec = context();
+        let dropped: number | undefined;
+        if (op === "deleteAll") {
+          meter.paused = true;
+          try {
+            dropped = countStoredRows(ctx.storage.sql) + [...ctx.storage.kv.list()].length;
+          } finally {
+            meter.paused = false;
+          }
+        }
+        meter.record({
+          obj,
+          entry: ec?.obj === obj ? ec.entry : "(outside)",
+          entryId: ec?.obj === obj ? ec.entryId : 0,
+          label: ec?.obj === obj ? ec.label : undefined,
+          mark: ec?.obj === obj ? ec.mark : undefined,
+          schema: false,
+          kind: op,
+          table: op === "deleteAll" ? "(storage)" : "(alarm)",
+          sql: op,
+          dropped,
+        });
+        return fn(...args);
+      },
+    });
+  }
+}
+
+/**
+ * Count the asynchronous `put` and `delete` (see the header): a row per key.
+ * Reads are not counted, as no billed scenario makes one on a path it counts.
+ */
+function instrumentAsyncKv(ctx: DurableObjectState, obj: string, context: () => EntryContext | undefined): void {
+  const storage = ctx.storage as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  for (const op of ["put", "delete"] as const) {
+    const fn = storage[op]!.bind(storage);
+    Object.defineProperty(storage, op, {
+      configurable: true,
+      value: (...args: unknown[]) => {
+        if (!meter.paused) {
+          const keys =
+            typeof args[0] === "string"
+              ? [args[0]]
+              : Array.isArray(args[0])
+                ? (args[0] as string[])
+                : Object.keys(args[0] as Record<string, unknown>);
+          const ec = context();
+          for (const key of keys) {
+            meter.record({
+              obj,
+              entry: ec?.obj === obj ? ec.entry : "(outside)",
+              entryId: ec?.obj === obj ? ec.entryId : 0,
+              label: ec?.obj === obj ? ec.label : undefined,
+              mark: ec?.obj === obj ? ec.mark : undefined,
+              schema: false,
+              kind: op,
+              table: "(kv)",
+              sql: `async ${op} ${key}`,
+              kv: { written: 1, read: 0 },
+            });
+          }
+        }
+        return fn(...args);
+      },
+    });
+  }
+}
+
+/** Count the object's key-value operations (see the header). */
+function instrumentKv(ctx: DurableObjectState, obj: string, context: () => EntryContext | undefined): void {
+  const real = ctx.storage.kv;
+  const record = (kind: StatementKind, key: string, kv: { written: number; read: number }, extra: Partial<MeterEvent> = {}) => {
+    if (meter.paused) return;
+    const ec = context();
+    const { table, metaKey } = kvTable(key);
+    meter.record({
+      obj,
+      entry: ec?.obj === obj ? ec.entry : "(outside)",
+      entryId: ec?.obj === obj ? ec.entryId : 0,
+      label: ec?.obj === obj ? ec.label : undefined,
+      mark: ec?.obj === obj ? ec.mark : undefined,
+      schema: false,
+      kind,
+      table,
+      metaKey,
+      sql: `${kind} ${key}`,
+      kv,
+      ...extra,
+    });
+  };
+  const wrapped: SyncKvStorage = {
+    get<T>(key: string): T | undefined {
+      const value = real.get<T>(key);
+      record("get", key, { written: 0, read: value === undefined ? 0 : 1 });
+      return value;
+    },
+    list<T>(options?: SyncKvListOptions): Iterable<[string, T]> {
+      const counted = { written: 0, read: 0 };
+      record("list", options?.prefix ?? "", counted);
+      const entries = real.list<T>(options);
+      return (function* () {
+        for (const entry of entries) {
+          counted.read++;
+          yield entry;
+        }
+      })();
+    },
+    put<T>(key: string, value: T): void {
+      let before: Record<string, unknown> | undefined;
+      if (key === "run") {
+        meter.paused = true;
+        try {
+          before = real.get<Record<string, unknown>>(key);
+        } finally {
+          meter.paused = false;
+        }
+      }
+      real.put(key, value);
+      record("put", key, { written: 1, read: 0 }, key === "run" ? { before, after: structuredClone(value) as Record<string, unknown> } : {});
+    },
+    delete(key: string): boolean {
+      const existed = real.delete(key);
+      record("delete", key, { written: existed ? 1 : 0, read: 0 });
+      return existed;
+    },
+  };
+  Object.defineProperty(ctx.storage, "kv", { configurable: true, value: wrapped });
+}

@@ -80,6 +80,13 @@ export interface AppRecord {
   updatedAt: number;
   /** True when a Vercel protection bypass secret is on file for the app. */
   hasBypass: boolean;
+  /**
+   * True while a registration that changed the manifest has not confirmed
+   * the steps that follow it: pushing queue limits, arming schedules, and
+   * waking the runs parked for its tasks. The next registration of the app
+   * does them again.
+   */
+  settling?: boolean;
 }
 
 /** Where a task lives, resolved from the registry. */
@@ -114,6 +121,15 @@ export interface PassBegin {
     concurrencyKey?: string;
     rootId?: string;
     env: string;
+    /** The schedule tick the run is for, in epoch ms. Absent on a run no schedule made. */
+    schedule?: {
+      id: string;
+      key: string;
+      externalId?: string;
+      scheduledAt: number;
+      lastScheduledAt?: number;
+      timezone?: string;
+    };
   };
   initialMetadata: Record<string, string>;
   /** Engine clock at dispatch. Tests move it; the app follows the offset. */
@@ -122,7 +138,12 @@ export interface PassBegin {
 
 export type PassFrame =
   | { t: "hello"; deploymentId?: string; region?: string; sdk?: string; deadline?: number; instance?: string }
-  | { t: "step"; entry: MemoEntry }
+  /**
+   * A memo write. `at` is the app's clock when it was made, which is when the
+   * execution it settles ended: the engine closes that execution's span in
+   * the same write.
+   */
+  | { t: "step"; entry: MemoEntry; at: number }
   | { t: "span"; span: SpanEvent }
   | { t: "log"; level: LogLevel; message: string; data?: string }
   | { t: "metadata"; op: "set" | "append"; key: string; value: string }

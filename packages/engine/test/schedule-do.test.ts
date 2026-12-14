@@ -2,7 +2,7 @@
  * Schedule tests cover interval and cron ticks, expired backlog ticks,
  * deactivation, and Date payload delivery.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import { parseDuration, queryRuns, scheduleDOName, type ScheduleState } from "../src/index";
@@ -55,6 +55,24 @@ async function pollRuns(
 }
 
 describe("schedule DO", () => {
+  it("an advance retried after one that deleted the alarm and was cut off still fires the tick", async () => {
+    const s = scheduleStub("retried");
+    await s.configureSchedule({
+      env: testEnv,
+      key: "retried",
+      taskId: "tick-log",
+      queue: "tick-log",
+      everyMs: parseDuration("15m"),
+      active: true,
+    });
+    // What an advance leaves when its isolate is replaced after it deleted
+    // the alarm and before the wake ran: no alarm, and no lost-alarm mark.
+    await runInDurableObject(s as unknown as DurableObjectStub, (_i, state) => state.storage.deleteAlarm());
+    await s.advanceClock(parseDuration("16m"));
+    const rows = await pollRuns("tick-log", (r) => r.some((x) => x.status === "completed"));
+    expect(rows.filter((r) => r.status === "completed")).toHaveLength(1);
+  });
+
   it("an interval schedule fires on advance and carries a Date scheduledAt", async () => {
     const s = scheduleStub("heartbeat");
     const state = await s.configureSchedule({

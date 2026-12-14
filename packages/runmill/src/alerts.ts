@@ -11,6 +11,8 @@
  *       { on: "run.failed",      channels: ["ops"], throttle: "1h" },
  *       { on: "schedule.missed", channels: ["ops", "team"] },
  *       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+ *       { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
+ *       { on: "task.missing",    channels: ["ops"], throttle: "1h" },
  *     ],
  *   }
  *
@@ -66,6 +68,13 @@ export function formatAlertText(delivery: AlertDelivery): string {
       return `${prefix} run failed: ${e.taskId}. ${e.error.name}: ${e.error.message} (run ${e.runId})`;
     }
     case "schedule.missed": {
+      if (e.reason === "payload-missing") {
+        return (
+          `${prefix} schedule "${e.scheduleId}" fired nothing for ${e.missedTicks} tick(s): its payload copy in R2 is gone. ` +
+          `Its ticks fire nothing until the schedule is updated with a payload. ` +
+          `last missed ${new Date(e.lastMissedAt).toISOString()}`
+        );
+      }
       const overdue =
         e.overdueMs === undefined ? "" : ` and is ${humanDuration(e.overdueMs)} overdue`;
       return (
@@ -82,6 +91,56 @@ export function formatAlertText(delivery: AlertDelivery): string {
         );
       }
       return `${prefix} queue "${e.queue}" has ${e.depth} pending run(s), at or above ${e.threshold}`;
+    }
+    case "run.drifted": {
+      const what =
+        e.kind === "missing"
+          ? `no longer reaches ${e.stepIds.map((id) => `"${id}"`).join(", ")}`
+          : `reaches ${e.stepIds.map((id) => `"${id}"`).join(", ")} in a different order`;
+      // The engine names the version before the run's latest change up to
+      // this pass, so the two match only when the run had seen one version.
+      const versions =
+        e.codeVersion !== undefined && e.previousCodeVersion !== undefined && e.codeVersion !== e.previousCodeVersion
+          ? ` after the code changed from ${e.previousCodeVersion} to ${e.codeVersion}`
+          : e.codeVersion !== undefined && e.codeVersion === e.previousCodeVersion
+            ? ` on version ${e.codeVersion}, the only code this run had run on: look for a step id or branch that depends on time, randomness, or an outside read`
+            : e.codeVersion !== undefined
+              ? ` on version ${e.codeVersion}`
+              : "";
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} ${delivery.count} more "${e.taskId}" run(s) drifted (${e.kind}) in the last ${window} ` +
+          `(latest: run ${e.runId})`
+        );
+      }
+      return `${prefix} replay drift: "${e.taskId}" ${what}${versions}. Pass ${e.pass} of run ${e.runId}.`;
+    }
+    case "task.missing": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} "${e.taskId}" went missing on ${delivery.count} more queue shard(s) in the last ${window} ` +
+          `(latest: queue "${e.queue}")`
+        );
+      }
+      return (
+        `${prefix} runs of "${e.taskId}" on queue "${e.queue}" are parked as pending-version: ` +
+        `nothing deployed serves the task. They resume when a deploy or an app serves it again.`
+      );
+    }
+    case "engine.fault": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} the engine corrected ${delivery.count} more ${e.kind} fault(s) on queue "${e.queue}" ` +
+          `in the last ${window} (latest: ${e.detail})`
+        );
+      }
+      return (
+        `${prefix} engine fault on queue "${e.queue}" (${e.kind}), corrected: ${e.detail}. ` +
+        `This should never happen; please report it.`
+      );
     }
     case "test":
       return `${prefix} test alert. Delivery succeeded.`;

@@ -22,7 +22,13 @@ export interface MemoEntry {
   /** Plain step id, for diagnostics and drift messages. */
   id: string;
   kind: StepKind;
-  /** Encounter order recorded when the entry was created, used for drift warnings. */
+  /**
+   * Position at which the pass that created the entry reached it, used to
+   * judge order drift. -1 marks a child or batch token created ahead of its
+   * await. `UNORDERED_SEQ` plus the position marks an entry created while the
+   * body was running operations concurrently, whose position depends on which
+   * of them settled first and so says nothing about the code.
+   */
   seq: number;
   /**
    * `completed` stores a cached result. `failed` is terminal after a step
@@ -42,6 +48,13 @@ export interface MemoEntry {
   /** Whether `AbortRunError` stopped retries for this entry. */
   aborted?: boolean;
   createdAt: number;
+  /**
+   * The run's body attempt count when the entry was created: how many times
+   * the body had thrown outside a step by then. A body retry may take a
+   * different path than the attempt before it, so drift is judged only
+   * between entries of the attempt that is running. Absent reads as 0.
+   */
+  bodyAttempt?: number;
 }
 
 /**
@@ -131,6 +144,76 @@ export type ChildResult =
   | { ok: true; output: unknown }
   | { ok: false; error: { name: string; message: string } };
 
+/** Options of a `triggerAndWait` made in a task body. */
+export interface TriggerAndWaitOptions {
+  /**
+   * Names the call within the run body in place of its payload, so a replay
+   * finds the same child whatever the payload is on that pass. The child is
+   * always this run's own: the key does not reach the queue, and another run
+   * that uses the same key gets a child of its own.
+   */
+  idempotencyKey?: string;
+}
+
+/**
+ * What the run object hosting a pass tells the SDK's calls from its body.
+ *
+ * `chain` is the count to send on a call that can start a run inside it
+ * (`enqueue`), one more than the run's own (see `DISPATCH_CHAIN_MAX`), read
+ * when the call is made. It reaches the SDK whatever env the body triggers
+ * with, which is why it rides on the context and not on a binding.
+ *
+ * `recordChild` writes a child a body trigger started on the run, from the
+ * queue's reply. A queue told so (`recordOnParent: false`) does not call the
+ * parent back to record it, which would charge the parent's next call two
+ * levels more depth for every trigger a body makes in a loop.
+ */
+export interface EngineLink {
+  chain(): number;
+  recordChild(child: { runId: RunId; taskId: string; createdAt: number }): void;
+}
+
+/** The run a `trigger` inside a task body started, as its memo entry records it. */
+export interface TriggeredChild {
+  runId: RunId;
+  /** True when the queue answered the call with a run that already existed. */
+  deduplicated: boolean;
+}
+
+/**
+ * What names a `trigger` inside its scope: the caller's idempotency key when
+ * it gave one, and otherwise the payload, serialized.
+ */
+export type TriggerIdentity = { idempotencyKey: string } | { payload: string };
+
+/**
+ * Record a `trigger` made inside a task body, so every pass, and every
+ * attempt of a step, that makes the same call gets the same child.
+ *
+ * A call is identified within its scope, which is the run body or the step
+ * the call is inside, by its task id and either the caller's idempotency key
+ * or the payload's digest and the call's occurrence among identical calls in
+ * that scope during this execution, so concurrent branches that reach their
+ * triggers in a different order than an earlier attempt still each find
+ * their own child. In the run body, a call whose payload matches nothing
+ * recorded takes the first recorded call of its task in order while the body
+ * has been sequential so far in the pass (its payload changed), and is
+ * otherwise a new child; see "Which recorded entry a call in the run body
+ * takes" in the executor. `start` creates the child and is told the key its
+ * run id derives from (see `deriveTriggeredRunId`).
+ *
+ * In the run body the call is recorded in the memo once `start` answers, and
+ * a pass that finds it recorded skips `start`. Inside a step nothing is
+ * recorded, because the step's own result is, and every attempt of the step
+ * derives the same key, so a retried step asks for the same children. A throw
+ * from `start` records nothing and reaches the caller as it is.
+ */
+export type RecordTrigger = (
+  taskId: string,
+  identity: TriggerIdentity,
+  start: (childKey: string) => Promise<TriggeredChild>
+) => Promise<TriggeredChild>;
+
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 export interface LoggerApi {
@@ -169,8 +252,7 @@ export interface RunInfo {
   concurrencyKey?: string;
   /**
    * Top of this run's parent chain. A run with no parent is its own root.
-   * Unset for a run whose parent recorded no root, which is any run started
-   * before storage v11.
+   * Unset for a run whose parent recorded no root.
    */
   rootId?: string;
 }
@@ -180,11 +262,43 @@ export interface EnvironmentInfo {
   isProduction: boolean;
 }
 
+/**
+ * The schedule tick a run was created for. Set on every run a schedule
+ * created, code-defined or dynamic, and kept by a replay of one.
+ */
+export interface ScheduleInfo {
+  /** Schedule id: a dynamic schedule's `id`, or a code-defined schedule's task id. */
+  id: string;
+  /**
+   * The schedule's key: a code-defined schedule's id, or `<task id>::<id>`
+   * for a dynamic one. `runs.list({ scheduleKey: ctx.schedule.key })` lists
+   * this schedule's runs.
+   */
+  key: string;
+  /** Owner label of a dynamic schedule, when it has one. */
+  externalId?: string;
+  /** The tick this run is for. */
+  scheduledAt: Date;
+  /** The tick before this one that fired. Undefined on the schedule's first run. */
+  lastScheduledAt?: Date;
+  timezone?: string;
+}
+
 /** A source accepted by `stream()`. Chunks are delivered live and persisted. */
 export type StreamSource =
   | ReadableStream<unknown>
   | AsyncIterable<unknown>
   | Iterable<unknown>;
+
+/** A schedule tick as it travels to a pass: `ScheduleInfo` with epoch ms times. */
+export interface ScheduleTickInfo {
+  id: string;
+  key: string;
+  externalId?: string;
+  scheduledAt: number;
+  lastScheduledAt?: number;
+  timezone?: string;
+}
 
 export interface TaskContext<Env = unknown> {
   step: StepApi;
@@ -194,6 +308,11 @@ export interface TaskContext<Env = unknown> {
   run: RunInfo;
   /** Which environment this run executes in. */
   environment: EnvironmentInfo;
+  /**
+   * The schedule tick this run is for. Undefined on a run that no schedule
+   * created.
+   */
+  schedule?: ScheduleInfo;
   /** Writes to the stored run log, Workers Logs, and `wrangler tail`. */
   logger: LoggerApi;
   /**
@@ -214,8 +333,12 @@ export interface TaskContext<Env = unknown> {
   /**
    * Spawn a child run and release the parent's queue slot until the child
    * settles. The spawn is memoized, so replay does not create another child.
+   * The call is identified in the run body by its task and its
+   * `idempotencyKey` when it has one, otherwise by its task, its payload and
+   * its count among identical calls, never by its order (see
+   * `TriggerAndWaitOptions`).
    */
-  triggerAndWait(taskId: string, payload: unknown): Promise<ChildResult>;
+  triggerAndWait(taskId: string, payload: unknown, options?: TriggerAndWaitOptions): Promise<ChildResult>;
   /**
    * Stream every member into one batch object, seal it, and park until the
    * whole batch settles. The parent wakes once, whatever the member count,
@@ -235,6 +358,14 @@ export interface TaskContext<Env = unknown> {
   batchTrigger(
     items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
   ): Promise<BatchTriggerResult>;
+  /**
+   * Record a child started without waiting, so replay hands back the same
+   * run (see `RecordTrigger`). This one records calls the run body makes;
+   * a call inside a `step.do` body uses the step's own, which the SDK reads
+   * with `stepRecordTrigger`. The SDK's `task.trigger` calls these; a task
+   * body has no reason to.
+   */
+  recordTrigger?: RecordTrigger;
 }
 
 /**
@@ -250,20 +381,82 @@ export type ResidentWaitResult =
   | { type: "failed"; error: SerializedError }
   | { type: "detach" };
 
-export type ReplayOutcome =
-  | { type: "completed"; output: string; runAttempts: number }
-  | { type: "failed"; error: SerializedError; aborted: boolean; runAttempts: number }
-  | {
-      type: "suspended";
-      reason: SuspendReason;
-      /** Memo key for the parked operation. Run retries omit it. */
-      key?: string;
-      /** Replay time. Tokens without a timeout omit it and require an external wake. */
-      resumeAt?: number;
-      runAttempts: number;
-      /** Task body error that ended this attempt. Only `run-retry` carries one. */
-      error?: SerializedError;
-    };
+/**
+ * How a pass showed that the task's code changed shape under the run.
+ *
+ * - `reordered`: a recorded step or wait was reached at a different position
+ *   than the pass that recorded it reached it at. A step inserted ahead of
+ *   recorded work shows up this way too, because everything after it moves.
+ * - `missing`: the pass moved on to new work, or finished, without reaching
+ *   steps or waits that earlier passes recorded. The code no longer contains
+ *   them, or no longer takes the path to them.
+ */
+export type ReplayDriftKind = "reordered" | "missing";
+
+/** Most step ids one drift finding names. `count` keeps the true total. */
+export const MAX_DRIFT_STEP_IDS = 20;
+
+/**
+ * Offset added to `MemoEntry.seq` for an entry created while the body ran
+ * operations concurrently. The position is kept under the offset so entries
+ * still sort in the order they were created. No run reaches this many
+ * operations.
+ */
+export const UNORDERED_SEQ = 2 ** 30;
+
+/**
+ * Passes in a row on which a call in the run body of one call site may start
+ * a new child, without reaching the one the pass before it started, before
+ * the run fails rather than start another. Only concurrent code can do that,
+ * because a sequential body matches a changed payload by its order: there, a
+ * payload computed afresh on every pass does it on every pass, and would
+ * otherwise wait on new children forever, or start them forever. A deploy
+ * that changes the payload does it once, so two deploys during one wait
+ * still pass. A waited spawn (`triggerAndWait`, `batchTriggerAndWait`) is
+ * stopped before it starts the next child; a `trigger` or `batchTrigger`,
+ * which nothing waits on, at the end of the pass that started it. See
+ * `boundSpawnMiss` and `linkMisses` in the executor.
+ */
+export const MAX_SPAWN_MISSES = 3;
+
+/**
+ * One kind of drift a pass observed. Results are still matched by id and the
+ * run still proceeds; this is a report, never a decision.
+ */
+export interface ReplayDrift {
+  kind: ReplayDriftKind;
+  /** Distinct step ids involved, in the order the pass met them, capped at `MAX_DRIFT_STEP_IDS`. */
+  stepIds: string[];
+  /** Memo entries involved, which can exceed `stepIds` when an id repeats or the list is capped. */
+  count: number;
+}
+
+/** What every outcome may carry besides its own fields. */
+interface OutcomeReport {
+  /**
+   * Drift this pass observed, at most one finding per kind. Absent on a pass
+   * that replayed the memo the way it was recorded. An app pass carries it in
+   * its outcome frame.
+   */
+  drift?: ReplayDrift[];
+}
+
+export type ReplayOutcome = OutcomeReport &
+  (
+    | { type: "completed"; output: string; runAttempts: number }
+    | { type: "failed"; error: SerializedError; aborted: boolean; runAttempts: number }
+    | {
+        type: "suspended";
+        reason: SuspendReason;
+        /** Memo key for the parked operation. Run retries omit it. */
+        key?: string;
+        /** Replay time. Tokens without a timeout omit it and require an external wake. */
+        resumeAt?: number;
+        runAttempts: number;
+        /** Task body error that ended this attempt. Only `run-retry` carries one. */
+        error?: SerializedError;
+      }
+  );
 
 export interface ReplayOptions<P = unknown, Env = unknown> {
   run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;
@@ -281,6 +474,19 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
   /** Task body failures recorded before this pass. */
   runAttempts?: number;
   /**
+   * The id of the code this pass runs (the Worker version, or the app's
+   * deployment), when the host knows it. A call the body records notes it,
+   * so a later pass can tell a call recorded by other code from one this
+   * code made (see "Which recorded entry a call in the run body takes" in
+   * the executor). Opaque: compared for equality only.
+   */
+  codeVersion?: string;
+  /**
+   * The run object hosting this pass, for the SDK's calls from the body (see
+   * `EngineLink`). Only a pass that runs inside the engine has one.
+   */
+  link?: EngineLink;
+  /**
    * Values for `ctx.run` and `ctx.environment`. Unit tests may omit them, in
    * which case the executor creates local placeholder values.
    */
@@ -295,6 +501,8 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
     concurrencyKey?: string;
     rootId?: string;
     env: string;
+    /** The schedule tick the run is for, in epoch ms. */
+    schedule?: ScheduleTickInfo;
   };
   /**
    * Persisted SuperJSON metadata at the start of the pass. Reads also include

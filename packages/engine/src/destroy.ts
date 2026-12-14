@@ -1,11 +1,9 @@
 /**
  * Retiring an environment is a walk over every object it owns, and that walk
- * does not fit in a request. A Worker request may make 1,000 subrequests and a
- * run costs about two, so the inline version this replaces cleared roughly 450
- * runs and then died, with no summary and no cursor: the response could not
- * even say how far it got.
+ * does not fit in a request: a Worker request may make 1,000 subrequests and a
+ * run costs about two.
  *
- * Storage v20 gives the walk an object of its own, `${env}:destroyer:hub`,
+ * The walk has an object of its own, `${env}:destroyer:hub`,
  * which is the same answer batches and bulk actions already use for work whose
  * size a caller should not have to hold a request open for. The object records
  * what it has to do, does a bounded slice of it per alarm tick, and re-arms
@@ -38,6 +36,14 @@ export const DESTROY_SCAN_PAGE = 200;
  * background work from the outside.
  */
 export const DESTROY_FANOUT = 10;
+
+/**
+ * Rows an environment destroy deletes from one index or tag object per call,
+ * when the object also holds rows outside the window and cannot be wiped
+ * whole. Each deleted row is a billed write, so one call stays bounded and the
+ * walk comes back for the rest, on the next tick if this one's calls are spent.
+ */
+export const DESTROY_ROWS_PER_CALL = 1_000;
 
 /**
  * Durable Object calls one tick may make.
@@ -91,8 +97,8 @@ export const DESTROY_FAIL_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 
 /**
  * How far back the walk reads run index buckets when the caller names no
- * window. Runs that last changed before it are not found and age out on
- * retention instead.
+ * window. Runs listed before it are not found and age out on retention
+ * instead.
  */
 export const DESTROY_DEFAULT_WINDOW = "90d";
 
@@ -102,13 +108,18 @@ export const DESTROY_DEFAULT_WINDOW = "90d";
  *
  * - `pausing` stops dispatch everywhere before anything is deleted.
  * - `runs` walks the index window and destroys every run it names, collecting
- *   the tags and waitpoint tokens only the runs themselves know about.
- * - `tokens` and `tags` wipe what that walk collected.
+ *   the tags its index rows carry and the waitpoint tokens only the runs
+ *   themselves know about. A run's rows stay until the phases below, so a
+ *   walk cut off partway still finds every run it did not finish.
+ * - `tokens` wipes the token objects that walk collected; `tags` deletes the
+ *   window's rows from the tag objects, and wipes a tag object left empty.
  * - `schedules` deactivates each schedule before wiping it, so a tick that is
  *   already due cannot enqueue work into the queues wiped next.
  * - `queues` wipes the queue shards, after the runs, so nothing re-dispatched a
  *   run mid-deletion.
- * - `index` wipes the bucket-shard objects the run walk read.
+ * - `index` wipes the bucket-shard objects whose hour the window covers, and
+ *   deletes the window's rows from those of the one or two hours the window's
+ *   edges fall in, up to eight objects with four shards.
  * - `objects` wipes the alert hub last, because it holds the only enumeration
  *   of the environment's schedules, together with the waitpoint, batch, and
  *   bulk directories and the objects they list.
@@ -137,10 +148,14 @@ export interface DestroyCounts {
   /** Queue shards that held state. Every known shard is paused and wiped. */
   queues: number;
   schedules: number;
+  /** Tag objects wiped: those left with no row once the window's rows went. */
   tags: number;
   /** Waitpoint token objects reached through the runs parked on them. */
   tokens: number;
-  /** Index objects wiped, which is every bucket and shard in the window. */
+  /**
+   * Index objects wiped: every bucket and shard whose hour the window covers,
+   * and one at the window's edge that is left with no row.
+   */
   indexBuckets: number;
   batches: number;
   bulks: number;
@@ -156,7 +171,7 @@ export interface DestroyProgress {
   /** Run ids the index walk has named so far. */
   matched: number;
   destroyed: DestroyCounts;
-  /** Inclusive `updatedAt` bounds the run walk covers. */
+  /** Inclusive `listedAt` bounds the run walk covers. */
   since: number;
   until: number;
   /**

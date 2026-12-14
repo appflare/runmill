@@ -23,10 +23,22 @@ export class MemoryMemoStore implements MemoStore {
  * the token is complete, timed out, or does not exist.
  * `resultJson` is the SuperJSON-encoded completion payload.
  */
-export function completeToken(store: MemoStore, tokenId: string, resultJson: string): boolean {
+export function completeToken(
+  store: MemoStore,
+  tokenId: string,
+  resultJson: string,
+  /** Complete only the entry under this memo key. */
+  key?: string
+): boolean {
   const entry = store
     .all()
-    .find((e) => e.kind === "token" && e.tokenId === tokenId && e.status === "pending");
+    .find(
+      (e) =>
+        e.kind === "token" &&
+        e.tokenId === tokenId &&
+        e.status === "pending" &&
+        (key === undefined || e.key === key)
+    );
   if (!entry) return false;
   store.put({ ...entry, status: "completed", result: resultJson, resumeAt: undefined });
   return true;

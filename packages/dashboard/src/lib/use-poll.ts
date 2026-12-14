@@ -21,7 +21,12 @@ function documentHidden(): boolean {
  * document is hidden, and becoming visible again fetches immediately, so a
  * backgrounded dashboard costs nothing and a foregrounded one is never stale.
  */
-export function usePoll<T>(fn: () => Promise<T>, deps: unknown[], intervalMs = 5000): PollState<T> {
+export function usePoll<T>(
+  fn: () => Promise<T>,
+  deps: unknown[],
+  /** Time between rounds. `null` fetches once per change of `deps` and on `refresh`. */
+  intervalMs: number | null = 5000
+): PollState<T> {
   const [data, setData] = useState<T | undefined>(undefined);
   const [error, setError] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
@@ -31,15 +36,16 @@ export function usePoll<T>(fn: () => Promise<T>, deps: unknown[], intervalMs = 5
 
   useEffect(() => authStore.subscribe(() => setTick((t) => t + 1)), []);
 
-  // Reconnect the loop on the first visible frame after a hidden stretch.
+  // Reconnect the loop on the first visible frame after a hidden stretch. A
+  // one-shot fetch has no loop to reconnect.
   useEffect(() => {
-    if (typeof document === "undefined") return;
+    if (typeof document === "undefined" || intervalMs === null) return;
     const onVisibility = () => {
       if (!documentHidden()) setTick((t) => t + 1);
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
+  }, [intervalMs]);
 
   // biome-ignore lint: deps are the caller's cache key
   useEffect(() => {
@@ -58,7 +64,7 @@ export function usePoll<T>(fn: () => Promise<T>, deps: unknown[], intervalMs = 5
         if (!cancelled) {
           setLoading(false);
           // A hidden tab schedules nothing; visibilitychange restarts the loop.
-          if (!documentHidden()) timer = setTimeout(load, intervalMs);
+          if (intervalMs !== null && !documentHidden()) timer = setTimeout(load, intervalMs);
         }
       }
     };

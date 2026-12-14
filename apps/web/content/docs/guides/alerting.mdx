@@ -22,6 +22,8 @@ export const Runmill = createRunmill({
       { on: "run.failed",      channels: ["ops"], throttle: "1h" },
       { on: "schedule.missed", channels: ["ops", "team"] },
       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+      { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
+      { on: "task.missing",    channels: ["ops"], throttle: "1h" },
     ],
   },
 });
@@ -29,16 +31,83 @@ export const Runmill = createRunmill({
 
 ## Events
 
-Three event types exist:
+Six event types exist. The first five are about your runs, schedules and
+queues; the sixth, `engine.fault`, is about Runmill itself and is opt-in:
 
 - **`run.failed`.** Fires after Runmill exhausts retries and marks the run
   failed. A step that fails twice and succeeds on its third attempt does not
-  emit this event.
+  emit this event. Each channel gets it at least once per run, and almost
+  always exactly once: the alert hub remembers each run it delivered for an
+  hour and drops a repeat report from that run. A run's report is only
+  remembered once every channel has taken it (or queued it for retry), so a
+  hub restart mid-send means the run's retry is delivered rather than lost.
+  The cost is that the one channel whose send was in flight at the restart can
+  receive the alert twice; channels that had already taken it do not. On a
+  throttled rule, that retry is counted into the window's digest instead.
 - **`schedule.missed`.** Reports schedule ticks that Runmill dropped from an
   overdue backlog, and schedules the watchdog found overdue. This event does
   not require a run to exist.
 - **`queue.depth`.** Fires when a queue's pending depth crosses the rule's
   `threshold`.
+- **`run.drifted`.** Fires when a pass of a run takes a different path
+  through its recorded steps than the pass that recorded them, usually because
+  a deploy changed the task under a parked run. See
+  [Replay drift](#replay-drift).
+- **`task.missing`.** Fires when runs of a task start parking as
+  `pending-version` on a queue because nothing deployed serves the task. See
+  [Missing tasks](#missing-tasks).
+- **`engine.fault`.** Fires when the engine finds its own state inconsistent
+  and corrects it. Today the only kind is `queue.lane-record`: a queue shard's
+  periodic check found a lane record that disagreed with the queue's items.
+  It is never expected; each one is an engine bug worth reporting. Without a
+  rule for `engine.fault` the correction is still made and logged with
+  `console.error`, and nothing is sent.
+
+## Replay drift
+
+```ts
+{ on: "run.drifted", channels: ["ops"], throttle: "1h" }
+```
+
+The event carries `taskId`, `runId`, `kind` (`"reordered"` or `"missing"`),
+`stepIds` (at most 20), `pass`, and, when the run recorded them, the code
+version id that pass ran on as `codeVersion` and the one the run ran on before
+its latest version change as `previousCodeVersion`. A finding first seen a few
+passes after a deploy is still blamed on that deploy. The two are equal when
+the run had run on only one version by that pass; then the code did not
+change under it, and the step ids depend on something else, such as the time,
+randomness or an outside read. See
+[Replay drift](/docs/concepts/steps-and-waits#replay-drift) for what each kind
+means and when a pass is not judged.
+
+Runmill alerts once per new finding. A later pass that drifts the same way, on
+the same steps, updates the stored finding without alerting again. Throttling
+groups drift events by task id and kind, so a deploy that drifts many parked
+runs of one task sends one alert and then a digest.
+
+Delivery is best effort: the finding is stored on the run first, and the
+event is handed to the alert hub without holding the run back. If that handoff
+fails, the run still shows the finding, but no alert is sent for it.
+
+## Missing tasks
+
+```ts
+{ on: "task.missing", channels: ["ops"], throttle: "1h" }
+```
+
+A run whose task the deployed code does not register parks as
+`pending-version` on its queue shard (see
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover)).
+The first time a shard parks a run of a given task, it logs a warning naming
+the task and the queue and emits this event with `taskId`, `queue` (without a
+shard suffix), and the `runId` that parked. Later runs of the same task on
+that shard do not emit it again until the task has been served and goes
+missing once more. A sharded queue emits it once per shard, so throttling
+groups it by task id.
+
+The usual cause is a deploy that removed or renamed a task while runs of it
+were queued or parked, or an app that stopped registering a task. The runs
+resume on their own once a deploy or an app serves the task again.
 
 ## Queue depth
 
@@ -63,11 +132,17 @@ budget. A shard's event reports the base queue name, that shard's depth, and
 the per-shard threshold, so a sharded queue can alert more than once for one
 backlog.
 
+A shard checks the rule against the depth it samples for its depth chart. That
+count is taken again once it is as many milliseconds old as it is large (every
+10 seconds at 10,000, see [Limits](/docs/reference/limits)), so an alert can
+fire or clear up to that long after the crossing.
+
 ## Throttling
 
 Without `throttle`, Runmill sends every occurrence. With it, Runmill groups
-events by task id and error name. Different error names for the same task use
-separate groups.
+`run.failed` events by task id and error name, so different error names for the
+same task use separate groups. `run.drifted` events group by task id and drift
+kind, and `task.missing` events by task id.
 
 - The first occurrence in a window sends immediately.
 - Later occurrences are combined into one digest when the window closes. The
@@ -160,15 +235,42 @@ curl -X POST "https://myapp.com/admin/runmill/api/alerts/groups/0%3Asend-receipt
 
 ## Dead schedule watchdog
 
-Every reconciled schedule registers its next tick with the alert hub, and the
-hub sweeps that registry hourly. A schedule whose next tick is more than 30
-minutes past due has lost its own alarm. The hub then re-arms it, which fires
-the due tick and restores its recurrence.
+Every active schedule holds a lease with the alert hub: it tells the hub when
+to expect it to call again, and calls before then. A schedule renews its
+lease about once an hour (every 60 to 75 minutes, by an amount fixed per
+schedule, so leases taken together do not all end together), on the last tick
+before the lease runs out, so one that fires every minute calls the hub about
+once an hour, not sixty times. A
+schedule whose ticks are more than an hour apart renews on every tick. Pausing
+or deleting a schedule ends its lease; creating or resuming one starts it.
 
-Recovery runs whenever schedules are registered, with or without an alert rule.
-Only the notification depends on a rule: with a `schedule.missed` rule, the
-sweep also reports the schedule id and how overdue it was. A schedule that
-stays dead is reported at most once per sweep.
+The hub sweeps its leases every 15 minutes. A lease more than 15 minutes past
+its end belongs to a schedule that has lost its own alarm, or whose renewal
+did not reach the hub. The hub then kicks the schedule, which re-arms it and
+fires its latest due tick. A lost alarm is found between 15 and 105 minutes
+after the first tick it missed: up to 75 minutes for the lease to run out, the
+15-minute grace, and up to 15 minutes until the next sweep. A schedule whose
+ticks are more than 75 minutes apart is found 15 to 30 minutes after it.
+
+Recovery runs whenever schedules are registered, with or without an alert
+rule. Only the notification depends on a rule: with a `schedule.missed` rule,
+the hub reports a kicked schedule that had really lost its alarm. The
+schedule works out from its own state which ticks it did not fire on time:
+`missedTicks` counts all of them, including the one the kick fires late,
+`lastMissedAt` is the latest, and `overdueMs` is how late the first one was.
+If the kick's answer is lost, the schedule keeps those ticks and hands them to
+the next sweep's kick, 15 minutes later, which reports them. A schedule that
+was alive, and only failed to renew, is renewed and not reported. A paused or
+deleted schedule the hub still held is dropped.
+
+A schedule the hub cannot reach, or that does not answer within 15 seconds, is
+not reported at once. It is asked again on the next sweep, and reported on what
+the hub knows (one missed tick) only if that sweep cannot reach it either and
+nothing came from the schedule in between: 15 minutes after the hub first
+found it, and from then on at most once per sweep. An answer that arrives after
+the hub stopped waiting is usually still recorded. It can be lost if the hub
+object restarts first, so a schedule that is alive but slow to answer two
+sweeps in a row can still be reported once.
 
 ## Delivery, testing, and the activity log
 

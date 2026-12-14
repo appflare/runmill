@@ -6,6 +6,7 @@ import { env, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  ENGINE_FORMAT_VERSION,
   isBatchId,
   newBatchId,
   newRunId,
@@ -169,10 +170,80 @@ describe("HTTP handler", () => {
     const run = await pollRunDetail(runId, (r) => r.status === "completed");
     expect(superjson.parse(run.output!)).toEqual({ sent: true, to: "a@b.c" });
 
-    const list = await api(`/api/runs?task=send-receipt&status=completed&since=1h`);
-    const { runs } = (await list.json()) as { runs: Array<{ runId: string }> };
+    // The run's terminal index write is a duty sent after its status flips,
+    // so the listing can trail the run object by a moment.
+    const runs = await pollRunsList(`/api/runs?task=send-receipt&status=completed&since=1h`, (rows) =>
+      rows.some((r) => r.runId === runId)
+    );
     expect(runs.some((r) => r.runId === runId)).toBe(true);
   });
+
+  it("caps the runs list at 1,000 rows a request and pages on with `after`", async () => {
+    for (const limit of ["1001", "0", "2.5", "x"]) {
+      const res = await api(`/api/runs?since=1h&limit=${limit}`);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("from 1 to 1000");
+    }
+    expect((await api(`/api/runs?since=1h&after=nope`)).status).toBe(400);
+    // A window wider than one request's read budget (14 days is 1,008 index
+    // objects on this layout, against 800) is answered, not refused: a
+    // filter that matches nothing spends the budget and says where to read on.
+    const wide = await api(`/api/runs?since=14d&task=no-such-task`);
+    expect(wide.status).toBe(200);
+    const widePage = (await wide.json()) as { runs: unknown[]; next?: string };
+    expect(widePage.runs).toEqual([]);
+    expect(widePage.next).toMatch(/^\d+$/);
+    const rest = await api(`/api/runs?since=14d&task=no-such-task&after=${widePage.next}`);
+    expect(rest.status).toBe(200);
+    expect((await rest.json()) as { runs: unknown[]; next?: string }).toEqual({ runs: [] });
+
+    const key = `page-${crypto.randomUUID().slice(0, 8)}`;
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const res = await api("/api/tasks/send-receipt/trigger", {
+        method: "POST",
+        body: JSON.stringify({ payload: { orderId: `${key}-${i}`, to: "p@b.c" }, concurrencyKey: key }),
+      });
+      ids.push(((await res.json()) as { runId: string }).runId);
+    }
+    for (const id of ids) await pollRunDetail(id, (r) => r.status === "completed");
+    const all = await pollRunsList(`/api/runs?ckey=${key}&since=1h&status=completed`, (r) => r.length === 3);
+
+    // Two pages of two: the first carries `next`, the second, short, does not.
+    const first = (await (await api(`/api/runs?ckey=${key}&since=1h&status=completed&limit=2`)).json()) as {
+      runs: IndexRow[];
+      next?: string;
+    };
+    expect(first.runs.map((r) => r.runId)).toEqual(all.slice(0, 2).map((r) => r.runId));
+    expect(first.next).toBe(`${first.runs[1]!.listedAt}:${first.runs[1]!.runId}`);
+    const second = (await (
+      await api(`/api/runs?ckey=${key}&since=1h&status=completed&limit=2&after=${first.next}`)
+    ).json()) as { runs: IndexRow[]; next?: string };
+    expect(second.runs.map((r) => r.runId)).toEqual([all[2]!.runId]);
+    expect(second.next).toBeUndefined();
+
+    // A cursor that is a time alone, the kind a page the read budget cut
+    // short hands back, resumes below that time.
+    const below = (await (
+      await api(`/api/runs?ckey=${key}&since=1h&status=completed&after=${all[1]!.listedAt}`)
+    ).json()) as { runs: IndexRow[]; next?: string };
+    expect(below.runs.map((r) => r.runId)).toEqual(
+      all.filter((r) => r.listedAt < all[1]!.listedAt).map((r) => r.runId)
+    );
+    for (const bad of [
+      `${all[1]!.listedAt}:`,
+      `${all[1]!.listedAt}:nope`,
+      `${all[1]!.listedAt}:${all[1]!.runId}:`,
+      `${all[1]!.listedAt}:${all[1]!.runId}:${all[1]!.listedAt}`,
+      "-5",
+      "1.5",
+    ]) {
+      const res = await api(`/api/runs?since=1h&after=${encodeURIComponent(bad)}`);
+      expect(res.status, bad).toBe(400);
+      expect(((await res.json()) as { error: string }).error, bad).toContain("list again without after");
+    }
+  });
+
 
   it("filters the runs list by concurrency key", async () => {
     const key = `ckey-${crypto.randomUUID().slice(0, 8)}`;
@@ -200,6 +271,31 @@ describe("HTTP handler", () => {
 
     const none = await listRuns(`/api/runs?ckey=${key}-nobody&since=1h`);
     expect(none).toHaveLength(0);
+  });
+
+  it("scopes an idempotency key sent to the trigger route to its task", async () => {
+    const key = `route:${crypto.randomUUID()}`;
+    const trigger = (task: string, payload: unknown) =>
+      api(`/api/tasks/${task}/trigger`, {
+        method: "POST",
+        body: JSON.stringify({ payload, idempotencyKey: key }),
+      }).then(async (res) => {
+        expect(res.status).toBe(200);
+        return (await res.json()) as { runId: string; deduplicated?: boolean };
+      });
+    const a = await trigger("bulk-noop", null);
+    const b = await trigger("batch-leaf", { row: 3 });
+    expect(b.runId).not.toBe(a.runId);
+    expect((await trigger("batch-leaf", { row: 4 })).runId).toBe(b.runId);
+    // The run reports the caller's key, not the form the queue stores it in.
+    const run = await pollRunDetail(b.runId, (r) => r.status === "completed");
+    expect(run.idempotencyKey).toBe(key);
+    // A key in the stored form's reserved prefix is the caller's mistake.
+    const reserved = await api(`/api/tasks/bulk-noop/trigger`, {
+      method: "POST",
+      body: JSON.stringify({ payload: null, idempotencyKey: "task:1:x:y" }),
+    });
+    expect(reserved.status).toBe(400);
   });
 
   it("filters the runs list to root runs with root=1", async () => {
@@ -287,6 +383,31 @@ describe("HTTP handler", () => {
     expect(unknown.status).toBe(404);
   });
 
+  it("answers a trigger with a label the engine refuses with a 400 and the engine's message", async () => {
+    const trigger = (extra: Record<string, unknown>) =>
+      api("/api/tasks/expense/trigger", {
+        method: "POST",
+        body: JSON.stringify({ payload: { key: "label-check", amount: 1 }, ...extra }),
+      });
+    const key = await trigger({ idempotencyKey: "k".repeat(513) });
+    expect(key.status).toBe(400);
+    expect(((await key.json()) as { error: string }).error).toBe(
+      "invalid idempotency key of 513 characters; expected at most 512"
+    );
+    const tag = await trigger({ tags: ["t".repeat(129)] });
+    expect(tag.status).toBe(400);
+    expect(((await tag.json()) as { error: string }).error).toMatch(/^invalid tag "t+"; expected 1 to 128 characters$/);
+  });
+
+  it("refuses a waitpoint id longer than 512 characters with a 400", async () => {
+    const res = await api(`/api/waitpoints/${"w".repeat(513)}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ approved: true }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/513 characters; expected at most 512/);
+  });
+
   it("completes a waitpoint by stable id over HTTP", async () => {
     const trigger = await api("/api/tasks/expense/trigger", {
       method: "POST",
@@ -310,12 +431,34 @@ describe("HTTP handler", () => {
     const run = await pollRunDetail(runId, (r) => r.status === "completed");
     expect(superjson.parse(run.output!)).toBe("approved by http-admin");
 
-    // A completed waitpoint is no longer pending.
+    // The run consumed the first completion. Later ones are kept for a run
+    // created before they arrived.
     const again = await api("/api/waitpoints/expense-http-1/complete", {
       method: "POST",
       body: JSON.stringify({ approved: false, by: "late" }),
     });
-    expect(again.status).toBe(404);
+    expect(again.status).toBe(200);
+    const third = await api("/api/waitpoints/expense-http-1/complete", {
+      method: "POST",
+      body: JSON.stringify({ approved: false, by: "later" }),
+    });
+    expect(third.status).toBe(200);
+    const after = await pollRunDetail(runId, (r) => r.status === "completed");
+    expect(superjson.parse(after.output!)).toBe("approved by http-admin");
+
+    // An id keeps ten completions no run took, and refuses the eleventh.
+    for (let i = 0; i < 10; i++) {
+      const early = await api("/api/waitpoints/expense-http-unused/complete", {
+        method: "POST",
+        body: JSON.stringify({ approved: true, by: `early ${i}` }),
+      });
+      expect(early.status).toBe(200);
+    }
+    const refused = await api("/api/waitpoints/expense-http-unused/complete", {
+      method: "POST",
+      body: JSON.stringify({ approved: false, by: "later" }),
+    });
+    expect(refused.status).toBe(404);
   });
 
   it("forwards the run live-tail WS upgrade", async () => {
@@ -415,7 +558,13 @@ describe("environment endpoint", () => {
   it("names the environment this deployment serves", async () => {
     const res = await api("/api/environment");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ name: "sdktest", isProduction: false });
+    expect(await res.json()).toEqual({
+      name: "sdktest",
+      isProduction: false,
+      // The storage format the engine writes, so an upgrade that moves it
+      // (the one-way kind) can be told from one that does not.
+      storageFormat: ENGINE_FORMAT_VERSION,
+    });
   });
 
   it("requires the API key", async () => {

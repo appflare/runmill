@@ -7,9 +7,11 @@ export {
   PayloadValidationError,
   EngineQueueUnknownError,
 } from "./task";
+export { ReservedIdempotencyKeyError } from "@runmill/engine";
 export type {
   TaskDef,
   TriggerOptions,
+  TriggerAndWaitOptions,
   ChildOutcome,
   BoundInvocation,
   OutputOf,
@@ -35,10 +37,24 @@ export {
 } from "./schedule";
 export {
   schedules,
+  ScheduleNotFoundError,
   type DynamicSchedule,
+  type DynamicScheduleChanges,
+  type DynamicScheduleDetail,
   type DynamicScheduleOptions,
+  type ScheduleRef,
+  type SchedulesListOptions,
+  type SchedulesPage,
 } from "./dynamic-schedules";
 export { runs, type RunsListOptions } from "./runs";
+export {
+  preflight,
+  mergePreflightReports,
+  type PreflightOptions,
+  type PreflightReport,
+  type PreflightTask,
+  type PreflightVersion,
+} from "./preflight";
 export {
   batches,
   startBatch,
@@ -63,6 +79,7 @@ export {
   type BulkMemberState,
   type BulkOutcome,
   type BulkRecord,
+  type BulkRetrying,
   type BulkSkipReason,
   type BulkSource,
   type BulkStartResult,
@@ -112,6 +129,9 @@ export { resolveEnvInfo, type EnvInfo } from "./env";
 export {
   AbortRunError,
   EngineError,
+  IndexWindowTooWideError,
+  PayloadTooLargeError,
+  ReplayPayloadUnavailableError,
   StepError,
   WaitpointTimeoutError,
   queryRuns,
@@ -135,6 +155,7 @@ export {
   type RunInfo,
   type StepContext,
   type EnvironmentInfo,
+  type ScheduleInfo,
   type IndexRow,
   type LogLine,
   type MetricsRange,
@@ -144,6 +165,13 @@ export {
   type RunsSeriesPoint,
   type TaskDurationStats,
   type RunSnapshot,
+  type RunDriftRecord,
+  type RunInterruptedPass,
+  type RunPendingVersionInfo,
+  type ReplayDriftKind,
+  type CodeVersion,
+  type RunCodeVersions,
+  type RunVersionChange,
   type RunStatus,
   type RunTrace,
   type RunTraceHeader,

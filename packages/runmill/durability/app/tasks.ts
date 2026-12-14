@@ -6,16 +6,11 @@
  * queue backlog, retrying runs, schedules) and then have the process killed
  * underneath it. Nothing here is meant to ship: it is a test rig.
  *
- * Two rules shaped every choice in this file.
- *
- * 1. Determinism where it costs nothing. A child that fails on `i % 7` fails
- *    the same members on every rerun, so a batch's succeeded/failed split is
- *    predictable and the driver's model can assert on it. Randomness only
- *    appears where the point is to be unpredictable (the flaky task).
- * 2. It must compile and run against both engines under test. The SDK surface
- *    at the initial checkpoint and at HEAD is byte-identical (only
- *    packages/engine changed), so this file is copied verbatim into the old
- *    worktree for the upgrade campaign. Do not reach for anything newer.
+ * Determinism where it costs nothing shaped every choice in this file. A
+ * child that fails on `i % 7` fails the same members on every rerun, so a
+ * batch's succeeded/failed split is predictable and the driver's model can
+ * assert on it. Randomness only appears where the point is to be
+ * unpredictable (the flaky task).
  */
 import {
   batch,

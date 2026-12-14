@@ -19,6 +19,7 @@ import type {
   TaskContext,
 } from "../replay/types";
 import { encodeFrame, type PassBegin, type PassFrame, type WaitPollResult } from "../protocol";
+import { appCodeVersion } from "../version";
 
 export interface PassHost {
   spawnChildren?: ReplayOptions["spawnChildren"];
@@ -76,7 +77,8 @@ class FrameMemoStore implements MemoStore {
   #entries = new Map<string, MemoEntry>();
   constructor(
     entries: MemoEntry[],
-    private readonly emit: (frame: PassFrame) => void
+    private readonly emit: (frame: PassFrame) => void,
+    private readonly now: () => number
   ) {
     for (const e of entries) this.#entries.set(e.key, { ...e });
   }
@@ -85,7 +87,7 @@ class FrameMemoStore implements MemoStore {
   }
   put(entry: MemoEntry): void {
     this.#entries.set(entry.key, { ...entry });
-    this.emit({ t: "step", entry: { ...entry } });
+    this.emit({ t: "step", entry: { ...entry }, at: this.now() });
   }
 }
 
@@ -195,7 +197,7 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         }
         resolveDone(outcome);
       };
-      const store = new FrameMemoStore(begin.memo, emit);
+      const store = new FrameMemoStore(begin.memo, emit, now);
       executeReplay({
         run: opts.run as ReplayOptions["run"],
         payload: begin.payload,
@@ -203,6 +205,9 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         now,
         retry: opts.retry,
         runAttempts: begin.runAttempts,
+        // The app's deployment is the code this pass runs, read the way the
+        // engine reads it from the hello frame: an empty id is none.
+        codeVersion: appCodeVersion("app", opts.hello?.deploymentId)?.id,
         runInfo: begin.runInfo,
         initialMetadata: begin.initialMetadata,
         env: opts.env,

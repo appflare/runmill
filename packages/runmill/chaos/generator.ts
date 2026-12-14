@@ -15,32 +15,49 @@
  * episode has runs to aim them at.
  */
 import superjson from "superjson";
-import { mulberry32, type BatchId, type BulkId, type RunId } from "@runmill/engine";
+import {
+  alertDOName,
+  mulberry32,
+  scheduleDOName,
+  type BatchId,
+  type BulkId,
+  type RunId,
+} from "@runmill/engine";
 import type { TestEngine } from "../src/test";
-import { batch, bulk, queues, runs } from "../src/index";
+import { batch, bulk, queues, runs, schedules } from "../src/index";
 import {
   recordRun,
   type ChaosModel,
   type ModelBatch,
   type ModelBulk,
+  type ModelDynSchedule,
   type WaitDisposition,
 } from "./model";
 import {
   cxBatchFire,
   cxBatchWait,
   cxChain,
+  cxFork,
+  cxFail,
+  cxFire,
   cxGate,
   cxLeaf,
   cxNoop,
   cxPausedNoop,
   cxSpreadNoop,
+  cxLaneNoop,
+  cxLaneHold,
+  cxLaneSteps,
   cxSteps,
   cxTimed,
   cxBeat,
+  cxDyn,
 } from "./worker";
 
 export interface WorkloadOptions {
   seed: number;
+  /** Called after each action, with chaos still armed: the mid-flight checks. */
+  afterAction?: (step: number, action: string) => Promise<void>;
   /** Actions to draw. Defaults to 40. */
   steps?: number;
   /** Upper bound on batch and bulk sizes. Tens, not thousands. */
@@ -59,9 +76,13 @@ export const ACTION_NAMES = [
   "trigger-idempotent",
   "trigger-steps",
   "trigger-sharded",
+  "trigger-keyed",
+  "trigger-delayed",
   "trigger-gate",
   "trigger-timed-wait",
   "trigger-chain",
+  "trigger-fire",
+  "trigger-fork",
   "batch-trigger-and-wait",
   "batch-fire-and-forget",
   "batch-from-outside",
@@ -71,6 +92,10 @@ export const ACTION_NAMES = [
   "bulk-selection",
   "bulk-filter",
   "schedule-tick",
+  "schedule-watchdog",
+  "dynamic-schedule",
+  "dynamic-schedule-race",
+  "trigger-failing",
   "pause-and-resume-queue",
   "advance-clock",
   "settle",
@@ -97,7 +122,24 @@ interface Ctx {
   settled: RunId[];
   scale: number;
   step: number;
+  /**
+   * Offset the alert hub's clock was last moved to. The hub keeps its own
+   * clock, which the engine's `advance` does not move, so the watchdog action
+   * carries it forward itself and never moves it back.
+   */
+  hubOffset: number;
 }
+
+/**
+ * The dynamic schedules a campaign works on, and the owners it labels them
+ * with. Few of each, so creates, updates, owner moves, pauses and deletes
+ * land on the same schedules and race each other's directory writes.
+ */
+export const DYN_SCHEDULE_IDS = ["ds-0", "ds-1", "ds-2", "ds-3"] as const;
+export const DYN_SCHEDULE_OWNERS = ["own-a", "own-b"] as const;
+
+/** The hub's sweep interval plus the grace a tick gets before it counts as missed. */
+const HUB_SWEEP_REACH_MS = 2 * 60 * 60 * 1000;
 
 const pick = <T>(rand: () => number, list: readonly T[]): T =>
   list[Math.floor(rand() * list.length) % list.length]!;
@@ -250,6 +292,74 @@ const ACTIONS: Action[] = [
     },
   },
   {
+    // A burst on two keyed lanes and the default lane, two slots a lane:
+    // mostly runs that hold their slot a few hundred milliseconds, so each
+    // lane fills and runs wait due behind it, under the faults. Some park
+    // and take their slot back, some finish at once, and some are delayed,
+    // so they wait in the line before they can be admitted.
+    name: "trigger-keyed",
+    weight: 8,
+    async go(ctx) {
+      const keys = ["lane-a", "lane-b", "lane-c", "lane-d"];
+      const first = pick(ctx.rand, keys);
+      const second = pick(ctx.rand, keys.filter((k) => k !== first));
+      const lanes = [first, second, undefined] as const;
+      const n = between(ctx.rand, 6, 12);
+      for (let i = 0; i < n; i++) {
+        const tag = label(ctx, "k");
+        const key = lanes[i % lanes.length];
+        const roll = ctx.rand();
+        const kind = roll < 0.6 ? "hold" : roll < 0.8 ? "steps" : "noop";
+        const task = kind === "hold" ? cxLaneHold : kind === "steps" ? cxLaneSteps : cxLaneNoop;
+        const delayMs = ctx.rand() < 0.15 ? between(ctx.rand, 200, 3_000) : undefined;
+        const ms = between(ctx.rand, 150, 500);
+        const opts = {
+          tags: [tag],
+          ...(key === undefined ? {} : { concurrencyKey: key }),
+          ...(delayMs === undefined ? {} : { delay: delayMs }),
+        };
+        const run = await attempt(ctx, `trigger ${task.id}`, () =>
+          kind === "hold"
+            ? ctx.engine.trigger(cxLaneHold, { tag, ms }, opts)
+            : ctx.engine.trigger(kind === "steps" ? cxLaneSteps : cxLaneNoop, { tag }, opts)
+        );
+        if (!run) continue;
+        recordRun(ctx.model, {
+          runId: run.runId as RunId,
+          taskId: task.id,
+          queue: "cx-lanes",
+          tags: [tag],
+          ...(key === undefined ? {} : { concurrencyKey: key }),
+          ...(delayMs === undefined ? {} : { delayMs }),
+          canceled: false,
+        });
+        ctx.live.push(run.runId as RunId);
+      }
+    },
+  },
+  {
+    // A plain run that waits in the line until its delay passes.
+    name: "trigger-delayed",
+    weight: 4,
+    async go(ctx) {
+      const tag = label(ctx, "d");
+      const delayMs = between(ctx.rand, 200, 3_000);
+      const run = await attempt(ctx, "trigger cx-noop delayed", () =>
+        ctx.engine.trigger(cxNoop, { tag }, { tags: [tag], delay: delayMs })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-noop",
+        queue: "cx-main",
+        tags: [tag],
+        delayMs,
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
     name: "trigger-gate",
     weight: 8,
     async go(ctx) {
@@ -307,6 +417,41 @@ const ACTIONS: Action[] = [
       recordRun(ctx.model, {
         runId: run.runId as RunId,
         taskId: "cx-chain",
+        queue: "cx-main",
+        tags: [],
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
+    name: "trigger-fire",
+    weight: 3,
+    async go(ctx) {
+      const count = between(ctx.rand, 1, 3);
+      const run = await attempt(ctx, "trigger cx-fire", () =>
+        ctx.engine.trigger(cxFire, { count })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-fire",
+        queue: "cx-main",
+        tags: [],
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
+    name: "trigger-fork",
+    weight: 2,
+    async go(ctx) {
+      const run = await attempt(ctx, "trigger cx-fork", () => ctx.engine.trigger(cxFork, {}));
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-fork",
         queue: "cx-main",
         tags: [],
         canceled: false,
@@ -567,6 +712,164 @@ const ACTIONS: Action[] = [
     },
   },
   {
+    // The schedule watchdog, end to end. Off unless a campaign weights it:
+    // it configures the recurrence for real, which the other campaigns never
+    // do, so leaving it at zero keeps their draws exactly as they were.
+    //
+    // Configuring registers the schedule with the alert hub
+    // (`registerSchedule`). Advancing past several ticks makes the schedule
+    // fire the latest one and expire the rest, which registers again and
+    // reports the expired ticks (`notifyAlert`, `schedule.missed`). Then the
+    // schedule loses its own alarm, which is the failure the watchdog exists
+    // for, and the hub's clock is carried past the tick, its grace, and the
+    // sweep interval, so the hub's sweep finds the schedule overdue and
+    // revives it (`kickSchedule`).
+    name: "schedule-watchdog",
+    weight: 0,
+    async go(ctx) {
+      const ns = ctx.engine.namespace;
+      const env = ctx.engine.internalEnv;
+      const stubOf = <T>(name: string) => ns.get(ns.idFromName(name)) as unknown as T;
+      await attempt(ctx, "reconcile cx-beat", () => ctx.engine.reconcileSchedules());
+      await attempt(ctx, "advance 45m", () => ctx.engine.advance("45m"));
+      await attempt(ctx, "drop cx-beat alarm", () =>
+        stubOf<{ dropAlarm(): Promise<boolean> }>(scheduleDOName(env, cxBeat.id)).dropAlarm()
+      );
+      const target =
+        Math.max(ctx.hubOffset, ctx.engine.now() - Date.now()) + HUB_SWEEP_REACH_MS;
+      ctx.hubOffset = target;
+      await attempt(ctx, "advance the alert hub", () =>
+        stubOf<{ advanceClockTo(offsetMs: number): Promise<void> }>(alertDOName(env)).advanceClockTo(
+          target
+        )
+      );
+    },
+  },
+  {
+    // Create, update, pause, resume or delete one of a few dynamic schedules.
+    // Each writes the schedule's directories, which is the path this action
+    // is here for: the checker holds the directories to the schedule objects
+    // once the drain is over. Every random draw happens before the call, so
+    // the action sequence does not depend on what the engine answered.
+    //
+    // On in the broad campaign as well as in the schedule campaign in
+    // `suspects.chaos.ts`. It was off for a while: the sequence it shifts
+    // seed 3407 into (with the race at 2) bulk-replays a `cx-gate` run twice,
+    // so three runs park on one token id, and the token object then kept only
+    // the last run to register, which stranded the original at rate 0. The
+    // token object now resumes every run waiting on the id
+    // (`test/token-waiters.test.ts` in the engine).
+    name: "dynamic-schedule",
+    weight: 4,
+    async go(ctx) {
+      const id = pick(ctx.rand, DYN_SCHEDULE_IDS);
+      const roll = ctx.rand();
+      const owner = pick(ctx.rand, [...DYN_SCHEDULE_OWNERS, undefined]);
+      const activeRoll = ctx.rand();
+      const n = between(ctx.rand, 0, 999);
+      const env = ctx.engine.bindings;
+      const prev: ModelDynSchedule = ctx.model.dynSchedules.get(id) ?? {
+        id,
+        present: false,
+        active: false,
+        certain: true,
+      };
+      const next: ModelDynSchedule = { ...prev };
+      let ok: unknown;
+      if (roll < 0.5) {
+        const active = activeRoll < 0.2 ? false : activeRoll < 0.3 ? true : undefined;
+        ok = await attempt(ctx, `schedules.create ${id}`, () =>
+          schedules.create(cxDyn, { id, externalId: owner, every: "365d", payload: { n }, active, env })
+        );
+        if (ok !== undefined) {
+          next.present = true;
+          next.externalId = owner;
+          next.active = active ?? (prev.present ? prev.active : true);
+          next.certain = prev.certain || active !== undefined;
+        }
+      } else if (roll < 0.8) {
+        const pause = roll < 0.65;
+        ok = await attempt(ctx, `schedules.${pause ? "pause" : "resume"} ${id}`, async () => {
+          const res = pause
+            ? await schedules.pause(cxDyn, { id, env })
+            : await schedules.resume(cxDyn, { id, env });
+          return res ?? null;
+        });
+        if (ok !== undefined && next.present) next.active = !pause;
+      } else {
+        ok = await attempt(ctx, `schedules.delete ${id}`, () => schedules.delete(cxDyn, { id, env }));
+        if (ok !== undefined) {
+          next.present = false;
+          next.active = false;
+          next.externalId = undefined;
+          next.certain = true;
+        }
+      }
+      if (ok === undefined) next.certain = false;
+      ctx.model.dynSchedules.set(id, next);
+    },
+  },
+  {
+    // Two calls on one dynamic schedule at once: a create racing a delete, a
+    // pause, or another create with a different owner. The schedule object
+    // takes them one at a time, but their directory writes can still be out
+    // together, and under a delayed fault an older write reaches a directory
+    // after a newer one. Which call landed last is not knowable from here, so
+    // the model gives up its claim on this schedule until a later call fixes
+    // it, and the checker holds the directories to the object instead.
+    name: "dynamic-schedule-race",
+    weight: 2,
+    async go(ctx) {
+      const id = pick(ctx.rand, DYN_SCHEDULE_IDS);
+      const other = pick(ctx.rand, ["delete", "pause", "create"] as const);
+      const ownerA = pick(ctx.rand, DYN_SCHEDULE_OWNERS);
+      const ownerB = pick(ctx.rand, [...DYN_SCHEDULE_OWNERS, undefined]);
+      const env = ctx.engine.bindings;
+      const create = (externalId: string | undefined) =>
+        attempt(ctx, `race schedules.create ${id}`, () =>
+          schedules.create(cxDyn, { id, externalId, every: "365d", payload: { n: 0 }, env })
+        );
+      await Promise.all([
+        create(ownerA),
+        other === "delete"
+          ? attempt(ctx, `race schedules.delete ${id}`, () => schedules.delete(cxDyn, { id, env }))
+          : other === "pause"
+            ? attempt(ctx, `race schedules.pause ${id}`, () => schedules.pause(cxDyn, { id, env }))
+            : create(ownerB),
+      ]);
+      const prev = ctx.model.dynSchedules.get(id);
+      ctx.model.dynSchedules.set(id, {
+        id,
+        present: prev?.present ?? false,
+        active: prev?.active ?? false,
+        externalId: prev?.externalId,
+        certain: false,
+      });
+    },
+  },
+  {
+    // A run that fails owes the hub a `run.failed` alert, delivered as a duty
+    // the run retries until it lands. Off unless a campaign weights it.
+    name: "trigger-failing",
+    weight: 0,
+    async go(ctx) {
+      const tag = label(ctx, "f");
+      const run = await attempt(ctx, "trigger cx-fail", () =>
+        ctx.engine.trigger(cxFail, { tag }, { tags: [tag] })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-fail",
+        queue: "cx-main",
+        tags: [tag],
+        canceled: false,
+        expectAlert: true,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
     name: "pause-and-resume-queue",
     weight: 3,
     async go(ctx) {
@@ -639,6 +942,7 @@ export async function runWorkload(
     settled: [],
     scale: opts.scale ?? 6,
     step: 0,
+    hubOffset: 0,
   };
   const weightOf = (action: Action): number => opts.weights?.[action.name] ?? action.weight;
   const steps = opts.steps ?? 40;
@@ -660,6 +964,7 @@ export async function runWorkload(
     }
     model.actionTrace.push(chosen.name);
     await chosen.go(ctx);
+    await opts.afterAction?.(i, chosen.name);
   }
   // Anything the campaign said it would complete, it completes, so the only
   // runs left waiting at the end are the ones deliberately left open.

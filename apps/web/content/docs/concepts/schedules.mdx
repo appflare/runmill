@@ -36,7 +36,34 @@ handles.
 
 Each tick receives `{ scheduledAt }`. The value is a `Date` for the intended
 tick time, which can be earlier than the actual start when the schedule wakes
-late.
+late. The same tick, and the one before it, are on [`ctx.schedule`](#the-tick-in-ctxschedule).
+
+## Daylight saving time
+
+A cron schedule with a `timezone` follows that zone's wall clock, so it moves
+with daylight saving time. Around a change:
+
+- An expression that fires more often than hourly, such as `*/15 * * * *`,
+  keeps its spacing in real time. It fires through both occurrences of a
+  repeated hour, and straight across a missing one.
+- An hourly expression such as `0 * * * *` fires every real hour, including
+  both occurrences of a repeated hour.
+- An expression for one time of day fires once on the day of the change. If
+  that time happens twice, it fires the first time. If it does not exist that
+  day, such as `30 2 * * *` in `America/New_York` in March, it fires when the
+  missing hour ends (03:00 local).
+- An expression that lists several hours or minutes, such as `0 2,14 * * *` or
+  `0,30 1 * * *`, does not get that rule. A listed time that does not exist
+  that day is skipped: `0 2,14 * * *` in `America/New_York` fires only at
+  14:00 on the March change, and `0,30 2 * * *` does not fire that day. A
+  listed time in a repeated hour fires in both occurrences: `0 1,13 * * *`
+  fires three times on the November change. If that matters, use one
+  schedule per time of day, or run the schedule in UTC.
+
+The next tick is always after the moment it is worked out from, so a schedule
+created, updated or resumed inside a repeated hour never fires at once for an
+earlier tick, and a listing shows the same next run as the schedule fires.
+A schedule without a `timezone` runs in UTC, which has no daylight saving.
 
 ## Environment gating with `enabled`
 
@@ -88,9 +115,21 @@ export default {
 ## Missed ticks
 
 If a schedule's Durable Object wakes with several overdue ticks, Runmill
-enqueues only the latest tick. It marks the older ticks as missed. Each tick
-uses a deterministic idempotency key, so two alarms for the same tick cannot
-create duplicate runs.
+enqueues only the latest tick. It marks the older ticks as missed, however
+many there are: a schedule woken days late fires one run. Each tick uses a
+deterministic idempotency key, so two alarms for the same tick cannot create
+duplicate runs. The missed count is exact, except for a cron more than 1,000
+ticks behind, whose count past those is worked out from their spacing.
+
+A tick that cannot be handed to its queue (the queue shard or R2 is down)
+is tried again on the schedule's own alarm, backing off to once every five
+minutes, for as long as it takes. When it goes through, the same rule
+applies: one run for the latest tick then due, and the ticks that came due
+meanwhile reported as missed. A schedule whose tick has been failing for 15
+minutes is reported once, as `schedule.missed` with `overdueMs`, and not
+again until a tick has gone through. If the alert hub cannot be reached when
+the report comes due, the schedule sends it again on each retry of the tick
+until the hub takes it.
 
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator
@@ -105,39 +144,221 @@ alerts: {
 
 ## Dynamic schedules
 
-Static `schedule()` definitions cover recurrences you know at deploy time.
-For recurrences created at runtime, attach a schedule and payload to an
-existing task with the `schedules` API:
+`schedule()` covers recurrences you know at deploy time. For recurrences your
+users create, such as a report each user wants every Monday, create a
+schedule at runtime for an existing task with the `schedules` API. Each one
+stores a recurrence and a payload, and each tick enqueues a run of the task
+with that payload.
 
 ```ts
 import { schedules, task } from "runmill";
 
-export const tenantReport = task({
-  id: "tenant-report",
-  run: async (payload: { orgId: string }) => buildReport(payload.orgId),
+export const weeklyReport = task({
+  id: "weekly-report",
+  run: async (payload: { userId: string }, ctx) => {
+    // The tick this run is for, and the one before it that fired. A run
+    // triggered by hand rather than by a schedule has no ctx.schedule.
+    const until = ctx.schedule?.scheduledAt ?? new Date();
+    const since = ctx.schedule?.lastScheduledAt ?? new Date(0);
+    return buildReport(payload.userId, since, until);
+  },
 });
 
-// Create or update. externalId is unique within the environment.
-await schedules.create(tenantReport, {
-  externalId: `org:${orgId}`,
+// Create, or update the schedule with this id.
+await schedules.create(weeklyReport, {
+  id: `weekly:${userId}`,
+  externalId: userId, // the owner, for listing
   cron: "0 8 * * MON",
-  timezone: "Europe/Paris",
-  payload: { orgId }, // enqueued verbatim on every tick
+  timezone: user.timezone,
+  payload: { userId },
+  concurrencyKey: userId, // one lane per user
 });
 
-// Inspect:
-const s = await schedules.get(tenantReport, { externalId: `org:${orgId}` });
-// { externalId, taskId, active, cron?, everyMs?, timezone?, nextRunAt? } | undefined
+// This user's schedules, a page at a time.
+const { schedules: mine, cursor } = await schedules.list({ externalId: userId });
 
-// Delete the schedule.
-await schedules.delete(tenantReport, { externalId: `org:${orgId}` });
+// Stop it for a while, then start it again.
+await schedules.pause(weeklyReport, { id: `weekly:${userId}` });
+await schedules.resume(weeklyReport, { id: `weekly:${userId}` });
+
+await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 ```
 
-`externalId` is the schedule key. Creating the same id again updates its
-recurrence instead of adding another schedule. Keys are scoped by environment,
-so preview and production schedules do not collide. Pass exactly one of `cron`
-or `every`. A dynamic schedule enqueues the stored `payload` on each tick,
-rather than `{ scheduledAt }`.
+### Keys and owners
 
-All three calls read the ambient `withRunmill` context. Pass `{ env }` when
+`id` is the schedule's key. It is unique within its task and environment, not
+across tasks: the same `id` on two tasks names two schedules. It is at most
+256 characters, with no `::`, no control characters and no half of a
+surrogate pair, and is not `.` or `..` (a URL drops those path segments, so
+the HTTP routes could never reach such a schedule); `externalId` is at most
+256 characters, with no half of a surrogate pair. Either one out of bounds
+throws an `EngineError`, and
+`PUT /api/schedules/:task/:id` answers 400. Creating with an
+`id` that exists updates that schedule instead of adding another. `get`,
+`pause`, `resume` and `delete` take the task and `{ id }`. Reading or acting
+on an `id` that does not exist stores nothing. A deleted schedule's object
+keeps a few rows for seven days, while the listings may still remember the
+deletion, and then clears its storage; a create with the same `id` at any
+point works.
+
+`externalId` is an optional owner label, such as a user or org id. It is not
+unique: many schedules can share one, and `list({ externalId })` returns them.
+Change it by creating again with the same `id` and a different `externalId`;
+create without it to clear it.
+
+Before this API had an owner label, `externalId` was the key. A call in the
+old shape (`create` without `id`, or `get` or `delete` given only
+`{ externalId }`) throws an error that names the rename rather than doing
+something different. Schedules created under the old name keep working under
+`id`: the key is the same string.
+
+### Create and update
+
+`update` changes the fields it is given and keeps the rest; a field passed
+as `undefined` counts as left out. `null` clears `externalId`, `timezone` or
+`concurrencyKey`. A schedule always has a payload, so `payload: null` stores
+`null` as its payload (the task receives `null`, and its schema must accept
+it), as `"payload": null` does over HTTP. `update` throws
+`ScheduleNotFoundError` when there is no such schedule:
+
+```ts
+await schedules.update(weeklyReport, { id: `weekly:${userId}`, every: "2w" });
+```
+
+`create` replaces everything about the schedule with what the call passes:
+the recurrence, the payload, `externalId`, `tags` and `concurrencyKey`. The
+one exception is whether it is paused. Left unset, `active` keeps an existing
+schedule as it was, so updating a paused schedule does not resume it. Pass
+`active: true` or `active: false` to set it; `active: false` on a new
+schedule creates it paused. `create` returns the schedule as `get` would,
+with its payload.
+
+Creating again with the same `cron` or `every` and the same `timezone` keeps
+the schedule's next tick, whatever else the call changes, so an app can call
+`create` on every boot or login without delaying the schedule. Three things
+restart the recurrence from the moment of the call: a different `cron` or
+`every`, a different `timezone`, and a `create` with `active: true` that
+resumes a paused schedule (as `resume` does). An interval then counts from
+that moment, and a cron fires at its next match after it.
+
+Pass exactly one of `cron` or `every`. Both are held to the instance's floor,
+one minute unless `createRunmill({ schedules: { minInterval } })` sets
+another; it cannot be set below one second. `every` must be at least the
+floor. A cron expression may not fire two runs closer together than the
+floor: Runmill accepts five-field expressions, which fire at most once a
+minute, and six-field ones whose seconds field matches one second of the
+minute (`30 * * * * *`), and refuses one such as `* * * * * *` that would fire
+every second. Under a floor other than one minute, Runmill checks the gaps
+between the expression's first 100 runs, counted from a fixed date rather than
+from the day you ask, so an expression accepted once is accepted every day of
+the year. Gaps are measured on the schedule's own clock, between the
+wall-clock times the expression names, so the hour a daylight-saving change
+takes out of a day does not count against it: `0 0 * * *` in
+`America/New_York` is a day apart every day and passes a one-day floor. The
+schedule's object holds dynamic schedules to the same floor, whatever called
+it; an `update` that leaves the recurrence alone is not held to a floor raised
+since. Schedules defined in code are not held to the floor.
+
+The recurrence and the `timezone` are checked before anything is stored,
+paused or not: a cron that does not parse, one that never fires (such as
+`0 0 30 2 *`) and a time zone the runtime does not know each throw an
+`EngineError` that says which, and `PUT /api/schedules/:task/:id` answers 400
+with the same message. A seven-field expression, whose last field is a year,
+is refused too, here and for schedules defined in code: a schedule recurs, and
+one that runs out of runs would keep its alarm and its rows for nothing. A
+one-off run at a set time is a `trigger` with a `delay`.
+
+The payload is validated against the task's schema once, when the schedule is
+created, the way a trigger validates its payload. Each tick enqueues the
+stored payload as it is, rather than `{ scheduledAt }`. A task served by an
+[app](/docs/guides/apps) has no schema in the Worker, so its schedules store
+the payload unchecked, and a payload the task cannot use fails each run
+rather than the create.
+
+A schedule's payload has the size limit a trigger payload has. Without
+[`payloads.spillTo`](/docs/guides/large-payloads) it may be at most 1 MiB
+serialized; a larger one throws `PayloadTooLargeError` (an `EngineError`) and
+`PUT /api/schedules/:task/:id` answers 413. With it, a payload above the
+threshold is kept in R2 for as long as the schedule holds it, and each tick's
+run stores its own copy, so changing or deleting the schedule never takes a
+run's payload with it.
+
+Those copies live under `runmill/spill/<env>/schedules/` in the bucket. Do not
+put a lifecycle or expiry rule on that prefix: the copy is the schedule's
+payload for as long as the schedule exists, however old it is. A copy the
+schedule no longer uses (after a change or a delete) is deleted by the
+schedule itself, retried on its alarm until the delete lands. If a schedule's
+copy is gone anyway, the schedule keeps working without it: `get` returns it
+with `payloadMissing: true` and no `payload`, `pause`, `resume`, `update` and
+`delete` work as usual, and its ticks fire no run, reported once as
+`schedule.missed` with `reason: "payload-missing"`. An `update` with a
+`payload` repairs it.
+
+`tags` and `concurrencyKey` are applied to every run the schedule creates,
+with the same limits a trigger has. Pass the owner's id as `concurrencyKey`
+to give each owner a lane of its own on the task's queue, so one owner with
+many schedules due at once cannot hold up everyone else's. Runmill does not
+derive either from `externalId`.
+
+### Listing
+
+`schedules.list()` pages through dynamic schedules in task id order, then
+schedule id order. Pass the returned `cursor` to get the next page; it is
+absent on the last page. A row created after the cursor's position shows up
+on a later page, one created before it does not, and no row is returned
+twice.
+
+```ts
+await schedules.list({ externalId: userId });              // one owner, across tasks
+await schedules.list({ externalId: userId, task: weeklyReport }); // one owner, one task
+await schedules.list({ task: weeklyReport, limit: 200 });  // one task
+await schedules.list({ cursor });                          // everything, next page
+```
+
+Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `every` (with
+`everyMs`), `timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not
+carry the payload; `get` returns it, with `lastScheduledAt`, the time the last
+tick that fired was scheduled for. `limit` defaults to 100 and is at most 500.
+
+Each owner has a directory of its own, so listing one owner's schedules reads
+one object however many schedules the environment has. Listing everything,
+or one task, reads a page from each of sixteen directory shards and merges
+them. A schedule writes to its directories when it is created, changed,
+paused, resumed or deleted, never on a tick, and `nextRunAt` is worked out
+when the list is read. A write that fails is retried on the schedule's own
+alarm until it lands, so a listing can trail a change by a moment, but does
+not lose it.
+
+### Pause and resume
+
+A paused schedule fires nothing, and the ticks it would have fired while
+paused are not reported as missed. `resume` starts it again from now: an
+interval schedule's next tick is one interval after the resume, and a cron
+schedule fires at its next match. Pausing a paused schedule, or resuming an
+active one, changes nothing. Both return the schedule, or `undefined` when
+there is no schedule with that `id`.
+
+## The tick in `ctx.schedule`
+
+A run that a schedule created, dynamic or defined in code, has
+`ctx.schedule`:
+
+| Field | |
+| --- | --- |
+| `id` | The dynamic schedule's `id`, or a code-defined schedule's id. |
+| `key` | The schedule's key: a code-defined schedule's id, or `<task id>::<id>` for a dynamic one. `runs.list({ scheduleKey: ctx.schedule.key })` lists this schedule's runs. |
+| `externalId` | The owner label, when the schedule has one. |
+| `scheduledAt` | The tick this run is for. |
+| `lastScheduledAt` | The tick before it that fired. `undefined` on the schedule's first run. |
+| `timezone` | The schedule's time zone, when it has one. |
+
+To list a dynamic schedule's runs from outside a run, name it by its task and
+id: `runs.list({ schedule: { task: sendReminder, id: "user-42" } })`. A
+code-defined schedule's key is its id: `runs.list({ scheduleKey: "nightly-cleanup" })`.
+
+It is `undefined` on a run something else triggered. A replay of a scheduled
+run keeps the original values. For a task served by an app, the engine sends
+the tick with the pass.
+
+All of these calls read the ambient `withRunmill` context. Pass `{ env }` when
 calling from outside it.

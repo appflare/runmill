@@ -45,18 +45,26 @@ export function Sheet({
   side = "right",
   className,
   children,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   side?: SheetSide;
   className?: string;
   children: ReactNode;
+  /**
+   * Where focus goes on close. Radix returns it to a `Dialog.Trigger`, and a
+   * sheet opened from state has none, so a caller that wants focus back on
+   * what opened it handles this.
+   */
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPortal>
         <DialogOverlay />
         <DialogPrimitive.Content
+          onCloseAutoFocus={onCloseAutoFocus}
           className={cn(
             "fixed z-50 flex flex-col border-border bg-background shadow-2xl focus:outline-none",
             SIDE_CLASS[side],
@@ -79,6 +87,7 @@ export function SideSheet({
   footer,
   children,
   className,
+  onCloseAutoFocus,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -89,9 +98,16 @@ export function SideSheet({
   footer?: ReactNode;
   children: ReactNode;
   className?: string;
+  onCloseAutoFocus?: (event: Event) => void;
 }) {
   return (
-    <Sheet open={open} onOpenChange={onOpenChange} side="right" className={className}>
+    <Sheet
+      open={open}
+      onOpenChange={onOpenChange}
+      side="right"
+      className={className}
+      onCloseAutoFocus={onCloseAutoFocus}
+    >
       <div className="flex shrink-0 items-center gap-3 border-b border-border px-4 py-3">
         {icon}
         <div className="min-w-0">

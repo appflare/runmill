@@ -10,6 +10,7 @@
  *   npx runmill cancel     stops a run through the HTTP API
  *   npx runmill replay     starts the same task and payload again
  *   npx runmill queues     lists queues, and pauses or resumes one
+ *   npx runmill preflight  counts runs in flight per task before a deploy
  *
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
@@ -17,7 +18,9 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
+import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
+import { runsQuery, runsTable } from "./runs-list.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -33,9 +36,11 @@ function parseFlags(rest) {
       const key = arg.slice(2);
       const next = rest[i + 1];
       const value = next !== undefined && !next.startsWith("--") ? (i++, next) : true;
-      // A run accepts multiple --tag flags. Other repeated flags use the last value.
-      if (key === "tag" && flags.tag !== undefined) flags.tag = [].concat(flags.tag, value);
-      else flags[key] = value;
+      // A run accepts multiple --tag flags, and preflight multiple --task
+      // flags. Other repeated flags use the last value.
+      if ((key === "tag" || key === "task") && flags[key] !== undefined) {
+        flags[key] = [].concat(flags[key], value);
+      } else flags[key] = value;
     } else {
       positional.push(arg);
     }
@@ -123,6 +128,10 @@ function initWranglerConfig() {
         `[[migrations]]`,
         `tag = "runmill-v1"`,
         `new_sqlite_classes = ["Runmill"]`,
+        ``,
+        `# Lets each run record which deployed version of the Worker it ran on.`,
+        `[version_metadata]`,
+        `binding = "CF_VERSION_METADATA"`,
       ].join("\n")
     );
     return { changed: false };
@@ -157,9 +166,24 @@ function initWranglerConfig() {
     config.migrations.push({ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] });
     changed = true;
   }
+  // The version metadata binding is how a run records which deployed version
+  // of the Worker each pass ran on. A Worker has at most one such binding, so
+  // one that already exists under another name is left alone and reported:
+  // renaming it could break code that reads it. Runmill can read it under
+  // that name instead.
+  if (config.version_metadata === undefined) {
+    config.version_metadata = { binding: "CF_VERSION_METADATA" };
+    changed = true;
+  } else if (config.version_metadata.binding !== "CF_VERSION_METADATA") {
+    const name = config.version_metadata.binding;
+    console.log(
+      `${file} binds version metadata as "${name}". Runmill reads CF_VERSION_METADATA by default, ` +
+        `so pass versionBinding: "${name}" to createRunmill for runs to record the Worker version.`
+    );
+  }
 
   if (!changed) {
-    console.log(`${file} already has the RUNMILL binding, migration, and nodejs_compat`);
+    console.log(`${file} already has the RUNMILL binding, migration, version metadata, and nodejs_compat`);
     return { changed: false };
   }
 
@@ -173,7 +197,9 @@ function initWranglerConfig() {
     return { changed: false };
   }
   writeFileSync(file, output);
-  console.log(`${found ? "updated" : "created"} ${file} with the RUNMILL binding, migration, and nodejs_compat`);
+  console.log(
+    `${found ? "updated" : "created"} ${file} with the RUNMILL binding, migration, version metadata, and nodejs_compat`
+  );
   return { changed: true };
 }
 
@@ -326,24 +352,19 @@ async function triggerCommand(rest) {
 async function runsCommand(rest) {
   const { flags } = parseFlags(rest);
   const conn = connection(flags);
-  const params = new URLSearchParams();
-  for (const key of ["task", "status", "since", "tag", "limit"]) {
-    if (flags[key] !== undefined) params.set(key, String(flags[key]));
+  let qs;
+  try {
+    qs = runsQuery(flags);
+  } catch (err) {
+    fail(err.message);
   }
-  const qs = params.size > 0 ? `?${params}` : "";
   const { runs } = await api(conn, `/api/runs${qs}`);
   if (!runs.length) {
     console.log("no runs");
     return;
   }
-  const rows = runs.map((r) => [
-    r.runId.slice(0, 8),
-    r.taskId,
-    r.status,
-    r.errorName ?? "",
-    new Date(r.updatedAt).toISOString(),
-  ]);
-  printTable(["run", "task", "status", "error", "updated"], rows);
+  const { headers, rows } = runsTable(runs);
+  printTable(headers, rows);
 }
 
 /** Print rows under headers, padding every column to its widest cell. */
@@ -432,6 +453,67 @@ async function replayCommand(rest) {
   console.log(`run ${result.runId} (replay of ${runId})`);
 }
 
+/**
+ * Before a deploy: which tasks have runs in flight with recorded steps, the
+ * runs a change to the task's body replays against. The check reads the queue
+ * shards a page at a time and merges the pages, so the counts always cover
+ * the whole environment. `--fail-on-runs` makes it a gate, exiting 2 when any
+ * matching run is in flight. Any error, including a page that could not be
+ * read, exits 1, so a gate never passes on a partial count. With nothing in
+ * flight, a `--task` id that nothing deployed serves and no run holds exits
+ * 3: a typo must not pass the gate unnoticed, and a script that names a task
+ * its deploy is about to add can tell that case from a failure.
+ */
+async function preflightCommand(rest) {
+  const { flags } = parseFlags(rest);
+  const tasks = []
+    .concat(flags.task ?? [])
+    .filter((t) => t !== true)
+    .flatMap((t) => String(t).split(","))
+    .map((t) => t.trim())
+    .filter((t) => t !== "");
+  if (flags.task !== undefined && tasks.length === 0) {
+    fail("usage: runmill preflight [--task <id>]... [--json] [--fail-on-runs]");
+  }
+  const conn = connection(flags);
+  const pages = [];
+  let cursor;
+  do {
+    const params = new URLSearchParams();
+    for (const task of tasks) params.append("task", task);
+    if (cursor !== undefined) params.set("cursor", cursor);
+    const qs = params.size > 0 ? `?${params}` : "";
+    const page = await api(conn, `/api/preflight${qs}`);
+    if (page.next !== undefined && page.next === cursor) fail(`preflight paging did not advance past ${cursor}`);
+    pages.push(page);
+    cursor = page.next;
+  } while (cursor !== undefined);
+  const report = mergePreflightPages(pages);
+  if (flags.json) console.log(JSON.stringify(report, null, 2));
+  else console.log(formatPreflight(report, { tasks }));
+  // A task id nothing serves and no run holds is a typo, or a task the next
+  // deploy adds. A gate that passed silently on a typo checked nothing.
+  const unknown = unknownTasks(report, tasks);
+  for (const id of unknown) {
+    console.error(
+      `runmill: no deployed task or app serves "${id}", and it has no runs; ` +
+        `check the task id, unless the deploy adds this task`
+    );
+  }
+  if (!flags["fail-on-runs"]) return;
+  // Set rather than exit, so output still buffered for a pipe is written
+  // before the process ends.
+  if (unknown.length > 0) process.exitCode = 3;
+  if (report.totals.inFlight > 0) {
+    if (!flags.json) {
+      console.error(
+        `runmill: ${report.totals.inFlight} run(s) in flight would replay against the new code`
+      );
+    }
+    process.exitCode = 2;
+  }
+}
+
 // Command dispatch
 
 const HELP = `runmill runs background jobs, schedules, and durable workflows on Cloudflare Workers
@@ -441,7 +523,8 @@ Usage:
                                             or an engine-only Worker whose tasks live in an app
   runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
                             [--queue q] [--concurrency-key k]
-  runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--limit 50]
+  runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--drifted]
+               [--code-version <id>] [--limit 50]
   runmill trace <run-id> [--logs 100]       print the run's span tree with log and child counts
   runmill cancel <run-id>                   stop a queued, running, or waiting run
   runmill replay <run-id> [--payload '<json>']
@@ -450,6 +533,10 @@ Usage:
   runmill queues                            list queues with depth, limits, and paused state
   runmill queues pause <queue>              stop admitting new runs on a queue
   runmill queues resume <queue>             admit work again
+  runmill preflight [--task id]... [--json] [--fail-on-runs]
+                                            count runs in flight per task, by the code version
+                                            they last ran on, before a deploy changes a task;
+                                            --fail-on-runs exits 2 when any are found
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
 RUNMILL_API_KEY from the process environment, .env, or .dev.vars. The default
@@ -477,6 +564,9 @@ switch (command) {
     break;
   case "queues":
     await queuesCommand(args.slice(1));
+    break;
+  case "preflight":
+    await preflightCommand(args.slice(1));
     break;
   case undefined:
   case "help":

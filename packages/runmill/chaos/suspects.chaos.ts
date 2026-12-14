@@ -22,6 +22,7 @@
 import { describe, expect, it } from "vitest";
 import { episodeLine, runEpisodeContained, runEpisode, type EpisodeResult } from "./campaign";
 import { formatReport } from "./invariants";
+import { ACTION_NAMES } from "./generator";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -35,7 +36,15 @@ declare module "cloudflare:test" {
 async function campaign(
   name: string,
   seeds: number[],
-  make: (seed: number) => Parameters<typeof runEpisode>[0]
+  make: (seed: number) => Parameters<typeof runEpisode>[0],
+  /** `role.method` keys the workload must have reached, faulted or not. */
+  mustSee: string[] = [],
+  /**
+   * `role.method` keys that must have had a fault injected into them. A
+   * campaign that faults several methods can otherwise pass on faults in
+   * one of them alone, which proves nothing about the others.
+   */
+  mustFault: string[] = []
 ): Promise<void> {
   const failures: string[] = [];
   const results: EpisodeResult[] = [];
@@ -59,11 +68,29 @@ async function campaign(
       seen[key] = (seen[key] ?? 0) + count;
     }
   }
+  const faulted: Record<string, number> = {};
+  for (const result of results) {
+    for (const fault of result.report.faults) {
+      const key = `${fault.role}.${fault.method}`;
+      faulted[key] = (faulted[key] ?? 0) + 1;
+    }
+  }
   console.log(`[${name}] calls seen: ${JSON.stringify(seen)}`);
+  console.log(`[${name}] faults injected: ${JSON.stringify(faulted)}`);
   expect(
     injected,
     `${name} injected no faults. Calls actually seen: ${JSON.stringify(seen)}`
   ).toBeGreaterThan(0);
+  for (const key of mustSee) {
+    expect(seen[key] ?? 0, `${name} never reached ${key}. Calls seen: ${JSON.stringify(seen)}`).toBeGreaterThan(0);
+  }
+  for (const key of mustFault) {
+    expect(
+      faulted[key] ?? 0,
+      `${name} injected no fault into ${key}. Faults: ${JSON.stringify(faulted)}; ` +
+        `calls seen: ${JSON.stringify(seen)}`
+    ).toBeGreaterThan(0);
+  }
   if (failures.length > 0) throw new Error(failures.join(""));
 }
 
@@ -155,6 +182,7 @@ describe("suspect 8: spawnChildren then recordChild", () => {
       chaos: { methods: ["enqueueMany"], modes: ["after", "before"] },
       weights: {
         "trigger-chain": 20,
+        "trigger-fork": 10,
         "batch-trigger-and-wait": 16,
         "batch-fire-and-forget": 8,
         settle: 8,
@@ -300,9 +328,16 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
    * what these campaigns can prove is narrower: that faulting the one hop each
    * of them does make (`kickSchedule`, `notifyAlert`) costs no correctness.
    * They are here so the surfaces are swept rather than assumed.
+   *
+   * `schedule-tick` alone reaches none of the three methods: the harness
+   * triggers the schedule's task directly, nothing configures the schedule,
+   * and nothing fails. `schedule-watchdog` configures it for real, makes it
+   * expire missed ticks, loses its alarm, and lets the hub's sweep revive it;
+   * `trigger-failing` fails a run, which owes a `run.failed` alert. The
+   * checker holds every such run to its alert reaching the channel.
    */
   it("schedule kicks and alert notifies faulted", { timeout: 900_000 }, async () => {
-    await campaign("sweep-and-latch", [4601, 4602], (seed) => ({
+    await campaign("sweep-and-latch", [4601, 4602, 4603], (seed) => ({
       seed,
       rate: 0.6,
       steps: 26,
@@ -312,9 +347,11 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
         modes: ["before", "after"],
       },
       weights: {
-        "schedule-tick": 22,
-        "trigger-plain": 14,
-        "trigger-steps": 8,
+        "schedule-watchdog": 10,
+        "trigger-failing": 10,
+        "schedule-tick": 6,
+        "trigger-plain": 10,
+        "trigger-steps": 6,
         settle: 8,
         "advance-clock": 6,
         "trigger-gate": 0,
@@ -331,6 +368,51 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
         "pause-and-resume-queue": 0,
       },
       drainMs: 60_000,
-    }));
+    }),
+    // Reached, and faulted: each of the three is made several times over
+    // the three seeds (about 9 registrations, which a schedule makes only
+    // when its hub lease needs renewing, 45 notifies and 19 kicks), so at
+    // rate 0.6 a method that is reached and never faulted is a filter that
+    // stopped matching, not bad luck (0.4^9 for the registrations).
+    ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"],
+    ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"]);
+  });
+});
+
+describe("dynamic schedule directories under fault", () => {
+  /**
+   * A dynamic schedule writes its shard and owner directories over a
+   * cross-object hop after its own state has committed, and owes the write
+   * until it lands. Faulting those hops (and delaying them, so an older write
+   * reaches a directory after a newer one) is how a directory would come to
+   * list a deleted schedule, miss a live one, or show a stale owner or state.
+   * The checker holds both directories to every schedule object that owes
+   * nothing once the drain is over.
+   */
+  it("directory writes faulted and reordered", { timeout: 900_000 }, async () => {
+    const weights: Record<string, number> = Object.fromEntries(ACTION_NAMES.map((n) => [n, 0]));
+    weights["dynamic-schedule"] = 12;
+    weights["dynamic-schedule-race"] = 10;
+    weights["trigger-plain"] = 3;
+    weights.settle = 3;
+    await campaign("schedule-directories", [4701, 4702, 4703], (seed) => ({
+      seed,
+      rate: 0.5,
+      steps: 36,
+      scale: 3,
+      chaos: {
+        methods: ["scheduleDirPut", "scheduleDirRemove"],
+        modes: ["before", "after", "delay", "delay-after"],
+        delayMs: 150,
+      },
+      weights,
+      drainMs: 30_000,
+    }),
+    // A directory must also have turned away a write strictly older than the
+    // one it holds (`stale`), not only the retry of one whose answer was lost.
+    // Faults that never produce an out-of-order write leave the version check
+    // unexercised however many writes they break.
+    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut", "schedshard.scheduleDirRemove", "schedshard.scheduleDirPut:stale"],
+    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut"]);
   });
 });

@@ -3,7 +3,13 @@
  * from localStorage. A 401 response updates the store used by the key prompt.
  */
 import superjson from "superjson";
-import type { RunSessionInfo } from "@runmill/engine";
+import type {
+  RunCodeVersions,
+  RunDriftRecord,
+  RunInterruptedPass,
+  RunPendingVersionInfo,
+  RunSessionInfo,
+} from "@runmill/engine";
 import type {
   BatchDirectoryRow,
   BatchProgress,
@@ -63,15 +69,15 @@ export type {
  * Where a batch detail's headline came from. `object` is the batch's own
  * object, which is live and still holds its member outcomes. `directory` is
  * the row a batch left behind once retention pruned the object: final counters,
- * no outcomes. `index` is a batch from before engine storage v15, which
- * registered nothing and is counted from its member index rows.
+ * no outcomes. `index` is a batch with neither, counted from its member index
+ * rows.
  */
 export type BatchDetailSource = "object" | "directory" | "index";
 
 /** One batch from `GET /api/batches/:id`. */
 export interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows, newest activity first. */
+  /** Member index rows, newest listed first. */
   runs: RunListRow[];
   /** Live counters from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;
@@ -98,35 +104,54 @@ export interface RunListRow {
   queue?: string;
   errorName?: string;
   createdAt: number;
+  /**
+   * When the run first entered the listing, fixed from then on: when it
+   * started, for one that was delayed or waited in a queue. The list is
+   * ordered by it, newest first.
+   */
+  listedAt: number;
   updatedAt: number;
   /** First replay pass. Absent for a run that never executed. */
   startedAt?: number;
   /** First terminal status. Absent while the run is still live. */
   finishedAt?: number;
   /**
-   * Run that triggered this one. Absent for a root run, and for any run
-   * recorded before the index carried parentage (engine storage v11).
+   * Run that triggered this one. Absent for a root run.
    */
   parentRunId?: string;
   /** Fairness lane the run dispatched through, when one was set. */
   concurrencyKey?: string;
-  /** Schedule that produced the run, by schedule id. */
+  /**
+   * Schedule that produced the run, by schedule key: the id of a code-defined
+   * schedule, `<task>::<id>` for a dynamic one.
+   */
   scheduleKey?: string;
   /**
-   * Batch trigger that started the run. Absent for a run no batch started, and
-   * for any run recorded before the index carried the key (engine storage v14).
+   * Batch trigger that started the run. Absent for a run no batch started.
    */
   batchKey?: string;
   /**
-   * Tags the run was triggered with. Absent for an untagged run, and for any
-   * run recorded before the index carried tags (engine storage v12).
+   * Tags the run was triggered with. Absent for an untagged run.
    */
   tags?: string[];
   /**
-   * Task body attempts the run opened, counting one in flight. Absent for any
-   * run recorded before the index carried it (engine storage v12).
+   * Task body attempts the run opened, counting one in flight.
    */
   attempts?: number;
+  /**
+   * True once a replay pass recorded drift on the run. Absent otherwise.
+   */
+  drifted?: boolean;
+  /**
+   * Code version of the run's most recent pass. Absent when that pass reported
+   * none.
+   */
+  codeVersion?: string;
+  /**
+   * Tag of that version, when the Worker deploy set one. Absent for an
+   * untagged version and an app deployment.
+   */
+  codeTag?: string;
 }
 
 export interface SerializedError {
@@ -201,7 +226,7 @@ export interface RunDetail {
   parentRunId?: string;
   /**
    * Top of the parent chain. A root run reports itself. Absent for a child
-   * whose parent recorded no root, which is any run from before storage v11.
+   * whose parent recorded no root.
    */
   rootRunId?: string;
   /** Batch trigger that started this run. Absent when none did. */
@@ -218,6 +243,17 @@ export interface RunDetail {
   attempts: RunAttemptRecord[];
   /** Latest app pass, for a task an app serves. Absent for a Worker task. */
   session?: RunSessionInfo;
+  /** Code the run's passes ran on. Absent when no pass reported a version. */
+  version?: RunCodeVersions;
+  /** Replay drift the run's passes recorded, oldest first. Absent when none. */
+  drift?: RunDriftRecord[];
+  /** Since when a `pending-version` run has waited for its task. Absent for every other status. */
+  pendingVersion?: RunPendingVersionInfo;
+  /**
+   * Passes that ended without settling, oldest first. Absent for a run with
+   * none.
+   */
+  interrupted?: RunInterruptedPass[];
 }
 
 export interface LogLine {
@@ -240,14 +276,85 @@ export interface TaskInfo {
   app?: string;
 }
 
+/**
+ * Where a schedule comes from. `code` is declared in the deployment's config;
+ * `dynamic` was created at runtime by the customer's app through
+ * `schedules.create` or `PUT /api/schedules/:task/:id`.
+ */
+export type ScheduleKind = "code" | "dynamic";
+
+/** One row of `GET /api/schedules`. */
 export interface ScheduleInfo {
+  kind: ScheduleKind;
+  /**
+   * The schedule's id. For a code-defined schedule it is also its task id; a
+   * dynamic schedule's id is unique only within its task.
+   */
   id: string;
+  /**
+   * The name the schedule's object answers to: what the kick route takes and
+   * what the run index records as a run's schedule origin. A code-defined
+   * schedule's key is its id; a dynamic one's is `<task>::<id>`.
+   */
+  key: string;
   taskId?: string;
+  /** Owner label. Dynamic schedules only, and optional there; many share one. */
+  externalId?: string;
   cron?: string;
   everyMs?: number;
   timezone?: string;
   active: boolean;
   nextTick?: number;
+  /** Dynamic schedules only. */
+  createdAt?: number;
+  /** Dynamic schedules only: last create, update, pause or resume. */
+  updatedAt?: number;
+}
+
+/**
+ * One dynamic schedule from `GET /api/schedules/:task/:id`, and what pause
+ * and resume answer with.
+ */
+export interface DynamicScheduleDetail extends ScheduleInfo {
+  kind: "dynamic";
+  taskId: string;
+  /** The stored payload, SuperJSON-encoded like a run's. */
+  payloadSuperjson: string;
+  tags: string[];
+  concurrencyKey?: string;
+  /** The last tick that fired. Absent until one has. */
+  lastScheduledAt?: number;
+}
+
+/** One page of `GET /api/schedules`. */
+export interface SchedulesPage {
+  /** Code-defined schedules first, then dynamic ones in task and id order. */
+  schedules: ScheduleInfo[];
+  /** Pass back for the next page. Absent on the last page. */
+  cursor?: string;
+}
+
+/** What `POST /api/schedules/:key/kick` answers with: the object's armed state. */
+export interface ScheduleKickState {
+  id: string;
+  taskId?: string;
+  active: boolean;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  nextTick?: number;
+}
+
+export interface SchedulesListParams {
+  /** Only this task's schedules. A code-defined schedule's task is its id. */
+  task?: string;
+  /** Only schedules with this owner label. Code-defined schedules have none. */
+  externalId?: string;
+  /** Only schedules defined in code, or only ones created at runtime. */
+  kind?: "code" | "dynamic";
+  cursor?: string;
+  /** Rows per page; the route defaults to 100. */
+  limit?: number;
 }
 
 /** The one environment this deployment serves, from `GET /api/environment`. */
@@ -275,7 +382,14 @@ export interface QueueInfo {
   shards: number;
 }
 
-export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "test";
+export type AlertEventType =
+  | "run.failed"
+  | "schedule.missed"
+  | "queue.depth"
+  | "run.drifted"
+  | "task.missing"
+  | "engine.fault"
+  | "test";
 
 /** Latest occurrence stored on an alert group. Fields vary by `type`. */
 export interface AlertEvent {
@@ -286,9 +400,19 @@ export interface AlertEvent {
   error?: { name: string; message: string };
   scheduleId?: string;
   missedTicks?: number;
+  /** `schedule.missed` only: why the ticks fired nothing, when known. */
+  reason?: "payload-missing";
   queue?: string;
   depth?: number;
   threshold?: number;
+  /** `run.drifted` and `engine.fault`. */
+  kind?: "reordered" | "missing" | "queue.lane-record";
+  /** `engine.fault` only. */
+  detail?: string;
+  stepIds?: string[];
+  pass?: number;
+  codeVersion?: string;
+  previousCodeVersion?: string;
 }
 
 /** One open throttle, ack, or snooze group from `GET /api/alerts/groups`. */
@@ -455,12 +579,25 @@ export interface RunsListParams {
   root?: boolean;
   /** Exact fairness lane, sent as `ckey`. */
   concurrencyKey?: string;
-  /** Exact schedule id, sent as `schedule`. */
+  /** Exact schedule key (`ScheduleInfo.key`), sent as `schedule`. */
   scheduleKey?: string;
   /** Exact batch id. The wire key matches the field, so it needs no mapping. */
   batch?: string;
+  /** Keep only runs a pass recorded replay drift on. Sent as `drifted=1`. */
+  drifted?: boolean;
+  /** Exact code version id of the run's most recent pass. Sent as `codeVersion`. */
+  codeVersion?: string;
+  /**
+   * Rows wanted. The route answers at most `RUNS_PAGE_MAX` per request, so a
+   * larger limit is read as several pages, one after another.
+   */
   limit?: number;
+  /** Start after this cursor: the `next` of the page before. */
+  after?: string;
 }
+
+/** The most rows `GET /api/runs` returns per request. */
+export const RUNS_PAGE_MAX = 1_000;
 
 /**
  * Trigger options the HTTP route accepts alongside the payload. Every field is
@@ -479,20 +616,51 @@ export interface TriggerOptions {
 
 export const api = {
   runs: {
-    list: (opts: RunsListParams = {}) => {
+    /**
+     * Runs matching `opts`, newest listed first, and `next`, where the listing
+     * stopped. Pages of at most `RUNS_PAGE_MAX` are read one after another
+     * until `limit` rows or the start of the window. One request reads at most
+     * the server's read budget of index objects, and a request that spends it
+     * first answers a short page with a `next`; `reads` is how many of those
+     * to follow (1 by default), so a sparse filter over a long window answers
+     * with what it found and a `next` instead of reading the whole window.
+     */
+    page: async (
+      opts: RunsListParams & { reads?: number } = {}
+    ): Promise<{ runs: RunListRow[]; next?: string }> => {
       const params = new URLSearchParams();
       // `root` is a flag the API reads as the literal "1", and the two key
       // filters have shorter names on the wire than in this client.
-      const { root, concurrencyKey, scheduleKey, ...rest } = opts;
+      const { root, drifted, concurrencyKey, scheduleKey, limit, reads, ...rest } = opts;
       for (const [k, v] of Object.entries(rest)) {
         if (v !== undefined) params.set(k, String(v));
       }
       if (root === true) params.set("root", "1");
+      if (drifted === true) params.set("drifted", "1");
       if (concurrencyKey !== undefined) params.set("ckey", concurrencyKey);
       if (scheduleKey !== undefined) params.set("schedule", scheduleKey);
-      const qs = params.size > 0 ? `?${params}` : "";
-      return call<{ runs: RunListRow[] }>(`/api/runs${qs}`).then((r) => r.runs);
+      // A run whose row moved while the pages were read can come back twice;
+      // the first one counts.
+      const want = limit ?? 100;
+      const rows: RunListRow[] = [];
+      const seen = new Set<string>();
+      let short = 0;
+      for (;;) {
+        const pageLimit = Math.min(RUNS_PAGE_MAX, want - rows.length);
+        params.set("limit", String(pageLimit));
+        const page = await call<{ runs: RunListRow[]; next?: string }>(`/api/runs?${params}`);
+        for (const row of page.runs) {
+          if (seen.has(row.runId)) continue;
+          seen.add(row.runId);
+          rows.push(row);
+        }
+        if (page.next === undefined || rows.length >= want) return { runs: rows, next: page.next };
+        if (page.runs.length < pageLimit && ++short >= (reads ?? 1)) return { runs: rows, next: page.next };
+        params.set("after", page.next);
+      }
     },
+    /** The rows of `page`, for a caller that reads a short window. */
+    list: (opts: RunsListParams = {}) => api.runs.page(opts).then((p) => p.runs),
     get: (runId: string, withLogs = false) =>
       call<{ run: RunDetail; logs?: LogLine[] }>(
         `/api/runs/${encodeURIComponent(runId)}${withLogs ? "?logs=1" : ""}`
@@ -556,8 +724,7 @@ export const api = {
      * Batches in this environment, newest first, read from the directory hub.
      * The directory is written when a batch seals, is canceled, and settles, so
      * a row's counters are as of its last status change; open a batch for live
-     * numbers. It is capped at the newest 2,000 batches, and a batch from
-     * before engine storage v15 registered nothing and never appears.
+     * numbers. It is capped at the newest 2,000 batches.
      */
     list: (limit = 100) =>
       call<{ batches: BatchDirectoryRow[] }>(`/api/batches?limit=${limit}`).then(
@@ -642,14 +809,50 @@ export const api = {
       ),
   },
   schedules: {
-    list: () => call<{ schedules: ScheduleInfo[] }>(`/api/schedules`).then((r) => r.schedules),
+    /**
+     * One page of schedules, code-defined first and then dynamic ones. The
+     * filters are applied by the route, so a page holds `limit` matching rows
+     * at most; follow `cursor` for the next one.
+     */
+    list: (opts: SchedulesListParams = {}) => {
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(opts)) {
+        if (v !== undefined) params.set(k, String(v));
+      }
+      const qs = params.size > 0 ? `?${params}` : "";
+      return call<SchedulesPage>(`/api/schedules${qs}`);
+    },
+    /** One dynamic schedule with its payload, tags and concurrency key. */
+    get: (taskId: string, id: string) =>
+      call<{ schedule: DynamicScheduleDetail }>(
+        `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}`
+      ).then((r) => r.schedule),
+    /** Stop a dynamic schedule firing. It keeps its spec and payload. */
+    pause: (taskId: string, id: string) =>
+      call<{ schedule: DynamicScheduleDetail }>(
+        `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}/pause`,
+        { method: "POST" }
+      ).then((r) => r.schedule),
+    /** Restart a paused dynamic schedule from its next tick. */
+    resume: (taskId: string, id: string) =>
+      call<{ schedule: DynamicScheduleDetail }>(
+        `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}/resume`,
+        { method: "POST" }
+      ).then((r) => r.schedule),
+    /** Delete a dynamic schedule. Runs it already created are untouched. */
+    delete: (taskId: string, id: string) =>
+      call<{ deleted: boolean }>(
+        `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      ),
     /**
      * Run the schedule's tick now and re-arm its alarm, the recovery the alert
      * hub's watchdog performs. A schedule whose next tick is still ahead
-     * re-arms without producing a run.
+     * re-arms without producing a run. Takes the row's `key`, not its `id`,
+     * which is what names a dynamic schedule's object.
      */
-    kick: (id: string) =>
-      call<{ schedule: ScheduleInfo }>(`/api/schedules/${encodeURIComponent(id)}/kick`, {
+    kick: (key: string) =>
+      call<{ schedule: ScheduleKickState }>(`/api/schedules/${encodeURIComponent(key)}/kick`, {
         method: "POST",
       }).then((r) => r.schedule),
   },

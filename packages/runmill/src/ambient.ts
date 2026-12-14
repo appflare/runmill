@@ -18,6 +18,8 @@ import {
   type StreamSource,
   type WaitApi,
   type TaskContext,
+  assertTokenId,
+  engineWorkOf,
 } from "@runmill/engine";
 import superjson from "superjson";
 import { engineError, engineFetch, resolveAppConfig } from "./app";
@@ -106,10 +108,13 @@ export interface AmbientWait extends WaitApi {
    */
   createToken(opts?: CreateTokenOptions): Promise<WaitToken>;
   /**
-   * Complete a waitpoint by its stable ID. A completion that arrives before
-   * any run waits is held by the token directory and delivered to the first
-   * run that parks on the ID. Returns `false` only when that ID already
-   * produced a result in the selected environment.
+   * Complete a waitpoint by its stable ID. Every run waiting on it resumes.
+   * A completion no waiting run takes is stored, up to ten per ID: for the
+   * first run to park on an ID no run has waited on, and on an ID runs have
+   * used, for a run created before the completion arrived. Returns `true`
+   * when the completion was accepted (taken or stored) and `false` when it
+   * was refused: ten completions of the ID are stored already, or a different
+   * one is being delivered to the runs waiting on it.
    */
   complete(tokenId: string, payload: unknown, opts?: { env?: unknown }): Promise<boolean>;
 }
@@ -164,6 +169,7 @@ export const wait: AmbientWait = {
   until: async (date) => requireCtx("wait.until").wait.until(date),
   forToken: async (opts) => requireCtx("wait.forToken").wait.forToken(opts),
   createToken: async (opts = {}) => {
+    if (opts.id !== undefined) assertTokenId(opts.id, "wait.createToken");
     const ctx = currentTaskContext();
     const vars = (ctx
       ? ctx.env
@@ -184,32 +190,42 @@ export const wait: AmbientWait = {
       (ctx
         ? ((await ctx.step.do("$createToken", () => newWaitpointId())) as string)
         : newWaitpointId());
-    const publicAccessToken = await mintPublicToken(
-      { waitpoint: id },
-      {
-        secret: signingSecretOrFallback(vars),
-        env: resolveEnvInfo(vars).name,
-        expiresIn: opts.expiresIn ?? opts.timeout ?? "24h",
-      }
-    );
-    // In a Worker the URL is the handler's own mount, made absolute by
-    // RUNMILL_PUBLIC_URL. In an app it is the engine the app talks to.
-    const app = vars[sdkConfig().binding] === undefined ? resolveAppConfig(vars) : undefined;
-    const base =
-      typeof vars.RUNMILL_PUBLIC_URL === "string" ? vars.RUNMILL_PUBLIC_URL.replace(/\/+$/, "") : "";
-    const path = app
-      ? `${app.url}/api/waitpoints/${encodeURIComponent(id)}/complete`
-      : `${base}${sdkConfig().basePath}/api/waitpoints/${encodeURIComponent(id)}/complete`;
-    const url = `${path}?token=${publicAccessToken}`;
-    await registerWaitpoint(vars, {
-      tokenId: id,
-      runId: ctx?.run.id as RunId | undefined,
-      taskId: ctx?.run.taskId,
-      timeout: opts.timeout,
-    });
-    return { id, publicAccessToken, url, timeout: opts.timeout };
+    // Signing the token and listing it in the directory happen on every
+    // pass, and are engine work: run them as such inside a run, so awaiting
+    // them is not awaiting something outside the engine, and a call after
+    // them in a body that does one thing at a time is still matched by its
+    // order (a payload carrying `url` differs on every pass).
+    const finish = async () => {
+      const publicAccessToken = await mintPublicToken(
+        { waitpoint: id },
+        {
+          secret: signingSecretOrFallback(vars),
+          env: resolveEnvInfo(vars).name,
+          expiresIn: opts.expiresIn ?? opts.timeout ?? "24h",
+        }
+      );
+      // In a Worker the URL is the handler's own mount, made absolute by
+      // RUNMILL_PUBLIC_URL. In an app it is the engine the app talks to.
+      const app = vars[sdkConfig().binding] === undefined ? resolveAppConfig(vars) : undefined;
+      const base =
+        typeof vars.RUNMILL_PUBLIC_URL === "string" ? vars.RUNMILL_PUBLIC_URL.replace(/\/+$/, "") : "";
+      const path = app
+        ? `${app.url}/api/waitpoints/${encodeURIComponent(id)}/complete`
+        : `${base}${sdkConfig().basePath}/api/waitpoints/${encodeURIComponent(id)}/complete`;
+      const url = `${path}?token=${publicAccessToken}`;
+      await registerWaitpoint(vars, {
+        tokenId: id,
+        runId: ctx?.run.id as RunId | undefined,
+        taskId: ctx?.run.taskId,
+        timeout: opts.timeout,
+      });
+      return { id, publicAccessToken, url, timeout: opts.timeout };
+    };
+    const work = ctx ? engineWorkOf(ctx) : undefined;
+    return work ? work(finish) : finish();
   },
   complete: async (tokenId, payload, opts = {}) => {
+    assertTokenId(tokenId, "wait.complete");
     const vars = (opts.env ?? ambientContext()?.env ?? resolveAppConfig()?.vars) as
       | Record<string, unknown>
       | undefined;

@@ -5,7 +5,7 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { retryDOCall } from "@runmill/engine";
-import { reconcileSchedules } from "../src/index";
+import { reconcileSchedules, schedule } from "../src/index";
 import { heartbeat, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -80,5 +80,13 @@ describe("schedules", () => {
       { env: testVars() }
     );
     expect(await run.result()).toBe("cleaned");
+  });
+});
+
+describe("defining a schedule", () => {
+  it("refuses a cron with a year field where it is written, and says to trigger with a delay", () => {
+    expect(() => schedule({ id: "once-in-2030", cron: "0 0 9 1 1 * 2030", run: () => undefined })).toThrow(
+      /year field.*trigger the task with a `delay`/
+    );
   });
 });

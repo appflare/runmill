@@ -102,8 +102,10 @@ describe("chaos campaign", () => {
           steps: STEPS,
           scale: SCALE,
           // Every mode, including the one that lets the call land and then
-          // tells the caller it did not.
-          chaos: { modes: ["before", "after", "after-retry", "delay"], delayMs: 150 },
+          // tells the caller it did not, and the one that lets it land and
+          // holds the reply back, so what the call set in motion overtakes
+          // the caller.
+          chaos: { modes: ["before", "after", "after-retry", "delay", "delay-after"], delayMs: 150 },
         });
         const line = episodeLine(result);
         lines.push(line);

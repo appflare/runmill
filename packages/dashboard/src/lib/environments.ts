@@ -7,7 +7,7 @@
  * switcher is shaped for the day the API can enumerate them.
  */
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { api, authStore } from "@/lib/api";
+import { api, authStore, type EnvironmentInfo } from "@/lib/api";
 
 export interface EnvironmentOption {
   name: string;
@@ -25,7 +25,7 @@ export interface EnvironmentsState {
 
 export function useEnvironments(): EnvironmentsState {
   const auth = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
-  const [info, setInfo] = useState<{ name: string; isProduction: boolean }>();
+  const [info, setInfo] = useState<EnvironmentInfo>();
 
   useEffect(() => {
     let cancelled = false;

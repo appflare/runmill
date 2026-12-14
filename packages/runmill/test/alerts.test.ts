@@ -104,6 +104,20 @@ describe("runmill/alerts channels", () => {
       },
     });
     expect(overdue).toContain('schedule "nightly" missed 1 tick(s) and is 45m overdue');
+
+    const gone = formatAlertText({
+      kind: "alert",
+      env: "prod",
+      event: {
+        type: "schedule.missed",
+        scheduleId: "report::acme",
+        missedTicks: 2,
+        lastMissedAt: 1_756_200_000_000,
+        reason: "payload-missing",
+        at: 1_756_202_700_000,
+      },
+    });
+    expect(gone).toContain('schedule "report::acme" fired nothing for 2 tick(s): its payload copy in R2 is gone.');
   });
 
   it("email builds MIME through the send_email binding", async () => {

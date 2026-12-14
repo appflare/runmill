@@ -24,7 +24,7 @@
  * everything parked would pass the first two and be useless: a legitimately
  * parked long wait must be left alone until its time.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -37,6 +37,7 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { counters } from "./fixtures/worker";
+import { editRun, readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -126,8 +127,10 @@ describe("parked queue items", () => {
     const q = queue("solo");
     const { runId } = await q.enqueue("drip");
     await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
-    // The item is parked, which is the state with no sweep behind it.
-    expect((await q.stats()).parked).toBe(1);
+    // The item is parked, which is the state with no sweep behind it. The
+    // run reports `waiting` before its release reaches the queue, so this
+    // waits for the release to land.
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
 
     await strand(runId, SLEEP_MS + 1_000);
     // Nothing recovers it on its own: its alarm is gone, and reading the run
@@ -175,11 +178,55 @@ describe("parked queue items", () => {
     expect((counters["retry-probe.attempts"] ?? 0) - before).toBe(2);
   });
 
+  it("re-kicks a run whose latest pass was abandoned with one pass, not two", async () => {
+    // The re-kick sends `start` and then `resume`. A start that finds the
+    // run's latest pass abandoned runs a pass itself, and a resume straight
+    // after it would run a second, skipping whatever the first parked on.
+    const q = queue("solo");
+    const { runId } = await q.enqueue("many-passes");
+    await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
+    const passOf = () =>
+      runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
+        Number(readRun(state)!.pass)
+      );
+    const parkedAt = await passOf();
+
+    await strand(runId, 61_000);
+    // The wake that was due opened a pass and its object reset under it.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      editRun(state, (run) => {
+        run.pass += 1;
+        run.passLog = { ...run.passLog, pass: run.pass };
+      });
+    });
+    // The reset itself, in a call of its own so the write above is kept.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      try {
+        state.abort("reset under the wake's pass");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    await q.advanceClock(61_000 + PARKED_GRACE_MS + 1_000);
+
+    // One pass for the abandoned one, which parks on the next sleep.
+    await waitFor(passOf, (p) => p >= parkedAt + 2);
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await passOf()).toBe(parkedAt + 2);
+    expect((await runStub(runId).getState()).status).toBe("waiting");
+  });
+
   it("leaves a legitimately parked wait alone until its time", async () => {
     const q = queue("solo");
     const before = counters["parked-probe.body"] ?? 0;
     const { runId } = await q.enqueue("parked-probe");
     await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
+    // The release lands after the run reports `waiting`. Moving the queue's
+    // clock before it does would find the item still executing and its lease
+    // long expired.
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
     // One body entry, the pass that parked.
     expect((counters["parked-probe.body"] ?? 0) - before).toBe(1);
 

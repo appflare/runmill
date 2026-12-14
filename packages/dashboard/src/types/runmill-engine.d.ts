@@ -11,8 +11,10 @@
  *  *   packages/engine/src/batch.ts          (batch object shapes)
  *   packages/engine/src/bulk.ts           (bulk action shapes)
  *   packages/engine/src/serialize.ts      (SerializedError)
- *   packages/engine/src/do/runmill.ts     (RunStatus, RunSnapshot, LogLine, WaitpointRow)
+ *   packages/engine/src/do/model.ts       (RunStatus)
+ *   packages/engine/src/do/runmill.ts     (RunSnapshot, LogLine, WaitpointRow)
  *   packages/engine/src/do/trace.ts       (RunTrace and its parts, RunAttemptRecord)
+ *   packages/engine/src/version.ts        (CodeVersion, RunCodeVersions, RunVersionChange)
  */
 export type RunId = `run_${string}`;
 export type WaitpointId = `wpt_${string}`;
@@ -52,6 +54,8 @@ export interface MemoEntry {
   tokenId?: string;
   aborted: boolean;
   createdAt: number;
+  /** Body attempt count when the entry was created. Absent reads as 0. */
+  bodyAttempt?: number;
 }
 
 /** One task body attempt of a run. Step retries stay inside one attempt. */
@@ -116,6 +120,61 @@ export interface RunSnapshot {
   finishedAt?: number;
   /** One record per task body attempt, oldest first. */
   attempts: RunAttemptRecord[];
+  /** Code the run's passes ran on. Absent when no pass reported a version. */
+  version?: RunCodeVersions;
+  /** Replay drift findings, oldest first. Absent for a run with none. */
+  drift?: RunDriftRecord[];
+  /** Where a `pending-version` run stands. Absent for every other status. */
+  pendingVersion?: RunPendingVersionInfo;
+  /** Passes that ended without settling, oldest first. Absent for a run with none. */
+  interrupted?: RunInterruptedPass[];
+}
+
+/** Where a `pending-version` run stands. */
+export interface RunPendingVersionInfo {
+  /** When the run first found its task missing, in epoch milliseconds. */
+  since: number;
+}
+
+/** Which deployed code a pass ran on: the Worker's version, or an app's deployment. */
+export interface CodeVersion {
+  id: string;
+  tag?: string;
+  source: "worker" | "app";
+  app?: string;
+}
+
+/** One point where a run's code changed between passes. */
+export interface RunVersionChange {
+  /** First pass that ran on this code. */
+  pass: number;
+  at: number;
+  /** Absent when that pass reported no version. */
+  version?: CodeVersion;
+}
+
+export interface RunCodeVersions {
+  /** Version of the first pass. Absent when it reported none. */
+  started?: CodeVersion;
+  /** Version of the most recent pass. Absent when it reported none. */
+  latest?: CodeVersion;
+  history: RunVersionChange[];
+}
+
+export type ReplayDriftKind = "reordered" | "missing";
+
+/** One drift finding: evidence the task's code changed shape under the run. */
+export interface RunDriftRecord {
+  kind: ReplayDriftKind;
+  stepIds: string[];
+  count: number;
+  /** Pass that first saw it. */
+  pass: number;
+  /** Latest pass that saw it again. */
+  lastPass: number;
+  at: number;
+  version?: CodeVersion;
+  previousVersion?: CodeVersion;
 }
 
 export interface IndexRow {
@@ -125,21 +184,29 @@ export interface IndexRow {
   queue?: string;
   errorName?: string;
   createdAt: number;
+  /** When the run first entered the listing; the order of a listing. */
+  listedAt: number;
   updatedAt: number;
   startedAt?: number;
   finishedAt?: number;
-  /** Run that triggered this one. Absent for a root run and pre-v11 rows. */
+  /** Run that triggered this one. Absent for a root run. */
   parentRunId?: RunId;
   /** Fairness lane the run dispatched through. */
   concurrencyKey?: string;
   /** Schedule that produced the run, by schedule id. */
   scheduleKey?: string;
-  /** Batch that started the run. Absent for a run no batch started and pre-v14 rows. */
+  /** Batch that started the run. Absent for a run no batch started. */
   batchKey?: BatchId;
-  /** Tags the run carries. Absent for an untagged run and pre-v12 rows. */
+  /** Tags the run carries. Absent for an untagged run. */
   tags?: string[];
-  /** Task body attempts opened, counting one in flight. Absent pre-v12. */
+  /** Task body attempts opened, counting one in flight. */
   attempts?: number;
+  /** True once a pass recorded replay drift. Absent otherwise. */
+  drifted?: boolean;
+  /** Code version of the most recent pass. Absent when none was reported. */
+  codeVersion?: string;
+  /** Tag of that version. Absent when the deploy set none. */
+  codeTag?: string;
 }
 
 export type MetricsRange = "6h" | "12h" | "24h";
@@ -345,6 +412,8 @@ export interface BulkFilter {
   concurrencyKey?: string;
   scheduleKey?: string;
   batchKey?: BatchId;
+  drifted?: boolean;
+  codeVersion?: string;
 }
 
 /** One bulk action as its object reports it. */
@@ -368,6 +437,15 @@ export interface BulkRecord {
   createdAt: number;
   updatedAt: number;
   finishedAt?: number;
+  /** The target the action is waiting on while its call fails transiently. */
+  retrying?: BulkRetrying;
+}
+
+/** The target a bulk action is waiting on, since when, and its last error. */
+export interface BulkRetrying {
+  runId: RunId;
+  since: number;
+  error: { name: string; message: string };
 }
 
 /** One target and what the action did to it. */
@@ -481,7 +559,25 @@ export interface LogLine {
   at: number;
 }
 
-export type TraceSpanKind = "queue" | "attempt" | "retry-gap" | "dispatch" | "step" | "wait" | "child";
+export type TraceSpanKind =
+  | "queue"
+  | "attempt"
+  | "retry-gap"
+  | "dispatch"
+  | "interrupted"
+  | "step"
+  | "wait"
+  | "child";
+
+/** A replay pass that ended without settling. */
+export interface RunInterruptedPass {
+  pass: number;
+  attempt: number;
+  /** When the pass opened. */
+  startedAt: number;
+  /** When it was first found cut off: by a read, the next pass opening, or the write that ended the run. */
+  foundAt: number;
+}
 
 export type TraceSpanStatus = "running" | "waiting" | "completed" | "failed" | "canceled";
 
@@ -562,4 +658,6 @@ export interface RunTrace {
   children: RunChildRef[];
   /** True when the span cap dropped the run's oldest span rows. */
   truncated: boolean;
+  /** Where the run's code changed between passes, oldest first. */
+  versions: RunVersionChange[];
 }

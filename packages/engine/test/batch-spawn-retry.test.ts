@@ -29,6 +29,8 @@ import {
   batchDOName,
   deriveBatchId,
   hashStepId,
+  batchIdentity,
+  spawnMemoKey,
   isBatchId,
   queueDOName,
   runDOName,
@@ -160,7 +162,10 @@ describe("a batch spawn whose seal response was lost", () => {
     // And it is the id the derivation predicts from the parent and the spawn's
     // memo key, not one that happens to be alone because the other attempt
     // failed early.
-    expect(output.batchId).toBe(await deriveBatchId(parentId, `${hashStepId("$spawn")}#0`));
+    const members = rows.map((row) => ({ taskId: "batch-leaf", payload: superjson.stringify({ row }) }));
+    expect(output.batchId).toBe(
+      await deriveBatchId(parentId, spawnMemoKey("batch", { payload: batchIdentity(members) }))
+    );
 
     // The one batch really did settle, with every member accounted for once.
     const progress = await stub<BatchStub>(

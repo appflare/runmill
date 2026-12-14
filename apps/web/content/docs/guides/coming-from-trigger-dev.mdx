@@ -1,0 +1,178 @@
+---
+title: Coming from Trigger.dev
+description: What works differently for someone who knows Trigger.dev v3 or v4.
+---
+
+The task API reads the same: `task({ id, run })`, `trigger`, `triggerAndWait`,
+`wait.for`, `wait.forToken`, `retry: { maxAttempts }`, tags, queues and
+concurrency keys. The differences below are the ones that change what your
+code does. Each links the Trigger.dev page it is compared with.
+
+## The run body runs again after every wait
+
+Trigger.dev checkpoints the process while a run waits and restores it
+afterwards ([Wait](https://trigger.dev/docs/wait)). Runmill keeps no process
+alive: after a wait, retry, crash or deploy it calls your `run` function from
+the top, and each completed `step.do` returns its stored result instead of
+running again. Code outside a step runs on every pass, so put side effects in
+`step.do`:
+
+```ts
+// Trigger.dev: a bare call runs once per attempt.
+await chargeCustomer(payload.customerId);
+await wait.for({ days: 1 });
+
+// Runmill: a bare call would run again when the wait wakes.
+await step.do("charge", () => chargeCustomer(payload.customerId));
+await wait.for("1 day");
+```
+
+A value computed afresh on each pass (a time, a random id) passed to a child
+call names a new child on each pass. Compute it in a `step.do`. See
+[Durable steps](/docs/concepts/steps-and-waits#durable-steps) and
+[A payload that changes from pass to pass](/docs/concepts/child-runs#a-payload-that-changes-from-pass-to-pass).
+
+## Child results
+
+Both return a result rather than throwing when the child fails
+([Triggering](https://trigger.dev/docs/triggering)). Runmill's has no
+`unwrap()`:
+
+```ts
+// Trigger.dev
+const result = await childTask.triggerAndWait(payload);
+const output = result.unwrap(); // throws if the child failed
+
+// Runmill
+const result = await childTask.triggerAndWait(payload);
+if (!result.ok) throw new Error(result.error.message);
+const output = result.output;
+```
+
+Trigger.dev says not to call `triggerAndWait` inside `Promise.all`, and the
+same holds in Runmill: two `triggerAndWait` calls that start their children on
+the same pass fail the run with `parallel steps are not supported`. Start
+children you wait on together with `batch.triggerAndWait`; see
+[What identifies a `triggerAndWait`](/docs/concepts/child-runs#what-identifies-a-triggerandwait).
+`trigger` calls without waiting are fine in a `Promise.all`: a call is
+identified by its task and payload (or its `idempotencyKey`), not by its
+order. See also
+[Where order matching stops](/docs/concepts/child-runs#where-order-matching-stops).
+
+## Batches
+
+```ts
+// Trigger.dev: up to 1,000 items, results in memory.
+const results = await childTask.batchTriggerAndWait([
+  { payload: "a" },
+  { payload: "b" },
+]);
+for (const run of results.runs) if (!run.ok) console.warn(run.error);
+
+// Runmill: no size limit, a summary plus paged outcomes.
+const result = await batch.triggerAndWait(["a", "b"].map((p) => childTask.with(p)));
+result.failed; // counts: total, succeeded, failed, canceled
+const page = await result.outcomes({ limit: 100 }); // page.cursor reads on
+```
+
+The parent wakes once when the last member settles, whatever the size. See
+[Batches](/docs/concepts/child-runs#batches).
+
+## Idempotency keys
+
+| | Trigger.dev ([Idempotency](https://trigger.dev/docs/idempotency)) | Runmill ([Idempotency](/docs/concepts/tasks#idempotency)) |
+| --- | --- | --- |
+| Scope of a raw string | The parent run by default (`run` scope), or `attempt` or `global` through `idempotencyKeys.create` | The task and environment, and the queue shard the trigger reaches. There are no scopes. Inside a run body the key names the call, and the child is always that run's own |
+| Lifetime | 30 days, changeable with `idempotencyKeyTTL` | 30 days, fixed |
+| Failed run | Clears the key | Clears the key |
+| Canceled run | Keeps the key | Clears the key |
+| Clearing by hand | `idempotencyKeys.reset` | None |
+
+To get Trigger.dev's default `run` scope from application code, put the scope
+in the key yourself, for example `` `refund:${orderId}` ``. Keys starting with
+`child:`, `sched:` or `task:` are reserved and refused.
+
+## Waitpoint tokens
+
+A timeout is a result in Trigger.dev and an error in Runmill
+([Wait for token](https://trigger.dev/docs/wait-for-token)):
+
+```ts
+// Trigger.dev
+const result = await wait.forToken<Decision>(token);
+if (!result.ok) return "expired";
+const decision = result.output;
+await wait.completeToken<Decision>(tokenId, { approved: true });
+
+// Runmill
+try {
+  const decision = await wait.forToken<Decision>(token);
+} catch (err) {
+  if (err instanceof WaitpointTimeoutError) return "expired";
+  throw err;
+}
+await wait.complete(tokenId, { approved: true });
+```
+
+`wait.createToken` returns an `id`, a completion `url` and a
+`publicAccessToken` in both. In Runmill you can also wait on an id you choose,
+``wait.forToken({ id: `expense-${id}` })``, without creating a token first. A
+completion that arrives before any run waits is stored for 30 days and handed
+to the next run that waits on that id; see
+[Completions that arrive before the wait](/docs/concepts/steps-and-waits#completions-that-arrive-before-the-wait).
+
+## Schedules
+
+```ts
+// Trigger.dev (https://trigger.dev/docs/tasks/scheduled)
+export const nightly = schedules.task({
+  id: "nightly",
+  cron: "0 3 * * *",
+  run: async (payload) => report(payload.timestamp, payload.lastTimestamp),
+});
+await schedules.create({
+  task: weekly.id,
+  cron: "0 8 * * MON",
+  externalId: userId,
+  deduplicationKey: `weekly:${userId}`,
+});
+
+// Runmill
+export const nightly = schedule({
+  id: "nightly",
+  cron: "0 3 * * *",
+  run: async ({ scheduledAt }, ctx) => report(scheduledAt, ctx.schedule?.lastScheduledAt),
+});
+await schedules.create(weekly, {
+  id: `weekly:${userId}`,
+  externalId: userId,
+  cron: "0 8 * * MON",
+  payload: { userId },
+});
+```
+
+- Runmill's `id` takes the place of `deduplicationKey`: it is unique within
+  the task, and creating with an existing `id` updates that schedule. Both treat
+  `externalId` as a non-unique owner label.
+- A dynamic schedule in Runmill can be on any task and carries its own
+  payload. In Trigger.dev it attaches to a `schedules.task`, whose payload is
+  the tick.
+- The tick's details are on `ctx.schedule` (`id`, `key`, `externalId`,
+  `scheduledAt`, `lastScheduledAt`, `timezone`) rather than the payload. List a
+  schedule's runs with `runs.list({ schedule: { task, id } })`.
+
+See [Schedules](/docs/concepts/schedules).
+
+## Trigger options with no equivalent
+
+Runmill's trigger options are `delay`, `idempotencyKey`, `tags`,
+`concurrencyKey`, `queue`, `publicTokenExpiresIn`, `force` and `env`
+(batch members also take `priority`). These Trigger.dev options
+([Triggering](https://trigger.dev/docs/triggering)) have none:
+
+- `ttl` and `debounce`: no expiry for a run that has not started, and no
+  merging of triggers.
+- `machine`, `region` and `maxDuration`: runs execute in your Worker, under
+  its own CPU and duration limits; see [Limits](/docs/reference/limits).
+- `maxAttempts` per trigger: set `retry` on the task.
+- `idempotencyKeyTTL` and `metadata` at trigger time.

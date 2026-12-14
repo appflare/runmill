@@ -1,46 +1,79 @@
+/**
+ * The format check every object but a run object makes on its first access
+ * per wake (`ensureFormat`), on synthetic rungs: the engine has none yet.
+ */
 import { describe, expect, it } from "vitest";
 import {
   DO_MIGRATIONS,
   ENGINE_FORMAT_VERSION,
   ensureFormat,
   EngineError,
-  MIGRATIONS,
+  EngineFormatError,
   type FormatMeta,
   type Migration,
 } from "../src/index";
 
-function memMeta(initial: number | null = null): FormatMeta & { version: number | null } {
+function memMeta(
+  initial: number | null = null
+): FormatMeta & { version: number | null; writes: number[] } {
   return {
     version: initial,
+    writes: [],
     getFormatVersion() {
       return this.version;
     },
     setFormatVersion(v: number) {
       this.version = v;
+      this.writes.push(v);
     },
+  };
+}
+
+/**
+ * A transaction that rolls `meta` back when its body throws, the way the
+ * object's `transactionSync` rolls back the version row with the rest.
+ */
+function rollingBack(meta: { version: number | null }): {
+  transaction: (apply: () => void) => void;
+  count: () => number;
+} {
+  let count = 0;
+  return {
+    transaction: (apply) => {
+      count++;
+      const saved = meta.version;
+      try {
+        apply();
+      } catch (err) {
+        meta.version = saved;
+        throw err;
+      }
+    },
+    count: () => count,
   };
 }
 
 describe("ensureFormat migration sequence", () => {
   const ladder = (applied: number[]): Migration<null>[] => [
-    { to: 1, describe: "init", up: () => applied.push(1) },
     { to: 2, describe: "add col", up: () => applied.push(2) },
     { to: 3, describe: "backfill", up: () => applied.push(3) },
   ];
 
-  it("applies every migration on fresh storage", () => {
+  it("keeps one transaction and one version write per migration", () => {
     const applied: number[] = [];
-    const meta = memMeta(null);
-    expect(ensureFormat(meta, null, ladder(applied), 3)).toBe(3);
-    expect(applied).toEqual([1, 2, 3]);
-    expect(meta.version).toBe(3);
+    const meta = memMeta(1);
+    const tx = rollingBack(meta);
+    expect(ensureFormat(meta, null, ladder(applied), 3, tx.transaction)).toBe(3);
+    expect(applied).toEqual([2, 3]);
+    expect(meta.writes).toEqual([2, 3]);
+    expect(tx.count()).toBe(2);
   });
 
   it("applies only migrations newer than the stored version", () => {
     const applied: number[] = [];
-    const meta = memMeta(1);
+    const meta = memMeta(2);
     ensureFormat(meta, null, ladder(applied), 3);
-    expect(applied).toEqual([2, 3]);
+    expect(applied).toEqual([3]);
   });
 
   it("is a no-op when already current", () => {
@@ -48,285 +81,72 @@ describe("ensureFormat migration sequence", () => {
     const meta = memMeta(3);
     ensureFormat(meta, null, ladder(applied), 3);
     expect(applied).toEqual([]);
+    expect(meta.writes).toEqual([]);
   });
 
-  it("rejects storage written by a newer engine version", () => {
+  it("is a no-op at the engine's own format, which no rung leads past", () => {
+    const meta = memMeta(ENGINE_FORMAT_VERSION);
+    expect(ensureFormat(meta, null, DO_MIGRATIONS as unknown as Migration<null>[])).toBe(ENGINE_FORMAT_VERSION);
+    expect(meta.writes).toEqual([]);
+  });
+
+  it("rejects storage written by a newer engine version, without writing", () => {
     const meta = memMeta(7);
-    expect(() => ensureFormat(meta, null, ladder([]), 3)).toThrow(EngineError);
+    expect(() => ensureFormat(meta, null, ladder([]), 3)).toThrow(EngineFormatError);
     expect(meta.version).toBe(7); // untouched
+    expect(meta.writes).toEqual([]);
+  });
+
+  it("rejects storage that holds no version", () => {
+    const meta = memMeta(null);
+    expect(() => ensureFormat(meta, null, ladder([]), 3)).toThrow(EngineError);
+    expect(meta.writes).toEqual([]);
   });
 
   it("rejects a migration sequence with a version gap", () => {
     const broken: Migration<null>[] = [
-      { to: 1, describe: "init", up: () => {} },
-      { to: 3, describe: "skipped v2!", up: () => {} },
+      { to: 2, describe: "add col", up: () => {} },
+      { to: 4, describe: "skipped v3!", up: () => {} },
     ];
-    const meta = memMeta(null);
-    expect(() => ensureFormat(meta, null, broken, 3)).toThrow(EngineError);
-    expect(meta.version).toBe(1); // stopped at the last completed step
+    const stored = memMeta(1);
+    expect(() => ensureFormat(stored, null, broken, 4, rollingBack(stored).transaction)).toThrow(
+      EngineError
+    );
+    expect(stored.version).toBe(2); // stopped at the last completed step
   });
 
   it("resumes after the last migration completed before a crash", () => {
     const applied: number[] = [];
     let failOnce = true;
     const flaky: Migration<null>[] = [
-      { to: 1, describe: "init", up: () => applied.push(1) },
+      { to: 2, describe: "add col", up: () => applied.push(2) },
       {
-        to: 2,
+        to: 3,
         describe: "flaky",
         up: () => {
           if (failOnce) {
             failOnce = false;
             throw new Error("crash");
           }
-          applied.push(2);
+          applied.push(3);
         },
       },
     ];
-    const meta = memMeta(null);
-    expect(() => ensureFormat(meta, null, flaky, 2)).toThrow("crash");
-    expect(meta.version).toBe(1);
-    ensureFormat(meta, null, flaky, 2); // next wake
-    expect(applied).toEqual([1, 2]);
+    // Each rung is its own transaction.
+    const meta = memMeta(1);
+    const tx = rollingBack(meta);
+    expect(() => ensureFormat(meta, null, flaky, 3, tx.transaction)).toThrow("crash");
     expect(meta.version).toBe(2);
+    ensureFormat(meta, null, flaky, 3, tx.transaction); // next wake
+    expect(applied).toEqual([2, 3]);
+    expect(meta.version).toBe(3);
   });
 });
 
-describe("Durable Object migration ladder", () => {
-  /** Records statements instead of running them, so no workerd storage is needed. */
-  function recorder(): { sql: SqlStorage; statements: string[] } {
-    const statements: string[] = [];
-    const sql = {
-      exec(statement: string) {
-        statements.push(statement.replace(/\s+/g, " ").trim());
-        return { toArray: () => [] };
-      },
-    };
-    return { sql: sql as unknown as SqlStorage, statements };
-  }
-
-  it("stays contiguous and matches the engine format version", () => {
+describe("the Durable Object rungs", () => {
+  it("stay contiguous from format 1 to the engine format version", () => {
     expect(DO_MIGRATIONS.map((m) => m.to)).toEqual(
-      Array.from({ length: ENGINE_FORMAT_VERSION }, (_, i) => i + 1)
+      Array.from({ length: ENGINE_FORMAT_VERSION - 1 }, (_, i) => i + 2)
     );
-    expect(MIGRATIONS.map((m) => m.to)).toEqual(DO_MIGRATIONS.map((m) => m.to));
-  });
-
-  it("builds every table on fresh storage", () => {
-    const { sql, statements } = recorder();
-    expect(ensureFormat(memMeta(null), sql, DO_MIGRATIONS)).toBe(ENGINE_FORMAT_VERSION);
-    const created = statements.filter((s) => s.startsWith("CREATE TABLE"));
-    for (const table of [
-      "run",
-      "memo",
-      "run_attempt",
-      "run_span",
-      "run_child",
-      "batch_meta",
-      "batch_member",
-      "bulk_meta",
-      "bulk_member",
-      "bulk_directory",
-    ]) {
-      expect(created.some((s) => s.includes(`CREATE TABLE IF NOT EXISTS ${table} (`))).toBe(true);
-    }
-  });
-
-  it("applies only v9 to storage already at v8", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(8);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 9)).toBe(9);
-    expect(statements.filter((s) => s.startsWith("ALTER TABLE run ADD COLUMN"))).toEqual([
-      "ALTER TABLE run ADD COLUMN dequeued_at INTEGER",
-      "ALTER TABLE run ADD COLUMN started_at INTEGER",
-      "ALTER TABLE run ADD COLUMN finished_at INTEGER",
-    ]);
-    // Nothing from an earlier migration runs again.
-    expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS memo"))).toBe(false);
-    expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(true);
-  });
-
-  it("applies only v10 to storage already at v9", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(9);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 10)).toBe(10);
-    expect(statements.filter((s) => s.startsWith("ALTER TABLE index_run ADD COLUMN"))).toEqual([
-      "ALTER TABLE index_run ADD COLUMN started_at INTEGER",
-      "ALTER TABLE index_run ADD COLUMN finished_at INTEGER",
-    ]);
-    expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS queue_depth ("))).toBe(
-      true
-    );
-    expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(false);
-  });
-
-  it("applies only v11 to storage already at v10", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(10);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 11)).toBe(11);
-    expect(statements).toEqual([
-      "ALTER TABLE index_run ADD COLUMN parent_run_id TEXT",
-      "ALTER TABLE index_run ADD COLUMN concurrency_key TEXT",
-      "ALTER TABLE index_run ADD COLUMN schedule_key TEXT",
-      "ALTER TABLE queue_item ADD COLUMN parent_run_id TEXT",
-      "ALTER TABLE queue_item ADD COLUMN root_run_id TEXT",
-    ]);
-  });
-
-  it("applies only v12 to storage already at v11", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(11);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 12)).toBe(12);
-    expect(statements).toEqual([
-      "ALTER TABLE index_run ADD COLUMN tags TEXT",
-      "ALTER TABLE index_run ADD COLUMN attempts INTEGER",
-    ]);
-  });
-
-  it("applies only v13 to storage already at v12", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(12);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 13)).toBe(13);
-    expect(statements.map((s) => s.replace(/\s+/g, " ").trim())).toEqual([
-      "CREATE TABLE IF NOT EXISTS token_directory ( token_id TEXT PRIMARY KEY, run_id TEXT, " +
-        "task_id TEXT, state TEXT NOT NULL, created_at INTEGER NOT NULL, timeout_at INTEGER, " +
-        "updated_at INTEGER NOT NULL )",
-      "CREATE INDEX IF NOT EXISTS token_directory_created ON token_directory (created_at)",
-    ]);
-  });
-
-  it("applies only v14 to storage already at v13", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(13);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 14)).toBe(14);
-    expect(statements).toEqual([
-      "ALTER TABLE queue_item ADD COLUMN batch_id TEXT",
-      "ALTER TABLE index_run ADD COLUMN batch_key TEXT",
-    ]);
-  });
-
-  it("applies only v15 to storage already at v14", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(14);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 15)).toBe(15);
-    expect(statements).toEqual([
-      "CREATE TABLE IF NOT EXISTS batch_meta ( batch_id TEXT PRIMARY KEY, parent_run_id TEXT, " +
-        "parent_env TEXT, parent_token TEXT, root_run_id TEXT, sealed INTEGER NOT NULL DEFAULT 0, " +
-        "total INTEGER, appended INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0, " +
-        "settled INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0, " +
-        "failed INTEGER NOT NULL DEFAULT 0, canceled INTEGER NOT NULL DEFAULT 0, " +
-        "canceling INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0, " +
-        "notify_attempts INTEGER NOT NULL DEFAULT 0, cancel_sweeps INTEGER NOT NULL DEFAULT 0, " +
-        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, settled_at INTEGER )",
-      "CREATE TABLE IF NOT EXISTS batch_member ( ordinal INTEGER PRIMARY KEY, task_id TEXT NOT NULL, " +
-        "payload TEXT NOT NULL, options TEXT, state TEXT NOT NULL, run_id TEXT, ok INTEGER, " +
-        "output TEXT, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )",
-      "CREATE INDEX IF NOT EXISTS batch_member_state ON batch_member (state, ordinal)",
-      "CREATE INDEX IF NOT EXISTS batch_member_run ON batch_member (run_id)",
-      "ALTER TABLE queue_item ADD COLUMN batch_settle INTEGER",
-    ]);
-  });
-
-  it("applies only v16 to storage already at v15", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(15);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 16)).toBe(16);
-    expect(statements).toEqual([
-      "CREATE TABLE IF NOT EXISTS bulk_meta ( bulk_id TEXT PRIMARY KEY, kind TEXT NOT NULL, " +
-        "name TEXT, source TEXT NOT NULL, filter TEXT, status TEXT NOT NULL, " +
-        "matched INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, " +
-        "skipped INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, " +
-        "resolve_since INTEGER, resolve_until INTEGER, resolve_bucket INTEGER, " +
-        "resolve_shard INTEGER, resolve_cursor TEXT, aborting INTEGER NOT NULL DEFAULT 0, " +
-        "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER )",
-      "CREATE TABLE IF NOT EXISTS bulk_member ( ordinal INTEGER PRIMARY KEY, run_id TEXT NOT NULL, " +
-        "task_id TEXT, state TEXT NOT NULL, outcome TEXT, reason TEXT, error TEXT, " +
-        "created_run_id TEXT, updated_at INTEGER NOT NULL )",
-      "CREATE UNIQUE INDEX IF NOT EXISTS bulk_member_run ON bulk_member (run_id)",
-      "CREATE INDEX IF NOT EXISTS bulk_member_state ON bulk_member (state, ordinal)",
-      "CREATE TABLE IF NOT EXISTS bulk_directory ( bulk_id TEXT PRIMARY KEY, kind TEXT NOT NULL, " +
-        "name TEXT, status TEXT NOT NULL, matched INTEGER NOT NULL DEFAULT 0, " +
-        "done INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0, " +
-        "failed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, " +
-        "updated_at INTEGER NOT NULL )",
-      "CREATE INDEX IF NOT EXISTS bulk_directory_created ON bulk_directory (created_at)",
-    ]);
-    // A bulk action is its own entity, so v16 leaves every earlier table alone.
-    expect(statements.some((s) => s.startsWith("ALTER TABLE"))).toBe(false);
-  });
-
-  it("applies only v17 to storage already at v16", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(16);
-    // Stopped at 17 on purpose. This case is about what one rung does, so it
-    // names the rung rather than riding whatever the newest version happens to
-    // be; the rung after it has a case of its own below.
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 17)).toBe(17);
-    expect(statements).toEqual([
-      "CREATE TABLE IF NOT EXISTS batch_directory ( batch_id TEXT PRIMARY KEY, " +
-        "parent_run_id TEXT, status TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, " +
-        "created INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, " +
-        "succeeded INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, " +
-        "canceled INTEGER NOT NULL DEFAULT 0, tasks TEXT, " +
-        "more_tasks INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, " +
-        "updated_at INTEGER NOT NULL, settled_at INTEGER )",
-      "CREATE INDEX IF NOT EXISTS batch_directory_created ON batch_directory (created_at)",
-    ]);
-    // The batch directory is a table of its own, so v17 touches nothing that
-    // came before it.
-    expect(statements.some((s) => s.startsWith("ALTER TABLE"))).toBe(false);
-  });
-
-  it("applies only v18 to storage already at v17", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(17);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 18)).toBe(18);
-    // One column on the member table. A batch that was mid-create when the
-    // upgrade landed reads zero attempts for every member it still owes, which
-    // is what a member that has never been tried holds anyway.
-    expect(statements).toEqual([
-      "ALTER TABLE batch_member ADD COLUMN create_attempts INTEGER NOT NULL DEFAULT 0",
-    ]);
-  });
-
-  it("applies only v19 to storage already at v18", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(18);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 19)).toBe(19);
-    // Two watchdogs' worth of state, and the first index this schema has ever
-    // put on `queue_item`. A run parked before the upgrade keeps a NULL resume
-    // time, which leaves it exactly where it was: outside the sweep, waiting on
-    // its own alarm. A batch sealed before the upgrade starts its reconcile
-    // ladder at zero, which is where a batch that has never reconciled sits.
-    expect(statements).toEqual([
-      "ALTER TABLE queue_item ADD COLUMN resume_at INTEGER",
-      "CREATE INDEX IF NOT EXISTS queue_item_parked ON queue_item (state, resume_at)",
-      "ALTER TABLE batch_meta ADD COLUMN reconcile_attempts INTEGER NOT NULL DEFAULT 0",
-      "ALTER TABLE batch_meta ADD COLUMN reconcile_cursor INTEGER NOT NULL DEFAULT 0",
-    ]);
-    // The rung adds no tables, so a store at v18 keeps every table it had.
-    expect(statements.some((s) => s.startsWith("CREATE TABLE"))).toBe(false);
-  });
-
-  it("carries a v8 store through every later step in order", () => {
-    const { sql, statements } = recorder();
-    const meta = memMeta(8);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS)).toBe(ENGINE_FORMAT_VERSION);
-    // v9 builds the span tables, v10 stamps the index rows, v11 adds the
-    // parentage and origin columns, v12 the tags and attempt count, v14 the
-    // batch key. Order matters: each alters a table v1 created and an earlier
-    // step extended.
-    const alters = statements.filter((s) => s.startsWith("ALTER TABLE index_run ADD COLUMN"));
-    expect(alters).toEqual([
-      "ALTER TABLE index_run ADD COLUMN started_at INTEGER",
-      "ALTER TABLE index_run ADD COLUMN finished_at INTEGER",
-      "ALTER TABLE index_run ADD COLUMN parent_run_id TEXT",
-      "ALTER TABLE index_run ADD COLUMN concurrency_key TEXT",
-      "ALTER TABLE index_run ADD COLUMN schedule_key TEXT",
-      "ALTER TABLE index_run ADD COLUMN tags TEXT",
-      "ALTER TABLE index_run ADD COLUMN attempts INTEGER",
-      "ALTER TABLE index_run ADD COLUMN batch_key TEXT",
-    ]);
-    expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(true);
   });
 });

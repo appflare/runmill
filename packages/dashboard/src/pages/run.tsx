@@ -20,8 +20,10 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   ExternalLink,
+  GitCompareArrows,
   RotateCcw,
   X,
 } from "lucide-react";
@@ -36,12 +38,14 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import type { CodeVersion, RunCodeVersions, RunDriftRecord } from "@runmill/engine";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { isRunId, RunSubscription, type RunSubscriptionState } from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { JsonEditor } from "@/components/shared/json-editor";
 import { JsonPanel } from "@/components/shared/json-panel";
+import { RelativeTime } from "@/components/shared/relative-time";
 import { RunId } from "@/components/shared/run-id";
 import { Kbd } from "@/components/shared/kbd";
 import { LifecycleStrip } from "@/components/shared/lifecycle-strip";
@@ -146,6 +150,7 @@ const SPAN_KIND_LABEL: Record<TraceSpanKind, string> = {
   attempt: "attempt",
   "retry-gap": "retry backoff",
   dispatch: "dispatch to app",
+  interrupted: "interrupted pass",
   step: "step",
   wait: "wait",
   child: "child run",
@@ -190,6 +195,16 @@ function spanVisual(span: TraceSpan): { className: string; style?: CSSProperties
   if (span.kind === "queue") {
     return { className: "bg-muted-foreground/25 border border-muted-foreground/30" };
   }
+  if (span.kind === "interrupted") {
+    // The pass died somewhere along this bar, not at its end.
+    return {
+      className: "border border-dashed border-status-error/60",
+      style: {
+        backgroundImage:
+          "repeating-linear-gradient(45deg, hsl(var(--status-error) / 0.4) 0 3px, transparent 3px 7px)",
+      },
+    };
+  }
   if (span.kind === "dispatch" && span.status !== "failed") {
     // The engine waiting on the app to answer: a cold start shows here.
     return { className: "bg-status-active/25 border border-dashed border-status-active/50" };
@@ -205,7 +220,7 @@ function spanVisual(span: TraceSpan): { className: string; style?: CSSProperties
   return { className: "bg-status-success/60" };
 }
 
-const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted" }[] = [
+const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted" | "error" }[] = [
   { label: "queue time", swatch: "bg-muted-foreground/25" },
   { label: "step", swatch: "bg-status-success/60" },
   { label: "child run", swatch: "bg-status-active/40" },
@@ -213,11 +228,13 @@ const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted"
   { label: "parked wait (billed 0ms)", hatch: "warning" },
   { label: "retry backoff", hatch: "muted" },
   { label: "dispatch to app", swatch: "bg-status-active/25 border border-dashed border-status-active/50" },
+  { label: "interrupted pass", hatch: "error" },
 ];
 
-function LegendSwatch({ swatch, hatch }: { swatch?: string; hatch?: "warning" | "muted" }) {
+function LegendSwatch({ swatch, hatch }: { swatch?: string; hatch?: "warning" | "muted" | "error" }) {
   if (hatch !== undefined) {
-    const color = hatch === "warning" ? "--status-warning" : "--muted-foreground";
+    const color =
+      hatch === "warning" ? "--status-warning" : hatch === "error" ? "--status-error" : "--muted-foreground";
     return (
       <span
         className="inline-block h-2.5 w-4 border border-border"
@@ -300,6 +317,19 @@ function fallbackTrace(run: RunDetail, logs: LogLine[]): RunTrace {
       status: "completed",
     });
   }
+  for (const cut of run.interrupted ?? []) {
+    spans.push({
+      id: `interrupted:${cut.pass}`,
+      parentId: `attempt:${cut.attempt}`,
+      kind: "interrupted",
+      name: `pass ${cut.pass} interrupted`,
+      startedAt: cut.startedAt,
+      endedAt: cut.foundAt,
+      attempt: cut.attempt,
+      status: "failed",
+      meta: { pass: cut.pass },
+    });
+  }
   if (attempts.length === 0 && run.startedAt !== undefined) {
     spans.push({
       id: "attempt:1",
@@ -329,6 +359,9 @@ function fallbackTrace(run: RunDetail, logs: LogLine[]): RunTrace {
     spans,
     logs,
     children: [],
+    // The snapshot carries the same history; the trace copy only labels spans,
+    // and this framing has no spans of its own worth labelling.
+    versions: run.version?.history ?? [],
     // Framing drawn from the snapshot drops no rows, because it holds none.
     truncated: false,
   };
@@ -412,8 +445,8 @@ export function RunPage() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
-      // The snapshot and the trace answer independently: an older deployment
-      // serves the snapshot and 404s the trace, and that still renders.
+      // The snapshot and the trace answer independently: a trace that fails
+      // still leaves the snapshot to render.
       const [snapshot, trace] = await Promise.allSettled([
         api.runs.get(runId, true),
         api.runs.trace(runId, { logs: LOG_LIMIT }),
@@ -762,6 +795,14 @@ export function RunPage() {
         </div>
       )}
 
+      {detail?.status === "pending-version" && (
+        <PendingVersionBanner taskId={detail.taskId} since={detail.pendingVersion?.since} />
+      )}
+
+      {detail?.drift !== undefined && detail.drift.length > 0 && (
+        <DriftBanner drift={detail.drift} />
+      )}
+
       {/*
         The same two panes at every width, turned through ninety degrees when
         there is no room to sit them side by side: the waterfall on top, the
@@ -852,7 +893,7 @@ export function RunPage() {
             {rows.length === 0 && (
               <p className="px-4 py-6 text-center text-xs text-muted-foreground">
                 {TERMINAL.includes(trace.run.status)
-                  ? "This run recorded no spans. It ran before the engine stored them."
+                  ? "This run recorded no spans."
                   : "This run has not started yet, so it has no spans."}
               </p>
             )}
@@ -1511,6 +1552,11 @@ function SpanInspector({
         <InfoRow label="Attempt">
           {attempt === undefined ? <Absent label="not attempt scoped" /> : <Mono>{attempt}</Mono>}
         </InfoRow>
+        {typeof span.meta?.codeVersion === "string" && (
+          <InfoRow label="Code version">
+            <Mono>{span.meta.codeVersion}</Mono>
+          </InfoRow>
+        )}
         {parked && (
           <InfoRow label="Billed">
             <span className="font-mono text-xs tabular-nums text-status-success">
@@ -1656,6 +1702,193 @@ function CopyButton({ value }: { value: string }) {
   );
 }
 
+/** A version as one short label: its tag when the deploy set one, else its id. */
+function versionLabel(version: CodeVersion | undefined): string {
+  if (version === undefined) return "unknown";
+  return version.tag === undefined ? version.id : `${version.tag} (${version.id})`;
+}
+
+function VersionText({ version }: { version: CodeVersion | undefined }) {
+  if (version === undefined) {
+    return <span className="text-muted-foreground">unknown</span>;
+  }
+  return (
+    <span className="font-mono" title={versionLabel(version)}>
+      {version.tag ?? version.id}
+    </span>
+  );
+}
+
+/**
+ * Where the run's code came from: the version its first pass ran on and, when
+ * a deploy landed under it, the version its latest pass ran on. Every change
+ * is listed under that, because a run parked across two deploys can have run
+ * on three.
+ */
+function CodeVersionSummary({ versions }: { versions: RunCodeVersions | undefined }) {
+  if (versions === undefined) {
+    // Nothing reported: the Worker has no version metadata binding, or the
+    // app set no deployment id.
+    return <Absent label="not reported" />;
+  }
+  const changed = versions.history.length > 1;
+  return (
+    <span className="flex flex-col gap-0.5 text-xs">
+      <span className="flex flex-wrap items-center gap-1">
+        <VersionText version={versions.started} />
+        {changed && (
+          <>
+            <span className="text-muted-foreground">→</span>
+            <VersionText version={versions.latest} />
+          </>
+        )}
+        {versions.latest?.source === "app" && (
+          <Badge variant="outline" className="h-4 px-1 text-[9px] uppercase">
+            app
+          </Badge>
+        )}
+      </span>
+      {changed && (
+        <span className="flex flex-col font-mono text-[10px] text-muted-foreground">
+          {versions.history.map((change) => (
+            <span key={change.pass} title={formatAbsoluteTime(change.at)}>
+              pass {change.pass}: {versionLabel(change.version)}
+            </span>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * A run parked because nothing deployed serves its task. It is not failed and
+ * not stuck on anything it can do itself, so the banner says what it waits
+ * for: its queue checks for the task on its own, and a deploy or an app that
+ * serves the task again puts it back in line.
+ */
+function PendingVersionBanner({ taskId, since }: { taskId: string; since: number | undefined }) {
+  return (
+    <div className="shrink-0 border-b border-status-pending/40 bg-status-pending/10 px-3 py-2 text-xs sm:px-6">
+      <div className="flex items-start gap-2">
+        <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-pending" />
+        <span className="min-w-0">
+          <span className="font-medium text-status-pending">Waiting for its task.</span>{" "}
+          <span className="text-foreground">
+            Nothing deployed serves <span className="font-mono">{taskId}</span>, so this run is
+            parked
+            {since !== undefined && (
+              <>
+                {" "}
+                since <RelativeTime timestamp={since} />
+              </>
+            )}
+            . It resumes when a deploy or an app serves the task again.
+          </span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** Most step ids one finding names, as the engine caps them (`MAX_DRIFT_STEP_IDS`). */
+const DRIFT_STEP_ID_CAP = 20;
+
+const DRIFT_LABEL: Record<RunDriftRecord["kind"], string> = {
+  reordered: "Steps reordered",
+  missing: "Recorded steps skipped",
+};
+
+const DRIFT_EXPLAIN: Record<RunDriftRecord["kind"], string> = {
+  reordered:
+    "The code reached recorded steps in a different order than the pass that recorded them. Their results were replayed as stored, in the new order.",
+  missing:
+    "The code moved on to new work, or finished, without reaching steps or waits an earlier pass recorded. Their results were never read, and whatever came after them in the old code did not run.",
+};
+
+/**
+ * Replay drift, above the trace where it cannot be missed. Drift does not fail
+ * the run, which is exactly why it needs to be loud here: a run that replayed
+ * against different code can look green while having skipped work.
+ */
+function DriftBanner({ drift }: { drift: RunDriftRecord[] }) {
+  const deploys = drift.filter(
+    (d) => d.version !== undefined && d.previousVersion !== undefined && d.version.id !== d.previousVersion.id
+  ).length;
+  return (
+    <div className="shrink-0 border-b border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs sm:px-6">
+      <details>
+        <summary className="flex cursor-pointer list-none items-start gap-2">
+          <GitCompareArrows className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-warning" />
+          <span className="min-w-0">
+            <span className="font-medium text-status-warning">Replay drift.</span>{" "}
+            <span className="text-foreground">
+              A later pass of this run took a different path through its recorded steps
+              {deploys > 0 ? ", across a code version change" : ""}. The run kept going on the
+              new path; check that nothing it skipped mattered.
+            </span>{" "}
+            <span className="text-muted-foreground underline underline-offset-2">
+              {drift.length === 1 ? "1 finding" : `${drift.length} findings`}
+            </span>
+          </span>
+        </summary>
+        <div className="mt-2 flex flex-col gap-2 pl-5">
+          {drift.map((finding) => {
+            // The engine attributes a finding to the run's latest version
+            // change up to its pass, so both sides match only when the run
+            // had seen a single version by then. An unknown side says
+            // nothing either way.
+            const same =
+              finding.version !== undefined && finding.version.id === finding.previousVersion?.id;
+            return (
+            <div key={`${finding.kind}:${finding.pass}:${finding.stepIds.join(",")}`}>
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-medium">{DRIFT_LABEL[finding.kind]}</span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  pass {finding.pass}
+                  {finding.lastPass !== finding.pass ? `, again through pass ${finding.lastPass}` : ""}
+                </span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {same ? (
+                    <>same code version: {versionLabel(finding.version)}</>
+                  ) : (
+                    <>
+                      {versionLabel(finding.previousVersion)} → {versionLabel(finding.version)}
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="mt-0.5 flex flex-wrap gap-1">
+                {finding.stepIds.map((id) => (
+                  <Badge key={id} variant="outline" className="h-4 px-1 font-mono text-[10px]">
+                    {id}
+                  </Badge>
+                ))}
+                {finding.count > finding.stepIds.length && (
+                  // `count` is memo entries and `stepIds` distinct ids, so
+                  // five sleeps are one id and five entries.
+                  <span className="text-[10px] text-muted-foreground">
+                    {finding.count} entries
+                    {finding.stepIds.length >= DRIFT_STEP_ID_CAP
+                      ? `, first ${DRIFT_STEP_ID_CAP} step ids shown`
+                      : ""}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                {DRIFT_EXPLAIN[finding.kind]}
+                {same &&
+                  " This run had run on no other code version by this pass, so look for a step id or branch that depends on time, randomness, or an outside read."}
+              </p>
+            </div>
+            );
+          })}
+        </div>
+      </details>
+    </div>
+  );
+}
+
 function InspectorDetail({
   trace,
   detail,
@@ -1730,6 +1963,9 @@ function InspectorDetail({
           </span>
         </InfoRow>
       )}
+      <InfoRow label="Code version">
+        <CodeVersionSummary versions={detail?.version} />
+      </InfoRow>
       <InfoRow label="Concurrency key">
         {detail?.concurrencyKey === undefined ? (
           <Absent label="none" />
@@ -1786,8 +2022,7 @@ function InspectorDetail({
       </InfoRow>
       <InfoRow label="Root run">
         {detail?.rootRunId === undefined ? (
-          // Only a child whose parent never stamped a root, which means a run
-          // started before engine storage v11.
+          // Only a child whose parent never stamped a root.
           <Absent label="not recorded for this run" />
         ) : detail.rootRunId === trace.run.id ? (
           <Absent label="this run" />

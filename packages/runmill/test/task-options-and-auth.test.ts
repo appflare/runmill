@@ -17,6 +17,8 @@ import { createTestEngine } from "../src/test";
 import {
   approvals,
   awaitToken,
+  handleShape,
+  handleShapes,
   introspect,
   signup,
   sendReceipt,
@@ -215,6 +217,33 @@ describe("automatic publicAccessToken", () => {
     // JWT NumericDate values use seconds, not milliseconds.
     expect(claims!.exp).toBeLessThan(Date.now()); // ms value would exceed now
     expect(claims!.exp).toBeGreaterThan(Date.now() / 1000);
+  });
+
+  it("is kept when the handle is spread or sent as JSON, and nothing else of the handle's internals is", async () => {
+    const run = await sendReceipt.trigger({ orderId: "tok-2", to: "a@b.c" }, { env: testVars() });
+    const plain = { runId: run.runId, taskId: "send-receipt", deduplicated: false, publicAccessToken: run.publicAccessToken };
+    expect(Object.keys(run).sort()).toEqual(Object.keys(plain).sort());
+    expect({ ...run }).toEqual(plain);
+    expect(JSON.parse(JSON.stringify(run))).toEqual(plain);
+    expect(superjson.parse(superjson.stringify(run))).toEqual(plain);
+  });
+
+  it("a handle from a task body throws when its token is read, and carries no token key; one a step returned is plain data on every pass", async () => {
+    const tag = `shape-${Date.now()}`;
+    await (await handleShape.trigger({ tag }, { env: testVars() })).result({ timeoutMs: 25_000 });
+    const passes = handleShapes[tag]!;
+    expect(passes.length).toBeGreaterThanOrEqual(2);
+    for (const pass of passes as { body: { keys: string[]; json: object; read: string }; kept: object }[]) {
+      expect(pass.body.read).toBe("throws");
+      expect(pass.body.keys).toEqual(["deduplicated", "runId", "taskId"]);
+      expect(Object.keys(pass.body.json).sort()).toEqual(["deduplicated", "runId", "taskId"]);
+      expect(pass.kept).toEqual({
+        keys: ["deduplicated", "runId", "taskId"],
+        json: expect.objectContaining({ taskId: "trig-leaf" }),
+        read: "undefined",
+        handle: "Object",
+      });
+    }
   });
 });
 

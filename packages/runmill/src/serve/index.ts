@@ -23,7 +23,7 @@ import {
   type RunId,
 } from "@runmill/engine";
 import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig } from "../app";
-import { withRunmill, withTaskContext } from "../context";
+import { withRunmill, runTaskBody } from "../context";
 import type { TaskHandle } from "../task";
 import { passLinks, residentBudget } from "./host";
 import { buildManifest, collectTasks } from "./manifest";
@@ -207,7 +207,7 @@ export function createServeHandler<Env = Record<string, unknown>>(
     const { body: frames } = withRunmill(v, undefined, () =>
       runPass({
         begin,
-        run: (payload, ctx) => withTaskContext(ctx, () => handle.def.run(payload, ctx)),
+        run: (payload, ctx) => runTaskBody(ctx, payload, (p, c) => handle.def.run(p, c)),
         retry: handle.def.retry,
         env: v as Env,
         hello: { deploymentId: app.deploymentId, region: opts.region ?? (v.VERCEL_REGION as string | undefined), sdk: SDK_VERSION },

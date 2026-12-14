@@ -4,7 +4,8 @@
  */
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 import { parseDuration, queueDOName, runDOName, type RunId } from "../src/index";
 import type { QueueStats, RunSnapshot } from "../src/index";
 import { events } from "./fixtures/worker";
@@ -42,9 +43,11 @@ beforeEach(() => {
   testEnv = `t${++uniq}`;
   events.length = 0;
 });
+// Every queue a test used ends with lane records that agree with its items.
+afterEach(() => expectTouchedQueuesInStep());
 
 function queueStub(queue: string) {
-  const s = stub<QueueStub>(queueDOName(testEnv, queue));
+  const s = stub<QueueStub>(touchQueue(queueDOName(testEnv, queue)));
   return {
     enqueue: (item: { taskId: string; payload: string; runId?: RunId; delay?: number; priority?: number }) =>
       s.enqueue({ env: testEnv, queue, ...item }),

@@ -10,6 +10,8 @@ export type DORole =
   | "queue"
   | "index"
   | "schedule"
+  | "schedowner"
+  | "schedshard"
   | "token"
   | "tokendir"
   | "tag"
@@ -20,7 +22,8 @@ export type DORole =
   | "bulkdir"
   | "destroyer"
   | "apps"
-  | "pool";
+  | "pool"
+  | "queuedir";
 
 export interface ParsedDOName {
   env: string;
@@ -57,6 +60,32 @@ export const indexDOName = (env: string, bucket: number, shard: number) =>
   `${env}:index:${bucket}:${shard}`;
 export const scheduleDOName = (env: string, scheduleId: string) =>
   `${env}:schedule:${scheduleId}`;
+/**
+ * Dynamic schedule directory shards. A fixed count, deliberately not a
+ * setting: a row lives on the shard its key hashes to, so changing the count
+ * would strand every row whose hash moved, and no reader would find it.
+ *
+ * Sixteen because the shards only take writes when a schedule is created,
+ * changed, paused, resumed or deleted, never on a tick, and sixteen objects
+ * absorb a bulk import of schedules at sixteen times what one object takes.
+ * A listing of everything reads every shard for each page, which is sixteen
+ * subrequests: well inside the fifty a Worker on the free plan may make in one
+ * request, with room left for the rest of the request.
+ */
+export const SCHEDULE_DIR_SHARDS = 16;
+/**
+ * Name the directory of one owner's dynamic schedules: every schedule created
+ * with this `externalId`, across tasks. One object per owner is what makes
+ * "this user's schedules" one read of one object.
+ *
+ * `schedowner` and `schedshard` share no prefix with `schedule` or with each
+ * other, so they need no special ordering in the parse.
+ */
+export const scheduleOwnerDOName = (env: string, externalId: string) =>
+  `${env}:schedowner:${externalId}`;
+/** Name one shard of the environment's directory of every dynamic schedule. */
+export const scheduleShardDOName = (env: string, shard: number) =>
+  `${env}:schedshard:${shard}`;
 /**
  * Name the object that owns one waitpoint token id: the run parked on it, and
  * any completion buffered for it before a run got there.
@@ -155,18 +184,30 @@ export const appsDOName = (env: string) => `${env}:apps:hub`;
  * per environment, because placement needs to see every runner at once.
  */
 export const poolDOName = (env: string) => `${env}:pool:hub`;
+/**
+ * Name the environment's queue directory: every queue shard that has admitted
+ * work. Configuration names the queues a deploy dispatches through, but a run
+ * outlives the deploy that queued it, and a queue whose task was removed or
+ * renamed still holds that task's runs. This is what still names that queue.
+ * It only grows, by one row the first time a shard admits an item, so it is a
+ * listing of a few rows per queue that nothing has to keep in step.
+ *
+ * `queuedir` starts with `queue`, so the parse tries it first, the same way it
+ * tries `tokendir` before `token`.
+ */
+export const queueDirDOName = (env: string) => `${env}:queuedir:hub`;
 
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
   // the end of the string, so a sharded queue key such as `emails#2` parses
   // whole and rebuilds the same name.
-  // `tokendir` precedes `token`, `batchdir` precedes `batch`, and `bulkdir`
-  // precedes `bulk` in the alternation, so in each pair the longer role wins
-  // without relying on backtracking. Those are the only three pairs where one
-  // role is a prefix of another, so the rest of the alternation may stay in any
-  // order.
+  // `queuedir` precedes `queue`, `tokendir` precedes `token`, `batchdir`
+  // precedes `batch`, and `bulkdir` precedes `bulk` in the alternation, so in
+  // each pair the longer role wins without relying on backtracking. Those are
+  // the only four pairs where one role is a prefix of another, so the rest of
+  // the alternation may stay in any order.
   const m =
-    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
+    /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

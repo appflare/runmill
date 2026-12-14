@@ -2,6 +2,7 @@ import {
   parseDuration,
   retryDOCall,
   scheduleDOName,
+  validateRecurrence,
   type DurationInput,
   type RetryOptions,
   type ScheduleState,
@@ -63,6 +64,16 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
     if (scheduleDef.cron === undefined && scheduleDef.every === undefined) {
       throw new Error(`schedule "${scheduleDef.id}" needs cron or every`);
     }
+    // The schedule object checks the same on every deploy. Checked here too,
+    // so a cron it would refuse fails where it is written, not at reconcile.
+    validateRecurrence(
+      {
+        cron: scheduleDef.cron,
+        everyMs: scheduleDef.every === undefined ? undefined : parseDuration(scheduleDef.every),
+        timezone: scheduleDef.timezone,
+      },
+      { what: `schedule "${scheduleDef.id}"` }
+    );
   }
 
   isEnabledIn(env: EnvInfo): boolean {

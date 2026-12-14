@@ -4,6 +4,7 @@
  */
 import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { newRunId, tagDOName, type IndexRow, type RunsCursor } from "@runmill/engine";
 import { runs, type RunsListOptions } from "../src/index";
 import { sendReceipt } from "./fixtures/worker";
 
@@ -24,12 +25,12 @@ const testVars = () =>
 
 async function listUntil(
   opts: RunsListOptions,
-  pred: (rows: Awaited<ReturnType<typeof runs.list>>) => boolean,
+  pred: (rows: Awaited<ReturnType<typeof runs.list>>["runs"]) => boolean,
   ms = 20_000
 ) {
   const deadline = Date.now() + ms;
   for (;;) {
-    const rows = await runs.list(opts);
+    const rows = (await runs.list(opts)).runs;
     if (pred(rows)) return rows;
     if (Date.now() > deadline) throw new Error(`runs.list timeout; last: ${JSON.stringify(rows)}`);
     await new Promise((r) => setTimeout(r, 25));
@@ -37,6 +38,48 @@ async function listUntil(
 }
 
 describe("runs API and tags", () => {
+  it("pages a tag listing to its end strictly, across listing times that about 15 runs share", async () => {
+    const tag = `ties-${crypto.randomUUID().slice(0, 8)}`;
+    const stub = env.RUNMILL.get(env.RUNMILL.idFromName(tagDOName(envName, tag))) as unknown as {
+      upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
+    };
+    const base = Date.now() - 60_000;
+    const statuses = ["completed", "failed", "waiting"] as const;
+    for (let stamp = 0; stamp < 4; stamp++) {
+      for (let i = 0; i < 15; i++) {
+        await stub.upsertTagRun({
+          env: envName,
+          key: tag,
+          row: {
+            runId: newRunId(),
+            taskId: i % 2 === 0 ? "even" : "odd",
+            status: statuses[i % 3]!,
+            queue: "q",
+            createdAt: base + stamp * 1_000 - 5_000,
+            listedAt: base + stamp * 1_000,
+            updatedAt: base + 30_000 - stamp * 1_000,
+            tags: [tag],
+          },
+        });
+      }
+    }
+    for (const filter of [{}, { status: "failed" as const }, { task: "odd" }]) {
+      const { runs: all } = await runs.list({ env: testVars(), tag, limit: 1_000, ...filter });
+      expect(all.length).toBeGreaterThan(0);
+      for (const limit of [1, 4, 15, 16, 1_000]) {
+        const paged: IndexRow[] = [];
+        let after: RunsCursor | undefined;
+        for (let page = 0; page < 100; page++) {
+          const got = await runs.list({ env: testVars(), tag, limit, after, ...filter });
+          paged.push(...got.runs);
+          if (got.next === undefined) break;
+          after = got.next;
+        }
+        expect(paged.map((r) => r.runId), `${JSON.stringify(filter)} ${limit}`).toEqual(all.map((r) => r.runId));
+      }
+    }
+  });
+
   it("tags flow from trigger to tag lists and the run snapshot", async () => {
     const run = await sendReceipt.trigger(
       { orderId: "tagged-1", to: "a@b.c" },
@@ -86,7 +129,7 @@ describe("runs API and tags", () => {
     );
     expect(rows.every((r) => r.taskId === "send-receipt")).toBe(true);
 
-    expect(await runs.list({ tag: "never-used-tag", env: testVars() })).toEqual([]);
+    expect((await runs.list({ tag: "never-used-tag", env: testVars() })).runs).toEqual([]);
     expect(await runs.get("run_no-such", { env: testVars() })).toBeUndefined();
   });
 
@@ -106,7 +149,7 @@ describe("runs API and tags", () => {
     );
     expect(byDate.some((r) => r.runId === run.runId)).toBe(true);
 
-    const byIso = await runs.list({
+    const { runs: byIso } = await runs.list({
       task: "send-receipt",
       since: hourAgo.toISOString(),
       env: testVars(),
@@ -114,7 +157,7 @@ describe("runs API and tags", () => {
     expect(byIso.some((r) => r.runId === run.runId)).toBe(true);
 
     const future = new Date(Date.now() + 30 * 60_000).toISOString();
-    const ahead = await runs.list({ task: "send-receipt", since: future, env: testVars() });
+    const { runs: ahead } = await runs.list({ task: "send-receipt", since: future, env: testVars() });
     expect(ahead.some((r) => r.runId === run.runId)).toBe(false);
 
     // Over HTTP the same ISO value filters, and a value that is neither a
@@ -154,7 +197,7 @@ describe("runs API and tags", () => {
     );
     expect(open.some((r) => r.runId === run.runId)).toBe(true);
 
-    const closed = await runs.list({
+    const { runs: closed } = await runs.list({
       task: "send-receipt",
       since: hourAgo,
       until: hourAgo.toISOString(),
@@ -193,7 +236,7 @@ describe("runs API and tags", () => {
       };
       const row = body.runs.find((r) => r.runId === runId && r.status === "completed");
       if (row !== undefined) {
-        // The v12 index columns travel over the route untouched.
+        // The index row's tags and attempt count travel over the route untouched.
         expect(row.tags).toEqual([tag]);
         expect(row.attempts).toBe(1);
         break;

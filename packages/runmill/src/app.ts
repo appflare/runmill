@@ -6,8 +6,9 @@
  * call so the engine can find its manifest without configuration.
  *
  * Everything is read from the environment: `RUNMILL_URL` and
- * `RUNMILL_API_KEY` name the engine, and Vercel's own variables name the
- * deployment. Explicit values passed to `serve()` take precedence.
+ * `RUNMILL_API_KEY` name the engine, and `RUNMILL_DEPLOYMENT_ID` or Vercel's
+ * own variables name the deployment. Explicit values passed to `serve()` take
+ * precedence.
  */
 import { HEADERS } from "@runmill/engine";
 
@@ -57,7 +58,10 @@ export function resolveAppConfig(vars?: Record<string, unknown>): AppConfig | un
     apiKey: str(v.RUNMILL_API_KEY),
     app: str(v.RUNMILL_APP) ?? str(v.VERCEL_PROJECT_PRODUCTION_URL)?.split(".")[0] ?? "app",
     appUrl: str(v.RUNMILL_APP_URL) ?? (origin ? `${origin}${path}` : undefined),
-    deploymentId: str(v.VERCEL_DEPLOYMENT_ID),
+    // The deployment id is what a run records as the code version of a pass
+    // this app ran. Vercel supplies one; any other host names its own build
+    // with RUNMILL_DEPLOYMENT_ID (a git SHA or an image tag works).
+    deploymentId: str(v.RUNMILL_DEPLOYMENT_ID) ?? str(v.VERCEL_DEPLOYMENT_ID),
     branch: str(v.VERCEL_GIT_COMMIT_REF),
     bypassSecret: str(v.VERCEL_AUTOMATION_BYPASS_SECRET),
     vars: v,

@@ -11,8 +11,11 @@ import {
   poolDOName,
   isBatchId,
   isBulkId,
+  formatDuration,
   isFormatRefusal,
+  isPayloadTooLarge,
   isMetricsRange,
+  ReplayPayloadUnavailableError,
   isRunId,
   parseDuration,
   parseSince,
@@ -22,6 +25,8 @@ import {
   tagDOName,
   tokenDOName,
   BULK_MAX_SELECTION,
+  EngineError,
+  SCHEDULE_LIST_LIMIT_MAX,
   DEFAULT_BATCH_LIST_LIMIT,
   METRICS_RANGES,
   RUN_STATUSES,
@@ -35,7 +40,20 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from "@runmill/engine";
-import { HEADERS, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
+import {
+  ENGINE_FORMAT_VERSION,
+  HEADERS,
+  IndexWindowTooWideError,
+  MAX_QUERY_TARGETS,
+  MAX_QUERY_TARGETS_LIMIT,
+  MAX_LIST_LIMIT,
+  MAX_TOKEN_ID_LENGTH,
+  PREFLIGHT_PAGE_MAX,
+  ReservedIdempotencyKeyError,
+  validateRunLabels,
+  type AppManifest,
+  type BatchMemberSpec,
+} from "@runmill/engine";
 import {
   appTaskHandle,
   listApps,
@@ -60,14 +78,22 @@ import {
 import { batches, batchOutcomesRaw, startBatch } from "./batches";
 import { bulk, startBulk } from "./bulk";
 import { metrics } from "./metrics";
+import { preflight } from "./preflight";
 import { queues } from "./queues";
-import { runs } from "./runs";
+import { runs, scheduleFilterKey } from "./runs";
 import { waitpoints } from "./waitpoints";
 import { allRegisteredSchedules, ScheduleHandle } from "./schedule";
+import {
+  ScheduleNotFoundError,
+  schedules,
+  type DynamicSchedule,
+  type DynamicScheduleDetail,
+} from "./dynamic-schedules";
 import {
   EngineQueueUnknownError,
   parseTaskPayload,
   PayloadValidationError,
+  routeStart,
   TaskDisabledError,
 } from "./task";
 import { queueNameOf } from "./queue";
@@ -104,6 +130,13 @@ interface AlertHubStub {
 
 const alertHub = (ns: DurableObjectNamespace, envName: string): AlertHubStub =>
   ns.get(ns.idFromName(alertDOName(envName))) as unknown as AlertHubStub;
+
+/**
+ * Longest child key the trigger route accepts. The executor's keys are a few
+ * dozen characters; this only stops a request from deriving ids out of
+ * arbitrary blobs.
+ */
+const MAX_CHILD_KEY_LENGTH = 256;
 
 const json = (body: unknown, status = 200): Response =>
   Response.json(body, { status });
@@ -151,6 +184,8 @@ const BULK_FILTER_FIELDS = [
   "concurrencyKey",
   "scheduleKey",
   "batchKey",
+  "drifted",
+  "codeVersion",
 ] as const;
 
 /**
@@ -190,7 +225,7 @@ function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string 
     }
     filter.status = input.status as RunStatus;
   }
-  for (const key of ["taskId", "concurrencyKey", "scheduleKey"] as const) {
+  for (const key of ["taskId", "concurrencyKey", "scheduleKey", "codeVersion"] as const) {
     const value = input[key];
     if (value === undefined) continue;
     if (typeof value !== "string" || value === "") {
@@ -202,6 +237,10 @@ function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string 
     if (typeof input.rootOnly !== "boolean") return { error: "filter.rootOnly must be a boolean" };
     filter.rootOnly = input.rootOnly;
   }
+  if (input.drifted !== undefined) {
+    if (typeof input.drifted !== "boolean") return { error: "filter.drifted must be a boolean" };
+    filter.drifted = input.drifted;
+  }
   if (input.batchKey !== undefined) {
     if (typeof input.batchKey !== "string" || !isBatchId(input.batchKey)) {
       return { error: `filter.batchKey must be a batch id (got "${String(input.batchKey)}")` };
@@ -209,6 +248,85 @@ function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string 
     filter.batchKey = input.batchKey;
   }
   return { filter };
+}
+
+/**
+ * A schedule defined in code, as `GET /api/schedules` lists it: its
+ * definition from the deployment and its state from its object.
+ */
+async function codeScheduleRow(
+  handle: ScheduleHandle<unknown>,
+  ns: DurableObjectNamespace,
+  envName: string
+): Promise<Record<string, unknown>> {
+  const base = {
+    kind: "code",
+    id: handle.id,
+    key: handle.id,
+    taskId: handle.id,
+    cron: handle.scheduleDef.cron,
+    everyMs:
+      handle.scheduleDef.every !== undefined ? parseDuration(handle.scheduleDef.every) : undefined,
+    timezone: handle.scheduleDef.timezone,
+  };
+  const every = (ms: number | undefined) => (ms === undefined ? undefined : formatDuration(ms));
+  try {
+    const stub = ns.get(ns.idFromName(scheduleDOName(envName, handle.id))) as unknown as {
+      scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
+    };
+    const state = await stub.scheduleState();
+    return {
+      ...base,
+      active: state.active,
+      nextTick: state.nextTick,
+      nextRunAt: state.nextTick,
+      every: every(state.everyMs ?? base.everyMs),
+      everyMs: state.everyMs ?? base.everyMs,
+    };
+  } catch (err) {
+    // A version refusal is not "not configured yet". Reporting it as an
+    // inactive schedule would hide a deployment skew behind a listing that
+    // looks merely empty.
+    if (isFormatRefusal(err)) throw err;
+    // A schedule is inactive until this environment reconciles it.
+    return { ...base, every: every(base.everyMs), active: false };
+  }
+}
+
+/**
+ * A dynamic schedule as `GET /api/schedules` lists it. `key` is the name its
+ * object answers to, which is what `POST /api/schedules/:key/kick` takes.
+ */
+function dynamicScheduleRow(row: DynamicSchedule): Record<string, unknown> {
+  return {
+    kind: "dynamic",
+    id: row.id,
+    key: `${row.taskId}::${row.id}`,
+    taskId: row.taskId,
+    externalId: row.externalId,
+    cron: row.cron,
+    every: row.every,
+    everyMs: row.everyMs,
+    timezone: row.timezone,
+    active: row.active,
+    nextTick: row.nextRunAt?.getTime(),
+    nextRunAt: row.nextRunAt?.getTime(),
+    createdAt: row.createdAt.getTime(),
+    updatedAt: row.updatedAt.getTime(),
+  };
+}
+
+/** One dynamic schedule with its payload, in both the JSON and SuperJSON forms. */
+function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, unknown> {
+  return {
+    ...dynamicScheduleRow(schedule),
+    payload: superjson.serialize(schedule.payload).json,
+    payloadSuperjson: superjson.stringify(schedule.payload),
+    tags: schedule.tags,
+    concurrencyKey: schedule.concurrencyKey,
+    lastScheduledAt: schedule.lastScheduledAt?.getTime(),
+    ...(schedule.payloadMissing ? { payloadMissing: true } : {}),
+  };
 }
 
 export function createRunmillHandler(opts: HandlerOptions = {}) {
@@ -348,6 +466,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         /** Parentage, sent by a task body running in an app. Admin only. */
         parentRunId?: string;
         rootRunId?: string;
+        /**
+         * The call's key inside `parentRunId`, which the child's run id is
+         * derived from, so an app pass that triggers again after a lost reply
+         * reaches the same run. Admin only, and only with `parentRunId`.
+         */
+        childKey?: string;
       };
       try {
         const text = await req.text();
@@ -355,10 +479,32 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
+      // A tag, concurrency key or idempotency key the engine would refuse is
+      // the caller's to fix: say so with the engine's own words, before the
+      // queue object refuses it with an error this side cannot tell apart.
+      try {
+        validateRunLabels(body.tags, body.concurrencyKey, body.idempotencyKey);
+      } catch (err) {
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
+      }
       const payload =
         body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
+      const parentRunId = isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined;
+      const childKey =
+        parentRunId !== undefined &&
+        typeof body.childKey === "string" &&
+        body.childKey.length > 0 &&
+        body.childKey.length <= MAX_CHILD_KEY_LENGTH
+          ? body.childKey
+          : undefined;
       try {
-        const run = await task.trigger(payload, {
+        const rootRunId = isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined;
+        const child =
+          parentRunId !== undefined && childKey !== undefined
+            ? { parentRunId, rootRunId, key: childKey }
+            : undefined;
+        const run = await task[routeStart](payload, {
           env: vars,
           idempotencyKey: body.idempotencyKey,
           delay: body.delay,
@@ -367,9 +513,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           queue: body.queue,
           publicTokenExpiresIn: body.publicTokenExpiresIn,
           force: body.force,
-          parentRunId: isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined,
-          rootRunId: isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined,
-        });
+          parentRunId,
+          rootRunId,
+        }, child);
         // Exchange a trigger token for a run token with the same expiry so
         // the browser can subscribe to the run it started. Admin and open-mode
         // callers receive the token minted by `trigger`.
@@ -387,6 +533,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
         if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
+        if (err instanceof ReservedIdempotencyKeyError) return json({ error: err.message }, 400);
+        if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
         throw err;
       }
     }
@@ -462,7 +610,16 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
     }
 
-    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&limit=
+    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&drifted=1&codeVersion=&limit=&after=
+    //
+    // `limit` is 100 by default and at most 1,000. Any window is accepted;
+    // one request reads at most the read budget of index objects. `next` is
+    // the cursor to pass back as `after` for the rows after this page: the
+    // last row's `<listedAt>:<runId>` on a full page, or `<listedAt>`
+    // alone, a bucket boundary, on a page the budget cut short. Runs are
+    // listed newest listed first (`IndexRow.listedAt`, when each first
+    // entered the listing), and `since`/`until` bound that time. A cursor in
+    // any other form is refused.
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -470,10 +627,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const authorized =
         isAdmin || (tagParam !== undefined && allow(`tag:${tagParam}`));
       if (!authorized) return json({ error: "unauthorized" }, 401);
-      // `root=1` is a flag: any other value leaves parentage unfiltered. The
-      // three index columns behind these filters arrived in storage v11, so
-      // runs recorded before it match none of them.
+      // `root=1` is a flag: any other value leaves parentage unfiltered.
       const rootOnly = url.searchParams.get("root") === "1" ? true : undefined;
+      // `drifted` is a flag the same way. It reads `1` from the dashboard and
+      // `true` from the typed client, which sends booleans as text.
+      const driftedParam = url.searchParams.get("drifted");
+      const drifted = driftedParam === "1" || driftedParam === "true" ? true : undefined;
       // A malformed batch id is rejected rather than passed down as a key
       // nothing can match, which would read as "this batch is empty".
       const batchParam = url.searchParams.get("batch") ?? undefined;
@@ -484,20 +643,70 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
       const untilRead = readSince(url, "until");
       if ("error" in untilRead) return json({ error: untilRead.error }, 400);
-      const rows = await runs.list({
-        env: vars,
+      const limitParam = url.searchParams.get("limit");
+      const limit = limitParam === null ? 100 : Number(limitParam);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+        return json(
+          { error: `limit must be a whole number from 1 to ${MAX_LIST_LIMIT}; page with after` },
+          400
+        );
+      }
+      const afterParam = url.searchParams.get("after");
+      let after: { listedAt: number; runId?: RunId } | undefined;
+      if (afterParam !== null) {
+        const m = /^(\d+)(?::(.*))?$/.exec(afterParam);
+        if (m === null || (m[2] !== undefined && !isRunId(m[2]))) {
+          return json(
+            {
+              error:
+                `malformed cursor "${afterParam}": pass a page's next as it came, ` +
+                `<listedAt>:<runId> or <listedAt>, or list again without after`,
+            },
+            400
+          );
+        }
+        after = { listedAt: Number(m[1]) };
+        if (m[2] !== undefined) after.runId = m[2] as RunId;
+      }
+      // `schedule` is a schedule's key; `scheduleTask` with `scheduleId`
+      // names a dynamic schedule. A filter that can match nothing is a 400.
+      const scheduleTask = url.searchParams.get("scheduleTask") ?? undefined;
+      const scheduleId = url.searchParams.get("scheduleId") ?? undefined;
+      if ((scheduleTask === undefined) !== (scheduleId === undefined)) {
+        return json({ error: "scheduleTask and scheduleId go together" }, 400);
+      }
+      const scheduleFilter = {
         task: url.searchParams.get("task") ?? undefined,
+        scheduleKey: url.searchParams.get("schedule") ?? undefined,
+        schedule:
+          scheduleTask === undefined ? undefined : { task: scheduleTask, id: scheduleId! },
+      };
+      try {
+        scheduleFilterKey(scheduleFilter);
+      } catch (err) {
+        return json({ error: (err as Error).message }, 400);
+      }
+      const page = await runs.list({
+        env: vars,
+        ...scheduleFilter,
         status: (url.searchParams.get("status") as RunStatus | null) ?? undefined,
         since: sinceRead.value ?? "24h",
         until: untilRead.value,
         tag: url.searchParams.get("tag") ?? undefined,
         rootOnly,
         concurrencyKey: url.searchParams.get("ckey") ?? undefined,
-        scheduleKey: url.searchParams.get("schedule") ?? undefined,
         batchKey: batchParam,
-        limit: Number(url.searchParams.get("limit") ?? 100),
+        drifted,
+        codeVersion: url.searchParams.get("codeVersion") ?? undefined,
+        limit,
+        after,
       });
-      return json({ runs: rows });
+      const next = page.next;
+      return json(
+        next === undefined
+          ? { runs: page.runs }
+          : { runs: page.runs, next: next.runId === undefined ? `${next.listedAt}` : `${next.listedAt}:${next.runId}` }
+      );
     }
 
     // GET /api/tags/:tag/stream returns a live run list over WebSocket.
@@ -530,7 +739,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch (err) {
         // A run object that refuses its own storage is not a missing run. It is
         // there, an older deployment just cannot read it, and reporting 404
-        // here is how that skew used to present: as data loss.
+        // here would present that skew as data loss.
         if (isFormatRefusal(err)) throw err;
         return json({ error: "run not found" }, 404);
       }
@@ -591,6 +800,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         if (err instanceof PayloadValidationError) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
+        // The source's payload cannot be read: replaying it is not possible
+        // in the state it is in, though one with a payload of its own is.
+        if (err instanceof ReplayPayloadUnavailableError) return json({ error: err.message }, 409);
         throw err;
       }
     }
@@ -630,6 +842,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if ((m = /^\/api\/waitpoints\/([^/]+)\/complete$/.exec(rest)) && req.method === "POST") {
       const key = decodeURIComponent(m[1]!);
       if (!allow(`waitpoint:${key}`)) return json({ error: "unauthorized" }, 401);
+      if (key.length > MAX_TOKEN_ID_LENGTH) {
+        return json(
+          { error: `invalid waitpoint token id of ${key.length} characters; expected at most ${MAX_TOKEN_ID_LENGTH}` },
+          400
+        );
+      }
       let resultJson: string;
       try {
         const text = await req.text();
@@ -709,7 +927,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/batches/:id?limit=&since= returns one batch's headline, the
-    // first page of its member runs, and, while the batch object is still
+    // newest `limit` member runs (100 by default, at most 1,000; page the rest
+    // with /api/runs?batch=), and, while the batch object is still
     // there, its live progress. `detail.source` says which of the three the
     // headline came from:
     //
@@ -718,21 +937,24 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     //   holds the final counters; the member outcomes are gone, so
     //   `/outcomes` answers an empty page. The member runs still list while
     //   their own retention keeps them.
-    // - `index`: a batch from before storage v15, which registered nothing.
-    //   Its headline is counted from the member index rows inside `since`,
-    //   which defaults to 24 hours and is ignored for the other two.
+    // - `index`: neither the object nor a directory row answered (pruned,
+    //   never written or trimmed from the directory, or a failed read). Its
+    //   headline is counted from the member index rows inside `since`, which
+    //   defaults to 24 hours and is ignored for the other two.
     if ((m = /^\/api\/batches\/([^/]+)$/.exec(rest)) && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const batchId = decodeURIComponent(m[1]!);
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const limit = Number(url.searchParams.get("limit") ?? 100);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+        return json(
+          { error: `limit must be a whole number from 1 to ${MAX_LIST_LIMIT}; page members with /api/runs?batch=` },
+          400
+        );
+      }
       const sinceRead = readSince(url);
       if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
-      const detail = await batches.get(batchId, {
-        env: vars,
-        since: sinceRead.value,
-        runs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
-      });
+      const detail = await batches.get(batchId, { env: vars, since: sinceRead.value, runs: limit });
       if (!detail) return json({ error: `unknown batch "${batchId}"` }, 404);
       return json(detail);
     }
@@ -1143,7 +1365,45 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // wide, so it takes the admin key like the other environment wide reads.
     if (rest === "/api/environment" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
-      return json({ name: envInfo.name, isProduction: envInfo.isProduction });
+      // `storageFormat` is the storage format this engine migrates objects
+      // to: an upgrade that raises it cannot be rolled back past, so a deploy
+      // can be checked for it.
+      return json({
+        name: envInfo.name,
+        isProduction: envInfo.isProduction,
+        storageFormat: ENGINE_FORMAT_VERSION,
+      });
+    }
+
+    // GET /api/preflight?task=a&task=b&cursor=&limit= reports, per task, the
+    // runs that have not settled, and of those the ones a change to the
+    // task's body can break, before a deploy ships it. `task` may repeat or
+    // hold a comma-separated list. One response reads one page of queue
+    // shards; `next` in the body is the cursor for the rest. Environment
+    // wide, so it takes the admin key.
+    if (rest === "/api/preflight" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const tasks = url.searchParams
+        .getAll("task")
+        .flatMap((value) => value.split(","))
+        .map((value) => value.trim())
+        .filter((value) => value !== "");
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit === null ? undefined : Number(rawLimit);
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > PREFLIGHT_PAGE_MAX)) {
+        return json({ error: `limit must be a whole number from 1 to ${PREFLIGHT_PAGE_MAX}` }, 400);
+      }
+      return json({
+        ...(await preflight({
+          env: vars,
+          tasks: tasks.length > 0 ? tasks : undefined,
+          cursor: url.searchParams.get("cursor") ?? undefined,
+          limit,
+        })),
+        // The deployed engine's storage format, which `runmill preflight`
+        // prints, so a deploy can be compared against it before it ships.
+        storageFormat: ENGINE_FORMAT_VERSION,
+      });
     }
 
     // GET /api/queues lists every known queue with its depth and limits.
@@ -1247,43 +1507,188 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ destroy });
     }
 
-    // GET /api/schedules combines registered schedules with their current state.
+    // GET /api/schedules?task=&externalId=&kind=&limit=&cursor= lists
+    // schedules defined in code and schedules created at runtime together, one
+    // page at a time. `kind` on each row tells them apart, and `kind=code` or
+    // `kind=dynamic` asks for one of them only. Code-defined schedules come
+    // first, in id order, and then the dynamic ones in task and id order. An
+    // `externalId` filter returns dynamic schedules only, because a schedule
+    // defined in code has no owner. `nextTick` and `nextRunAt` are the same
+    // instant: the dashboard reads the first, the typed client the second.
     if (rest === "/api/schedules" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
-      const schedules = await Promise.all(
-        allRegisteredSchedules().map(async (handle) => {
-          const base = {
-            id: handle.id,
-            taskId: handle.id,
-            cron: handle.scheduleDef.cron,
-            everyMs:
-              handle.scheduleDef.every !== undefined
-                ? parseDuration(handle.scheduleDef.every)
-                : undefined,
-            timezone: handle.scheduleDef.timezone,
-          };
-          try {
-            const stub = ns.get(ns.idFromName(scheduleDOName(envInfo.name, handle.id))) as unknown as {
-              scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
-            };
-            const state = await stub.scheduleState();
-            return {
-              ...base,
-              active: state.active,
-              nextTick: state.nextTick,
-              everyMs: state.everyMs ?? base.everyMs,
-            };
-          } catch (err) {
-            // A version refusal is not "not configured yet". Reporting it as an
-            // inactive schedule would hide a deployment skew behind a listing
-            // that looks merely empty.
-            if (isFormatRefusal(err)) throw err;
-            // A schedule is inactive until this environment reconciles it.
-            return { ...base, active: false };
-          }
-        })
-      );
-      return json({ schedules });
+      const limitParam = url.searchParams.get("limit");
+      const limit = limitParam === null ? 100 : Number(limitParam);
+      if (!Number.isInteger(limit) || limit < 1 || limit > SCHEDULE_LIST_LIMIT_MAX) {
+        return json({ error: `limit must be a whole number from 1 to ${SCHEDULE_LIST_LIMIT_MAX}` }, 400);
+      }
+      const taskFilter = url.searchParams.get("task") ?? undefined;
+      const externalId = url.searchParams.get("externalId") ?? undefined;
+      if (externalId === "") return json({ error: "externalId must not be empty" }, 400);
+      const kind = url.searchParams.get("kind") ?? undefined;
+      if (kind !== undefined && kind !== "code" && kind !== "dynamic") {
+        return json({ error: `kind must be "code" or "dynamic"` }, 400);
+      }
+      const cursor = url.searchParams.get("cursor") ?? undefined;
+      if (cursor !== undefined && !/^[cd]\./.test(cursor)) {
+        return json({ error: "cursor is not one this route returned" }, 400);
+      }
+      const wantCode = kind !== "dynamic" && externalId === undefined;
+      const wantDynamic = kind !== "code";
+      const rows: Array<Record<string, unknown>> = [];
+      // Code-defined schedules: the deployment's own list, so they are paged
+      // here by id, and each one's state is read from its object.
+      if (wantCode && (cursor === undefined || cursor.startsWith("c."))) {
+        const after = cursor === undefined ? undefined : cursor.slice(2);
+        const code = allRegisteredSchedules()
+          .filter((h) => taskFilter === undefined || h.id === taskFilter)
+          .filter((h) => after === undefined || h.id > after)
+          .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+        const page = code.slice(0, limit);
+        rows.push(...(await Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name)))));
+        if (code.length > limit) {
+          return json({ schedules: rows, cursor: `c.${page[page.length - 1]!.id}` });
+        }
+      }
+      if (!wantDynamic) return json({ schedules: rows });
+      const left = limit - rows.length;
+      const dynamicCursor = cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined;
+      let dynamic: Awaited<ReturnType<typeof schedules.list>>;
+      try {
+        // A page the code-defined rows filled points at the dynamic ones only
+        // when there is one, so the last page is never followed by an empty one.
+        dynamic = await schedules.list({
+          env: vars,
+          externalId,
+          task: taskFilter,
+          limit: left === 0 ? 1 : left,
+          cursor: dynamicCursor,
+        });
+        if (left === 0) {
+          return json({ schedules: rows, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
+        }
+      } catch (err) {
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
+      }
+      for (const row of dynamic.schedules) rows.push(dynamicScheduleRow(row));
+      return json({
+        schedules: rows,
+        cursor: dynamic.cursor === undefined ? undefined : `d.${dynamic.cursor}`,
+      });
+    }
+
+    // One dynamic schedule: GET reads it with its payload, PUT creates or
+    // updates it, DELETE deletes it, and POST .../pause and .../resume stop
+    // and restart it. The path names the task and the schedule's `id`.
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume)$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const ref = { id, env: vars };
+      const schedule =
+        m[3] === "pause" ? await schedules.pause(taskId, ref) : await schedules.resume(taskId, ref);
+      if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      return json({ schedule: dynamicScheduleDetail(schedule) });
+    }
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const schedule = await schedules.get(taskId, { id, env: vars });
+      if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      return json({ schedule: dynamicScheduleDetail(schedule) });
+    }
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "DELETE") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const deleted = await schedules.delete(taskId, { id, env: vars });
+      if (!deleted) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      return json({ deleted });
+    }
+    // PUT replaces a dynamic schedule (creating it if need be); PATCH changes
+    // the fields its body names and keeps the rest, where `null` clears
+    // `externalId`, `timezone` and `concurrencyKey`, and answers 404 when
+    // there is no such schedule.
+    if (
+      (m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) &&
+      (req.method === "PUT" || req.method === "PATCH")
+    ) {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const patch = req.method === "PATCH";
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const task = await findTask(taskId);
+      if (!task) return json({ error: `unknown task "${taskId}"` }, 404);
+      let body: Record<string, unknown>;
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) {
+        return json({ error: "request body must be a JSON object" }, 400);
+      }
+      const clearable = new Set(patch ? ["externalId", "timezone", "concurrencyKey"] : []);
+      for (const key of ["externalId", "cron", "every", "timezone", "concurrencyKey"] as const) {
+        if (body[key] === undefined || typeof body[key] === "string") continue;
+        if (body[key] === null && clearable.has(key)) continue;
+        return json({ error: `${key} must be a string${clearable.has(key) ? " or null" : ""}` }, 400);
+      }
+      if (body.active !== undefined && typeof body.active !== "boolean") {
+        return json({ error: "active must be a boolean" }, 400);
+      }
+      if (
+        body.tags !== undefined &&
+        (!Array.isArray(body.tags) || body.tags.some((t) => typeof t !== "string"))
+      ) {
+        return json({ error: "tags must be an array of strings" }, 400);
+      }
+      let payload: unknown;
+      try {
+        payload =
+          body.payloadSuperjson !== undefined ? superjson.parse(String(body.payloadSuperjson)) : body.payload;
+      } catch {
+        return json({ error: "payloadSuperjson is not valid SuperJSON" }, 400);
+      }
+      // A PATCH keeps the payload unless it names one: `"payload": null`
+      // stores null, and SuperJSON for `undefined` is no payload at all.
+      const hasPayload = ("payload" in body || body.payloadSuperjson !== undefined) && payload !== undefined;
+      const fields = {
+        externalId: body.externalId as string | undefined,
+        cron: body.cron as string | undefined,
+        every: body.every as string | undefined,
+        timezone: body.timezone as string | undefined,
+        active: body.active as boolean | undefined,
+        tags: body.tags as string[] | undefined,
+        concurrencyKey: body.concurrencyKey as string | undefined,
+        env: vars,
+      };
+      try {
+        const schedule = patch
+          ? await schedules.update(task, {
+              id,
+              ...fields,
+              externalId: body.externalId as string | null | undefined,
+              timezone: body.timezone as string | null | undefined,
+              concurrencyKey: body.concurrencyKey as string | null | undefined,
+              ...(hasPayload ? { payload } : {}),
+            })
+          : await schedules.create(task, { id, payload, ...fields });
+        return json({ schedule: dynamicScheduleDetail(schedule) });
+      } catch (err) {
+        if (err instanceof ScheduleNotFoundError) {
+          return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+        }
+        if (err instanceof PayloadValidationError) {
+          return json({ error: err.message, issues: err.issues }, 400);
+        }
+        if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
+      }
     }
 
     // POST /api/schedules/:id/kick runs the schedule's tick now and re-arms
@@ -1309,7 +1714,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // A schedule this environment never configured reports no task, which is
       // the only way an unknown id differs from a deactivated one.
       if (state.taskId === undefined) return json({ error: `unknown schedule "${id}"` }, 404);
-      return json({ schedule: { id, ...state } });
+      // These fields only: the object's state also carries a dynamic
+      // schedule's own id and stored payload, which must not replace the key
+      // the caller named or leak out here.
+      const { taskId, active, cron, everyMs, timezone, nextTick } = state;
+      return json({ schedule: { id, taskId, active, cron, everyMs, timezone, nextTick } });
     }
 
     // Everything else under the mount is the dashboard SPA (GET only).
@@ -1334,9 +1743,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
    * storage a newer one wrote and declining to touch it. Nothing is damaged,
    * the same request succeeds against the newer deployment, and the engine's
    * own message names the two versions and the fix, so it is passed through
-   * whole. A 500 would send an operator looking for a bug, and a 404, which is
-   * what the run read used to answer, would send them looking for a run that is
-   * sitting right there.
+   * whole. A 500 would send an operator looking for a bug, and a 404 would
+   * send them looking for a run that is sitting right there.
    *
    * Everything else is a 500 with its message, which is the convention the
    * routes above already follow for the failures they catch by hand.
@@ -1346,6 +1754,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return await route(req, env);
     } catch (err) {
       if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
+      // A runs listing or metrics read over a window wider than one read of
+      // the index may touch is the caller's to narrow, not a server fault.
+      if (err instanceof IndexWindowTooWideError) {
+        const ceiling = sdkConfig().index?.maxQueryTargets ?? MAX_QUERY_TARGETS;
+        return json(
+          {
+            error:
+              `${err.message} On the Workers Paid plan, index.maxQueryTargets ` +
+              `(createRunmill({ index: { maxQueryTargets } })) raises the limit from ${ceiling} up to ` +
+              `${MAX_QUERY_TARGETS_LIMIT}; keep it at or under half the account's subrequest limit.`,
+          },
+          400
+        );
+      }
       console.error("[runmill] request failed", err);
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }

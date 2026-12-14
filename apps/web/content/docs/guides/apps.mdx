@@ -98,7 +98,8 @@ The engine learns about an app three ways, and any one is enough:
 
 The manifest carries task ids, queues and their limits, retry settings, and
 schedules. Queue limits an app declares are pushed to the queues when it
-registers. Schedules it declares start ticking.
+registers; a manifest whose queue concurrency is not a whole number of at least
+1 is refused whole. Schedules it declares start ticking.
 
 ### What changes inside a task
 
@@ -259,10 +260,37 @@ span as the app produces them. Chromium in a container app runs on your machine.
 - The run's **App** row names the app, the deployment, the region the pass
   reported, and the session state: `dispatching`, `attached`, `ended`, `lost`,
   or `failed`.
+- The run's **Code version** row shows the deployment each pass ran on. See
+  [Deployments and code versions](#deployments-and-code-versions).
 - The trace has a **dispatch** span per pass, from the engine's request to the
   app's first frame. A cold start is that bar. A pass the app never answered is
   a failed dispatch span carrying the reason.
 - The tasks page lists app-served tasks with their app.
+
+## Deployments and code versions
+
+An app pass reports the app's deployment id when it attaches, and the run
+records it as the code version of that pass, the same way a Worker pass records
+its Worker version. A version from an app has `source: "app"` and names the
+app. The run snapshot's `version.started` and `version.latest`, the trace's
+`meta.codeVersion`, and the runs list's `codeVersion` filter all use it.
+
+On Vercel the deployment id is `VERCEL_DEPLOYMENT_ID`. Any other host names its
+own build with `RUNMILL_DEPLOYMENT_ID`, such as a git SHA or an image tag. It
+takes precedence over Vercel's when both are set. An app with neither reports
+no version, and its runs carry none.
+
+The deployment id is also how the engine notices a new deploy and fetches the
+app's manifest again, so setting it on a container keeps registration current
+as well.
+
+Because a run replays against the code deployed when each pass starts, a
+deploy can change a parked run's path. App passes report
+[replay drift](/docs/concepts/steps-and-waits#replay-drift) in their outcome,
+and the engine records it the same way it does for Worker passes. An app on an
+SDK older than the engine reports no drift. A pass that is lost before its
+outcome reaches the engine reports none either; the pass that replaces it is
+judged on its own.
 
 ## When the app goes quiet
 
@@ -286,6 +314,7 @@ from running a step twice.
 | `RUNMILL_APP` | app | App name. Defaults to the Vercel project name, then `app`. |
 | `RUNMILL_APP_URL` | app | Absolute route URL. Defaults to Vercel's deployment URL plus `/api/runmill`, then the first request's URL. |
 | `RUNMILL_ENV` | app | Environment name, matching the engine. |
+| `RUNMILL_DEPLOYMENT_ID` | app | Names this build, recorded as the code version of each pass it runs. Defaults to `VERCEL_DEPLOYMENT_ID`. |
 | `VERCEL_AUTOMATION_BYPASS_SECRET` | app | Forwarded so the engine can reach protected deployments. |
 
 ## Limits

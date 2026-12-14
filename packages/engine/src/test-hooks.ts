@@ -1,4 +1,5 @@
 import type { RunId } from "./id";
+import type { Migration } from "./storage/format";
 /**
  * Module-global hooks used by the test harness. The Durable Object reads them
  * on every replay pass. Production leaves them undefined. Environment keys
@@ -32,20 +33,22 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  * counter bump or status flip that depends on it. Each one runs inside a
  * `transactionSync`, so a throw between the two statements rolls both back.
  *
- * The two `-repair` sites are not coupled writes. They are the settle-time
- * recounts that repair counter drift, and a test suppresses them to reproduce a
- * record written by an engine that had neither the transaction nor the recount,
- * which is the only way to reach the heal-on-read paths now that a live drift
- * is repaired the moment it appears.
+ * `run-status` is a run's status write: its record, in key-value storage,
+ * and the SQL rows the same change removes (see `#update`).
+ *
+ * `bulk-outcome` sits in front of a bulk member's outcome write. What
+ * depends on it is the count the member adds to its tick's one counter write,
+ * which the tick makes when it ends (see `#recordBulkOutcome`): a throw writes
+ * nothing and leaves the member pending, and a skip writes the member and
+ * leaves it uncounted.
  */
 export type CoupledWriteSite =
   | "bulk-outcome"
   | "bulk-abort"
-  | "bulk-repair"
   | "batch-outcome"
   | "batch-create"
-  | "batch-repair"
-  | "queue-admit";
+  | "queue-admit"
+  | "run-status";
 
 export interface CoupledWriteArgs {
   env: string;
@@ -57,8 +60,10 @@ export interface CoupledWriteArgs {
 /**
  * What the engine should do at this site. An `Error` is thrown, which is the
  * transient storage fault the transaction exists to absorb. `"skip"` drops the
- * dependent write and lets the tick carry on, which is the damage the engine
- * used to leave behind. Anything else proceeds normally.
+ * dependent write and lets the tick carry on. The settle-time recounts repair
+ * a skipped counter bump at `batch-outcome` and `bulk-outcome`; a skip at
+ * `bulk-abort` lands after the last recount and is not repaired. Anything else
+ * proceeds normally.
  */
 export type CoupledWriteVerdict = Error | "skip" | undefined;
 
@@ -100,6 +105,156 @@ export function formatRefusalEnv(): string | undefined {
   return refusalEnv;
 }
 
+let runRowCheck = false;
+
+/**
+ * Make every run object compare the run record it holds in memory with a
+ * fresh read each time it uses it, and throw when they differ. The object
+ * reads the record once and keeps its copy in step with every write it makes
+ * through `#putRun`; a write that goes around it (a raw `kv.put`, a new code
+ * path) would leave the copy stale without a sign. The engine's test suite runs with this
+ * on. Production never sets it, so the cost there is one boolean read.
+ */
+export function setRunRowCheck(on: boolean): void {
+  runRowCheck = on;
+}
+
+export function runRowCheckOn(): boolean {
+  return runRowCheck;
+}
+
+let laneCheckFaultEnv: string | undefined;
+
+/**
+ * Make the lane record check of one environment's queue shards throw, as a
+ * storage fault inside the check would. The check reads only indexes that
+ * admission and the lane triggers read as well, so no damage done to storage
+ * breaks the check alone. Production never sets this.
+ */
+export function setLaneCheckFault(env: string | undefined): void {
+  laneCheckFaultEnv = env;
+}
+
+export function laneCheckFaultEnvName(): string | undefined {
+  return laneCheckFaultEnv;
+}
+
+const defaultLaneRecount = new Set<string>();
+
+/**
+ * Make one environment's queue shards recount the default lane's executing
+ * items each time they ask for it, rather than on their own pace, so a test
+ * sees at once a count the shard let drift. Production never sets this.
+ */
+export function setDefaultLaneRecount(env: string, on: boolean): void {
+  if (on) defaultLaneRecount.add(env);
+  else defaultLaneRecount.delete(env);
+}
+
+export function defaultLaneRecountOn(env: string): boolean {
+  return defaultLaneRecount.size > 0 && defaultLaneRecount.has(env);
+}
+
+/** What `setQueueWatch` keeps for one environment. */
+export interface QueueWatch {
+  /** Every default-lane count a recount found wrong, as the shard reported it. */
+  drifts: string[];
+  /**
+   * Counts of queue events: `default-full-due`, a pass whose admission read
+   * the default lane full with an item due on it; `lost-dispatch:<lane>`, a
+   * lost dispatch rescued; `stale-lease:<lane>`, a stale lease re-kicked;
+   * `<lane>` being `keyed` or `default`.
+   */
+  events: Record<string, number>;
+}
+
+const queueWatches = new Map<string, QueueWatch>();
+
+/**
+ * Keep an account of one environment's queue shards for a test: the
+ * default-lane counts they corrected and how often they hit the paths above.
+ * Turning it off discards the account. Production never sets this, so the
+ * engine's notes cost one map lookup.
+ */
+export function setQueueWatch(env: string, on: boolean): void {
+  if (on) queueWatches.set(env, { drifts: [], events: {} });
+  else queueWatches.delete(env);
+}
+
+/** The account `setQueueWatch` keeps for `env`, or undefined when it is off. */
+export function queueWatch(env: string): QueueWatch | undefined {
+  return queueWatches.get(env);
+}
+
+export function noteQueueEvent(env: string, event: string): void {
+  const watch = queueWatches.size > 0 ? queueWatches.get(env) : undefined;
+  if (watch) watch.events[event] = (watch.events[event] ?? 0) + 1;
+}
+
+export function noteDefaultLaneDrift(env: string, detail: string): void {
+  const watch = queueWatches.size > 0 ? queueWatches.get(env) : undefined;
+  if (watch) watch.drifts.push(detail);
+}
+
+const directStartOff = new Set<string>();
+
+/**
+ * Make one environment's queue shards store every enqueued item waiting and
+ * leave it to the dispatch that follows, as they did before a run could be
+ * started as it is stored. A test compares the two. Production never sets
+ * this.
+ */
+export function setDirectStartOff(env: string, off: boolean): void {
+  if (off) directStartOff.add(env);
+  else directStartOff.delete(env);
+}
+
+export function directStartIsOff(env: string): boolean {
+  return directStartOff.size > 0 && directStartOff.has(env);
+}
+
+const deadAlarms = new Map<string, number>();
+const deadAlarmReplaced = new Set<string>();
+
+/**
+ * Make one environment's objects read `at` as their stored alarm whenever no
+ * alarm is live, as an alarm whose handler threw through every retry can go
+ * on reporting its old time while it will never fire again (and as local
+ * workerd reports an alarm it will not fire after a restart). An object stops
+ * reading it once it sets an alarm itself or finds one live, as the dead one
+ * is gone then (`noteAlarmLive`). `undefined` clears it. Production never
+ * sets this.
+ */
+export function setDeadAlarm(env: string, at: number | undefined): void {
+  if (at === undefined) deadAlarms.delete(env);
+  else deadAlarms.set(env, at);
+  deadAlarmReplaced.clear();
+}
+
+export function deadAlarmAt(env: string, objectId: string): number | undefined {
+  if (deadAlarms.size === 0 || deadAlarmReplaced.has(objectId)) return undefined;
+  return deadAlarms.get(env);
+}
+
+/** An object set an alarm, or found one live: a dead one it had is gone. */
+export function noteAlarmLive(objectId: string): void {
+  if (deadAlarms.size > 0) deadAlarmReplaced.add(objectId);
+}
+
+let alarmFaultEnv: string | undefined;
+
+/**
+ * Make the alarm work of one environment's objects throw, after storage is
+ * open, as a handler that fails would. Production never sets this.
+ */
+export function setAlarmFault(env: string | undefined): void {
+  alarmFaultEnv = env;
+}
+
+export function alarmFaultEnvName(): string | undefined {
+  return alarmFaultEnv;
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam
@@ -126,8 +281,37 @@ export function formatRefusalEnv(): string | undefined {
  * duplicated effect reaches a site that is supposed to be idempotent.
  *
  * `delay` resolves late, which reorders concurrent work without losing it.
+ *
+ * `delay-after` runs the call on the target at once and holds its response
+ * back. The effect lands on time and the caller learns of it late, which is
+ * the window in which work the call started can finish before the caller
+ * has acted on the reply.
+ *
+ * `unreached` resolves to `undefined` without reaching the target, the answer
+ * of a target with nothing to say, after `delayMs` when that is set. No
+ * campaign picks it: it is there for a
+ * test that counts the calls an object makes to thousands of targets without
+ * creating thousands of objects to receive them.
+ *
+ * `timeout` waits `delayMs` (250 by default) and then throws the permanent
+ * error without reaching the target: a call that hung and failed, so the
+ * caller gives up on it while other calls it sent later are still out. No
+ * campaign picks it either.
+ *
+ * `overloaded` throws without reaching the target, as an object with too many
+ * requests queued answers: an error that sets `overloaded` and not
+ * `retryable`, the case Cloudflare's documentation leaves open. No campaign
+ * picks it.
  */
-export type ChaosMode = "before" | "after" | "after-retry" | "delay";
+export type ChaosMode =
+  | "before"
+  | "after"
+  | "after-retry"
+  | "delay"
+  | "delay-after"
+  | "unreached"
+  | "timeout"
+  | "overloaded";
 
 export interface ChaosFault {
   /** Seed of the campaign, so a log line replays on its own. */
@@ -150,7 +334,7 @@ export interface ChaosConfig {
   rate: number;
   /** Modes the PRNG chooses between. Defaults to `before` and `after`. */
   modes?: ChaosMode[];
-  /** Milliseconds a `delay` fault waits. Defaults to 250. */
+  /** Milliseconds a `delay` or `delay-after` fault waits. Defaults to 250. */
   delayMs?: number;
   /** Restrict faults to these target roles. Unset means every role. */
   roles?: readonly string[];
@@ -181,6 +365,10 @@ interface ChaosState {
   faults: ChaosFault[];
   /** Calls seen per `role.method`, whether or not a filter let them fault. */
   seen: Map<string, number>;
+  /** Faulted calls per `role.method` that have not answered yet. */
+  inFlight: Map<string, number>;
+  /** The most of those there have been at once. */
+  peak: Map<string, number>;
 }
 
 const chaosByEnv = new Map<string, ChaosState>();
@@ -218,6 +406,8 @@ export function setChaosInjector(env: string, config: ChaosConfig | undefined): 
       calls: 0,
       faults: [],
       seen: new Map(),
+      inFlight: new Map(),
+      peak: new Map(),
     });
   }
   armed = chaosByEnv.size > 0;
@@ -240,6 +430,16 @@ export function chaosCallCount(env: string): number {
  */
 export function chaosMethodCounts(env: string): Record<string, number> {
   return Object.fromEntries(chaosByEnv.get(env)?.seen ?? []);
+}
+
+/**
+ * The most faulted calls per `role.method` that were out at once: made and
+ * not yet answered. With a `delay` fault on every call of one method, that is
+ * how many of those calls the caller had in flight together, which is what a
+ * test of a concurrency bound reads.
+ */
+export function chaosPeakInFlight(env: string): Record<string, number> {
+  return Object.fromEntries(chaosByEnv.get(env)?.peak ?? []);
 }
 
 /** True when any environment has chaos armed. The production fast path. */
@@ -291,6 +491,16 @@ function decide(
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Methods whose answer says whether the write took effect. A call answered
+ * `{ applied: false }` is also counted under `role.method:refused`, and one
+ * refused because the directory held a strictly newer version (`stale`) under
+ * `role.method:stale` too, so a campaign can require that an out-of-order
+ * write actually reached a directory and was turned away, not just a retry of
+ * one that had already landed.
+ */
+const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
+
+/**
  * Wrap a Durable Object stub so every method call on it consults the chaos
  * config first. Only string-keyed function properties are wrapped: symbols and
  * anything else pass through untouched, which leaves the stub's own disposal
@@ -300,8 +510,9 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * the wrapper needs nothing from the object making the call.
  */
 export function chaosWrap<T extends object>(name: string, stub: T, env: string, role: string): T {
-  const state = chaosByEnv.get(env);
-  if (state === undefined) return stub;
+  const armedState = chaosByEnv.get(env);
+  if (armedState === undefined) return stub;
+  const state: ChaosState = armedState;
   return new Proxy(stub, {
     get(target, prop) {
       // The receiver is deliberately the stub and not the proxy. A Durable
@@ -324,13 +535,52 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         // proxy in the way, which matters: a stub's property is a fresh
         // native callable per access, and invoking a cached one with an
         // explicit receiver is not the same call.
-        const invoke = () =>
+        const call = () =>
           (target as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+        const invoke = !REFUSAL_NOTED.has(method)
+          ? call
+          : () =>
+              Promise.resolve(call()).then((value) => {
+                const answer = value as { applied?: unknown; stale?: unknown } | undefined;
+                const note = (key: string) => state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
+                if (answer?.applied === false) note(`${role}.${method}:refused`);
+                if (answer?.applied === false && answer.stale === true) note(`${role}.${method}:stale`);
+                return value;
+              });
         if (fault === undefined) return invoke();
+        const key = `${role}.${method}`;
+        const out = (state.inFlight.get(key) ?? 0) + 1;
+        state.inFlight.set(key, out);
+        state.peak.set(key, Math.max(state.peak.get(key) ?? 0, out));
+        const answered = () => state.inFlight.set(key, (state.inFlight.get(key) ?? 1) - 1);
+        return faulted(fault, invoke).finally(answered);
+      };
+      function faulted(fault: ChaosFault, invoke: () => unknown): Promise<unknown> {
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
+        if (fault.mode === "overloaded") {
+          return Promise.reject(
+            Object.assign(new Error(`Durable Object is overloaded. Too many requests queued. (chaos: ${where})`), {
+              overloaded: true,
+            })
+          );
+        }
+        if (fault.mode === "timeout") {
+          return sleep(state.config.delayMs ?? 250).then(() => Promise.reject(permanentError(where)));
+        }
+        if (fault.mode === "unreached") {
+          const delayMs = state.config.delayMs;
+          return delayMs === undefined ? Promise.resolve(undefined) : sleep(delayMs).then(() => undefined);
+        }
         if (fault.mode === "delay") {
           return sleep(state.config.delayMs ?? 250).then(invoke);
+        }
+        if (fault.mode === "delay-after") {
+          const delayMs = state.config.delayMs ?? 250;
+          return Promise.resolve(invoke()).then(
+            (value) => sleep(delayMs).then(() => value),
+            (err: unknown) => sleep(delayMs).then(() => Promise.reject(err))
+          );
         }
         // Both `after` shapes run the target first, so the effect lands.
         return Promise.resolve(invoke()).then(
@@ -343,7 +593,7 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
             throw err;
           }
         );
-      };
+      }
     },
   });
 }
@@ -371,4 +621,42 @@ export function setTestEnvName(env: string, publicName: string): void {
 
 export function testEnvName(env: string): string | undefined {
   return envNames.get(env);
+}
+
+/**
+ * Objects whose alarm `dropAlarm` took, by Durable Object id, so
+ * `advanceClock` can tell a lost alarm, which it leaves lost, from one an
+ * earlier advance deleted and was cut off before it woke. Held in memory and
+ * only by those two test methods: a drop and the advances after it run in one
+ * test, in one isolate, and nothing a schedule does in production reads or
+ * writes it.
+ */
+const droppedAlarms = new Set<string>();
+
+export function noteAlarmDropped(id: string, dropped: boolean): void {
+  if (dropped) droppedAlarms.add(id);
+  else droppedAlarms.delete(id);
+}
+
+export function alarmDropped(id: string): boolean {
+  return droppedAlarms.has(id);
+}
+
+let ladder: { rungs: Migration<SqlStorage>[]; target: number } | undefined;
+
+/**
+ * Make every object but a run object climb `rungs` to `target` in place of
+ * the engine's own (`DO_MIGRATIONS` to `ENGINE_FORMAT_VERSION`), so a test
+ * can give the engine a rung it does not have yet: one that throws, or one
+ * that takes a while. It applies to every object that wakes while it is set,
+ * so a test sets it around the one object it opens and clears it after.
+ * Production never sets it, so the check is one undefined comparison per
+ * object wake.
+ */
+export function setTestLadder(next: { rungs: Migration<SqlStorage>[]; target: number } | undefined): void {
+  ladder = next;
+}
+
+export function testLadder(): { rungs: Migration<SqlStorage>[]; target: number } | undefined {
+  return ladder;
 }

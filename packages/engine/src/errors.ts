@@ -1,3 +1,4 @@
+import { thrownText } from "./serialize";
 /**
  * Fail the run immediately, without retrying the step or task body. User code
  * may catch this error like any other error.
@@ -18,7 +19,7 @@ export class StepError extends Error {
   readonly attempts: number;
 
   constructor(stepId: string, cause: unknown, attempts: number) {
-    const msg = cause instanceof Error ? cause.message : String(cause);
+    const msg = thrownText(() => (cause instanceof Error ? cause.message : cause), "(could not be read)");
     super(`step "${stepId}" failed after ${attempts} attempt(s): ${msg}`, { cause });
     this.stepId = stepId;
     this.attempts = attempts;
@@ -45,6 +46,16 @@ export class WaitpointTimeoutError extends Error {
  */
 export class EngineError extends Error {
   override readonly name: string = "EngineError";
+}
+
+/**
+ * A runs listing or metrics read whose time window touches more index
+ * objects than one read may. The caller's to fix by narrowing the window, so
+ * an HTTP handler answers it with a 400. Thrown in the Worker that reads the
+ * index, never across a Durable Object boundary.
+ */
+export class IndexWindowTooWideError extends EngineError {
+  override readonly name = "IndexWindowTooWideError";
 }
 
 /**
@@ -80,4 +91,42 @@ export class EngineFormatError extends EngineError {
 export function isFormatRefusal(err: unknown): boolean {
   if (err instanceof EngineFormatError) return true;
   return err instanceof Error && err.message.includes(FORMAT_REFUSAL_CODE);
+}
+
+/** Token carried inside the message of a replay refusal; see `FORMAT_REFUSAL_CODE`. */
+export const REPLAY_PAYLOAD_UNAVAILABLE_CODE = "runmill_replay_payload_unavailable";
+
+/**
+ * A replay that cannot start because the source run's payload, kept in R2,
+ * cannot be read: the object is gone (the source was pruned, or a bucket rule
+ * removed it), or this deployment has no `payloads` option to read it with.
+ * No run is created. Replaying with a `payload` of your own still works. An
+ * HTTP route answers 409.
+ */
+export class ReplayPayloadUnavailableError extends EngineError {
+  override readonly name = "ReplayPayloadUnavailableError";
+}
+
+/** True for a replay refusal, including one that arrived over an RPC hop. */
+export function isReplayPayloadUnavailable(err: unknown): boolean {
+  if (err instanceof ReplayPayloadUnavailableError) return true;
+  return err instanceof Error && err.message.includes(REPLAY_PAYLOAD_UNAVAILABLE_CODE);
+}
+
+/**
+ * A payload larger than this deployment can store: over the inline limit with
+ * no `payloads` R2 binding to move it to. An HTTP route answers 413.
+ */
+export class PayloadTooLargeError extends EngineError {
+  override readonly name = "PayloadTooLargeError";
+}
+
+/**
+ * True for an oversized payload, including one refused on the far side of a
+ * Durable Object RPC hop, where only the message survives. Every refusal of
+ * this kind says "exceeds the <n> byte limit".
+ */
+export function isPayloadTooLarge(err: unknown): boolean {
+  if (err instanceof PayloadTooLargeError) return true;
+  return err instanceof Error && /exceeds the \d+ byte limit/.test(err.message);
 }

@@ -1,6 +1,6 @@
 /// <reference path="./types/node-async-hooks.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { TaskContext } from "@runmill/engine";
+import { stepRecordTrigger, withoutEngineWork, type StepContext, type TaskContext } from "@runmill/engine";
 
 /**
  * Worker bindings and `waitUntil` for task handles called inside
@@ -38,8 +38,51 @@ export function ambientContext(): AmbientContext | undefined {
  */
 const taskAls = new AsyncLocalStorage<TaskContext>();
 
-export function withTaskContext<T>(ctx: TaskContext, fn: () => T): T {
-  return taskAls.run(ctx, fn);
+/**
+ * Run a task body with `ctx` as its ambient context, and each of its step
+ * bodies with a context of its own.
+ *
+ * A `trigger` is identified within the step it is made in, or within the run
+ * body. Which one is a property of the code that made the call, so it is read
+ * from the async context: a step body runs with a context whose
+ * `recordTrigger` is the step attempt's, and everything the step body awaits
+ * or starts inherits it, while a branch of the body running beside the step
+ * keeps the body's. The body receives the same wrapped context, so
+ * `ctx.step.do` and an ambient call scope alike.
+ */
+export function runTaskBody<P, O>(
+  ctx: TaskContext,
+  payload: P,
+  run: (payload: P, ctx: TaskContext) => O
+): O {
+  const scoped = withStepScopes(ctx);
+  return taskAls.run(scoped, () => run(payload, scoped));
+}
+
+function withStepScopes(ctx: TaskContext): TaskContext {
+  const stepDo = ctx.step.do as (id: string, a: unknown, b?: unknown) => Promise<unknown>;
+  const enter =
+    (fn: (step: StepContext) => unknown) =>
+    (step: StepContext): unknown => {
+      const record = stepRecordTrigger(step);
+      // Inside a step everything is the step's work, so a step body has no
+      // engine work of its own (see `engineWorkOf`).
+      const inStep = withoutEngineWork(scoped);
+      return taskAls.run(record ? { ...inStep, recordTrigger: record } : inStep, () => fn(step));
+    };
+  const scoped: TaskContext = {
+    ...ctx,
+    step: {
+      do: ((id: string, a: unknown, b?: unknown) => {
+        // Anything that is not a function goes through untouched, so the
+        // executor reports a misuse the way it always has.
+        if (typeof a === "function") return stepDo(id, enter(a as (step: StepContext) => unknown));
+        if (typeof b === "function") return stepDo(id, a, enter(b as (step: StepContext) => unknown));
+        return stepDo(id, a, b);
+      }) as TaskContext["step"]["do"],
+    },
+  };
+  return scoped;
 }
 
 export function currentTaskContext(): TaskContext | undefined {

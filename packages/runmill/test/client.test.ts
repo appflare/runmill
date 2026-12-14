@@ -102,7 +102,7 @@ describe("runmill/client", () => {
     // The tag index may update after the run status, so poll for both.
     const deadline = Date.now() + 20_000;
     for (;;) {
-      const rows = await client.runs.list({ tag: `key:${key}` });
+      const { runs: rows } = await client.runs.list({ tag: `key:${key}` });
       if (rows.some((r) => r.runId === first.runId && r.status === "completed")) {
         expect(rows.map((r) => r.runId)).toEqual([first.runId]);
         break;
@@ -112,7 +112,36 @@ describe("runmill/client", () => {
     }
   });
 
-  it("completes waitpoints; spent ids report false, bad keys throw typed errors", async () => {
+  it("pages runs with next and after, and answers a window too wide for the index with a 400", async () => {
+    const key = `cpage-${crypto.randomUUID().slice(0, 8)}`;
+    const ids: RunId[] = [];
+    for (let i = 0; i < 3; i++) {
+      ids.push((await client.trigger("send-receipt", { orderId: `${key}-${i}`, to: "p@b.c" }, { tags: [key] })).runId);
+    }
+    for (const id of ids) await completed(id);
+    const deadline = Date.now() + 20_000;
+    for (;;) {
+      const all = await client.runs.list({ tag: key, status: "completed" });
+      if (all.runs.length === 3) break;
+      if (Date.now() > deadline) throw new Error(`tag list timeout: ${JSON.stringify(all)}`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const first = await client.runs.list({ tag: key, status: "completed", limit: 2 });
+    expect(first.runs).toHaveLength(2);
+    expect(first.next).toBeDefined();
+    const second = await client.runs.list({ tag: key, status: "completed", limit: 2, after: first.next });
+    expect(second.runs).toHaveLength(1);
+    expect(second.next).toBeUndefined();
+    expect([...first.runs, ...second.runs].map((r) => r.runId).sort()).toEqual([...ids].sort());
+
+    // A window wider than one request's read budget is answered, not
+    // refused: the page says how to read on.
+    const wide = await client.runs.list({ since: "60d", task: "send-receipt", limit: 1 });
+    expect(wide.runs).toHaveLength(1);
+    expect(wide.next).toBeDefined();
+  });
+
+  it("completes waitpoints; an id keeping ten completions reports false, bad keys throw typed errors", async () => {
     const key = `client-wp-${crypto.randomUUID().slice(0, 8)}`;
     const { runId } = await client.trigger("expense", { key, amount: 7 });
     // Wait until the run parks before completing.
@@ -127,10 +156,14 @@ describe("runmill/client", () => {
     const run = await completed(runId);
     expect(run.output).toBe("approved by client");
 
-    // The run already consumed that id, so a second completion reports false.
-    expect(await client.waitpoints.complete(key, { approved: false, by: "late" })).toBe(false);
-    // An id no run has parked on yet is accepted and held for a later run.
-    expect(await client.waitpoints.complete(`client-wp-early-${key}`, {})).toBe(true);
+    // The run already consumed that id, so a second completion is kept for a
+    // run created before it that has not parked yet.
+    expect(await client.waitpoints.complete(key, { approved: false, by: "late" })).toBe(true);
+    // An id no run has parked on yet keeps up to ten completions for later
+    // runs, and refuses the eleventh.
+    const early = `client-wp-early-${key}`;
+    for (let i = 0; i < 10; i++) expect(await client.waitpoints.complete(early, { i })).toBe(true);
+    expect(await client.waitpoints.complete(early, { i: 10 })).toBe(false);
 
     const bad = createClient({ url: "https://app/admin/runmill", apiKey: "wrong", fetch: (i, n) => SELF.fetch(i, n) });
     await expect(bad.runs.list()).rejects.toThrow(RunmillClientError);
@@ -192,7 +225,7 @@ describe("runmill/client", () => {
     expect(detail.source).toBe("object");
     // Live progress from the batch object rides alongside the headline.
     expect(detail.progress).toMatchObject({ batchId, done: true, total: 2, succeeded: 2 });
-    const members = await client.runs.list({ batch: batchId as BatchId, since: "1h" });
+    const { runs: members } = await client.runs.list({ batch: batchId as BatchId, since: "1h" });
     expect(members.map((r) => r.runId).sort()).toEqual(detail.runs.map((r) => r.runId).sort());
 
     // Outcomes page in ordinal order, with the outputs decoded on arrival.

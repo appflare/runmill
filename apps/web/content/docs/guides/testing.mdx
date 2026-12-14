@@ -102,7 +102,7 @@ const engine = await createTestEngine({
   tick. Call `settle()` afterward.
 - **`engine.completeWaitpoint(tokenId, payload)`.** Completes a
   `wait.forToken` by its stable id, before or after a run parks on it. It
-  throws if that id already produced a result.
+  throws when the completion is refused, as `wait.complete` returns `false`.
 - **`engine.failStep(stepId, { times?, error? })`.** Makes the first `times`
   attempts throw the supplied error, then runs the step body. `times` defaults
   to `1`.

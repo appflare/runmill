@@ -1,0 +1,274 @@
+# Changelog
+
+Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
+dashboard would notice. Internal fixes that change no answer are left out.
+
+## Unreleased
+
+The first release. There is no earlier one to upgrade from, so what follows
+describes what this release does rather than what it changes.
+
+### Storage
+
+- **Storage format 1.** Every Durable Object records the format it was
+  written in. An engine refuses an object whose format is newer than its own
+  without writing anything (`409` over HTTP), so a rollback past a format
+  change keeps every object's data but cannot read it until the newer engine
+  is deployed again. An alarm that finds such storage logs, puts itself back
+  a minute out and backs off to once every 15 minutes, so a sleeping run's
+  wake, a schedule's tick and a finished run's retention survive the rollback.
+  The count lives under a key of the object's key-value storage that no
+  engine version uses otherwise. See
+  [Deploy: Storage format](apps/web/content/docs/guides/deploy.mdx).
+- **A run object keeps its run and its steps in key-value storage**
+  (`ctx.storage.kv`), with no SQL table to create: its format and name are
+  fields of the run record, under the key `run`. The start, each step and the
+  settle are a row each. A cancel that comes before a run's first start is
+  that one key too, so it costs a row and its expiry alarm. Completing a
+  waitpoint and a run's status write read the waits they need by their keys,
+  so they cost the same on a run of 1,000 steps as on a run of one. Measured
+  locally and counted as Cloudflare bills them, which leaves out the alarms
+  an object sets, a 5-step run writes 8 rows to its run object and 13 in all
+  warm (3 on its queue shard, 2 on its index shard).
+- **Every other object holds only its role's tables**, and creates the rarely
+  used ones on first write; its identity rides on its format row. A run that
+  can start when it is triggered (a queue with room and nothing waiting) is
+  stored already started and is started by the trigger call itself.
+- **A queue shard writes a few rows per run, busy or quiet.** Counted as
+  Cloudflare bills them, so leaving out the alarms a shard sets: a run on
+  the default lane that starts at once costs its queue shard 3 rows, its
+  item stored executing with one index entry and the item's delete when it
+  settles; on a keyed lane 4, as its item is in one more index. A run that
+  waits behind others on the default lane costs 5, as its item enters the
+  line and then the lease index. On a keyed lane it costs about 6 more, for
+  its lane's record, which counts the lane's executing runs: measured, 11.3
+  rows a run with one busy keyed lane and 10.5 with 200. Each minute's depth
+  sample is written when the minute opens, when the depth at least doubles,
+  when the shard empties, and once more when the next minute opens with the
+  minute's closing peak; so a busy shard writes a few rows a minute for it,
+  shared by every run in the minute.
+- **A queue's stats read no backlog on every call.** Each figure a shard
+  reports (`pending`, `executing`, `parked`, `duePending`, `lanes`) is
+  counted again once it is as many milliseconds old as it is large, and a
+  figure of zero on every read, so the figures of one read can come from
+  different moments. `lanes` counts lanes holding a waiting or executing
+  run, up to 1,000 per shard; a lane whose runs are all parked is not
+  counted. The depth sample and the `queue.depth` alert count on the same
+  pace.
+- A queue's `concurrency` must be a whole number of at least 1 wherever it
+  reaches the engine: `createRunmill`, an app's manifest (`registerApp`
+  refuses the whole manifest) and a queue shard's own configuration all
+  refuse any other value with an `EngineError`.
+- **Running the engine locally needs `ctx.storage.kv`**, the synchronous
+  key-value storage of SQLite-backed Durable Objects. Cloudflare has it
+  everywhere; `wrangler dev` and `@cloudflare/vitest-pool-workers` have it
+  from their September 2025 releases (wrangler 4.35, vitest-pool-workers
+  0.8.71). On an older local runtime a run fails with an `EngineError` that
+  says to update.
+- An alarm whose handler fails through the last of Cloudflare's retries logs
+  the object and the error and puts itself back, a minute out the first time
+  and twice as far each time in a row, up to an hour. That count lives in the
+  object's key-value storage too. An object never keeps an alarm at a time
+  storage reports as already past, which may never fire.
+
+### Runs
+
+- **`runs.list()` returns a page**, `{ runs, next }`. Pass `next` as `after`
+  to read on; no `next` means the end. `limit` is a whole number from 1 to
+  1,000. The external client's `runs.list` and `GET /api/runs` (`after=`,
+  answering `next`) page the same way.
+- **Runs list newest listed first.** Each index row carries `listedAt`, the
+  time its run first entered the listing, fixed from then on: within
+  milliseconds of `createdAt` for a run that starts at once, and when it
+  starts for one that was delayed or waited in a backlogged or paused queue.
+  `runs.list`, the external client, `GET /api/runs`, `runmill runs list`, tag
+  listings and the tag stream, `batches.get` members and the dashboard's runs
+  list order by it. A run keeps its place as it changes, so paging reads each
+  run once, and a run listed while you page arrives at the top. Its row
+  reaches the index a moment after its `listedAt` is set, later if that write
+  has to be retried, so a new listing from the top is what shows every run.
+  `since` and `until` (and a bulk filter's `since`/`until`,
+  `resolvedSince`/`resolvedUntil`, and an environment destroy's `since`)
+  bound `listedAt`. The cursor is `{ listedAt, runId? }` (`RunsCursor`), and
+  over HTTP `<listedAt>:<runId>` or `<listedAt>`; `GET /api/runs` answers any
+  other form with a `400` that says to list again without `after`.
+  `metrics.runs` counts each run in the bucket it was listed in, under its
+  current status, and its duration samples are the newest listed finished runs,
+  so a run longer than the range is not in them. `deleteIndexRun` and
+  `deleteTagRun` take the run's `listedAt`.
+- **Run listings accept any window.** One request reads at most the read
+  budget of index objects, newest bucket first, and answers the rows found
+  with a `next` cursor where the budget ran out. A metrics read over a window
+  wider than the budget answers `400` (`IndexWindowTooWideError`).
+  `createRunmill({ index: { maxQueryTargets } })` sets the budget.
+- **Idempotency keys are scoped to their task**: the same key on two tasks
+  never finds the other task's run. A key that starts with `child:`,
+  `sched:` or `task:` is reserved: it throws `ReservedIdempotencyKeyError`
+  (exported from `runmill`) in the SDK and answers `400` over HTTP, and the
+  engine's queue refuses `task:` keys from any caller.
+- **`step.do` hands the body its result as stored**, on the pass that runs
+  the step as well as on replays: the SuperJSON round trip of the callback's
+  value, not the value itself. A class instance comes back as plain data on
+  the first pass too.
+- **Limits on what a run stores.** A run keeps at most 256 characters of an
+  error's name, 8,192 of its message and 16,384 of its stack, and cuts longer
+  text with a mark saying how much was cut. An idempotency key is at most 512
+  characters; a longer one is refused at trigger with an `EngineError`, as a
+  long tag or concurrency key is. A waitpoint token id is at most 512
+  characters too: `wait.forToken` fails the run with an `EngineError`,
+  `wait.createToken` and `wait.complete` throw one, and
+  `POST /api/waitpoints/:id/complete` answers `400`. `payloads.threshold` is
+  at most 1 MiB, the most a run's record holds of one value; a larger one is
+  refused at startup. A run whose record storage refuses when it completes
+  fails with an `EngineError` that says so, without its output; a step that
+  storage refuses fails with one too.
+- A queued run canceled through `runs.cancel` settles as canceled, and its
+  parent and batch hear of it like any other settle.
+- Run metadata comes back with its keys sorted.
+- A run stays listed until it is deleted. Retention keeps a run whose
+  archive or row removal fails, still listed, and tries again on a wait that
+  grows from an hour to a day. An environment destroy with a window removes
+  the rows of the runs it destroys, and keeps those of runs listed before the
+  window. See [Retention](apps/web/content/docs/guides/retention.mdx#listing).
+- A run's archive summary is written once. A spilled value that R2 reports is
+  gone stays in it as its reference, listed under `unreadable`, and the run is
+  deleted as usual. One the deployment cannot read for want of a `payloads`
+  option or binding keeps the run for seven days past its deletion time, and
+  is then archived the same way.
+- A replay keeps its own copy of a payload its source spilled to R2, so
+  pruning the source does not take the replay's payload with it. A replay
+  whose source payload cannot be read throws `ReplayPayloadUnavailableError`
+  (`409` over HTTP) and starts no run.
+
+### Child runs and batches
+
+- **A `triggerAndWait` or batch in a task body is identified by what it asks
+  for** (its task, payload and options, or its `idempotencyKey`), never by its
+  order, and its child's id is derived from the parent. A body whose waited
+  call starts a new child on three passes in a row fails the run with an
+  error naming the task and the two usual causes. A call that would start a duplicate child fails the run. See
+  [Child runs](apps/web/content/docs/concepts/child-runs.mdx).
+- **A `trigger` inside a task body is recorded**: replay returns the same
+  child, and the child's id is derived from the parent. `deduplicated` reports
+  what the first call was told on every pass.
+- **A handle that `trigger` returns inside a task body has no
+  `publicAccessToken`.** Reading it throws; call `await handle.publicToken()`
+  to mint one. Such a handle sent as JSON or returned from a step or task has
+  no `publicAccessToken` key, so a handle read back from `step.do` has it
+  `undefined`. A handle from outside a task carries a plain
+  `publicAccessToken`.
+- `batches.get` takes `runs` (default 100, at most 1,000) and reads members
+  under the listing read budget.
+
+### Bulk actions
+
+- **A bulk action acts on up to 16 targets at once**, set by
+  `createRunmill({ bulk: { actConcurrency } })`, a whole number of at least
+  1. `bulk.actChunk` is at most 166, so a tick stays inside the Workers Free
+  plan's 1,000 calls to internal services. A tick takes no new target after
+  five seconds. Outcomes are
+  recorded as they arrive, every target reaches exactly one, and a target
+  whose call fails for good is recorded as failed without holding up the
+  rest. An abort starts no target once it lands; the targets already in
+  flight finish and keep their outcome, and the action is not settled under
+  them. The record's `done`, `skipped` and `failed` move once a tick, so the
+  action writes two rows per target to its own object, and a tick reads its
+  chunk of members and a few rows besides, about 300 at the default chunk,
+  however large the action is. See
+  [Limits: Batches and bulk actions](apps/web/content/docs/reference/limits.mdx).
+- **A failing callee slows a bulk action down instead of failing its
+  targets.** A target whose call fails with a transient error stays pending,
+  the record shows it as `retrying` (`runId`, `since`, `error`), and the
+  action waits before its next tick as long as that target has been failing,
+  from a second to a minute. A target that has itself been failing for four
+  minutes is recorded `failed`; a kick meanwhile is one more attempt and
+  does not hasten that. An overloaded callee counts as transient
+  and is not sent the call again within the tick. An error that is not
+  transient records `failed` at once.
+- **A bulk replay makes one run per target.** The replay's run id is derived
+  from the action and the run it replays (`deriveBulkReplayRunId`), so a
+  target the action acts on again, because its object restarted after the
+  enqueue and before the outcome was written, names the replay it already
+  made instead of starting a second one. This holds while the replay or its
+  queue item exists, on the same queue shard count.
+- **A bulk cancel the action repeats is `done`.** The action names itself in
+  the cancel and the run records it, so a cancel sent again after its answer
+  was lost finds the run canceled by this action and records the target
+  `done`, not `skipped` as already terminal.
+
+### Waitpoints
+
+- **Completing a waitpoint answers whether the completion was accepted.**
+  `wait.complete`, the client's `waitpoints.complete` and
+  `POST /api/waitpoints/:id/complete` answer `true` (`200`) when a waiting run
+  took the completion or it is stored, and `false` (`404`) only when it was
+  refused: ten completions of the id are stored already, or a different one is
+  being delivered to the runs waiting on it right now. A completion no waiting
+  run takes is stored, up to ten per id, for 30 days. On an id no run has
+  waited on, the first run to park there takes the oldest; on an id runs have
+  waited on, a run takes the oldest that arrived after the run was created.
+  A `true` whose delivery outlived its call can still be let go at the cap,
+  and a payload identical to one being delivered is taken for a retry of it;
+  an id per wait avoids both.
+- A completion reaches every run waiting on the token id. Offers are
+  idempotent and retried until the run answers.
+
+### Schedules
+
+- **Dynamic schedules are keyed by `id`**, and `externalId` is an optional
+  owner label that many schedules may share. `schedules.create`, `get`,
+  `update` (and `PATCH /api/schedules/:task/:id`), `delete`, `pause`,
+  `resume` and `list` (by task, `externalId` or `kind`, paged with a cursor),
+  with the matching external client calls and HTTP routes (`GET`, `PUT`,
+  `PATCH`, `DELETE`, `pause`, `resume`). A schedule can put tags and a
+  concurrency key on the runs it starts. `DELETE` of an unknown schedule
+  answers `404` in the shared error shape. `update` with
+  `payload: undefined` keeps the payload. Creating a schedule again with the
+  same recurrence keeps its next tick.
+- **Dynamic schedule ids are checked**: at most 256 characters, no `::`, no
+  control characters, not `.` or `..`, and no unpaired surrogate.
+- **Recurrence is checked.** Cron expressions with a year field are refused.
+  Dynamic schedules are held to an interval floor (`schedules.minInterval`,
+  one minute by default), and a cron is judged by its gaps on its own clock.
+- **A schedule's payload is held to the trigger's size limit**; a larger one
+  spills to R2 like a trigger payload, and one over the limit throws
+  `PayloadTooLargeError` (`413` over HTTP).
+- `ctx.schedule` on a run a schedule started, with the schedule's key; run
+  rows carry it, and `runs.list({ schedule: { task, id } })` or
+  `{ scheduleKey }` filters on it. A filter that cannot match is refused.
+- A schedule more than 1,000 ticks late fires once, for the latest tick.
+  Schedule leases on the hub are spread over a quarter of an hour.
+- The schedule watchdog reports a schedule as unreachable only when a second
+  sweep in a row, 15 minutes later, also gets no answer and nothing came from
+  the schedule in between, so a healthy schedule that was slow to answer, and
+  whose renewal was lost, is not reported. Late ticks a kick finds are
+  reported even when its answer is lost: the schedule hands them to the next
+  sweep's kick. An answer that arrives after the hub stopped waiting is
+  recorded if the hub object has not restarted in the meantime.
+- `POST /api/schedules/:id/kick` answers with the key it was given and the
+  route's own fields.
+
+### Alerts
+
+- `run.failed` is alerted once per run, and a schedule's "failing" and
+  "payload missing" reports once per run of failures or lost payload copy.
+  A schedule's report is marked sent only after the alert hub took it, and
+  is sent again until the hub does: on each retry of a failing tick, and on
+  each tick of a schedule whose payload copy is gone. Each report carries a
+  key the hub drops repeats of, so one sent again because its answer was
+  lost is not delivered twice. The hub records the key only once every
+  channel took the alert, so a hub reset in the middle of sending can still
+  deliver one twice, but never not at all.
+- `schedule.missed` alerts carry `reason: "payload-missing"` when a schedule's
+  payload copy in R2 is gone, and the alert text says so. Such a schedule
+  fires nothing until it is updated with a payload.
+
+### Dashboard
+
+- The runs page polls only the first page of the list, and reads on past it
+  when more runs changed than it holds; rows on screen below the first page
+  are refreshed one by one while unfinished. The header counts rows loaded.
+  It reads older runs on demand when a window holds more than one request's
+  read budget, and says so when that read fails.
+- The schedules page lists, filters, pauses, resumes and deletes dynamic
+  schedules.

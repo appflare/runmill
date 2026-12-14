@@ -1,8 +1,8 @@
 /**
  * Retention tests use a separate engine class with 300 ms and 600 ms expiry
  * periods. Each terminal run schedules its own deletion, optionally archives
- * a summary to R2, and removes its read index rows. Index writes also remove
- * expired terminal rows left behind by a missed deletion.
+ * a summary to R2, and removes its index and tag rows before it is deleted
+ * (see `listing-rows.test.ts` and `prune.test.ts`).
  */
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
@@ -32,7 +32,6 @@ interface RunStub {
 }
 
 interface TagStub {
-  upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
   tagQuery(args: { env: string; key: string }): Promise<IndexRow[]>;
   fetch(input: string, init?: RequestInit): Promise<Response>;
 }
@@ -133,28 +132,5 @@ describe("retention", () => {
     await waitFor(() => isPruned(envName, runId), (p) => p);
     const listed = await env.R2_ARCHIVE.list({ prefix: `runmill/${envName}/runs/` });
     expect(listed.objects.some((o) => o.key.endsWith(`${runId}.json`))).toBe(true);
-  });
-
-  it("read index writes remove expired terminal rows after a missed delete", async () => {
-    const envName = "prune-sweep";
-    const tag = "org:sweep";
-    const stale: IndexRow = {
-      runId: "run_ghost-run",
-      taskId: "simple",
-      status: "completed",
-      createdAt: Date.now() - 600_000,
-      updatedAt: Date.now() - 600_000, // far past the 300ms completed TTL
-    };
-    await tagStub(envName, tag).upsertTagRun({ env: envName, key: tag, row: stale });
-    const fresh: IndexRow = {
-      runId: "run_live-run",
-      taskId: "simple",
-      status: "running", // non-terminal rows never age out
-      createdAt: Date.now() - 600_000,
-      updatedAt: Date.now() - 600_000,
-    };
-    await tagStub(envName, tag).upsertTagRun({ env: envName, key: tag, row: fresh });
-    const rows = await tagStub(envName, tag).tagQuery({ env: envName, key: tag });
-    expect(rows.map((r) => r.runId)).toEqual(["run_live-run"]);
   });
 });

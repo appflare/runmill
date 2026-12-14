@@ -21,39 +21,34 @@
  *   bun packages/runmill/durability/probe-stuck-batch.ts <batchId> [stateDir]
  */
 import { Database } from "bun:sqlite";
-import { readdirSync } from "node:fs";
 import { Api } from "./lib/api";
+import { APP, SCRATCH, WRANGLER } from "./lib/paths";
 import { killAndWait, startDev } from "./lib/proc";
+import { objectFiles, readObject } from "./lib/state";
 
-const REPO = "/home/mendy/runmill";
-const APP = `${REPO}/packages/runmill/durability/app`;
-const WRANGLER = `${REPO}/node_modules/.bin/wrangler`;
 const BATCH = process.argv[2] ?? "batch_01m1akn52bfkztakx4rmq7rf4x";
-const STATE = process.argv[3] ?? "/tmp/runmill-dur/campaign-a/state";
+const STATE = process.argv[3] ?? `${SCRATCH}/campaign-a/state`;
 const PORT = 8890;
-const NS = `${STATE}/v3/do/runmill-durability-Runmill`;
+const NS = "runmill-durability-Runmill";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const log = (m: string) => console.log(`[${new Date().toISOString()}] ${m}`);
 
 /** Member rows the batch still considers unsettled, read from its own storage. */
 function unsettledMembers(): Array<{ ordinal: number; runId: string; state: string }> {
-  for (const f of readdirSync(NS).filter((x) => x.endsWith(".sqlite"))) {
+  for (const file of objectFiles(STATE, NS)) {
+    // The object says what it is on its format row (see `readObject`).
+    const object = readObject(file);
+    if (object.role !== "batch" || object.key !== BATCH) continue;
     let db: Database | undefined;
     try {
-      db = new Database(`${NS}/${f}`, { readonly: true });
-      const meta = Object.fromEntries(
-        (db.query(`SELECT key, value FROM _rm_meta`).all() as Array<{ key: string; value: string }>).map(
-          (r) => [r.key, r.value]
-        )
-      );
-      if (meta.do_role !== "batch" || meta.do_key !== BATCH) continue;
+      db = new Database(file, { readonly: true });
       const rows = db
         .query(`SELECT ordinal, run_id, state FROM batch_member WHERE state != 'settled'`)
         .all() as Array<{ ordinal: number; run_id: string; state: string }>;
       return rows.map((r) => ({ ordinal: r.ordinal, runId: r.run_id, state: r.state }));
     } catch {
-      // Not the batch, or unreadable.
+      // Unreadable.
     } finally {
       db?.close();
     }
@@ -73,7 +68,7 @@ async function main(): Promise<void> {
     port: PORT,
     inspectorPort: PORT + 1000,
     persistTo: STATE,
-    logPath: `/tmp/runmill-dur/probe-batch.log`,
+    logPath: `${SCRATCH}/probe-batch.log`,
   });
   log(`engine up pid=${server.pid}`);
 

@@ -28,20 +28,23 @@
  * memoized `$spawn` completed after several attempts, resting in `waiting`
  * forever.
  *
- * Two things stand between that report and this test now. The parent reads the
- * batch on its way into the park, which is what this test was written for; and
+ * Three things stand between that report and this test now. The parent reads
+ * the batch on its way into the park, which is what this test was written for;
  * the budget itself is gone, because a count of failed pushes turned out to say
  * nothing about whether a parent was reachable (see
- * `batch-notify-transport.test.ts`). So eight attempts no longer latch anything
- * here: the assertion in the middle of this test is that they do not.
+ * `batch-notify-transport.test.ts`); and a parent that has not written the
+ * entry yet keeps the completion it is handed and applies it when it parks
+ * (see `early-completion.test.ts`). So the first push in the window lands: the
+ * assertion in the middle of this test is that the parent holds it.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   batchDOName,
   deriveBatchId,
-  hashStepId,
+  batchIdentity,
+  spawnMemoKey,
   queueDOName,
   runDOName,
   setChaosInjector,
@@ -129,7 +132,7 @@ async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20
 }
 
 describe("a batch whose parent had not parked yet", () => {
-  it("still owes the wake after its notify budget is spent", async () => {
+  it("still wakes the parent when the batch settles inside that window", async () => {
     const tokens = ["latch-gate-a", "latch-gate-b"];
 
     // Pass two is held at the top of the task, before the batch call. Pass one
@@ -168,7 +171,8 @@ describe("a batch whose parent had not parked yet", () => {
 
     // The retry derives the same id, so the id pass one sealed is computable
     // here without reading a memo the failed step never wrote.
-    const batchId = await deriveBatchId(parentId, `${hashStepId("$spawn")}#0`);
+    const members = tokens.map((token) => ({ taskId: "gate", payload: superjson.stringify({ token }) }));
+    const batchId = await deriveBatchId(parentId, spawnMemoKey("batch", { payload: batchIdentity(members) }));
     const progress = () => batch(batchId).batchProgress({ env: testEnv, batchId });
 
     // Sealed by the call whose response was dropped, and marching on its own
@@ -207,15 +211,19 @@ describe("a batch whose parent had not parked yet", () => {
       });
     }
 
-    // Eight was the number the old budget stopped at, and it is not a number
-    // the engine knows any more. The parent is still running and has never seen
-    // a completion, so nothing has answered the only question that ends the
-    // ladder, and the batch still owes the wake it is about to be asked for.
+    // The parent is still running and has no entry for the batch, so it kept
+    // the completion it was handed instead of answering that nothing was
+    // waiting. The batch is finished with it, and the repeats changed nothing.
     const pushing = await progress();
-    expect(pushing!.notified).toBe(false);
-    expect(pushing!.notifyAttempts).toBeGreaterThanOrEqual(8);
+    expect(pushing!.notified).toBe(true);
     expect(pushing!.settled).toBe(tokens.length);
     expect((await run(parentId).getState()).status).toBe("running");
+    const kept = await runInDurableObject(
+      run(parentId) as unknown as DurableObjectStub,
+      async (_i, state) =>
+        state.storage.sql.exec(`SELECT token_id FROM kept_completion`).toArray().map((r) => r.token_id)
+    );
+    expect(kept).toEqual([`$batch:${batchId}`]);
 
     // Release the hold. The retried `$spawn` re-seals the same batch, the step
     // memoizes, and the parent creates its waitpoint and parks on it.
@@ -234,11 +242,13 @@ describe("a batch whose parent had not parked yet", () => {
       succeeded: tokens.length,
     });
 
-    // A parent that collected the completion itself leaves the batch holding a
-    // token it can no longer deliver into, and a batch that cannot tell an
-    // already-taken wake from an undelivered one would go on spending its
-    // budget against it. It was told, so it is finished rather than retrying.
+    // The batch stays finished, and the parent applied what it kept.
     const closed = await progress();
     expect(closed!.notified).toBe(true);
+    const left = await runInDurableObject(
+      run(parentId) as unknown as DurableObjectStub,
+      async (_i, state) => state.storage.sql.exec(`SELECT 1 FROM kept_completion`).toArray().length
+    );
+    expect(left).toBe(0);
   });
 });

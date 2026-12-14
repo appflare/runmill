@@ -114,9 +114,13 @@ export class TestRun<O = unknown> {
 
   /** Return a step's attempts, status, decoded output, and error. */
   step(id: string): StepView {
+    // The first occurrence is the key ending `#0`. Positions do not say
+    // which came first: an entry recorded while the body ran operations
+    // concurrently sorts after every entry recorded sequentially.
+    const occurrence = (key: string) => Number(key.slice(key.lastIndexOf("#") + 1));
     const matches = (this.#snapshot?.steps ?? [])
       .filter((e) => e.id === id && e.seq >= 0)
-      .sort((a, b) => a.seq - b.seq);
+      .sort((a, b) => occurrence(a.key) - occurrence(b.key));
     const entry = matches[0];
     if (!entry) {
       throw new Error(`no step "${id}" recorded on run ${this.runId} yet (status: ${this.status})`);
@@ -182,6 +186,8 @@ export interface TestEngineOptions {
 
 export class TestEngine {
   #offsetMs = 0;
+  /** Token ids `completeWaitpoint` completed, whose clocks `advance` moves too. */
+  readonly #tokens = new Set<string>();
   readonly #realStart = Date.now();
   readonly #tracked = new Map<RunId, TestRun<unknown>>();
   /** Run ids last read from the run index, and whether that read happened. */
@@ -400,10 +406,15 @@ export class TestEngine {
 
   /**
    * Complete a user-keyed waitpoint (`wait.forToken({ id })`) by stable id.
-   * Completing before a run parks on the id is allowed: the token directory
-   * holds the result for the first run that gets there.
+   * Completing before a run parks on the id is allowed: the token object
+   * stores the result for a run that gets there later. Throws when the
+   * completion is refused (see `wait.complete`).
    */
   async completeWaitpoint(tokenId: string, payload: unknown): Promise<void> {
+    // The token stamps the completion's arrival on its own clock, which a
+    // run's creation, on the engine's virtual clock, is compared with.
+    this.#tokens.add(tokenId);
+    await this.#nudge(tokenDOName(this.doEnv, tokenId));
     const ok = await retryDOCall(() =>
       this.#stub<TokenDirStub>(tokenDOName(this.doEnv, tokenId)).completeTokenById({
         env: this.doEnv,
@@ -413,7 +424,8 @@ export class TestEngine {
     );
     if (!ok) {
       throw new Error(
-        `waitpoint "${tokenId}" already has a result in test environment "${this.envName}"`
+        `waitpoint "${tokenId}" refused the completion in test environment "${this.envName}": ` +
+          `ten are stored already, or another is being delivered`
       );
     }
   }
@@ -463,6 +475,8 @@ export class TestEngine {
     );
     const runIds = await this.#allRunIds(true);
     await Promise.all([...runIds].map((runId) => this.#nudge(runDOName(this.doEnv, runId))));
+    // Tokens this engine completed, so what they keep expires on time.
+    await Promise.all([...this.#tokens].map((tokenId) => this.#nudge(tokenDOName(this.doEnv, tokenId))));
   }
 
   async #nudge(doName: string): Promise<void> {
@@ -489,9 +503,11 @@ export class TestEngine {
       // a clock days ahead would instead visit every hour in between, all of
       // them empty, at a round trip apiece.
       const windows: Array<{ since: number; until: number }> = [];
+      const index = sdkConfig().index;
+      const bucketMs = index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
       for (const offset of [...this.#offsets].sort((a, b) => a - b)) {
-        const since = this.#realStart + offset - DEFAULT_INDEX_BUCKET_MS;
-        const until = Date.now() + offset + DEFAULT_INDEX_BUCKET_MS;
+        const since = this.#realStart + offset - bucketMs;
+        const until = Date.now() + offset + bucketMs;
         const last = windows[windows.length - 1];
         // Offsets close together describe overlapping windows, and a test that
         // advances in many small steps would otherwise ask for the same
@@ -501,7 +517,7 @@ export class TestEngine {
       }
       const pages = await Promise.all(
         windows.map((w) =>
-          queryRuns(this.ns, { env: this.doEnv, since: w.since, until: w.until, limit: 10_000 })
+          queryRuns(this.ns, { env: this.doEnv, since: w.since, until: w.until, limit: 10_000 }, index)
         )
       );
       const found = new Set<RunId>();

@@ -100,6 +100,13 @@ type Entries<M> = { [K in keyof M]: Entry<M[K]> }[keyof M];
 export type TaskIds<M> = Entries<M>["id"];
 type PayloadFor<M, I> = Extract<Entries<M>, { id: I }>["payload"];
 type OutputFor<M, I> = Extract<Entries<M>, { id: I }>["output"];
+/**
+ * Task ids a schedule call takes: the task module's when the client was
+ * given one, any string otherwise, since a schedule's task may be served by
+ * an app the module does not name.
+ */
+type ScheduleTaskId<M> = [TaskIds<M>] extends [never] ? string : TaskIds<M> & string;
+type SchedulePayloadFor<M, I> = [TaskIds<M>] extends [never] ? unknown : PayloadFor<M, I>;
 
 export interface ClientOptions {
   /** Absolute handler mount, e.g. "https://myapp.com/admin/runmill". */
@@ -151,21 +158,49 @@ export interface ClientQueue {
 export interface ClientRunsListOptions {
   task?: string;
   status?: RunStatus;
-  /** A duration window ending now (`"24h"`), or an absolute start. */
+  /** Runs listed (`listedAt`) in a duration window ending now (`"24h"`), or since an absolute start. */
   since?: string | Date;
-  /** Where the window ends: a duration back from now, or an absolute end. */
+  /** Where the window of listing times ends: a duration back from now, or an absolute end. */
   until?: string | Date;
   tag?: string;
   /** Runs started by one batch trigger. Sent as `batch=`. */
   batch?: BatchId;
+  /** Only runs a replay pass recorded drift on. Sent as `drifted=`. */
+  drifted?: boolean;
+  /** Only runs whose most recent pass ran on this code version id. Sent as `codeVersion=`. */
+  codeVersion?: string;
+  /**
+   * Runs one schedule produced, by its key: a code-defined schedule's id, or
+   * a listed schedule's `key`. Sent as `schedule=`.
+   */
+  scheduleKey?: string;
+  /** Runs one dynamic schedule produced. Sent as `scheduleTask=` and `scheduleId=`. */
+  schedule?: { task: string; id: string };
+  /** Rows per page, 100 by default and at most 1,000 (`400` above). */
   limit?: number;
+  /** A page's `next`, to read the rows after it. */
+  after?: string;
+}
+
+/** One page of `client.runs.list`. */
+export interface ClientRunsPage {
+  runs: IndexRow[];
+  /**
+   * Pass it as `after` for the rest. Set on a full page, and on a short or
+   * empty one when the request spent its read budget before reaching the
+   * start of the window. Absent at the end. Runs are listed newest listed
+   * first (`listedAt`) and keep their place as they change, so each shows up
+   * once.
+   */
+  next?: string;
 }
 
 /**
  * Where a batch detail's headline came from. `object` is the batch's own
  * object, which is live. `directory` is the row a pruned batch left behind:
- * final counters, no member outcomes. `index` is a batch from before storage
- * v15, counted from its member index rows.
+ * final counters, no member outcomes. `index` is a batch whose object and
+ * directory row did not answer (pruned, never written or trimmed from the
+ * directory, or a failed read), counted from its member index rows.
  */
 export type ClientBatchDetailSource = "object" | "directory" | "index";
 
@@ -179,6 +214,90 @@ export interface ClientBatchDetail {
   /** Absent unless `source` is `object`. */
   progress?: BatchProgress;
   source: ClientBatchDetailSource;
+}
+
+/** One schedule as `GET /api/schedules` lists it. Times are epoch ms. */
+export interface ClientSchedule {
+  /** `code` for a schedule defined in code, `dynamic` for one created at runtime. */
+  kind: "code" | "dynamic";
+  /** The schedule's id: a code-defined schedule's task id, or a dynamic schedule's `id`. */
+  id: string;
+  /** The name `POST /api/schedules/:key/kick` takes. */
+  key: string;
+  taskId: string;
+  /** Owner label of a dynamic schedule. */
+  externalId?: string;
+  cron?: string;
+  /** The interval as a duration string, such as `"1h"`, that `create` takes back. */
+  every?: string;
+  everyMs?: number;
+  timezone?: string;
+  active: boolean;
+  /** Next tick. Absent while paused. `nextTick` is the same instant. */
+  nextRunAt?: number;
+  nextTick?: number;
+  /** Dynamic schedules only. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** One dynamic schedule with its payload, from the single-schedule routes. */
+export interface ClientScheduleDetail<P = unknown> extends ClientSchedule {
+  kind: "dynamic";
+  payload: P;
+  tags: string[];
+  concurrencyKey?: string;
+  /** When the last tick that fired was scheduled for. */
+  lastScheduledAt?: number;
+  /**
+   * The payload's copy in R2 is gone: `payload` is undefined and the
+   * schedule fires nothing until `update` gives it a payload again.
+   */
+  payloadMissing?: boolean;
+}
+
+export interface ClientSchedulesListOptions {
+  task?: string;
+  externalId?: string;
+  /** Only schedules defined in code, or only ones created at runtime. */
+  kind?: "code" | "dynamic";
+  limit?: number;
+  cursor?: string;
+}
+
+/** Names one dynamic schedule of a task. */
+export interface ClientScheduleRef {
+  /** The schedule's `id`, unique within its task. */
+  id: string;
+}
+
+export interface ClientScheduleCreateOptions<P = unknown> extends ClientScheduleRef {
+  externalId?: string;
+  cron?: string;
+  /** A duration string such as `"1h"`. */
+  every?: string;
+  timezone?: string;
+  payload: P;
+  active?: boolean;
+  tags?: string[];
+  concurrencyKey?: string;
+}
+
+/**
+ * What `schedules.update` changes. Left out or `undefined`, a field is kept;
+ * `null` clears `externalId`, `timezone` and `concurrencyKey`, and stores a
+ * `null` payload for `payload`.
+ */
+export interface ClientScheduleChanges<P = unknown> extends ClientScheduleRef {
+  externalId?: string | null;
+  cron?: string;
+  /** A duration string such as `"1h"`. */
+  every?: string;
+  timezone?: string | null;
+  payload?: P;
+  active?: boolean;
+  tags?: string[];
+  concurrencyKey?: string | null;
 }
 
 export class RunmillClientError extends Error {
@@ -305,14 +424,123 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         return body.runId;
       },
 
-      async list(listOpts: ClientRunsListOptions = {}): Promise<IndexRow[]> {
+      /**
+       * One page of runs, and `next` to pass as `after` for the rest: set on
+       * a full page, and on a short or empty one when the request spent its
+       * read budget before reaching the start of the window. Absent at the end.
+       */
+      async list(listOpts: ClientRunsListOptions = {}): Promise<ClientRunsPage> {
         const params = new URLSearchParams();
-        for (const [k, v] of Object.entries(listOpts)) {
+        const { scheduleKey, schedule, ...rest } = listOpts;
+        for (const [k, v] of Object.entries(rest)) {
           if (v !== undefined) params.set(k, v instanceof Date ? v.toISOString() : String(v));
         }
+        if (scheduleKey !== undefined) params.set("schedule", scheduleKey);
+        if (schedule !== undefined) {
+          params.set("scheduleTask", schedule.task);
+          params.set("scheduleId", schedule.id);
+        }
         const qs = params.size > 0 ? `?${params}` : "";
-        const body = await expectOk<{ runs: IndexRow[] }>(await call(`/api/runs${qs}`));
-        return body.runs;
+        const body = await expectOk<ClientRunsPage>(await call(`/api/runs${qs}`));
+        return body.next === undefined ? { runs: body.runs } : { runs: body.runs, next: body.next };
+      },
+    },
+
+    schedules: {
+      /**
+       * Schedules defined in code and created at runtime, a page at a time.
+       * Pass the returned `cursor` for the next page. With `externalId`, only
+       * that owner's dynamic schedules. Requires the API key.
+       */
+      async list(
+        listOpts: ClientSchedulesListOptions = {}
+      ): Promise<{ schedules: ClientSchedule[]; cursor?: string }> {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(listOpts)) {
+          if (v !== undefined) params.set(k, String(v));
+        }
+        const qs = params.size > 0 ? `?${params}` : "";
+        return expectOk<{ schedules: ClientSchedule[]; cursor?: string }>(
+          await call(`/api/schedules${qs}`)
+        );
+      },
+
+      /**
+       * One dynamic schedule with its payload, or `undefined` when there is
+       * none. Calls take the task id and `{ id }`, as the SDK's
+       * `schedules` take the task and `{ id }`.
+       */
+      async get<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        ref: ClientScheduleRef
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>> | undefined> {
+        const res = await call(scheduleRoute(taskId, ref.id));
+        if (res.status === 404) return undefined;
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /**
+       * Create a dynamic schedule, or replace the one with this `id`. Left
+       * unset, `active` keeps an existing schedule paused or active.
+       */
+      async create<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        createOpts: ClientScheduleCreateOptions<SchedulePayloadFor<M, I>>
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>>> {
+        const { id, payload, ...rest } = createOpts;
+        const res = await call(scheduleRoute(taskId, id), {
+          method: "PUT",
+          body: JSON.stringify({ ...rest, payloadSuperjson: superjson.stringify(payload) }),
+        });
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /**
+       * Change the fields given and keep the rest; `null` clears `externalId`,
+       * `timezone` and `concurrencyKey`. Throws a `RunmillClientError` with
+       * status 404 when there is no schedule with this `id`.
+       */
+      async update<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        changes: ClientScheduleChanges<SchedulePayloadFor<M, I>>
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>>> {
+        const { id, payload, ...rest } = changes;
+        const res = await call(scheduleRoute(taskId, id), {
+          method: "PATCH",
+          body: JSON.stringify({
+            ...rest,
+            // Left out and `undefined` both keep it.
+            ...(payload !== undefined ? { payloadSuperjson: superjson.stringify(payload) } : {}),
+          }),
+        });
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /** Stop a dynamic schedule firing. `undefined` when there is none. */
+      async pause<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        ref: ClientScheduleRef
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>> | undefined> {
+        const res = await call(`${scheduleRoute(taskId, ref.id)}/pause`, { method: "POST" });
+        if (res.status === 404) return undefined;
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /** Start a paused dynamic schedule again from now. `undefined` when there is none. */
+      async resume<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        ref: ClientScheduleRef
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>> | undefined> {
+        const res = await call(`${scheduleRoute(taskId, ref.id)}/resume`, { method: "POST" });
+        if (res.status === 404) return undefined;
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /** Delete a dynamic schedule. True when one existed. */
+      async delete(taskId: ScheduleTaskId<M>, ref: ClientScheduleRef): Promise<boolean> {
+        const res = await call(scheduleRoute(taskId, ref.id), { method: "DELETE" });
+        if (res.status === 404) return false;
+        return (await expectOk<{ deleted: boolean }>(res)).deleted;
       },
     },
 
@@ -363,8 +591,7 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
        * the id. A batch started moments ago answers from its object, before any
        * member has reached the index; one retention has pruned answers from its
        * directory row with no outcomes left to page. `since` widens the member
-       * search only for a batch that registered nothing, which is one from
-       * before storage v15.
+       * search only for a batch with neither an object nor a directory row.
        */
       async get(
         batchId: BatchId,
@@ -601,9 +828,11 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
       },
 
       /**
-       * Complete a waitpoint by its stable ID. Returns false only when that ID
-       * already produced a result; a completion that arrives before any run
-       * parks on it is held for the first run that does.
+       * Complete a waitpoint by its stable ID. Every run waiting on it resumes;
+       * a completion no waiting run takes is held: for the first run to park
+       * on an ID no run has waited on, and on an ID runs have used, only for a
+       * run created before it arrived. Returns false only when no waiting run
+       * took it and an earlier completion of that ID is still held.
        */
       async complete(tokenId: string, payload: unknown): Promise<boolean> {
         const res = await call(`/api/waitpoints/${encodeURIComponent(tokenId)}/complete`, {
@@ -620,3 +849,17 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
 
 export type RunmillClient<M = Record<string, unknown>> = ReturnType<typeof createClient<M>>;
 export type { PublicRun };
+
+type RawScheduleDetail = Omit<ClientScheduleDetail, "payload"> & {
+  payload: unknown;
+  payloadSuperjson: string;
+};
+
+const scheduleRoute = (taskId: string, id: string) =>
+  `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}`;
+
+/** Restore the payload from its SuperJSON form, so a `Date` comes back a `Date`. */
+function decodeSchedule<P>(raw: RawScheduleDetail): ClientScheduleDetail<P> {
+  const { payloadSuperjson, ...rest } = raw;
+  return { ...rest, payload: superjson.parse(payloadSuperjson) as P };
+}

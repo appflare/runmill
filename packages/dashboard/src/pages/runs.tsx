@@ -5,17 +5,14 @@
  * reproduces the view. Filters the run index can answer are pushed into the
  * request; the rest run over the fetched page and say so, because a filter
  * that quietly means something narrower than it looks is worse than one that
- * admits its scope. Parentage, the concurrency key, and the schedule origin
- * are index columns as of engine storage v11, so those three filters are
- * server side and only runs recorded since then can match them. The
- * idempotency key is still not indexed and stays disabled.
+ * admits its scope. Parentage, the concurrency key, the schedule origin and
+ * the batch key are index columns, so those filters are server side, and the
+ * batches page links here with the batch filter set. The idempotency key is
+ * not indexed and stays disabled.
  *
- * Storage v12 puts the run's tags and attempt count on the row, so those two
- * columns read straight off the listing. A tag chip sets the single-tag
- * filter, which is answered by the tag object rather than by the index.
- *
- * Storage v14 adds the batch key to the row, so the batch filter is server
- * side like the other three, and the batches page links here with it set.
+ * The run's tags and attempt count are on the row too, so those two columns
+ * read straight off the listing. A tag chip sets the single-tag filter, which
+ * is answered by the tag object rather than by the index.
  *
  * Cancel and Replay over a selection, and over everything the current filter
  * matches, both post one `POST /api/bulk` and confirm in the side sheet. The
@@ -29,6 +26,7 @@ import {
   ChevronDown,
   Columns3,
   FileText,
+  GitCompareArrows,
   ListFilter,
   Loader2,
   Play,
@@ -69,6 +67,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   api,
+  ApiError,
   type BulkFilter,
   type BulkKind,
   type RunListRow,
@@ -77,6 +76,8 @@ import {
 import { rangeLabel, resolveCreated } from "@/lib/created";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { usePoll } from "@/lib/use-poll";
+import { rowPatch } from "@/lib/runs-window";
+import { useRunsWindow } from "@/lib/use-runs-window";
 import { useKeyboardShortcut } from "@/lib/use-keyboard-shortcut";
 import { useAutoLoad, useVirtualRows } from "@/lib/use-virtual-rows";
 import { ANY, RUN_STATUSES, runsListParsers } from "@/lib/url-state";
@@ -98,7 +99,7 @@ const MAX_ROWS = 10_000;
 const ROW_ESTIMATE = 34;
 const CARD_ESTIMATE = 120;
 
-/** Foreground refresh cadence. A hidden tab polls nothing (see `usePoll`). */
+/** Foreground refresh cadence. A hidden tab polls nothing (see `useRunsWindow`). */
 const POLL_MS = 12_000;
 
 /** A run in one of these statuses is still moving, so its dot pulses. */
@@ -107,16 +108,16 @@ const LIVE_STATUSES: readonly RunStatus[] = ["running", "waiting"];
 /**
  * Optional columns, in table order. The three identity columns are locked on.
  *
- * `DEFAULT_HIDDEN_COLUMNS` names `version`, `concurrencyKey`, and `batch`. The
- * lane is on the index row as of engine storage v11 and has a column here;
- * tags and the attempt count arrived with v12; the batch key with v14, hidden
- * because most runs carry none; `version` still sits inertly in `hide` until a
- * row can fill it.
+ * `DEFAULT_HIDDEN_COLUMNS` names `concurrencyKey` and `batch`: the lane and the
+ * batch key are on the index row, and hidden because most runs carry none.
+ * Tags, the attempt count, and the code version of the latest pass and its tag
+ * are on the row as well.
  */
 const COLUMNS: { id: string; label: string; locked?: boolean }[] = [
   { id: "id", label: "Run", locked: true },
   { id: "task", label: "Task", locked: true },
   { id: "status", label: "Status", locked: true },
+  { id: "version", label: "Version" },
   { id: "created", label: "Created" },
   { id: "queueTime", label: "Queue time" },
   { id: "duration", label: "Duration" },
@@ -141,6 +142,8 @@ interface RunsFilters {
   from: string;
   to: string;
   root: boolean;
+  drifted: boolean;
+  version: string;
   runid: string;
   schedule: string;
   batch: string;
@@ -170,7 +173,8 @@ interface FilterPlan {
  * The names differ on purpose and the ingress rejects unknown fields, so the
  * mapping is spelled out rather than spread: `task` becomes `taskId`, `ckey`
  * becomes `concurrencyKey`, `schedule` becomes `scheduleKey`, `batch` becomes
- * `batchKey`, `root` becomes `rootOnly`, and the created window becomes a
+ * `batchKey`, `root` becomes `rootOnly`, `version` becomes `codeVersion`,
+ * `drifted` keeps its name, and the listed window becomes a
  * `since` timestamp plus, when the window has a closed end, an `until`. An
  * open end is left off, so the action sweeps up to a little past now, which is
  * where a run on a virtual clock ahead of ours writes its index row.
@@ -197,6 +201,15 @@ function buildBulkFilter(filters: RunsFilters): FilterPlan {
   }
   if (filters.root) {
     filter.rootOnly = true;
+    active = true;
+  }
+  if (filters.drifted) {
+    filter.drifted = true;
+    active = true;
+  }
+  const version = filters.version.trim();
+  if (version !== "") {
+    filter.codeVersion = version;
     active = true;
   }
   const ckey = filters.ckey.trim();
@@ -244,6 +257,56 @@ function shortBatchId(batchId: string): string {
   return batchId.length <= 18 ? batchId : `${batchId.slice(0, 6)}…${batchId.slice(-8)}`;
 }
 
+/**
+ * Compact label for a Worker version UUID or an app deployment id. Ids are
+ * opaque, so this only shortens one for reading; the full id is in the title
+ * and is what the filter matches.
+ */
+function shortVersion(id: string): string {
+  return id.length <= 12 ? id : id.slice(0, 8);
+}
+
+/**
+ * The code a run's latest pass ran on: the tag a deploy set, when it set one,
+ * then the short id. With `onFilter` it narrows the list to that version.
+ */
+function CodeVersionChip({
+  run,
+  onFilter,
+}: {
+  run: RunListRow;
+  onFilter?: (version: string) => void;
+}) {
+  const id = run.codeVersion;
+  if (id === undefined) return null;
+  const title = run.codeTag === undefined ? id : `${run.codeTag} (${id})`;
+  const label = (
+    <>
+      {run.codeTag !== undefined && <span className="text-foreground">{run.codeTag}</span>}
+      <span>{shortVersion(id)}</span>
+    </>
+  );
+  const className =
+    "inline-flex max-w-[14rem] items-center gap-1 truncate font-mono text-[10px] text-muted-foreground";
+  if (onFilter === undefined) {
+    return (
+      <span className={className} title={title}>
+        {label}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      title={`${title}. Filter the list by this version.`}
+      onClick={() => onFilter(id)}
+      className={cn(className, "border border-border px-1 hover:bg-muted hover:text-foreground")}
+    >
+      {label}
+    </button>
+  );
+}
+
 /** Trigger to first execution. Undefined until the run has started. */
 function queueTimeOf(run: RunListRow): number | undefined {
   if (run.startedAt === undefined) return undefined;
@@ -274,6 +337,25 @@ function ClientFilterHint({ reason }: { reason: string }) {
   );
 }
 
+/**
+ * The drift marker. Drift is the one finding on a run worth seeing without
+ * opening it: a run that took a different path through its recorded steps on a
+ * later pass may have skipped work or repeated it, and an operator looking at
+ * a deploy wants every such run in view at once.
+ */
+function DriftMark() {
+  return (
+    <Badge
+      variant="outline"
+      className="h-4 gap-0.5 border-status-warning/50 px-1 text-[9px] uppercase text-status-warning"
+      title="A later pass of this run took a different path through its recorded steps, usually after a deploy changed the code. Open the run for the steps involved."
+    >
+      <GitCompareArrows className="h-2.5 w-2.5" />
+      Drift
+    </Badge>
+  );
+}
+
 /** Schedule-triggered tasks get the calendar mark, everything else the play mark. */
 function KindIcon({ kind }: { kind: "task" | "schedule" | undefined }) {
   return kind === "schedule" ? (
@@ -286,14 +368,21 @@ function KindIcon({ kind }: { kind: "task" | "schedule" | undefined }) {
 export function RunsPage() {
   const navigate = useNavigate();
   const [filters, setFilters] = useQueryStates(runsListParsers);
-  const [limit, setLimit] = useState(PAGE_SIZE);
   // Bulk selection is transient and per person, so it stays out of the URL.
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [bulk, setBulk] = useState<BulkIntent | undefined>(undefined);
 
   const tasksState = usePoll(() => api.tasks.list(), [], 60_000);
   const queuesState = usePoll(() => api.queues.list(), [], 60_000);
-  const schedulesState = usePoll(() => api.schedules.list(), [], 60_000);
+  // The schedule picker offers the code-defined schedules, which are few, and
+  // asks for nothing else. Dynamic schedules can number in the tens of
+  // thousands, so they are reached from the schedules page, whose links set
+  // the same `schedule` key this picker does.
+  const schedulesState = usePoll(
+    () => api.schedules.list({ kind: "code", limit: 500 }).then((page) => page.schedules),
+    [],
+    60_000
+  );
 
   // Pushed into the request: the index buckets by time and filters by task id,
   // a single status, parentage, lane, schedule origin, and batch key, and the
@@ -303,76 +392,80 @@ export function RunsPage() {
   const serverTag = filters.tag !== ANY && filters.tag !== "" ? filters.tag : undefined;
   const serverCkey = filters.ckey.trim() === "" ? undefined : filters.ckey.trim();
   const serverSchedule = filters.schedule === "" ? undefined : filters.schedule;
+  const serverVersion = filters.version.trim() === "" ? undefined : filters.version.trim();
   // A malformed batch id is answered with a 400, so only a well-formed one
   // reaches the request and the panel explains the rest.
   const serverBatch = isBatchId(filters.batch.trim()) ? filters.batch.trim() : undefined;
 
-  // The created window: a relative range or an absolute pair. Its `since` and
+  // The listed window: a relative range or an absolute pair. Its `since` and
   // `until` are stable strings, so they can key the poll below.
   const created = resolveCreated(filters.range, filters.from, filters.to);
 
-  // The rows come back with the limit they answered, because `usePoll` keeps
-  // the previous page on screen while a wider one loads and the footer has to
-  // know which of the two it is describing.
-  const runsState = usePoll(
-    () =>
-      api.runs
-        .list({
-          status: serverStatus,
-          task: serverTask,
-          tag: serverTag,
-          root: filters.root ? true : undefined,
-          concurrencyKey: serverCkey,
-          scheduleKey: serverSchedule,
-          batch: serverBatch,
-          since: created.since,
-          until: created.until,
-          limit,
-        })
-        .then((runs) => ({ runs, limit })),
-    [
+  // The rows on screen, by run id, for the poll: the virtualizer below knows
+  // them, and the poll reads them when it runs.
+  const onScreen = useRef<readonly string[]>([]);
+
+  // The loaded window, read a page at a time from where it stopped, and kept
+  // live by reading the first page and the unfinished rows on screen, never
+  // the whole loaded range again (see `runs-window.ts`). A narrower or wider
+  // query starts a fresh window.
+  const runsState = useRunsWindow({
+    fetchPage: ({ after, limit }) =>
+      api.runs.page({
+        status: serverStatus,
+        task: serverTask,
+        tag: serverTag,
+        root: filters.root ? true : undefined,
+        drifted: filters.drifted ? true : undefined,
+        codeVersion: serverVersion,
+        concurrencyKey: serverCkey,
+        scheduleKey: serverSchedule,
+        batch: serverBatch,
+        since: created.since,
+        until: created.until,
+        after,
+        limit,
+        reads: 1,
+      }),
+    fetchRun: (runId) =>
+      api.runs.get(runId).then(
+        ({ run }) => rowPatch(run),
+        (err: unknown) => {
+          if (err instanceof ApiError && err.status === 404) return undefined;
+          throw err;
+        }
+      ),
+    onScreen: () => onScreen.current,
+    firstLimit: PAGE_SIZE,
+    intervalMs: POLL_MS,
+    deps: [
       serverStatus,
       serverTask,
       serverTag,
       filters.root,
+      filters.drifted,
+      serverVersion,
       serverCkey,
       serverSchedule,
       serverBatch,
       created.since,
       created.until,
-      limit,
     ],
-    POLL_MS
-  );
-
-  // A narrower or wider query starts a fresh window.
-  // biome-ignore lint: the server query is the cache key
-  useEffect(() => {
-    setLimit(PAGE_SIZE);
-  }, [
-    serverStatus,
-    serverTask,
-    serverTag,
-    filters.root,
-    serverCkey,
-    serverSchedule,
-    serverBatch,
-    created.since,
-    created.until,
-  ]);
+  });
 
   const fetched = runsState.data?.runs;
-  /** The limit the rows on screen answered. Behind `limit` while one loads. */
-  const loadedLimit = runsState.data?.limit;
+  const tail = runsState.data?.tail;
   const now = Date.now();
 
   // Left over for this page: two or more statuses (the index takes one) and
-  // the queue name, which is on the row but is not an index key.
+  // the queue name, which is on the row but is not an index key. A single
+  // status is matched here too, for a row on screen the poll read by itself
+  // that has since moved to another one.
   const rows = useMemo(() => {
     if (fetched === undefined) return undefined;
     return fetched.filter(
       (run) =>
-        (filters.status.length < 2 || filters.status.includes(run.status)) &&
+        (filters.status.length === 0 || filters.status.includes(run.status)) &&
         (filters.queue === ANY || run.queue === filters.queue)
     );
   }, [fetched, filters.status, filters.queue]);
@@ -414,29 +507,41 @@ export function RunsPage() {
     estimate: wide ? ROW_ESTIMATE : CARD_ESTIMATE,
   });
 
-  // The window widens itself whenever the rendered slice nears the tail.
-  // While the wider fetch is in flight, `fetched` is shorter than the limit,
-  // which is what keeps this from firing again until the rows arrive.
-  const canLoadMore = fetched !== undefined && fetched.length >= limit && limit < MAX_ROWS;
+  onScreen.current = rows === undefined ? [] : virtual.indexes.flatMap((i) => (rows[i] ? [rows[i].runId] : []));
+
+  // The window widens itself whenever the rendered slice nears the tail. A
+  // read in flight keeps this from firing again until its rows arrive.
+  const canLoadMore =
+    fetched !== undefined && tail === "full" && runsState.loading === undefined && fetched.length < MAX_ROWS;
   useAutoLoad(virtual, rows?.length ?? 0, canLoadMore, () =>
-    setLimit((l) => Math.min(MAX_ROWS, l + LOAD_STEP))
+    runsState.load("more", Math.min(LOAD_STEP, MAX_ROWS - (fetched?.length ?? 0)))
   );
 
-  // The footer claims the end only when the rows on screen answered the
-  // current limit and still came up short. Anything else is a load in flight,
-  // and saying "end" over a page that is still filling would be a lie.
-  const answered = fetched !== undefined && loadedLimit === limit;
-  const atEnd = answered && fetched.length < limit;
-  const atCap = answered && fetched.length >= limit && limit >= MAX_ROWS;
+  // The footer claims the end only when the window is read to its start.
+  // Anything else is a read in flight or one still to make, and saying "end"
+  // over a list that is still filling would be a lie.
+  const atEnd = tail === "end";
+  const atCap = tail === "full" && fetched !== undefined && fetched.length >= MAX_ROWS;
+  // The read budget ran out before the window's start. The list shows what it
+  // found and waits to be asked for more, rather than reading the rest of the
+  // window on its own.
+  const readingOlder = runsState.loading === "older";
+  const readTo =
+    tail === "cut" && !readingOlder && runsState.data?.next !== undefined
+      ? Number(runsState.data.next.split(":")[0])
+      : undefined;
+  const loadOlder = () => runsState.load("older", PAGE_SIZE);
 
   // Whether "Clear filters" has anything to clear: any non-default control,
-  // including a narrowed created window.
+  // including a narrowed listed window.
   const filtersActive =
     filters.status.length > 0 ||
     filters.task !== ANY ||
     filters.queue !== ANY ||
     (filters.tag !== ANY && filters.tag !== "") ||
     filters.root ||
+    filters.drifted ||
+    filters.version.trim() !== "" ||
     filters.runid.trim() !== "" ||
     filters.schedule !== "" ||
     filters.batch.trim() !== "" ||
@@ -453,6 +558,8 @@ export function RunsPage() {
       queue: ANY,
       tag: ANY,
       root: false,
+      drifted: false,
+      version: "",
       runid: "",
       schedule: "",
       batch: "",
@@ -468,8 +575,24 @@ export function RunsPage() {
       <PageHeader>
         <PageTitle title="Runs" />
         {fetched !== undefined && rows !== undefined && (
-          <span className="font-mono text-xs tabular-nums text-muted-foreground">
-            {clientFiltered ? `${rows.length} of ${fetched.length}` : `${rows.length}`}
+          // Rows loaded, not runs matching: the poll re-reads the first page
+          // and the rows on screen, so a row further down whose run has since
+          // left the filter is counted until it scrolls into view.
+          <span
+            className="font-mono text-xs tabular-nums text-muted-foreground"
+            title="Rows loaded so far. Rows below the first page are re-read when they are on screen, so one whose run has since left the filter is counted until then."
+          >
+            {clientFiltered ? `${rows.length} of ${fetched.length} loaded` : `${rows.length} loaded`}
+          </span>
+        )}
+        {runsState.data?.dropped !== undefined && (
+          // A poll that could not read down to the loaded rows let them go,
+          // and the list jumped back to the newest runs.
+          <span
+            className="text-xs text-muted-foreground"
+            title="More runs entered the list since the last poll than one poll reads, so the list restarted from the newest runs. Scroll down to read the older ones again."
+          >
+            {runsState.data.dropped} older rows let go: too many new runs to keep the place
           </span>
         )}
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -565,8 +688,30 @@ export function RunsPage() {
             </TooltipTrigger>
             <TooltipContent>
               <span className="text-xs">
-                Hides runs another run triggered. Parentage reached the index row in engine
-                storage v11, so runs recorded before it never match.
+                Hides runs another run triggered.
+              </span>
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span>
+                <Button
+                  variant={filters.drifted ? "secondary" : "outline"}
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  aria-pressed={filters.drifted}
+                  onClick={() => void setFilters({ drifted: !filters.drifted })}
+                >
+                  <GitCompareArrows className="h-3.5 w-3.5" />
+                  Drifted
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <span className="text-xs">
+                Runs whose code took a different path through its recorded steps on a later
+                pass, usually after a deploy.
               </span>
             </TooltipContent>
           </Tooltip>
@@ -600,12 +745,14 @@ export function RunsPage() {
             schedule={filters.schedule}
             batch={filters.batch}
             concurrencyKey={filters.ckey}
+            version={filters.version}
             idempotencyKey={filters.ikey}
             schedules={schedulesState.data ?? []}
             onRunIdChange={(runid) => void setFilters({ runid })}
             onScheduleChange={(schedule) => void setFilters({ schedule })}
             onBatchChange={(batch) => void setFilters({ batch })}
             onConcurrencyKeyChange={(ckey) => void setFilters({ ckey })}
+            onVersionChange={(version) => void setFilters({ version })}
             onJump={(id) => navigate(`/runs/${id}`)}
           />
         )}
@@ -737,6 +884,27 @@ export function RunsPage() {
               </div>
             ))}
           </div>
+        ) : rows.length === 0 && (readTo !== undefined || readingOlder) ? (
+          <EmptyState
+            icon={FileText}
+            title="No runs found yet"
+            description={
+              readTo === undefined
+                ? "Reading older runs…"
+                : `Nothing matched in the runs listed since ${formatAbsoluteTime(readTo)}. Older runs in the window are not read yet.`
+            }
+            action={
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-3 text-xs"
+                disabled={readTo === undefined}
+                onClick={loadOlder}
+              >
+                Load more
+              </Button>
+            }
+          />
         ) : rows.length === 0 ? (
           <EmptyState
             icon={FileText}
@@ -745,8 +913,8 @@ export function RunsPage() {
               (fetched?.length ?? 0) > 0
                 ? "The filters applied on this page matched none of the runs in the window."
                 : created.absolute
-                  ? "No runs in the selected window."
-                  : `No runs in the last ${created.label}.`
+                  ? "No runs listed in the selected window."
+                  : `No runs listed in the last ${created.label}.`
             }
             action={
               filtersActive ? (
@@ -838,6 +1006,7 @@ export function RunsPage() {
                   <th className="py-2 pr-4 font-medium">Run</th>
                   <th className="py-2 pr-4 font-medium">Task</th>
                   <th className="py-2 pr-4 font-medium">Status</th>
+                  {shows("version") && <th className="py-2 pr-4 font-medium">Version</th>}
                   {shows("created") && <th className="py-2 pr-4 font-medium">Created</th>}
                   {shows("queueTime") && (
                     <th className="py-2 pr-4 text-right font-medium">Queue time</th>
@@ -895,11 +1064,12 @@ export function RunsPage() {
                         <span className="flex items-center gap-1.5">
                           <KindIcon kind={taskKind.get(run.taskId)} />
                           <span className="text-xs font-medium">{run.taskId}</span>
+                          {run.drifted === true && <DriftMark />}
                           {run.parentRunId === undefined ? (
                             <Badge
                               variant="outline"
                               className="h-4 px-1 text-[9px] uppercase"
-                              title="No run triggered this one. A run recorded before engine storage v11 carries no parentage and reads as a root."
+                              title="No run triggered this one."
                             >
                               Root
                             </Badge>
@@ -919,10 +1089,18 @@ export function RunsPage() {
                       <td className="py-1.5 pr-4">
                         <StatusChip status={run.status} live={live} />
                       </td>
+                      {shows("version") && (
+                        <td className="py-1.5 pr-4" onClick={(e) => e.stopPropagation()}>
+                          <CodeVersionChip
+                            run={run}
+                            onFilter={(version) => void setFilters({ version })}
+                          />
+                        </td>
+                      )}
                       {shows("created") && (
                         <td
                           className="py-1.5 pr-4 text-xs text-muted-foreground"
-                          title={formatAbsoluteTime(run.createdAt)}
+                          title={`Created ${formatAbsoluteTime(run.createdAt)}; listed ${formatAbsoluteTime(run.listedAt)}, which orders the list`}
                         >
                           {formatRelativeTime(run.createdAt)}
                         </td>
@@ -1028,6 +1206,32 @@ export function RunsPage() {
                     </Button>
                   )}
                 </>
+              ) : readTo !== undefined ? (
+                <>
+                  <span className="text-[11px] text-muted-foreground">
+                    Read back to {formatAbsoluteTime(readTo)}
+                  </span>
+                  <Button variant="outline" size="sm" className="h-7 px-3 text-xs" onClick={loadOlder}>
+                    Load more
+                  </Button>
+                </>
+              ) : runsState.error !== undefined ? (
+                // The wider read failed and the rows on screen are the last
+                // good answer: say so instead of spinning over a request that
+                // may keep failing. The poll still retries on its own.
+                <>
+                  <span className="text-[11px] text-muted-foreground">
+                    Could not load more runs
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-3 text-xs"
+                    onClick={runsState.refresh}
+                  >
+                    Try again
+                  </Button>
+                </>
               ) : (
                 <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1089,6 +1293,9 @@ function RunCard({
   const durationMs = durationOf(run, now);
   const fields: CardField[] = [];
 
+  if (shows("version") && run.codeVersion !== undefined) {
+    fields.push({ label: "Version", value: <CodeVersionChip run={run} /> });
+  }
   if (shows("created")) {
     fields.push({ label: "Created", value: formatRelativeTime(run.createdAt) });
   }
@@ -1140,6 +1347,7 @@ function RunCard({
         <span className="flex items-center gap-1.5">
           <KindIcon kind={kind} />
           <span className="truncate text-sm font-medium">{run.taskId}</span>
+          {run.drifted === true && <DriftMark />}
         </span>
       }
       trailing={<StatusChip status={run.status} live={LIVE_STATUSES.includes(run.status)} />}
@@ -1252,24 +1460,28 @@ function MoreFilters({
   schedule,
   batch,
   concurrencyKey,
+  version,
   idempotencyKey,
   schedules,
   onRunIdChange,
   onScheduleChange,
   onBatchChange,
   onConcurrencyKeyChange,
+  onVersionChange,
   onJump,
 }: {
   runId: string;
   schedule: string;
   batch: string;
   concurrencyKey: string;
+  version: string;
   idempotencyKey: string;
-  schedules: { id: string; taskId?: string }[];
+  schedules: { key: string }[];
   onRunIdChange: (next: string) => void;
   onScheduleChange: (next: string) => void;
   onBatchChange: (next: string) => void;
   onConcurrencyKeyChange: (next: string) => void;
+  onVersionChange: (next: string) => void;
   onJump: (runId: string) => void;
 }) {
   const trimmed = runId.trim();
@@ -1319,15 +1531,20 @@ function MoreFilters({
               Any schedule
             </SelectItem>
             {schedules.map((s) => (
-              <SelectItem key={s.id} value={s.id} className="text-xs">
-                {s.id}
+              <SelectItem key={s.key} value={s.key} className="text-xs">
+                {s.key}
               </SelectItem>
             ))}
+            {/* A dynamic schedule's key arrives from a link, not from this list. */}
+            {schedule !== "" && !schedules.some((s) => s.key === schedule) && (
+              <SelectItem value={schedule} className="font-mono text-xs">
+                {schedule}
+              </SelectItem>
+            )}
           </SelectContent>
         </Select>
         <span className="mt-1 block text-[10px] text-muted-foreground">
-          Matches the schedule that produced the run. Runs from before engine storage v11 carry
-          no origin and never match.
+          Matches the schedule that produced the run.
         </span>
       </label>
 
@@ -1337,8 +1554,15 @@ function MoreFilters({
         label="Concurrency key"
         value={concurrencyKey}
         placeholder="acct_8812"
-        caption="Exact lane, matched on the index row. Runs from before engine storage v11 carry no lane there."
+        caption="Exact lane, matched on the index row."
         onChange={onConcurrencyKeyChange}
+      />
+      <KeyFilter
+        label="Code version"
+        value={version}
+        placeholder="Worker version or deployment id"
+        caption="Exact id the run's latest pass ran on. Runs without version metadata carry none."
+        onChange={onVersionChange}
       />
       <UnavailableFilter
         label="Idempotency key"
@@ -1383,8 +1607,7 @@ function BatchFilter({ value, onChange }: { value: string; onChange: (next: stri
         <span className="mt-1 block text-[10px] text-destructive">Not a batch id</span>
       ) : (
         <span className="mt-1 block text-[10px] text-muted-foreground">
-          Exact batch, matched on the index row. Runs from before engine storage v14 carry no
-          batch there.
+          Exact batch, matched on the index row.
         </span>
       )}
     </label>
@@ -1496,11 +1719,13 @@ function describeFilter(filter: BulkFilter): string[] {
   if (filter.status !== undefined) parts.push(`status is ${filter.status}`);
   if (filter.taskId !== undefined) parts.push(`task is ${filter.taskId}`);
   if (filter.rootOnly === true) parts.push("no other run triggered it");
+  if (filter.drifted === true) parts.push("its replay drifted");
+  if (filter.codeVersion !== undefined) parts.push(`latest pass ran on ${filter.codeVersion}`);
   if (filter.concurrencyKey !== undefined) parts.push(`lane is ${filter.concurrencyKey}`);
   if (filter.scheduleKey !== undefined) parts.push(`schedule is ${filter.scheduleKey}`);
   if (filter.batchKey !== undefined) parts.push(`batch is ${filter.batchKey}`);
   if (filter.since !== undefined) {
-    parts.push(`last changed since ${formatAbsoluteTime(filter.since)}`);
+    parts.push(`listed since ${formatAbsoluteTime(filter.since)}`);
   }
   if (filter.until !== undefined) {
     parts.push(`and before ${formatAbsoluteTime(filter.until)}`);

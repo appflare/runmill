@@ -5,13 +5,18 @@
  * passes, children and batches from an app pass, loss, refusal, cancel,
  * deadline detach, and ticket fencing.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
+  chaosFaults,
+  deriveChildRunId,
+  hashStepId,
+  spawnMemoKey,
   queueDOName,
   runDOName,
+  setChaosInjector,
   tokenDOName,
   type AppManifest,
   type AppRecord,
@@ -20,7 +25,9 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
-import { appControl, appCounters, appHold, appRegistry } from "./fixtures/worker";
+import { appControl, appCounters, appHold, appRegistry, counters } from "./fixtures/worker";
+import { editRun } from "./fixtures/run-record";
+import { MAX_ERROR_MESSAGE, MAX_ERROR_NAME } from "../src/serialize";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -39,6 +46,7 @@ interface RunStub {
 
 interface QueueStub {
   enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+  configureQueue(args: { env: string; queue: string; config: { concurrency?: number } }): Promise<void>;
 }
 
 interface AppsStub {
@@ -57,9 +65,14 @@ beforeEach(() => {
   appControl.deadlineAlways = false;
   appControl.residentMs = 5_000;
   appControl.calls = [];
+  appControl.stepClockShift = undefined;
+  appControl.stepStamps = [];
   appControl.ns = env.RUNMILL_APPS;
   appHold.release = undefined;
   appHold.reached = undefined;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
 });
 
 const stub = <T>(name: string) => env.RUNMILL_APPS.get(env.RUNMILL_APPS.idFromName(name)) as unknown as T;
@@ -159,6 +172,20 @@ describe("the app registry", () => {
     expect(await hub().removeApp({ env: testEnv, app: "bots" })).toBe(true);
     expect(await hub().resolveAppTask({ env: testEnv, taskId: "app-observant" })).toBeUndefined();
   });
+
+  it("refuses a queue concurrency that is not a whole number of at least 1, before storing it", async () => {
+    for (const concurrency of [0, -1, 1.5, Number.NaN]) {
+      await expect(registerApp({ queues: { "app-q": { concurrency } } })).rejects.toThrow(
+        /queue "app-q": concurrency must be a whole number of at least 1/
+      );
+      await expect(
+        stub<QueueStub>(queueDOName(testEnv, "app-q")).configureQueue({ env: testEnv, queue: "app-q", config: { concurrency } })
+      ).rejects.toThrow(/queue "app-q": concurrency must be a whole number of at least 1/);
+    }
+    expect(await hub().listApps({ env: testEnv })).toEqual([]);
+    await registerApp();
+    expect((await hub().listApps({ env: testEnv })).map((a) => a.app)).toEqual(["bots"]);
+  });
 });
 
 describe("a pass that runs in an app", () => {
@@ -210,7 +237,63 @@ describe("a pass that runs in an app", () => {
       ["first", "completed"],
       ["$sleep", "pending"],
     ]);
-    expect(dispatchSpans(await run(runId).getTrace())).toHaveLength(2);
+    const trace = await run(runId).getTrace();
+    expect(dispatchSpans(trace)).toHaveLength(2);
+    // Each pass settled: the first parked, the second finished.
+    expect(trace.spans.filter((s) => s.kind === "interrupted")).toEqual([]);
+    expect(done.interrupted).toBeUndefined();
+  });
+
+  it("closes each step's and wait's span, at the clock the app stamps on its step frames", async () => {
+    await registerApp();
+    appControl.residentMs = 0;
+    // The app's clock runs ten minutes ahead of the engine's, so a span
+    // closed at the engine's own time would show it.
+    appControl.stepClockShift = 600_000;
+    const runId = await trigger("app-sleeper", { n: 1 });
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    await run(runId).advanceClock(2_000);
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+    const spans = (await run(runId).getTrace()).spans.filter((s) => s.kind === "step" || s.kind === "wait");
+    expect(spans.map((s) => [s.kind, s.name, s.status])).toEqual([
+      ["step", "first", "completed"],
+      ["wait", "$sleep", "completed"],
+      ["step", "second", "completed"],
+    ]);
+    // Each span ends at the stamp on the frame that settled its entry.
+    const settledAt = (key: unknown) =>
+      appControl.stepStamps.find((f) => f.key === key && f.status === "completed")?.at;
+    for (const s of spans) {
+      expect(s.endedAt, s.name).toBe(settledAt(s.meta?.memoKey));
+      expect(s.endedAt, s.name).toBeGreaterThanOrEqual(s.startedAt);
+    }
+  });
+
+  it("shows a pass cut off between its session ending and its settle", async () => {
+    await registerApp();
+    appControl.residentMs = 0;
+    const runId = await trigger("app-sleeper", { n: 1 });
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    // What a reset during an app pass's settle leaves (an output being
+    // spilled, say): the session ended, which comes first, and nothing of
+    // the settle written, so the pass log has not recorded it as settled.
+    const object = stub<DurableObjectStub>(runDOName(testEnv, runId));
+    await runInDurableObject(object, async (_i, state) => {
+      editRun(state, (run) => {
+        run.status = "running";
+        delete run.passLog.end;
+      });
+    });
+    await runInDurableObject(object, async (_i, state) => {
+      try {
+        state.abort("reset during the settle");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    const seen = await waitFor(runId, () => true, "read");
+    expect(seen.session?.state).toBe("ended");
+    expect(seen.interrupted?.map((p) => p.pass)).toEqual([1]);
   });
 
   it("spawns children in the Worker and in the app, and settles on both", async () => {
@@ -224,6 +307,76 @@ describe("a pass that runs in an app", () => {
     const trace = await run(runId).getTrace();
     expect(trace.children.map((c) => c.taskId).sort()).toEqual(["app-observant", "simple"]);
     expect(trace.children.every((c) => c.waited)).toBe(true);
+  });
+
+  // The spawn lands and its reply is held, so the first child finishes and
+  // reports before the app pass has written the entry for it. The run keeps
+  // that completion and applies it where the app pass meets the wait: in a
+  // resident wait, and in the park when the wait does not stay resident.
+  for (const resident of [true, false]) {
+    it(`wakes on a child that settled before the app registered the wait (${resident ? "resident" : "parked"})`, async () => {
+      appControl.residentMs = resident ? 5_000 : 0;
+      await registerApp();
+      setChaosInjector(testEnv, {
+        seed: 7,
+        rate: 1,
+        methods: ["enqueueMany"],
+        modes: ["delay-after"],
+        delayMs: 2_000,
+        maxFaults: 1,
+      });
+      const runId = await trigger("app-parent", { n: 4 });
+      const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+      expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["enqueueMany"]);
+      expect(superjson.parse(done.output!)).toEqual({
+        local: { ok: true, output: 8 },
+        remote: { ok: true, output: { doubled: 8 } },
+      });
+      // The child whose spawn reply was held finished before its entry existed.
+      const early = [];
+      for (const entry of done.steps.filter((e) => e.id.startsWith("$token:$child:"))) {
+        const child = await run(entry.tokenId!.slice("$child:".length) as RunId).getState();
+        if (child.taskId === "simple") early.push(child.finishedAt! < entry.createdAt);
+      }
+      expect(early).toEqual([true]);
+    });
+  }
+
+  // The spawn lands and its reply is lost, so the app's `$spawn` step fails
+  // with the child already enqueued and is retried on a later pass. That pass
+  // derives the same child id the first one did, so the retry finds the child
+  // rather than starting a second one.
+  it("retries a spawn whose reply was lost onto the same child", async () => {
+    await registerApp();
+    setChaosInjector(testEnv, {
+      seed: 8,
+      rate: 1,
+      roles: ["queue"],
+      methods: ["enqueueMany"],
+      modes: ["after"],
+      maxFaults: 1,
+    });
+    const tag = `${testEnv}-app-lost`;
+    const runId = await trigger("app-spawn-counted", { tag });
+    await waitFor(
+      runId,
+      (s) => s.steps.some((e) => e.id === "$spawn" && e.attempts >= 1 && e.status === "pending"),
+      "a failed spawn attempt"
+    );
+    expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["enqueueMany"]);
+    await run(runId).advanceClock(6_000);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    expect(superjson.parse(done.output!)).toBe(tag);
+    expect(counters[`count-only.${tag}`]).toBe(1);
+    const trace = await run(runId).getTrace();
+    expect(trace.children.map((c) => c.runId)).toEqual([
+      await deriveChildRunId(
+        runId,
+        "count-only",
+        spawnMemoKey({ taskId: "count-only" }, { payload: superjson.stringify({ tag }) }),
+        0
+      ),
+    ]);
   });
 
   it("runs a batch from an app pass", async () => {
@@ -245,6 +398,40 @@ describe("a pass that runs in an app", () => {
     const runId = await trigger("app-observant", { n: 1 });
     const parked = await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
     expect(parked.session).toBeUndefined();
+  });
+});
+
+describe("an app's errors", () => {
+  // An app on an SDK that does not cut its errors sends them whole; the
+  // engine cuts them as it cuts its own, wherever the app reports one.
+  afterEach(() => {
+    appControl.inflateErrors = undefined;
+  });
+  const cut = (max: number) => expect.stringMatching(new RegExp(`^.{${max}}… \\[\\d+ more characters cut\\]$`, "s"));
+  const bounded = { name: cut(MAX_ERROR_NAME), message: cut(MAX_ERROR_MESSAGE) };
+
+  it("are cut on a failed outcome, the name to its cap", async () => {
+    await registerApp();
+    appControl.inflateErrors = { name: 1_000, message: 20_000 };
+    const runId = await trigger("app-fails", null);
+    const done = await waitFor(runId, (s) => s.status === "failed", "failed");
+    expect(done.error).toMatchObject(bounded);
+  });
+
+  it("are cut on a step's error", async () => {
+    await registerApp();
+    appControl.inflateErrors = { name: 1_000, message: 20_000 };
+    const runId = await trigger("app-step-fails", null);
+    const done = await waitFor(runId, (s) => s.status === "failed", "failed");
+    expect(done.steps.find((s) => s.id === "fails")?.error).toMatchObject(bounded);
+  });
+
+  it("are cut on the attempt a body retry ends", async () => {
+    await registerApp();
+    appControl.inflateErrors = { name: 1_000, message: 20_000 };
+    const runId = await trigger("app-retries-once", { key: testEnv });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(done.attempts?.[0]?.error).toMatchObject(bounded);
   });
 });
 
@@ -328,8 +515,10 @@ describe("a pass that stays resident in a wait", () => {
     const after = await run(runId).getState();
     expect(after.status).toBe("canceled");
     expect(after.session?.state).toBe("ended");
-    // A late completion changes nothing.
-    expect(await completeToken("code-never", { code: "late" })).toBe(false);
+    // A late completion does not resume it. Nothing waiting takes it, so it
+    // is held for the next run to park on the id, and this run stays canceled.
+    expect(await completeToken("code-never", { code: "late" })).toBe(true);
+    expect((await run(runId).getState()).status).toBe("canceled");
   });
 });
 

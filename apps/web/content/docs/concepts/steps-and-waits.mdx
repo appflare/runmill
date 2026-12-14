@@ -190,7 +190,8 @@ import { wait } from "runmill";
 
 // e.g. in the route your approval UI posts to
 const completed = await wait.complete(expenseKey, { approved: true, by: "dana" });
-// false only when that id already produced a result
+// true when a waiting run took it or it is stored for a run that parks later;
+// false when it was refused (see below)
 ```
 
 External callers can complete waitpoints through
@@ -264,13 +265,77 @@ is parked on the token yet, the token directory stores the result and gives it
 to the first run that parks on that id, which resumes immediately. The flow
 above is therefore race free: the approver can click before the task runs.
 
+- A completion goes to every run waiting on the id when it arrives. More than
+  one run can wait on an id: a replay of a parked run parks on the same id as
+  the original, and so does every run of a task that names its tokens after an
+  entity. Each of them resumes with the same result. The first 50 are reached
+  before `wait.complete` returns; past that the call returns `true` and the
+  token reaches the rest in the background, 400 runs at a time. Reaching a run
+  means recording the result on it, not running it, so even thousands of
+  waiting runs are reached within seconds, and each then resumes on its own.
+  The completion is recorded before the first run is reached, so a restart in
+  the middle does not lose it, and a run that parks on the id while the rest
+  are being reached resumes with it too. A run that cannot be reached for a
+  while is retried, at most five minutes apart, until it answers; the others
+  are not held up by it.
+- A completion goes to the runs waiting on the id first, whatever is stored.
+  One that no waiting run takes is stored, up to ten per id, and a run that
+  parks on the id later gets the oldest stored completion meant for it:
+  - On an id no run has ever waited on, the first run that parks there gets
+    the oldest stored one. The approver may click before the run even exists.
+  - On an id a run has waited on before, a run gets the oldest stored
+    completion that arrived after the run was created. One that arrived
+    earlier was sent before the run existed, so a stored duplicate (a webhook
+    delivered twice) of a completion an earlier run consumed is not handed to
+    a later, unrelated run, and a run whose own completion arrives before it
+    parks gets that one even when a duplicate is stored too. A duplicate that
+    arrives while a later run is parked on the id is not stored: it goes to
+    that run, like any completion.
+  - "After" is judged on two clocks: the run's creation is stamped where the
+    run was created (its queue shard) and the completion's arrival by the
+    token, which can be on another machine. A completion stamped in the same
+    millisecond as the creation, or up to 100 ms before it, counts as after,
+    so a run is not left waiting because two clocks disagree slightly. The
+    cost is that a completion meant for something else (a duplicate) that
+    arrived less than 100 ms before the run was created goes to that run.
 - A stored completion is single use. The run that receives it consumes it, and
-  a later run on the same id waits for a new completion.
-- The first completion wins. Completing a token that already produced a result
-  returns `false` and changes nothing, whether that result is still stored or
-  a run already consumed it.
-- A stored completion expires after 30 days. Past that it counts as absent, and
-  a run parking on the id waits for a new completion.
+  any later run on the same id waits for a new completion. A run keeps the
+  result it resumed with whatever arrives after.
+- `wait.complete` returns `true` when the completion was accepted: a waiting
+  run took it, or it is stored. It returns `false` when it was refused and
+  changed nothing: ten completions of the id are stored already, or a
+  different completion of the id is being handed to the runs waiting on it
+  right now. Over HTTP, `true` is `200` and `false` is `404`. Completing an id
+  whose completion a run already consumed is accepted and stored, since a run
+  created before it arrived may still park there. Two answers are not what
+  they seem:
+  - A completion whose delivery outlived its call was answered `true` before
+    the delivery ended. That happens when more than 50 runs were waiting, or
+    when the caller retried while it was out. If no run took it and ten are
+    stored already, it is let go, with a warning in the log.
+  - A completion with the same payload as one being delivered right now is
+    taken for the caller retrying that one. It answers `true` and is not a
+    second completion. A different payload in that window answers `false`.
+- One case no engine can tell apart: a completion delivered twice, the second
+  time after another run was created on the id but before it parks, or before
+  a later wait of the same run on the id. The second copy arrived after that
+  run was created, exactly as the run's own early completion would, so that
+  wait gets it. Use an id per wait where a completion may be delivered more
+  than once.
+- A sender that cannot tolerate any of this ambiguity should use a token id
+  per wait, for example `expense-${id}-${attempt}`, rather than an id reused
+  across runs.
+- A stored completion expires 30 days after it arrived. Past that it counts as
+  absent, it is deleted and frees its place among the ten, and a run parking on
+  the id waits for a new completion. A stored completion no run will take,
+  such as a duplicate, holds its place until then: the token cannot tell it
+  apart, since any run created before it arrived may still park on the id.
+  So ten such completions within 30 days make every early completion on that
+  id answer `false` until one expires. A completion that runs waiting on the
+  id were still owed when the ten were full (a run that could not be reached
+  for a moment, and is retried) answers `true`, since that run gets it.
+- A run whose wait ends without the token, because it timed out or the run was
+  canceled or finished, is taken off the id, so a completion does not go to it.
 
 ### Listing outstanding tokens
 
@@ -287,10 +352,13 @@ const open = await waitpoints.list({ env });
 // [{ tokenId: "expense-42", runId, taskId, state: "outstanding", createdAt, timeoutAt }]
 ```
 
-A token leaves the directory when its completion is delivered, and a timed out
+A token leaves the directory when a completion is delivered, and a timed out
 wait or an expired stored completion is swept on the next read. `state` is
-`buffered` for a token whose completion is being held for the first run to park
-on it.
+`buffered` for a token whose completion is stored for a run that has not
+parked on it yet. A run that takes a stored completion takes the token off
+the list even when more are stored for later runs, so a token with stored
+completions can be missing from the list; it still completes and hands them
+out by id.
 
 The directory exists to answer "what is still waiting", not to run anything. It
 is written best effort, off the path that executes a task, and keeps the newest
@@ -317,9 +385,9 @@ Replay has these consequences:
 
 - **Runmill matches steps by id, not position.** Each stored key combines a
   hash of its id with an occurrence counter. The second
-  `step.do("poll", ...)` in a loop uses occurrence 1. Reordering steps logs a
-  drift warning but does not discard their stored results. Renaming a step
-  gives it a new key and runs it again.
+  `step.do("poll", ...)` in a loop uses occurrence 1. Reordering steps does
+  not discard their stored results; Runmill records it as drift (below).
+  Renaming a step gives it a new key and runs it again.
 - **SuperJSON preserves supported values.** A step that returns a `Date`
   gives you a real `Date` on replay rather than a string, so code between
   steps receives the same type on every pass.
@@ -328,3 +396,96 @@ Replay has these consequences:
   around a `wait` cannot intercept the suspension.
   Do not use `Promise.race` to continue past a wait or step. If code continues
   after suspension, the engine skips later engine calls and logs a warning.
+
+### Replay drift
+
+A run replays against whatever code is deployed when its next pass starts.
+Runs are not pinned to the code they started on, so a deploy that changes a
+task's shape changes the path a parked run takes when it wakes. Runmill does
+not stop that run. It replays every stored result it can match by key, runs
+the new code's new steps, and records what it saw as **drift**:
+
+- **`reordered`**: a pass reached recorded steps in a different order than the
+  pass that recorded them. Their stored results were still used.
+- **`missing`**: a pass moved on to new work, or finished, without reaching
+  steps or waits an earlier pass recorded. Usually the new code no longer calls
+  them, so their results were never read and whatever followed them in the old
+  code did not run. A step inserted ahead of recorded work that parks or
+  retries reads the same way on that pass; the next pass reaches the recorded
+  steps and reports them as `reordered`.
+
+Drift does not change how the run executes or fail it. It is a finding:
+Runmill stores each one on the run with its kind, the step ids involved (at
+most 20, with a total count), the pass that first saw it, the code version that
+pass ran on, and the code version before the run's latest version change up to
+that pass. A finding can surface a pass or more after the deploy that caused
+it, so it names that deploy rather than the pass just before it. A later finding of the same kind that names no
+step id already reported counts as the same drift seen again: it moves the
+record's last pass and sends nothing. The [dashboard](/docs/guides/dashboard)
+marks drifted runs and can filter to them, the run snapshot carries them under
+`drift`, and a [`run.drifted` alert rule](/docs/guides/alerting) can deliver
+each new finding.
+
+Some passes and some entries are not judged, so drift is not reported where
+nothing changed:
+
+- A pass that parked on a wait before reaching new work says nothing about
+  steps it never got to. It is checked for `missing` only when it records a
+  new step, sleep, or wait, or when the run finishes.
+- A pass that ended because the body threw, whether Runmill retries the body
+  or fails the run, is never checked for `missing`. The body stopped where the
+  error took it, and code that catches an error and records a step about it
+  before rethrowing is not a change of shape. A step a deploy removed ahead of
+  recorded work still shows on such a pass, as `reordered`.
+- Only steps and waits recorded by the current attempt of the body are
+  judged, for order and for `missing`. An attempt ends when the body throws
+  outside a step, and the retry may take another path on purpose: it can
+  branch on `ctx.run.attempt`, or never reach the error handling the attempt
+  before it ran. Entries an earlier attempt recorded keep their results but
+  say nothing about the code. So a step a deploy removed that only an earlier
+  attempt reached is not reported.
+- Per-step retries, polling loops, and a step raced against a sleep replay the
+  same keys and do not drift.
+- Order is only judged while the body runs one operation at a time. Once it
+  starts an operation before an earlier one has settled, as `Promise.all`
+  over waits does, which operation reaches the engine next depends on which
+  wait finished first, so nothing from there to the end of that pass is
+  checked for order, and neither is anything a pass recorded in that state.
+  A deploy that reorders steps after a concurrent section is not reported.
+  `missing` is still checked, with one exception: a step or wait recorded
+  while the body was running operations concurrently is checked only by the
+  pass that completes the run. A pass that parks can stop while another
+  branch is still on its way to that step, so it cannot tell a branch that is
+  late from one that is gone.
+- The waits that `triggerAndWait` and `batch.triggerAndWait` create when the
+  children start are represented by the step that spawned them. A pass that
+  reaches that step and then does not wait, because the code now calls
+  `batch.trigger` where it called `batch.triggerAndWait`, reports the wait as
+  `missing`. A pass running operations concurrently is not checked for this.
+
+Runmill only sees branches through the operations they call. Two branches that
+reach the engine only after awaiting something else, such as a `fetch` outside
+a step, can interleave differently on every pass without either looking
+concurrent, and can read as `reordered` or `missing`. Code like that also risks matching the
+wrong stored result, because `wait.for`, `wait.until`, unnamed tokens, and a
+step id used in more than one branch take their keys in call order, so keep
+those calls in concurrent branches behind other engine calls or give them
+stable, distinct ids. Triggers, `triggerAndWait`, and batches are named by
+what they ask for, not their order (see
+[Child runs](/docs/concepts/child-runs#what-identifies-a-triggerandwait)).
+
+Drift without a deploy points at code that is not deterministic between
+steps: a step id built from `Date.now()` or a random value, or a branch that
+depends on the time, randomness, or a read outside a step. A finding's two
+versions are the same only when the run had run on that one version by then;
+look there first. A finding on a run that has been through a deploy always
+names that deploy, however many passes later it appears, so when the deploy
+did not touch the task, suspect the same kind of code.
+
+Drift compares step ids and the order they are reached in, nothing else. A
+deploy that changes what a step does, or which task a `triggerAndWait` starts,
+under the same step id is not drift: the run reads the stored result and moves
+on. See [what drift cannot see](/docs/guides/deploy#what-drift-cannot-see).
+
+See [Deploying](/docs/guides/deploy#deploying-under-running-runs) for how runs
+record the code version each pass ran on.

@@ -1,14 +1,22 @@
 import { defineRunmill } from "@runmill/engine/do";
 import {
   EngineError,
+  parseDuration,
   validateAlertRules,
+  type DurationInput,
+  validateIndexConfig,
   type IndexConfig,
   type QueueConfig,
   type RunmillOptions,
   type TaskRegistry,
 } from "@runmill/engine";
-import { configureSdk } from "./config";
-import { withTaskContext } from "./context";
+import {
+  configureSdk,
+  DEFAULT_SCHEDULE_MIN_INTERVAL_MS,
+  SCHEDULE_MIN_INTERVAL_FLOOR_MS,
+  sdkConfig,
+} from "./config";
+import { runTaskBody } from "./context";
 import {
   QueueHandle,
   queueNameOf,
@@ -36,8 +44,21 @@ export interface RunmillConfig {
    */
   queues?: Record<string, QueueSettings> | QueueHandle[];
   index?: IndexConfig;
+  /**
+   * Dynamic schedules. `minInterval` is the shortest `every` that
+   * `schedules.create` accepts: one minute by default, and no lower than one
+   * second. Schedules defined in code are not held to it.
+   */
+  schedules?: { minInterval?: DurationInput };
   /** Time before Runmill resumes a run with a stale execution lease. Defaults to 60 seconds. */
   leaseTimeoutMs?: number;
+  /**
+   * Name of the Worker's version metadata binding, which each pass reads to
+   * record the deployed version it ran on. Defaults to `"CF_VERSION_METADATA"`.
+   * Set it when your Wrangler config already binds version metadata under
+   * another name; a Worker can have only one such binding.
+   */
+  versionBinding?: string;
   /**
    * Retention rules. By default, completed runs remain for 14 days and failed
    * runs for 60 days. `archiveTo` names an R2 binding that receives a summary
@@ -45,9 +66,14 @@ export interface RunmillConfig {
    */
   retention?: RunmillOptions["retention"];
   /**
-   * Named channels and rules for `run.failed`, `schedule.missed`, and
-   * `queue.depth` events. Runmill emits `run.failed` only after the final
-   * attempt. A throttled rule combines repeated events into a digest.
+   * Named channels and rules for `run.failed`, `schedule.missed`,
+   * `queue.depth`, `run.drifted`, `task.missing`, and `engine.fault` events.
+   * Runmill emits `run.failed` only after the final attempt, `run.drifted`
+   * once per new drift finding on a run, `task.missing` when a queue shard
+   * first parks runs of a task nothing deployed serves, and `engine.fault`
+   * when the engine finds and corrects an inconsistency in its own state,
+   * which is a bug to report. A throttled rule combines repeated events into
+   * a digest.
    */
   alerts?: RunmillOptions["alerts"];
   /**
@@ -78,9 +104,12 @@ export interface RunmillConfig {
    */
   batch?: RunmillOptions["batch"];
   /**
-   * Bulk action pacing: index targets scanned per resolve tick (8) and targets
-   * canceled or replayed per drain tick (100). Neither caps how many runs an
-   * action may cover; both decide how the work is spread out.
+   * Bulk action pacing: index targets scanned per resolve tick
+   * (`resolveSlice`, 8), targets canceled or replayed per drain tick
+   * (`actChunk`, 100), and how many of those are in flight at once
+   * (`actConcurrency`, 16). None caps how many runs an action may cover;
+   * they decide how the work is spread out. `actChunk` is at most 166;
+   * `actConcurrency` above `actChunk` acts like `actChunk`.
    */
   bulk?: RunmillOptions["bulk"];
   /**
@@ -89,6 +118,14 @@ export interface RunmillConfig {
    * engine reaches them, and it exists so tests can run an app in process.
    */
   apps?: RunmillOptions["apps"];
+  /**
+   * How often a queue shard holding `pending-version` runs checks whether
+   * their task is back: a minute after a task's first run parks there,
+   * doubling to once an hour, and hourly for as long as such runs remain. A
+   * deploy the queue sees and an app registration that serves the task wake
+   * them sooner, whatever this says.
+   */
+  pendingVersion?: RunmillOptions["pendingVersion"];
 }
 
 /**
@@ -103,6 +140,8 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
   const payloads =
     config.payloads === undefined ? undefined : resolvePayloadSettings(config.payloads);
   validateAlertRules(config.alerts?.rules ?? []);
+  validateIndexConfig(config.index);
+  const scheduleMinIntervalMs = resolveScheduleMinInterval(config.schedules?.minInterval);
   registerTasks(config.tasks);
   registerSchedules(config.tasks.filter((t): t is ScheduleHandle<any> => t instanceof ScheduleHandle));
 
@@ -152,6 +191,9 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     binding,
     queues: [...queueNames],
     queueConfigs: queues,
+    index: config.index,
+    scheduleMinIntervalMs,
+    payloadSpill: payloads !== undefined,
     appsFetch: config.apps?.fetch,
     alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
       name,
@@ -170,7 +212,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
       queue: handle.def.queue !== undefined ? queueNameOf(handle.def.queue, handle.id) : undefined,
       retry: handle.def.retry,
       // Task handles read this context when `triggerAndWait` omits a context argument.
-      run: (payload, ctx) => withTaskContext(ctx, () => run(payload, ctx)),
+      run: (payload, ctx) => runTaskBody(ctx, payload, run),
     };
   }
   return defineRunmill<Env>(registry, {
@@ -178,6 +220,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     queues,
     index: config.index,
     leaseTimeoutMs: config.leaseTimeoutMs,
+    versionBinding: config.versionBinding,
     retention: config.retention,
     alerts: config.alerts,
     payloads,
@@ -187,5 +230,32 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     batch: config.batch,
     bulk: config.bulk,
     apps: config.apps,
+    pendingVersion: config.pendingVersion,
+    // The schedule object holds dynamic schedules to the same floor the SDK
+    // checks, read live so the two can never disagree.
+    schedules: {
+      get minIntervalMs() {
+        return sdkConfig().scheduleMinIntervalMs;
+      },
+    },
   });
+}
+
+/** The interval floor for dynamic schedules, checked before anything registers. */
+function resolveScheduleMinInterval(input: DurationInput | undefined): number {
+  if (input === undefined) return DEFAULT_SCHEDULE_MIN_INTERVAL_MS;
+  let ms: number;
+  try {
+    ms = parseDuration(input);
+  } catch (err) {
+    throw new EngineError(
+      `schedules.minInterval: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!Number.isFinite(ms) || ms < SCHEDULE_MIN_INTERVAL_FLOOR_MS) {
+    throw new EngineError(
+      `schedules.minInterval must be at least ${SCHEDULE_MIN_INTERVAL_FLOOR_MS} ms (got ${ms} ms)`
+    );
+  }
+  return ms;
 }

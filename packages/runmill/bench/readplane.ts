@@ -58,7 +58,7 @@ async function reader(
 
 async function main(): Promise<void> {
   const deadline = Date.now() + SECONDS * 1000;
-  log(`origin ${h.origin}, reading for ${SECONDS}s${BATCH_ID ? `, batch ${BATCH_ID}` : ""}${BULK_ID ? `, bulk ${BULK_ID}` : ""}`);
+  log(`origin ${h.originLabel}, reading for ${SECONDS}s${BATCH_ID ? `, batch ${BATCH_ID}` : ""}${BULK_ID ? `, bulk ${BULK_ID}` : ""}`);
 
   let widestRows = 0;
 
@@ -68,9 +68,10 @@ async function main(): Promise<void> {
       const res = await api.runs("since=24h&limit=100", "runs-list-24h");
       return { ok: res.ok, kind: res.kind };
     }),
-    // A wide window, which is where index fan-out shows up.
+    // A wide window at the list's largest page, which is where index fan-out
+    // shows up.
     reader("runs-list-wide", 5000, deadline, async () => {
-      const res = await api.runs("since=24h&limit=5000", "runs-list-wide");
+      const res = await api.runs("since=24h&limit=1000", "runs-list-wide");
       if (res.ok && res.body !== undefined) widestRows = Math.max(widestRows, res.body.runs.length);
       return { ok: res.ok, kind: res.kind };
     }),

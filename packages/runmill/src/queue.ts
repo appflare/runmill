@@ -81,7 +81,17 @@ export function queueSettingsOf(input: QueueInput | undefined): QueueSettings {
  */
 export function resolveQueueSettings(name: string, settings: QueueSettings): QueueConfig {
   const config: QueueConfig = {};
-  if (settings.concurrency !== undefined) config.concurrency = settings.concurrency;
+  const concurrency = settings.concurrency;
+  if (concurrency !== undefined) {
+    // Each lane's limit is bound into the queue's reads as a row count, so
+    // it has to be one: `Infinity` failed every trigger on the queue.
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new EngineError(
+        `queue "${name}": concurrency must be a whole number of at least 1 (got ${concurrency})`
+      );
+    }
+    config.concurrency = concurrency;
+  }
   const shards = settings.shards;
   if (shards !== undefined) {
     if (!Number.isInteger(shards) || shards < 1 || shards > MAX_QUEUE_SHARDS) {

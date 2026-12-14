@@ -14,11 +14,14 @@ npx runmill trace <run-id> [flags]        # print one run's span tree
 npx runmill cancel <run-id> [flags]       # stop a run over the HTTP API
 npx runmill replay <run-id> [flags]       # start the same task and payload again
 npx runmill queues [pause|resume <queue>] # list queues, or stop and restart admissions
+npx runmill preflight [flags]             # count runs in flight per task before a deploy
 npx runmill help                          # usage (also: no args, --help, -h)
 ```
 
 An unknown command prints the usage text and exits with code 1. All errors print
-to stderr with the `runmill:` prefix and exit with code 1.
+to stderr with the `runmill:` prefix and exit with code 1. `preflight
+--fail-on-runs` also exits with code 2 when it finds runs in flight, and with
+code 3 when nothing is in flight but a requested task id is unknown.
 
 ## runmill init
 
@@ -43,10 +46,14 @@ The command looks for `wrangler.jsonc`, then `wrangler.json`.
   [[migrations]]
   tag = "runmill-v1"
   new_sqlite_classes = ["Runmill"]
+
+  # Lets each run record which deployed version of the Worker it ran on.
+  [version_metadata]
+  binding = "CF_VERSION_METADATA"
   ```
 
 - **No config.** The CLI creates `wrangler.jsonc` with the three required
-  entries.
+  entries and the version metadata binding.
 
 - **JSON config found.** The CLI accepts comments and trailing commas, then
   adds only the missing entries:
@@ -56,6 +63,11 @@ The command looks for `wrangler.jsonc`, then `wrangler.json`.
      Runmill matches an existing binding by its `name`.
   3. A migration lists `Runmill` in `new_sqlite_classes` or `new_classes`.
      Otherwise, the CLI appends `{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }`.
+  4. `version_metadata` is `{ "binding": "CF_VERSION_METADATA" }`. Runs use it to
+     record which deployed version each pass ran on. A Worker has one version
+     metadata binding at most, so if yours already uses another name the CLI
+     leaves it and prints a note naming the option to set: pass
+     `versionBinding: "<name>"` to `createRunmill` and runs read it there.
 
   If nothing is missing it reports `already wired` and leaves the file alone.
 
@@ -123,7 +135,8 @@ key, and `400` for a rejected payload or unknown queue.
 ## runmill runs
 
 ```bash
-runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--limit 50] [--url ...] [--key ...]
+runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--drifted]
+             [--code-version <id>] [--limit 50] [--url ...] [--key ...]
 ```
 
 Sends `GET /api/runs` with any of these forwarded as query parameters:
@@ -134,24 +147,28 @@ Sends `GET /api/runs` with any of these forwarded as query parameters:
 | `--status <s>` | Filter by status: `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
 | `--since <duration>` | Activity window. The server defaults to `24h` and ignores this option for tag queries. |
 | `--tag <t>` | Filter by tag |
+| `--drifted` | Only runs a replay pass recorded [drift](/docs/concepts/steps-and-waits#replay-drift) on. Sent as `drifted=1`. |
+| `--code-version <id>` | Only runs whose latest pass ran on this exact version: a Worker version id, or an app's deployment id. Sent as `codeVersion`. A tag does not match. |
 | `--limit <n>` | Maximum rows. The server default is `100`. |
 | `--url <url>` / `--key <key>` | Connection overrides |
 
-Output is a padded table with newest activity first. The CLI prints `no runs`
-when the result is empty.
+Output is a padded table, newest listed first (see [The order of a listing](/docs/reference/http-api#the-order-of-a-listing)). The CLI prints `no runs` when
+the result is empty.
 
 | Column | Contents |
 |---|---|
 | `run` | First 8 characters of the run id |
 | `task` | Task id |
-| `status` | Run status |
+| `status` | Run status, followed by `(drifted)` when a pass recorded drift |
+| `version` | Code version of the latest pass: its tag when the deploy set one, otherwise the first 8 characters of the id, or the whole id when it has 12 characters or fewer. Blank when the pass reported none. |
 | `error` | Error name of the final failure, blank otherwise |
-| `updated` | Last activity as an ISO-8601 timestamp |
+| `listed` | When the run was listed, which orders the table, as an ISO-8601 timestamp |
+| `created` | When the run was created, as an ISO-8601 timestamp |
 
 ```text
-run       task        status     error       updated
-9f2c1e0a  send-email  failed     FetchError  2026-08-27T14:03:24.321Z
-c81ad200  send-email  completed              2026-08-27T13:59:01.005Z
+run       task        status             version   error       listed                    created
+9f2c1e0a  send-email  failed             v1.4.2    FetchError  2026-08-27T14:03:20.004Z  2026-08-27T14:03:20.000Z
+c81ad200  send-email  waiting (drifted)  0f5e9a7c              2026-08-27T14:01:12.310Z  2026-08-27T13:58:44.120Z
 ```
 
 ## runmill trace
@@ -186,7 +203,7 @@ runmill cancel <run-id> [--url ...] [--key ...]
 ```
 
 Sends `POST /api/runs/:id/cancel`, which requires the admin key. A queued run
-leaves its queue before it starts; a running or waiting run becomes `canceled`.
+leaves its queue without starting; either way the run becomes `canceled`.
 
 ```text
 canceled 9f2c1e0a-...
@@ -230,7 +247,7 @@ table of every known queue. It prints `no queues` when the deployment has none.
 | `queue` | Queue name |
 | `pending` | Items admitted to the queue but not started |
 | `executing` | Runs holding a concurrency slot |
-| `parked` | Runs waiting on a sleep, waitpoint, retry delay, or child runs |
+| `parked` | Runs waiting on a sleep, waitpoint, retry delay, child runs, or a task no deployed code serves |
 | `concurrency` | Configured concurrency limit |
 | `rate` | Rate limit as `max/window`, blank when unlimited |
 | `state` | `paused`, or blank while the queue admits work |
@@ -252,11 +269,99 @@ A paused queue still accepts triggers. It starts no new run until it resumes.
 An unknown queue name prints
 `runmill: 404 from <url>/api/queues/<name>/pause: unknown queue "<name>"`.
 
+## runmill preflight
+
+```bash
+runmill preflight [--task <id>]... [--json] [--fail-on-runs] [--url ...] [--key ...]
+```
+
+Sends `GET /api/preflight`, which requires the admin key, and prints the runs
+in flight per task: runs their queue has dispatched that have not finished.
+Their next pass replays the deployed code, so these are the runs a change to
+a task's body can reach. Run it before a deploy; see
+[Checking runs in flight before a deploy](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy).
+
+The API answers one page of queue shards per request. The CLI follows `next`
+until the last page and adds the pages up, so what it prints, and what
+`--fail-on-runs` decides on, covers the whole environment.
+
+| Flag | Description |
+|---|---|
+| `--task <id>` | Only these tasks. Repeat the flag or pass a comma-separated list |
+| `--json` | Print the merged `PreflightReport` JSON instead of tables |
+| `--fail-on-runs` | Exit with code 2 when any matching run is in flight, or 3 when none is but a `--task` id is unknown |
+
+The first table has one row per task with runs in flight:
+
+| Column | Contents |
+|---|---|
+| `task` | Task id |
+| `in flight` | Runs dispatched and not finished |
+| `waiting` | Of those, runs parked on a wait, or waiting for a slot to resume |
+| `running` | Of those, runs holding a slot, whatever they last reported |
+| `pending-version` | Of those, runs parked because no deployed code serves the task |
+| `drifted` | Runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `longest wait` | Time until the latest timed wait among those runs resumes, plus the waits with no timeout and how long the oldest of them has waited |
+
+The second table splits each task's runs by the code version of their latest
+pass, as the run last reported it when it parked, shown as in `runmill runs`:
+the deploy's tag when it set one, otherwise the first 8 characters of the
+version id, or the whole id when it has 12 characters or fewer. `--json`
+carries full ids. `(not reported)` covers runs still in their first
+pass and passes on a Worker with no `CF_VERSION_METADATA` binding.
+
+```text
+task          in flight  waiting  running  pending-version  drifted  longest wait
+send-receipt  3          2        1        0                0        2d4h (+1 untimed, oldest 3h in)
+
+task          last ran on      runs  drifted
+send-receipt  v41             2     0
+send-receipt  (not reported)  1     0
+
+not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 12
+
+checked 9 queue shards in production
+deployed engine storage format: v1
+```
+
+With nothing in flight it prints `no runs in flight`, or `no runs in flight
+for <ids>` with `--task`. The `not started` line counts runs their queue has
+never dispatched: delayed, waiting for a slot or the rate limit, or on a
+paused queue. A run that was dispatched counts in flight even if it never
+recorded a step, such as one that parked as `pending-version` on its first
+pass. The `checked` line is how many queue shards the check read; it never
+opens a run. The last line is the storage format the deployed engine writes.
+If the package you are about to deploy has a higher one, the
+deploy cannot be rolled back past (see
+[Storage format](/docs/guides/deploy#storage-format)).
+
+The count is a snapshot of the queue shards it read. It can miss a run
+triggered after its shard was read, and, for up to a few seconds after a
+queue directory failure, runs on a new shard of a queue no configuration
+names. See [the guide](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy)
+for the details.
+
+A `--task` id that no deployed task or registered app serves, and that no run
+holds, prints `runmill: no deployed task or app serves "<id>", and it has no
+runs; check the task id, unless the deploy adds this task` on stderr. It is
+most likely a typo, so with `--fail-on-runs` the command exits 3 rather than
+pass the gate. A script that passes the id of a task its deploy is about to
+add can accept 3. A task you removed whose runs are still draining has runs,
+so it is reported as usual.
+
+A task has drained when the report lists nothing for it, in flight or not
+started. `--fail-on-runs` checks only runs in flight, so it passes while runs
+that have not started are still queued.
+
+Exit codes: 0 on success, and 1 on any error, including a page that could not
+be read. With `--fail-on-runs`: 2 when runs are in flight, and 3 when none are
+but a `--task` id is unknown.
+
 ## Connection resolution
 
-`trigger`, `runs`, `cancel`, `replay`, and `queues` resolve the target URL and
-API key independently. Each uses
-the first available value in this order:
+`trigger`, `runs`, `trace`, `cancel`, `replay`, `queues`, and `preflight`
+resolve the target URL and API key independently. Each uses the first
+available value in this order:
 
 1. `--url` / `--key` flags
 2. `RUNMILL_URL` / `RUNMILL_API_KEY` in the process environment

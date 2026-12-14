@@ -17,7 +17,8 @@
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 import {
   bulkDOName,
   newBulkId,
@@ -37,6 +38,7 @@ import { counters, slotHold } from "./fixtures/worker";
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL_CANCEL: DurableObjectNamespace;
+    RUNMILL_CANCEL_EXPIRY: DurableObjectNamespace;
   }
 }
 
@@ -74,11 +76,13 @@ beforeEach(() => {
   testEnv = `bcp${++uniq}`;
   slotHold.release = undefined;
 });
+// Every queue a test used ends with lane records that agree with its items.
+afterEach(() => expectTouchedQueuesInStep());
 
 const ns = () => env.RUNMILL_CANCEL;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const payload = (v: unknown) => superjson.stringify(v);
-const queue = (name: string) => stub<QueueStub>(queueDOName(testEnv, name));
+const queue = (name: string) => stub<QueueStub>(touchQueue(queueDOName(testEnv, name), ns()));
 const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 
 async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 30_000): Promise<T> {
@@ -92,9 +96,9 @@ async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 30
 }
 
 /** Start a cancel over the given ids and wait for the action to complete. */
-async function cancelAll(runIds: RunId[]): Promise<BulkRecord> {
+async function cancelAll(runIds: RunId[], on: DurableObjectNamespace = ns()): Promise<BulkRecord> {
   const bulkId = newBulkId();
-  const action = stub<BulkStub>(bulkDOName(testEnv, bulkId));
+  const action = on.get(on.idFromName(bulkDOName(testEnv, bulkId))) as unknown as BulkStub;
   await action.createBulk({ env: testEnv, bulkId, kind: "cancel", runIds });
   return waitFor(
     async () => (await action.bulkRecord({ env: testEnv, bulkId }))!,
@@ -212,11 +216,15 @@ describe("the object a mistyped id leaves behind", () => {
     // the record with `destroy()` is what clears it.
     const watched = newRunId();
     const control = newRunId();
+    // A namespace whose cancel records expire after 300 ms.
+    const expiry = env.RUNMILL_CANCEL_EXPIRY;
+    const at = <T>(name: string) => expiry.get(expiry.idFromName(name)) as unknown as T;
+    const runStub = (runId: RunId) => at<RunStub>(runDOName(testEnv, runId));
 
-    const record = await cancelAll([watched, control]);
+    const record = await cancelAll([watched, control], expiry);
     expect(record.done).toBe(2);
     expect(record.skipped).toBe(0);
-    const { members } = await stub<BulkStub>(bulkDOName(testEnv, record.bulkId)).bulkMembers({
+    const { members } = await at<BulkStub>(bulkDOName(testEnv, record.bulkId)).bulkMembers({
       env: testEnv,
       bulkId: record.bulkId,
     });

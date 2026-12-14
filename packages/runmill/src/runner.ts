@@ -18,7 +18,7 @@ import {
   type RunnerMessage,
 } from "@runmill/engine";
 import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig } from "./app";
-import { withRunmill, withTaskContext } from "./context";
+import { withRunmill, runTaskBody } from "./context";
 import { passLinks, residentBudget } from "./serve/host";
 import { SDK_VERSION, type ServeOptions } from "./serve/index";
 import { buildManifest, collectTasks } from "./serve/manifest";
@@ -171,7 +171,7 @@ export function connect<Env = Record<string, unknown>>(opts: ConnectOptions<Env>
       const { body, done } = withRunmill(v, undefined, () =>
         runPass({
           begin,
-          run: (payload, ctx) => withTaskContext(ctx, () => handle.def.run(payload, ctx)),
+          run: (payload, ctx) => runTaskBody(ctx, payload, (p, c) => handle.def.run(p, c)),
           retry: handle.def.retry,
           env: v as Env,
           hello: { instance, region: opts.region, sdk: SDK_VERSION, deploymentId: app.deploymentId },

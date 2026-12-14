@@ -1,14 +1,34 @@
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 
 /**
- * Current Durable Object storage format. Increase it whenever the schema
- * changes. Each object applies pending migrations on its next wake.
+ * Current Durable Object storage format. Raise it whenever how an object
+ * stores anything changes, with a rung (see `DO_MIGRATIONS` in
+ * `do/schema.ts`) that takes an object from the format before to it. Each
+ * object applies the rungs it lacks on its next wake.
+ *
+ * Where an object keeps it depends on its role, and is read before anything
+ * else on it:
+ *
+ * - A run object keeps it in the `format` field of its key-value `run` key,
+ *   which a run object that holds anything has (see `RUN_KEY` in
+ *   `run-store.ts`). Run objects have no rungs yet: one at a newer format is
+ *   refused, and one at an older format is not opened either, so raising
+ *   this number needs a way for run objects to climb too (see `#ensure` in
+ *   `runmill.ts`).
+ * - Every other object keeps it in the `format_version` row of its
+ *   `_rm_meta` table, and climbs `DO_MIGRATIONS`.
+ *
+ * An object with neither holds nothing. An engine that finds a format above
+ * its own refuses the object without writing to it (see `ensureFormat`).
  */
-export const ENGINE_FORMAT_VERSION = 22;
+export const ENGINE_FORMAT_VERSION = 1;
 
 /**
- * Run behavior version stored when a run is created. A run keeps that behavior
- * until it finishes, and the engine dispatches according to this value.
+ * Run behavior version stored when a run is created. Only one value has ever
+ * existed and nothing dispatches on it yet: it is room for a future engine to
+ * tell runs apart, not a pin. A run's task code is never pinned either; every
+ * pass runs the code that is deployed when it starts, which the run records
+ * per pass (see `run_version`).
  */
 export const RUN_FORMAT = 1;
 
@@ -34,39 +54,27 @@ export type FormatTransaction = (apply: () => void) => void;
 
 const runDirectly: FormatTransaction = (apply) => apply();
 
-/** Ordered migrations. Never rewrite or delete a released entry. */
-export const MIGRATIONS: Migration[] = [
-  { to: 1, describe: "initial schema", up: () => {} },
-  { to: 2, describe: "tags on runs and queue items", up: () => {} },
-  { to: 3, describe: "persisted run streams", up: () => {} },
-  { to: 4, describe: "alert hub tables", up: () => {} },
-  { to: 5, describe: "replay source on queue items", up: () => {} },
-  { to: 6, describe: "concurrency key on queue items", up: () => {} },
-  { to: 7, describe: "alert acknowledgement, delivery outbox, and schedule registry", up: () => {} },
-  { to: 8, describe: "buffered waitpoint completions on token directories", up: () => {} },
-  { to: 9, describe: "run lifecycle timestamps, attempt records, spans, and children", up: () => {} },
-  { to: 10, describe: "index row duration stamps and queue depth samples", up: () => {} },
-  { to: 11, describe: "index row parentage, lane, and schedule origin", up: () => {} },
-  { to: 12, describe: "index row tags and attempt count", up: () => {} },
-  { to: 13, describe: "waitpoint token directory", up: () => {} },
-  { to: 14, describe: "batch grouping on queue items and index rows", up: () => {} },
-  { to: 15, describe: "batch objects, their members, and batch-settled queue items", up: () => {} },
-  { to: 16, describe: "bulk actions, their members, and the bulk directory", up: () => {} },
-  { to: 17, describe: "the batch directory", up: () => {} },
-  { to: 18, describe: "per-member batch create attempts", up: () => {} },
-  { to: 19, describe: "parked resume times and the batch reconcile cursor", up: () => {} },
-  {
-    to: 20,
-    describe: "dispatch acknowledgement, bulk member detail, and the environment destroyer",
-    up: () => {},
-  },
-  { to: 21, describe: "app-hosted passes: run sessions and the app registry", up: () => {} },
-  { to: 22, describe: "connected runners: the pool and the instance on a session", up: () => {} },
-];
+/**
+ * Refuse storage written by a newer engine: `stored` above `target`. Nothing
+ * is read past the format and nothing is written, so the object is left as
+ * the newer engine wrote it, for that engine to open again once it is
+ * deployed.
+ */
+export function refuseNewerFormat(stored: number, target: number = ENGINE_FORMAT_VERSION): void {
+  if (stored > target) {
+    throw new EngineFormatError(
+      `[${FORMAT_REFUSAL_CODE}] storage format is v${stored}, but this engine only ` +
+        `understands v${target}. Refusing to touch it. Upgrade the runmill package or ` +
+        `redeploy the newer version.`
+    );
+  }
+}
 
 /**
- * Migrate a Durable Object's storage to `target` on its first access per wake.
- * Reject storage written by a newer engine version without changing it.
+ * Migrate a Durable Object's stored data to `target` on its first access per
+ * wake. Reject storage written by a newer engine version without changing it
+ * (`refuseNewerFormat`). An object is created at the current format (see
+ * `createStoredObject` in `do/layout.ts`), so `meta` always holds a version.
  *
  * Each rung runs with its version bump inside one transaction. A migration is
  * not reentrant: `ALTER TABLE ... ADD COLUMN` fails on a column that already
@@ -75,24 +83,19 @@ export const MIGRATIONS: Migration[] = [
  * die that way every wake after: the object would be permanently unreachable,
  * because every entry point migrates first. Applying the rung and recording it
  * together means a fault leaves the object exactly one version behind, which is
- * the state the ladder already knows how to resume from.
+ * the state the rungs already know how to resume from.
  */
 export function ensureFormat<DB>(
   meta: FormatMeta,
   db: DB,
-  migrations: Migration<DB>[] = MIGRATIONS as Migration<DB>[],
+  migrations: Migration<DB>[],
   target: number = ENGINE_FORMAT_VERSION,
   transaction: FormatTransaction = runDirectly
 ): number {
-  const current = meta.getFormatVersion() ?? 0;
-  if (current > target) {
-    throw new EngineFormatError(
-      `[${FORMAT_REFUSAL_CODE}] storage format is v${current}, but this engine only ` +
-        `understands v${target}. Refusing to touch it. Upgrade the runmill package or ` +
-        `redeploy the newer version.`
-    );
-  }
-  let version = current;
+  const stored = meta.getFormatVersion();
+  if (stored === null) throw new EngineError("this object holds no storage format version");
+  refuseNewerFormat(stored, target);
+  let version = stored;
   for (const m of migrations) {
     if (m.to <= version) continue;
     if (m.to > target) break;
@@ -101,12 +104,11 @@ export function ensureFormat<DB>(
         `migration sequence is broken: at v${version}, next migration produces v${m.to}`
       );
     }
-    const to = m.to;
     transaction(() => {
       m.up(db);
-      meta.setFormatVersion(to);
+      meta.setFormatVersion(m.to);
     });
-    version = to;
+    version = m.to;
   }
   if (version !== target) {
     throw new EngineError(`migration sequence is incomplete: reached v${version}, need v${target}`);

@@ -14,7 +14,8 @@ import {
   publicToken, verifyPublicToken,
   isRunId, isWaitpointId, isBatchId,
   AbortRunError, EngineError, StepError, WaitpointTimeoutError,
-  TaskDisabledError, RunFailedError, PayloadValidationError, EngineQueueUnknownError,
+  TaskDisabledError, RunFailedError, PayloadValidationError, PayloadTooLargeError,
+  EngineQueueUnknownError,
 } from "runmill";
 ```
 
@@ -106,7 +107,7 @@ interface QueueDef extends QueueSettings {
 }
 
 interface QueueSettings {
-  /** Maximum number of runs executing concurrently. Waiting runs release their slots. */
+  /** Maximum number of runs executing concurrently, a whole number of at least 1. Waiting runs release their slots. */
   concurrency?: number;
   /** At most `max` runs started per sliding window of `per`. */
   rateLimit?: { max: number; per: DurationInput };
@@ -166,7 +167,7 @@ class TaskHandle<P, O, Id extends string = string> {
   constructor(readonly def: TaskDef<P, O, Id>);
   get id(): Id;
   trigger(payload: P, opts?: TriggerOptions): Promise<RunHandle<O>>;
-  triggerAndWait(payload: P): Promise<ChildOutcome<O>>;
+  triggerAndWait(payload: P, opts?: TriggerAndWaitOptions): Promise<ChildOutcome<O>>;
   with(payload: P): BoundInvocation<P, O>;
 }
 ```
@@ -180,10 +181,24 @@ When the payload type is `void`, omit the payload argument. For example, call
   `TaskDisabledError` unless `opts.force` is true. A schema rejection throws
   `PayloadValidationError` before enqueueing. Inside `withRunmill`, Runmill
   registers the enqueue with `waitUntil` even if the caller does not await it.
-- `triggerAndWait(payload)` starts this task as a child from inside another
-  task and waits for it. It returns `{ ok: false, error }` for a failed child
-  rather than throwing that child error. The parent releases its queue slot
-  while waiting. Calling this method outside a running task throws.
+  Inside a task body the call is recorded in the run's memo: a replay that
+  finds the call's child returns the same `RunHandle` and starts nothing, and
+  the child's id is derived from the parent run and the call. The call finds
+  its child by `opts.idempotencyKey` when given, otherwise by its payload, and,
+  in a run body that does one thing at a time, by its place among the calls of
+  its task, so a payload that changed keeps its child there. Inside a step or
+  concurrent code a changed payload starts a new child, and a call that does
+  so on every pass fails the run. Outside a task every call starts a run. See
+  [Child runs](/docs/concepts/child-runs#trigger-inside-a-task).
+- `triggerAndWait(payload, opts?)` starts this task as a child from inside
+  another task and waits for it. It returns `{ ok: false, error }` for a failed
+  child rather than throwing that child error. The parent releases its queue
+  slot while waiting. Calling this method outside a running task throws. The
+  call finds its child the way `trigger` does: by `opts.idempotencyKey`, by
+  its payload, or, in a run body that does one thing at a time, by its place.
+  Inside a step or concurrent code a payload that changes on every pass fails
+  the run after a few children. See
+  [Child runs](/docs/concepts/child-runs#what-identifies-a-triggerandwait).
 - `with(payload, options?)` binds a payload, and optionally per-member trigger
   options, for [`batch.triggerAndWait`](#batch) and [`batch.trigger`](#batch).
 
@@ -193,7 +208,7 @@ When the payload type is `void`, omit the payload argument. For example, call
 | --- | --- | --- | --- |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 | `delay` | `DurationInput` | none | Delay before the run is eligible to dispatch. |
-| `idempotencyKey` | `string` | none | Environment-scoped deduplication key. A fresh matching key returns the original run with `handle.deduplicated` set to `true`. Failed runs clear their key. |
+| `idempotencyKey` | `string` | none | Deduplication key. A fresh matching key returns the original run with `handle.deduplicated` set to `true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). Failed runs clear their key. Keys starting `child:`, `sched:` or `task:` are refused. |
 | `tags` | `string[]` | none | Labels used for filtered lists and subscriptions. Maximum 10. |
 | `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |
 | `queue` | `string \| QueueHandle` | the task's queue | Another configured queue for this run. An unknown queue throws `EngineQueueUnknownError`. |
@@ -208,8 +223,8 @@ When the payload type is `void`, omit the payload argument. For example, call
 class RunHandle<O = unknown> {
   readonly runId: RunId;
   readonly taskId: string;
-  readonly deduplicated: boolean; // true when idempotencyKey matched an existing run
-  readonly publicAccessToken: string;
+  readonly deduplicated: boolean; // true when the trigger was answered with a run that existed
+  readonly publicAccessToken: string; // throws inside a task body; use publicToken()
   publicToken(opts?: { expiresIn?: DurationInput }): Promise<string>;
   state(): Promise<RunSnapshot>;
   result(opts?: { timeoutMs?: number }): Promise<O>;
@@ -219,9 +234,19 @@ class RunHandle<O = unknown> {
 - `publicAccessToken` is a JWT limited to reading this run. Runmill signs it
   with `RUNMILL_SIGNING_KEY` or falls back to `RUNMILL_API_KEY`. Its default
   lifetime is 15 minutes. In keyless development mode, Runmill still returns
-  the token even though the server does not require it.
+  the token even though the server does not require it. A handle that
+  `trigger` returns inside a task body carries no token, because a replay
+  hands it back on every pass and a token per pass per child would be minted
+  for nothing; reading `publicAccessToken` there throws, and `publicToken()`
+  mints one.
+- A handle spread, sent as JSON, or returned from `step.do` or a task is plain
+  data: `{ runId, taskId, deduplicated, publicAccessToken }`, the token only
+  when the handle carried one. It has no methods. To mint a token from it
+  inside a Worker, call `publicToken({ run: runId })` (see
+  [publicToken](#publictoken)).
 - `publicToken(opts?)` mints another token for reading this run with an
-  optional custom expiry.
+  optional custom expiry, which defaults to the trigger's
+  `publicTokenExpiresIn`.
 - `state()` returns the current `RunSnapshot`. It throws before the queue
   dispatches the run.
 - `result(opts?)` polls until completion. The default timeout is 30
@@ -388,7 +413,7 @@ export const heartbeat = schedule({
 | `queue` | `string` | the id | Queue for the scheduled runs. |
 | `retry` | `RetryOptions` | engine default | Retry config for scheduled runs. |
 | `enabled` | `(env: EnvInfo) => boolean` | `() => true` | Controls recurrence during reconciliation. It does not block manual triggers. Use `(env) => env.isProduction` to restrict a schedule to production. |
-| `run` | `(payload: SchedulePayload, ctx: TaskContext) => O \| Promise<O>` | required | Task body. Each tick receives `{ scheduledAt }`. |
+| `run` | `(payload: SchedulePayload, ctx: TaskContext) => O \| Promise<O>` | required | Task body. Each tick receives `{ scheduledAt }`, and `ctx.schedule` carries the tick and the one before it. |
 
 ### SchedulePayload
 
@@ -452,17 +477,40 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
 | `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
-| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. |
+| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. `maxQueryTargets` is the read budget, the most index objects one listing request reads, 800 by default and at most 5,000: a listing of any window reads at most that many per request, newest bucket first, and returns a `next` cursor for the rest, so a first page of a 30 day listing on a busy deployment costs 8 object calls on the default layout and a sparse filter over 30 days costs four requests of at most 800. `shards` must be at most the budget; see [Limits](/docs/reference/limits). Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
+| `schedules` | `{ minInterval?: DurationInput }` | `{ minInterval: "1m" }` | Shortest `every` that `schedules.create` accepts. Schedules defined in code are not held to it. A value below one second, or one that does not parse, throws `EngineError`. |
+| `pendingVersion` | `{ firstCheck?: DurationInput; maxCheck?: DurationInput }` | `{ firstCheck: "1m", maxCheck: "1h" }` | How often a queue shard holding `pending-version` runs checks whether their task is back. The first check comes `firstCheck` after a task's first run parks on the shard, and the interval doubles up to `maxCheck`, where it stays for as long as such runs remain. A duration shorter than 1ms throws `EngineError`. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover). |
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
-| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
+| `versionBinding` | `string` | `"CF_VERSION_METADATA"` | Name of the Worker's version metadata binding, which each pass reads to record the code version it ran on. Set it when your Wrangler config already binds version metadata under another name; a Worker can have only one. See [Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs). |
+| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. A run stays listed until it is deleted; see [Retention](/docs/guides/retention). `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
 | `destroy` | `{ tickCalls?: number }` | `{ tickCalls: 100 }` | Durable Object calls one environment-destroy tick may make, counting index reads and object wipes alike. Lowering it makes a destroy take more ticks rather than less work. A value that is not a whole number of at least 1 throws `EngineError`. |
-| `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, and `queue.depth` events. A throttled rule combines repeat events into a digest. |
+| `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, `queue.depth`, `run.drifted`, and `task.missing` events. A throttled rule combines repeat events into a digest. |
 | `payloads` | `{ spillTo: string; threshold?: number }` | none | R2 binding that stores trigger payloads, run outputs, and step results larger than `threshold` serialized bytes, which defaults to `131_072` (128 KiB). `createRunmill` throws `EngineError` for an empty `spillTo` or a `threshold` that is not a whole number of at least 1. |
 | `logs` | `{ keep?: number }` | `{ keep: 2_000 }` | Newest log lines each run keeps; older lines drop as new ones arrive. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `streams` | `{ keep?: number }` | `{ keep: 10_000 }` | Chunks each stream keeps, counted from the first. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `trace` | `{ keep?: number }` | `{ keep: 20_000 }` | Newest span rows each run keeps; older rows drop as new ones arrive and the trace reports `truncated: true`. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `batch` | `{ appendChunk?: number; createChunk?: number }` | `{ appendChunk: 1_000, createChunk: 100 }` | Batch pacing. Neither number caps how many members a batch may hold; both decide how the work is spread out. `appendChunk` is the members one append RPC carries, and the SDK splits a larger list itself. `createChunk` is the members one alarm tick enqueues. A value that is not a whole number of at least 1 throws `EngineError`. |
-| `bulk` | `{ resolveSlice?: number; actChunk?: number }` | `{ resolveSlice: 8, actChunk: 100 }` | Bulk action pacing. Neither number caps how many runs an action may cover. `resolveSlice` is the index bucket-shard targets one resolve tick scans, so a wider filter costs more ticks rather than a bigger tick. `actChunk` is the targets one tick cancels or replays. A value that is not a whole number of at least 1 throws `EngineError`. |
+| `bulk` | `{ resolveSlice?: number; actChunk?: number; actConcurrency?: number }` | `{ resolveSlice: 8, actChunk: 100, actConcurrency: 16 }` | Bulk action pacing. None of these numbers caps how many runs an action may cover. `resolveSlice` is the index bucket-shard targets one resolve tick scans, so a wider filter costs more ticks rather than a bigger tick. `actChunk` is the targets one tick cancels or replays. `actConcurrency` is how many of those targets the tick has in flight at once, which sets the acting rate and the burst a replay puts on its queue shards; a value above `actChunk` acts like `actChunk`. A value that is not a whole number of at least 1 throws `EngineError`, and so does an `actChunk` above 166, the most targets a tick can act on and stay inside the Workers Free plan's 1,000 calls to internal services per invocation when every call is retried. |
+
+### Changing the index layout
+
+Each run's index row lives in the index object named by its time bucket and
+its shard, both computed from the layout in force when the row was written.
+Readers compute the same names from the layout in force when they read, so
+rows written under another layout are only found where the two agree:
+
+- **Raising `shards`** keeps every old row reachable, because the old shard
+  numbers are a subset of the new ones.
+- **Lowering `shards`** hides old rows in the shards past the new count.
+- **Changing `bucketMs`** renumbers every bucket, so no old row is reachable.
+
+Hidden rows are not lost, and nothing migrates them. A run keeps its row in
+the index object its start chose for its whole life, so a hidden run, live or
+finished, stays out of listings, metrics, batch member lists, bulk filters and
+environment destroys until retention deletes it, which removes the run's
+storage whatever the layout. To keep every run visible, raise `shards`
+rather than lowering it, and leave `bucketMs` alone once a deployment has
+runs.
 
 Alert rules take one of these shapes:
 
@@ -470,6 +518,8 @@ Alert rules take one of these shapes:
 { on: "run.failed",      channels: ["ops"], throttle?: "1h" }
 { on: "schedule.missed", channels: ["ops"], throttle?: "1h" }
 { on: "queue.depth",     channels: ["ops"], queue?: "emails", threshold: 500 }
+{ on: "run.drifted",     channels: ["ops"], throttle?: "1h" }
+{ on: "task.missing",    channels: ["ops"], throttle?: "1h" }
 ```
 
 A `queue.depth` rule needs a whole `threshold` of at least 1, or
@@ -530,14 +580,14 @@ The handler serves these routes relative to its mount path:
 | Method and path | Auth scope | Description |
 | --- | --- | --- |
 | `POST /api/tasks/:id/trigger` | key or `trigger:<taskId>` | Accepts `{ payload?, payloadSuperjson?, idempotencyKey?, delay?, tags?, concurrencyKey?, queue?, publicTokenExpiresIn?, force? }` and returns `{ runId, deduplicated, token? }`. Disabled tasks return `403`. Invalid payloads, unknown queue overrides, and malformed JSON return `400`. Schema failures include `issues`. |
-| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule`, and `limit` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100. Returns `{ runs: IndexRow[] }`. |
+| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule` (a schedule's key), `scheduleTask` with `scheduleId` (a dynamic schedule), `batch`, `drifted=1`, `codeVersion`, `limit`, and `after` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100 and is at most 1,000 (400 above). Returns `{ runs: IndexRow[] }`, plus `next` when the page is full: pass it back as `after` for the rows after it. A window wider than one listing of the index can read, or a schedule filter that cannot match, returns `400`. |
 | `GET /api/runs/:id` | key or `run:<id>` | Returns `{ run: RunSnapshot, logs? }`. Set `logs=1` to include log lines. An unknown run returns `404`. |
 | `GET /api/runs/:id/trace` | key or `run:<id>` | Returns `{ trace: RunTrace }`: lifecycle stamps, a flat span list, log lines, and child runs. `logs` caps the log lines and defaults to 500. An unknown run returns `404` and a malformed run id returns `400`. |
 | `POST /api/runs/:id/cancel` | key only | Stops a queued, running, or waiting run and returns `{ canceled }`. A run that already settled returns `{ canceled: false }`. |
 | `POST /api/runs/:id/replay` | key only | Starts the same task again and returns `{ runId }` for the new run. An empty body reuses the stored payload; `{ payload }` or `{ payloadSuperjson }` replaces it and takes the trigger route's validation, so a schema rejection returns `400` with `issues`. An unknown source run returns `404`. |
 | `GET /api/runs/:id/stream` | key or `run:<id>` | Sends a WebSocket snapshot followed by delta frames. |
 | `GET /api/tags/:tag/stream` | key or `tag:<tag>` | Sends a live WebSocket list for a tag. Clients can subscribe before any run has the tag. |
-| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run has parked on the id yet and the token directory stores it, and `404` when the id already produced a result. |
+| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run is waiting on the id and the token directory stores it for a run that parks there later (see `wait.complete`), and `404` when it was refused: ten completions of the id are stored already, or a different one is being delivered to the runs waiting on it. |
 | `POST /api/tokens` | key only | Mints a scoped public token from `{ scope, expiresIn? }` and returns `{ token }`. An unknown scope prefix, an invalid duration, or malformed JSON returns `400`. |
 | `POST /api/alerts/test` | key only | Send a test delivery through the channel named in `{ channel }`. |
 | `GET /api/alerts/activity` | key only | Returns recent deliveries, newest first. The optional `limit` query parameter controls the count. |
@@ -546,12 +596,14 @@ The handler serves these routes relative to its mount path:
 | `POST /api/alerts/groups/:key/snooze` | key only | Silences a group until `{ until }` epoch ms or for `{ for: "2h" }`. An invalid body returns `400`. |
 | `GET /api/alerts/channels` | key only | Returns configured channel names and types. It never returns secrets. |
 | `GET /api/tasks` | key only | Returns the deployment registry as `{ id, queue, kind: "task" \| "schedule" }`. |
-| `GET /api/environment` | key only | Returns `{ name, isProduction }` for the environment this deployment serves. |
+| `GET /api/environment` | key only | Returns `{ name, isProduction, storageFormat }` for the environment this deployment serves. `storageFormat` is the storage format the engine writes. |
 | `GET /api/queues` | key only | Returns every known queue with its depth, lanes, paused flag, and configured limits. |
-| `POST /api/queues/:name/pause` and `/resume` | key only | Stops or restarts admissions and returns `{ queue }` with fresh stats. An unknown queue returns `404`. |
+| `POST /api/queues/:name/pause` and `/resume` | key only | Stops or restarts admissions and returns `{ queue }` with its stats, as fresh as `GET /api/queues` reads them. An unknown queue returns `404`. |
 | `GET /api/metrics/runs` | key only | Returns `{ metrics }`: runs by status over `range`, plus per-task duration percentiles. A `range` outside `6h`, `12h`, `24h` returns `400`. |
 | `GET /api/metrics/queues` | key only | Returns `{ metrics }`: a depth series per known queue, shards summed. Same `range` handling. |
-| `GET /api/schedules` | key only | Returns registered schedules with their `active` and `nextTick` Durable Object state. |
+| `GET /api/schedules` | key only | Lists code-defined and dynamic schedules together, paged, with `task` and `externalId` filters. Each row has `kind: "code" \| "dynamic"`. |
+| `GET`, `PUT`, `PATCH`, `DELETE /api/schedules/:task/:id` | key only | Reads, creates or replaces (`PUT`), changes the fields the body names (`PATCH`, `404` when there is no such schedule), and deletes one dynamic schedule. |
+| `POST /api/schedules/:task/:id/pause`, `/resume` | key only | Pauses or resumes one dynamic schedule. |
 | `POST /api/schedules/:id/kick` | key only | Runs the schedule's tick now and re-arms its alarm, returning `{ schedule }`. Dynamic schedule keys work too. A schedule this environment never configured returns `404`. |
 | `POST /api/environments/:name/destroy` | key only | Wipes the named environment's stored state. The body must echo the name back as `confirm`, and this deployment's own production environment also needs `iKnowThisIsProduction`. |
 | all other GET requests | none | Serves the dashboard SPA unless `dashboard: false`. |
@@ -678,10 +730,22 @@ interface TokenOptions {
   object is JSON a trigger payload can carry to the task that waits on it.
   Without a task context, `withRunmill`, and `opts.env`, it throws.
 - `wait.complete(tokenId, payload, opts?)` completes a named waitpoint from
-  application code. A completion that arrives before any run parks on the id is
-  stored for the first run that does, so it returns `false` only when that id
-  already produced a result. The method needs the environment from
-  `withRunmill` or `opts.env`.
+  application code. It resumes every run waiting on the id: the first 50 before
+  it returns, and any more in the background, 400 at a time. Waiting runs get
+  it whatever is stored. A completion that no waiting run takes is stored, up
+  to ten per id: on an id no run has waited on, for the first run that parks
+  there; on an id runs have waited on before, for a run created before the
+  completion arrived, so a stored duplicate is not handed to a run created
+  after it; one that arrives while a later run is parked resumes that run,
+  like any completion. It returns `true` when the completion was accepted
+  (taken or stored) and `false` when it was refused: ten completions of the id
+  are stored already, or a different one is still being delivered. Two
+  exceptions: a `true` whose delivery outlived the call is let go if no run
+  takes it and ten are stored, and a completion with the same payload as one
+  being delivered is taken for a retry of that call (see
+  [Completions that arrive before the wait](/docs/concepts/steps-and-waits#completions-that-arrive-before-the-wait)).
+  A sender that cannot tolerate this ambiguity should use a token id per wait.
+  The method needs the environment from `withRunmill` or `opts.env`.
 
 ```ts
 // in a task
@@ -804,8 +868,13 @@ sealed, without waiting for any of it. The batch object creates the child runs
 in the background, so this returns at the same speed for ten members and ten
 million.
 
-Inside a run the call is memoized, so replay reports the same batch and creates
-nothing twice. Outside one, the environment comes from `withRunmill` or
+Inside a run the call is recorded, so replay reports the same batch and creates
+nothing twice. It finds its batch by its items or, in a run body that does one
+thing at a time, by its place among the body's batch calls; inside a step or
+concurrent code, items that change on every pass start a batch per pass and
+fail the run after a few (see
+[Child runs](/docs/concepts/child-runs#what-identifies-a-batch)). Outside a
+run, the environment comes from `withRunmill` or
 `opts.env`, exactly like `wait.createToken`, so request code and cron code can
 start a batch too.
 
@@ -828,7 +897,7 @@ Batches page.
 ```ts
 interface BatchResult<O> {
   /** Batch the members belong to. */
-  batchId?: BatchId;
+  batchId: BatchId;
   total: number;
   succeeded: number;
   failed: number;
@@ -863,10 +932,6 @@ always equals `total`: a member whose run could not be created at all counts as
 failed and carries an `EngineError` naming its position, so one unstartable
 member never stalls its siblings.
 
-`batchId` is optional for one reason. A batch whose spawn step an engine older
-than storage format v14 memoized never minted an id, so a run parked mid-batch
-across that upgrade reports none. Everything a current engine starts has one.
-
 ### BatchTriggerResult
 
 ```ts
@@ -894,11 +959,26 @@ and throws if neither exists.
 ### runs.list
 
 ```ts
-runs.list(opts?: RunsListOptions): Promise<IndexRow[]>
+runs.list(opts?: RunsListOptions): Promise<{ runs: IndexRow[]; next?: RunsCursor }>
 ```
 
+One page of runs, newest listed first (`IndexRow.listedAt`, see
+[the order of a listing](/docs/reference/http-api#the-order-of-a-listing)).
+Pass `next` back as `after` for the
+rest; its absence means the end. Any window is accepted, up to 366 days back
+from its end, and one call reads at most the read budget of index objects
+(`index.maxQueryTargets`, 800 by default). A call that spends it before the
+page is full returns the rows it found, possibly none, and a `next` at the
+time it stopped, so a sparse filter over a long window takes several calls.
+A run keeps its place as it changes, so paging returns each run once, and a
+run that appears while you page comes first in a new listing, not on a later
+page. Its row reaches the index a moment after its `listedAt` is set, so list
+again from the top to see every run. A run parked for weeks lists under the time it first appeared, so look
+for it with a window that reaches back that far and `status: "waiting"`,
+following `next` to the end, or by a tag.
+
 For a tag filter, Runmill ignores `since` and returns the retained rows for that
-tag. A tag with no runs returns an empty list.
+tag, one object read per call. A tag with no runs returns an empty page.
 
 ### RunsListOptions
 
@@ -906,20 +986,27 @@ tag. A tag with no runs returns an empty list.
 | --- | --- | --- | --- |
 | `task` | `string` | none | Filter by task id. |
 | `status` | `RunStatus` | none | Filter by status. |
-| `since` | `SinceInput` | `"24h"` | Window over last activity, or an absolute start as a `Date` or datetime string. Ignored for tag queries. |
-| `until` | `SinceInput` | an hour past now | Where the window ends: a duration back from now, or an absolute end. Ignored for tag queries. |
+| `since` | `SinceInput` | `"24h"` | Window over listing time (`listedAt`), or an absolute start as a `Date` or datetime string. A start more than 366 days before the end is read as 366 days. Ignored for tag queries. |
+| `until` | `SinceInput` | an hour past now | Where the window of listing times ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List runs with this tag. |
 | `rootOnly` | `boolean` | none | Keep only runs that no other run triggered. |
 | `concurrencyKey` | `string` | none | Exact fairness lane the run dispatched through. |
-| `scheduleKey` | `string` | none | Exact id of the schedule that produced the run. |
+| `schedule` | `{ task: string \| TaskHandle; id: string }` | none | Runs one dynamic schedule produced, by its task and `id`. Not with `scheduleKey`. |
+| `scheduleKey` | `string` | none | Runs one schedule produced, by its key: a code-defined schedule's id, or a dynamic schedule's `key`, `<task id>::<id>` (on `ctx.schedule.key` and every schedule row). A dynamic schedule's bare `id` matches nothing; use `schedule` for that. |
 | `batchKey` | `BatchId` | none | Members of one batch: the runs a single `batch.triggerAndWait` call started. |
-| `limit` | `number` | `100` | Max rows. |
+| `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
+| `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. |
+| `limit` | `number` | `100` | Max rows, at most 1,000. A larger value throws `EngineError`. |
+| `after` | `RunsCursor` | none | The previous page's `next`; the listing returns the rows after it. `{ listedAt, runId }` names a row; `{ listedAt }` alone is a time, and the rows listed before it follow. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 
-`rootOnly`, `concurrencyKey`, and `scheduleKey` read index columns that arrived
-with storage format v11, so a run recorded before that format matches none of
-the three. `batchKey` reads a column that arrived with v14 and behaves the same
-way. All four narrow a tag query as well as an index query.
+A schedule filter that cannot match any run throws `EngineError` rather than
+returning an empty list: `schedule` and `scheduleKey` together, an empty task
+or id, or a schedule of a task other than `task`, such as
+`{ task: "reminder", scheduleKey: ctx.schedule.id }` for a dynamic schedule.
+
+`rootOnly`, `concurrencyKey`, `scheduleKey`, `batchKey`, `drifted`, and
+`codeVersion` narrow a tag query as well as an index query.
 
 ### RunId
 
@@ -928,9 +1015,12 @@ type RunId = `run_${string}`;
 function isRunId(value: string): value is RunId;
 ```
 
-Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. The `RunId` type
-keeps a waitpoint id or an arbitrary string from compiling where a run id
-belongs. A `run_`-prefixed string literal or an id returned by the SDK needs
+Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. A child started from
+inside a task body, by `triggerAndWait` or `trigger`, is the exception: its
+suffix has the same shape but is derived from the parent run and the call, so
+it does not sort by creation time. The
+`RunId` type keeps a waitpoint id or an arbitrary string from compiling where a
+run id belongs. A `run_`-prefixed string literal or an id returned by the SDK needs
 no cast. Narrow an untrusted string, such as a URL segment or a value from
 your own database, with `isRunId`. Both are exported from `runmill` and
 `runmill/client`.
@@ -978,8 +1068,9 @@ Stops a run that has not finished. `canceled` is `false` when the run already
 completed, failed, or was canceled, so repeating the call is safe.
 
 The run object is marked first, so a dispatch racing the call finds a canceled
-run and refuses to execute it. A queued run is then removed from its queue. A
-running or waiting run releases its queue slot, stores the error
+run and refuses to execute it. A queued run is then settled as canceled
+without running, so a parent or batch waiting on it hears of it, and its queue
+item is removed. A running or waiting run releases its queue slot, stores the error
 `{ name: "RunCanceled", message: "run canceled" }`, broadcasts the status
 change on its live tail, and reports `{ ok: false }` to a parent waiting on it.
 
@@ -1005,8 +1096,11 @@ The new run dispatches through the task's current queue and records the source
 in `RunSnapshot.replayOf`.
 
 Without a `payload` option, Runmill enqueues the stored payload as it was
-recorded, so a task with a `schema` does not validate it a second time and a
-spilled payload is reused rather than copied. With one, the value takes the
+recorded, so a task with a `schema` does not validate it a second time. A
+payload the source kept in R2 is copied for the new run; when that object is
+gone, or the deployment has no `payloads` option, `runs.replay` throws
+[`ReplayPayloadUnavailableError`](#replaypayloadunavailableerror) and starts no
+run. With one, the value takes the
 trigger path: it is validated against the task's schema exactly as a trigger
 is, so an invalid value throws `PayloadValidationError`, and it spills on its
 own if it is oversized.
@@ -1053,7 +1147,7 @@ reports zero depth.
 | `pending` | `number` | Items admitted to the queue but not started, including delayed ones. |
 | `executing` | `number` | Runs holding a concurrency slot. |
 | `parked` | `number` | Runs waiting on a sleep, waitpoint, retry delay, or child runs. |
-| `lanes` | `number` | Distinct lanes holding items. Runs without a key form one lane. |
+| `lanes` | `number` | Distinct lanes holding a waiting or executing item. Runs without a key form one lane. Counted up to 1,000 per shard; see [`GET /api/queues`](/docs/reference/http-api#get-apiqueues) for when it is a floor. |
 | `paused` | `boolean` | Whether the queue is admitting work. |
 | `concurrency` | `number` | Configured concurrency limit, or `100` by default. |
 | `rateLimit` | `{ max: number; per: number } \| undefined` | Configured rate limit, with `per` in milliseconds. |
@@ -1064,8 +1158,9 @@ reports zero depth.
 queues.pause(name: string, opts?: { env?: unknown }): Promise<QueueInfo | undefined>
 ```
 
-Stops admissions on the queue and returns its fresh stats, or `undefined` for a
-queue this deployment does not know. Triggers still enqueue and deduplicate,
+Stops admissions on the queue and returns its stats, as fresh as
+`queues.list` reads them, or `undefined` for a queue this deployment does not
+know. Triggers still enqueue and deduplicate,
 executing runs finish, and parked runs may still resume. The flag persists in
 the queue's storage until something resumes it.
 
@@ -1076,12 +1171,61 @@ queues.resume(name: string, opts?: { env?: unknown }): Promise<QueueInfo | undef
 ```
 
 Clears the paused flag, dispatches everything already due in the usual order,
-and returns the fresh stats.
+and returns its stats as `queues.pause` does.
 
 ```ts
 await queues.pause("emails"); // during a provider incident
 await queues.resume("emails"); // backlog drains in order
 ```
+
+## Preflight
+
+```ts
+function preflight(opts?: {
+  tasks?: string[];
+  cursor?: string;
+  limit?: number;
+  env?: unknown;
+}): Promise<PreflightReport>
+
+function mergePreflightReports(reports: PreflightReport[]): PreflightReport
+```
+
+Counts, per task, the runs that have not finished before a deploy: the runs
+in flight, which their queue has dispatched, so their next pass replays
+whatever code is deployed then, and apart from them the runs their queue has
+never dispatched. `tasks` limits the report to those task ids, and then
+`report.knownTasks` lists which of them the deployment serves, through the
+Worker's own tasks or a registered app, so a misspelled id can be told apart
+from a task with nothing in flight. The report is
+a snapshot of the shards it read; the
+[deploy guide](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy)
+lists what it can miss. `runmill preflight` and
+`GET /api/preflight` return the same report; the
+[HTTP reference](/docs/reference/http-api#get-apipreflight) describes each field.
+
+One call reads one page of queue shards: `limit` of them, 40 by default, which
+keeps a call inside the Workers Free plan's 50 subrequests. A limit outside 1
+to 1,000 throws `EngineError`. When `report.next` is set, more shards remain:
+call again with `cursor: report.next` and combine the pages with
+`mergePreflightReports`. A report with `next` is not the whole environment.
+
+```ts
+import { mergePreflightReports, preflight } from "runmill";
+
+const pages = [await preflight({ tasks: ["send-receipt"] })];
+while (pages.at(-1)!.next) {
+  pages.push(await preflight({ tasks: ["send-receipt"], cursor: pages.at(-1)!.next }));
+}
+const report = mergePreflightReports(pages);
+if (report.totals.inFlight > 0) {
+  // runs on send-receipt would replay the new body
+}
+```
+
+It reads the environment's queue directory and then each queue shard on the
+page, one grouped query per shard, and never opens a run. `report.shards` is
+the number of shards it read.
 
 ## Waitpoints API
 
@@ -1193,7 +1337,7 @@ for (const task of m.tasks) console.log(task.taskId, task.p50, task.p95);
 | `series` | `RunsSeriesPoint[]` | 24 buckets, oldest first, zero-filled. |
 | `totals` | `Record<RunStatus, number>` | Status counts over the whole window. |
 | `tasks` | `TaskDurationStats[]` | Per-task counts and percentiles, busiest first. |
-| `sampleCap` | `number` | Newest finished runs per task that percentiles may use. |
+| `sampleCap` | `number` | Newest listed finished runs per task that percentiles may use. |
 | `truncated` | `boolean` | `true` when a cap dropped duration samples, so percentiles cover a subset. Counts stay exact. |
 
 ### RunsSeriesPoint
@@ -1201,11 +1345,11 @@ for (const task of m.tasks) console.log(task.taskId, task.p50, task.p95);
 | Name | Type | Description |
 | --- | --- | --- |
 | `at` | `number` | Bucket start in epoch ms. The bucket covers `[at, at + bucketMs)`. |
-| `counts` | `Record<RunStatus, number>` | Runs whose last status change landed in the bucket. |
+| `counts` | `Record<RunStatus, number>` | Runs listed in the bucket, by their status now. |
 | `total` | `number` | Sum of `counts`. |
 
-A run is counted once, in the bucket holding its most recent status change and
-under that status.
+A run is counted once, in the bucket it was listed in (`listedAt`) and under
+its status now.
 
 ### TaskDurationStats
 
@@ -1218,9 +1362,10 @@ under that status.
 | `p95` | `number \| undefined` | 95th percentile execution duration in ms. |
 
 Durations measure execution: the first replay pass to the first terminal
-status, with queue time excluded. Runs that finished before the deployment
-reached storage format v10 have no stamps, so they count in `runs` and stay out
-of `sampled`.
+status, with queue time excluded. They sample finished runs listed in the
+range, so a run still running, or listed before the range, is not in them.
+A run that finished without executing, such as one canceled before it
+started, has no duration, so it counts in `runs` and stays out of `sampled`.
 
 ### metrics.queues
 
@@ -1282,7 +1427,7 @@ import { batches } from "runmill";
 Reads about batches that already exist. Starting one is
 [`batch.trigger`](#batch) or [`batch.triggerAndWait`](#batch).
 
-Since storage format v17 the environment keeps a directory of its batches at
+The environment keeps a directory of its batches at
 `${env}:batchdir:hub`, and `batches.list` reads it. A batch registers itself
 there when it is sealed, and updates its row when it is canceled and again when
 its last member settles. Three things follow.
@@ -1372,7 +1517,7 @@ if (detail?.source === "object") {
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `runs` | `number` | `100` | Member index rows to return with the headline. |
+| `runs` | `number` | `100` | Member index rows to return with the headline, newest listed first, at most 1,000; a larger value throws `EngineError`. Page every member with `runs.list({ batchKey })`. |
 | `since` | `SinceInput` | `"24h"` | How far back to look for member runs, read only when `source` is `index`. Every other batch carries its own stamps and the member window comes from those. |
 | `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
 
@@ -1381,7 +1526,7 @@ if (detail?.source === "object") {
 ```ts
 interface BatchDetail {
   batch: BatchDirectoryRow;
-  /** Member index rows in the window, newest activity first. */
+  /** Member index rows in the window, newest listed first. */
   runs: IndexRow[];
   /** Live state from the batch object. Absent unless `source` is `object`. */
   progress?: BatchProgress;
@@ -1396,7 +1541,7 @@ available:
 | --- | --- |
 | `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
 | `directory` | Retention has pruned the object. The directory row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. The member runs still list while their own retention keeps them. |
-| `index` | A batch from before storage format v15, which registered nothing. The headline is counted from the member index rows inside `since`. |
+| `index` | Neither the object nor a directory row answered: the object was pruned and its row was never written or was trimmed from the directory, which keeps the newest 2,000, or a read of either failed. The headline is counted from the member index rows inside `since`. |
 
 ### BatchProgress
 
@@ -1459,7 +1604,10 @@ type BatchId = `batch_${string}`;
 ```
 
 A TypeID: the prefix `batch_` and a base32-encoded UUIDv7, so ids sort by
-creation time. `isBatchId(value)` narrows an untrusted string.
+creation time. A batch started from inside a task body is the exception: its
+suffix has the same shape but is derived from the run and the call, so a
+retried call names the same batch, and it does not sort by creation time.
+`isBatchId(value)` narrows an untrusted string.
 
 ## Bulk actions API
 
@@ -1482,6 +1630,15 @@ request open for the work. A filter action then pauses at
 proceeds or `bulk.abort` discards it. A selection action skips that pause,
 because its caller already chose the runs.
 
+A target whose call fails with an error the engine treats as transient (one
+that says `retryable` or `overloaded`, a reset or invalidated object, storage
+no longer accessible, or `SQLITE_NOMEM`) is not failed: it stays
+pending, the record names it under `retrying`, and the action backs off,
+waiting as long as the target has been failing, from a second up to a minute.
+A target that has itself been failing for four minutes is recorded `failed` at
+its next failure. Any other error records the target `failed` at once. See
+[Limits: Batches and bulk actions](/docs/reference/limits#batches-and-bulk-actions).
+
 ### bulk.replay
 
 ```ts
@@ -1491,6 +1648,13 @@ bulk.replay(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResul
 Replays every target: each one starts a new run of the same task with the same
 payload and tags, recording the source in `RunSnapshot.replayOf`. The created
 run id is recorded on the member, so `bulk.get` links source to replay.
+
+The replay's run id is derived from the action and the run it replays, so an
+action that acts on a target again, after its object restarted between the
+enqueue and recording the outcome, finds the replay it made rather than making
+a second. That holds while the replay run or its queue item still exists, and
+as long as the task's queue and its shard count are unchanged in between. Two
+actions replaying the same run make two runs.
 
 ```ts
 // A filter: unbounded, and gated on confirmation.
@@ -1511,11 +1675,15 @@ bulk.cancel(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResul
 
 Cancels every target. A run that had already reached a terminal state is skipped
 with the reason `already-terminal`, which is not a failure: the run is stopped,
-which is what was asked. A run id with no object behind it is skipped as
-`run-not-found`, and a run that is still queued and has never been dispatched
-looks the same, because `runs.cancel` reaches those by sweeping every queue
-shard and that costs too much to repeat per target. Every run a filter resolves
-has started, so this only affects a hand-built selection.
+which is what was asked. A run this action canceled itself, on a call whose
+answer was lost and which it therefore sent again, is `done`: the run records
+which action canceled it. A run id with no object behind it, which includes a
+run still queued and never dispatched, gets a cancellation record its first
+dispatch honours, and the target is `done` with `detail:
+"canceled-before-start"`: the cancel is committed, and the run reads as
+canceled once a dispatch reaches it. A run id nothing ever enqueues keeps the
+record until it expires. A replay of a run id with no object is skipped as
+`run-not-found`.
 
 ### BulkTarget
 
@@ -1523,7 +1691,7 @@ has started, so this only affects a hand-built selection.
 type BulkTarget = RunId[] | { filter: BulkFilter };
 
 interface BulkFilter {
-  /** Inclusive updatedAt bounds in epoch ms. Defaults to the last 24 hours. */
+  /** Inclusive listedAt bounds in epoch ms. Defaults to the last 24 hours. */
   since?: number;
   until?: number;
   status?: RunStatus;
@@ -1532,6 +1700,8 @@ interface BulkFilter {
   concurrencyKey?: string;
   scheduleKey?: string;
   batchKey?: BatchId;
+  drifted?: boolean;
+  codeVersion?: string;
 }
 ```
 
@@ -1594,13 +1764,19 @@ interface BulkRecord {
   failed: number;
   /** matched - done - skipped - failed. */
   pending: number;
-  /** Inclusive updatedAt bounds this action swept. Absent for a selection. */
+  /** Inclusive listedAt bounds this action swept. Absent for a selection. */
   resolvedSince?: number;
   resolvedUntil?: number;
   createdAt: number;
   updatedAt: number;
   /** First time the action reached `completed` or `aborted`. */
   finishedAt?: number;
+  /**
+   * The target the action is waiting on while its call keeps failing with a
+   * transient error: since when, and the last error. Absent when nothing is
+   * blocking it.
+   */
+  retrying?: { runId: RunId; since: number; error: { name: string; message: string } };
 }
 ```
 
@@ -1619,6 +1795,8 @@ interface BulkMemberRow {
   state: "pending" | "done" | "skipped" | "failed";
   outcome?: "done" | "skipped" | "failed";
   reason?: "already-terminal" | "run-not-found" | "aborted";
+  /** On a done cancel of a run with no object yet: the record was planted. */
+  detail?: "canceled-before-start";
   error?: { name: string; message: string };
   /** Run a replay created for this target. */
   createdRunId?: RunId;
@@ -1649,8 +1827,9 @@ bulk.confirm(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | und
 ```
 
 Lets a filter action act on what it resolved. Confirming an action that is not
-awaiting confirmation returns its record unchanged, so a double call costs
-nothing.
+awaiting confirmation changes nothing and returns its record, so a double call
+costs nothing: on an action already acting it only restores the alarm if one
+was lost, and never brings forward a tick the action is waiting for.
 
 ### bulk.abort
 
@@ -1663,12 +1842,39 @@ Stops an action.
 Before it acts, this discards it outright: nothing has been touched, so every
 target it resolved is recorded as skipped for the reason `aborted`.
 
-While acting, abort stops the action from issuing new cancels or replays at the
-next target boundary. Operations already issued are not undone: a run that was
+While acting, abort stops the action from issuing new cancels or replays as
+soon as it lands: no target is started after it, and the targets already in
+flight, at most `bulk.actConcurrency`, finish and keep their outcome. Operations
+already issued are not undone: a run that was
 canceled stays canceled and a replay that was enqueued keeps running, because a
 bulk action drives ordinary runs and there is nothing to roll back. Whatever was
 never reached is recorded as skipped, so `done + skipped + failed` still equals
 `matched` however the action ended.
+
+The one exception is a restart of the action's object while targets are in
+flight. It loses what those calls came to, so the targets stay pending, and an
+abort before the next tick records them as `aborted` although their cancel or
+replay may have happened.
+
+### bulk.kick
+
+```ts
+bulk.kick(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | undefined>
+```
+
+Runs one tick of the action now, the tick its alarm would run, and returns the
+record as that tick left it; `undefined` when no action has the id. A tick
+resolves the next slice of a filter or acts on the next chunk of targets, then
+settles and re-arms the alarm.
+
+It is the recovery for an action whose alarm was lost, as a local
+`wrangler dev` restart loses every persisted alarm: the action keeps its place
+and reads as busy with nothing to move it, and one kick restarts it. It is safe
+at any time. A kick that arrives while a tick is running waits for that tick
+and returns its record instead of starting a second one. On an action waiting
+on a failing target (`retrying`) it is one more attempt now, and it cannot
+bring forward the point at which that target is given up on. On an action
+awaiting confirmation or finished it changes nothing.
 
 ### BulkId
 
@@ -1681,11 +1887,17 @@ creation time. `isBulkId(value)` narrows an untrusted string.
 
 ## Dynamic schedules
 
-Dynamic schedules attach a recurrence and payload to an existing task at
-runtime. `externalId` is unique within an environment. Creating the same id
-again updates the schedule. Each tick enqueues the stored payload. These
-methods read the Worker environment from `withRunmill` or `opts.env` and throw
-if neither exists.
+Dynamic schedules attach a recurrence and a payload to an existing task at
+runtime. `id` is the schedule's key, unique within its task and environment;
+creating with an `id` that exists updates that schedule. `externalId` is an
+optional owner label that many schedules can share. Each tick enqueues the
+stored payload. These methods read the Worker environment from `withRunmill`
+or `opts.env` and throw if neither exists. See
+[Dynamic schedules](/docs/concepts/schedules#dynamic-schedules) for the
+model and an example.
+
+`get`, `pause`, `resume` and `delete` take a task handle or a task id
+string. A call without `id` throws an `EngineError` that asks for it.
 
 ### schedules.create
 
@@ -1693,17 +1905,26 @@ if neither exists.
 schedules.create<P>(
   handle: TaskHandle<P, unknown>,
   opts: DynamicScheduleOptions<P>
-): Promise<DynamicSchedule>
+): Promise<DynamicScheduleDetail<P>>
 ```
 
-Creates a schedule or updates the schedule with the same `externalId`, then
-activates it. The call throws unless you pass exactly one of `cron` or `every`.
+Creates a schedule, or replaces the one with the same `id`. Every option is
+replaced by what this call passes, except `active`: left unset, an existing
+schedule keeps its paused or active state, and a new one is active. Returns
+the schedule as `schedules.get` would.
+
+Throws `EngineError` unless you pass exactly one of `cron` or `every`, when
+`every` is shorter than the instance's `schedules.minInterval`, and when
+`tags` or `concurrencyKey` break a trigger's limits. A task with a `schema`
+validates the payload here and throws `PayloadValidationError`.
 
 ```ts
 await schedules.create(sendDigest, {
-  externalId: `digest-${userId}`,
+  id: `digest-${userId}`,
+  externalId: userId,
   every: "1d",
   payload: { userId },
+  concurrencyKey: userId,
 });
 ```
 
@@ -1711,49 +1932,158 @@ await schedules.create(sendDigest, {
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `externalId` | `string` | required | Environment-scoped key. Creating the same key updates the schedule. |
+| `id` | `string` | required | Key, unique within the task and environment. Creating the same `id` updates the schedule. |
+| `externalId` | `string` | none | Owner label. Not unique. `schedules.list({ externalId })` returns every schedule with it. Omitting it on an update clears it. |
 | `cron` | `string` | none | Cron expression. Pass exactly one of `cron` or `every`. |
-| `every` | `DurationInput` | none | Interval. Pass exactly one of `cron` or `every`. |
+| `every` | `DurationInput` | none | Interval, at least `schedules.minInterval` (one minute by default). Pass exactly one of `cron` or `every`. |
 | `timezone` | `string` | UTC | Timezone for cron evaluation. |
 | `payload` | `P` | required | Value the task receives on every tick. SuperJSON preserves its data types. |
+| `active` | `boolean` | keep, or `true` when new | `false` pauses the schedule, or creates it paused. `true` resumes it. |
+| `tags` | `string[]` | none | Tags on every run the schedule creates. At most 10, each 1 to 128 characters. |
+| `concurrencyKey` | `string` | none | Concurrency key on every run the schedule creates, 1 to 128 characters. Pass the owner's id to give each owner its own lane. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
+
+### schedules.update
+
+```ts
+schedules.update<P>(
+  task: TaskHandle<P, unknown>,
+  changes: {
+    id: string;
+    externalId?: string | null;
+    cron?: string;
+    every?: DurationInput;
+    timezone?: string | null;
+    payload?: P;
+    active?: boolean;
+    tags?: string[];
+    concurrencyKey?: string | null;
+    env?: unknown;
+  }
+): Promise<DynamicScheduleDetail<P>>
+```
+
+Changes the fields given and keeps the rest, in one step of the schedule's
+object, so two updates of different fields both land. `null` clears
+`externalId`, `timezone` and `concurrencyKey`. Passing `cron` or `every`
+replaces the recurrence, whichever kind the schedule had. Each field is
+checked as `create` checks it. The next tick is kept unless the recurrence or
+the time zone changes, or `active: true` resumes the schedule. Throws
+`ScheduleNotFoundError` (an `EngineError`) when there is no schedule with
+that `id`.
 
 ### schedules.get
 
 ```ts
-schedules.get(
-  handle: TaskHandle<never, unknown> | TaskHandle<any, any>,
-  opts: { externalId: string; env?: unknown }
-): Promise<DynamicSchedule | undefined>
+schedules.get<P = unknown>(
+  task: TaskHandle<any, any> | string,
+  opts: { id: string; env?: unknown }
+): Promise<DynamicScheduleDetail<P> | undefined>
 ```
 
-`schedules.get` returns `undefined` when the schedule was deleted or never
-created.
+Returns `undefined` when the schedule was deleted or never created.
+
+### schedules.list
+
+```ts
+schedules.list(opts?: SchedulesListOptions): Promise<SchedulesPage>
+
+interface SchedulesListOptions {
+  externalId?: string;                       // one owner's schedules
+  task?: TaskHandle<any, any> | string;      // one task's schedules
+  limit?: number;                            // 1 to 500, default 100
+  cursor?: string;                           // from the previous page
+  env?: unknown;
+}
+
+interface SchedulesPage {
+  schedules: DynamicSchedule[];
+  cursor?: string;                           // absent on the last page
+}
+```
+
+Pages dynamic schedules in task id order, then schedule id order. With
+`externalId` it reads that owner's directory alone; without it, a page from
+each of the sixteen directory shards, merged. A row created after the
+cursor's position appears on a later page, and no row is returned twice. The
+rows carry no payload. A cursor this API did not return, or a `limit` out of
+range, throws `EngineError`.
+
+### schedules.pause and schedules.resume
+
+```ts
+schedules.pause<P = unknown>(
+  task: TaskHandle<any, any> | string,
+  opts: { id: string; env?: unknown }
+): Promise<DynamicScheduleDetail<P> | undefined>
+
+schedules.resume<P = unknown>(
+  task: TaskHandle<any, any> | string,
+  opts: { id: string; env?: unknown }
+): Promise<DynamicScheduleDetail<P> | undefined>
+```
+
+A paused schedule fires nothing, and the ticks it would have fired are not
+reported as missed. `resume` schedules the next tick after now. Both return
+`undefined` when there is no schedule with that `id`, and change nothing when
+the schedule is already in the asked-for state.
 
 ### schedules.delete
 
 ```ts
 schedules.delete(
-  handle: TaskHandle<never, unknown> | TaskHandle<any, any>,
-  opts: { externalId: string; env?: unknown }
+  task: TaskHandle<any, any> | string,
+  opts: { id: string; env?: unknown }
 ): Promise<boolean>
 ```
 
-Returns whether a schedule existed to delete.
+Returns whether a schedule existed to delete. The schedule stops at once and
+leaves the listings as soon as its directories accept the removal, which it
+retries until they do.
 
 ### DynamicSchedule
 
 ```ts
 interface DynamicSchedule {
-  externalId: string;
+  id: string;
   taskId: string;
+  externalId?: string;
   active: boolean;
   cron?: string;
+  every?: string;     // the interval as create takes it back, such as "1h"
   everyMs?: number;
   timezone?: string;
-  nextRunAt?: Date;
+  nextRunAt?: Date;   // undefined while paused
+  createdAt: Date;
+  updatedAt: Date;    // last create, update, pause or resume
+}
+
+interface DynamicScheduleDetail<P = unknown> extends DynamicSchedule {
+  payload: P;
+  tags: string[];
+  concurrencyKey?: string;
+  lastScheduledAt?: Date; // when the last tick that fired was scheduled for
 }
 ```
+
+A list row's `nextRunAt` is worked out from the recurrence when the list is
+read; `get` reports the time the schedule's alarm is set for.
+
+### ScheduleInfo
+
+```ts
+interface ScheduleInfo {
+  id: string;               // dynamic schedule id, or a code-defined schedule's id
+  key: string;              // runs.list({ scheduleKey }) value: the id, or "<task id>::<id>"
+  externalId?: string;
+  scheduledAt: Date;        // the tick this run is for
+  lastScheduledAt?: Date;   // the tick before it that fired
+  timezone?: string;
+}
+```
+
+`ctx.schedule` on a run a schedule created, dynamic or code-defined.
+`undefined` on any other run.
 
 ## Public tokens
 
@@ -1881,9 +2211,8 @@ A second call while a walk is running returns that walk's handle with
 walk finished starts a fresh one, which is safe: every step is idempotent, so a
 walk over an environment that is already mostly empty costs only what is left.
 
-Two limits are worth stating plainly. Runs whose last status change falls
-outside `since`, and the token objects of runs that retention already removed,
-are not found; they age out on their own retention periods. And "destroy" means
+Two limits are worth stating plainly. Runs listed before `since`, and the
+token objects of runs that retention already removed, are not found; they age out on their own retention periods. And "destroy" means
 emptying stored state: Cloudflare has no API for deleting an object identity, so
 the objects survive as empty ones that never bill until something addresses them
 again. The destroyer is the one object left holding anything, because it is the
@@ -2017,9 +2346,10 @@ interface DestroyCounts {
 }
 ```
 
-Each count is the number of Durable Objects that held state and were wiped,
-except `indexBuckets`, which counts every index object in the walked window
-whether or not it held rows.
+Each count is the number of Durable Objects that held state and were wiped.
+An index object whose hour the window covers is wiped. A tag object, or an
+index object that a window edge falls in, loses only the rows listed in the
+window, and is wiped only when no row is left.
 
 ## Errors and types re-exported from @runmill/engine
 
@@ -2075,9 +2405,28 @@ class EngineError extends Error {
 conflicting queue concurrency values, or a `queue()` without a name. Runmill
 does not retry these errors.
 
+### ReplayPayloadUnavailableError
+
+```ts
+class ReplayPayloadUnavailableError extends EngineError {
+  readonly name = "ReplayPayloadUnavailableError";
+}
+```
+
+`runs.replay` throws this error when the source run's payload is kept in R2
+and cannot be read: the object is gone, or the deployment has no `payloads`
+option. No run is started. A replay with a `payload` option of its own still
+works. Over HTTP the replay route answers `409`.
+
 ### queryRuns
 
 ```ts
+function queryRunsPage(
+  ns: DurableObjectNamespace,
+  query: RunsQuery,
+  config?: IndexConfig
+): Promise<{ runs: IndexRow[]; next?: RunsCursor }>
+
 function queryRuns(
   ns: DurableObjectNamespace,
   query: RunsQuery,
@@ -2085,18 +2434,25 @@ function queryRuns(
 ): Promise<IndexRow[]>
 ```
 
-Queries the sharded run index. It reads each time bucket and shard in
-the requested window, removes duplicate rows, sorts by `updatedAt` descending,
-and applies `limit`, which defaults to 100. It throws `EngineError` if the
-window spans more than 1,024 bucket and shard combinations. `runs.list`
-provides the same rows without requiring a namespace and index configuration.
+`queryRunsPage` reads one page of the sharded run index: newest bucket first,
+duplicate rows removed, sorted by `listedAt` descending, at most `limit` rows
+(100 by default). It reads at most 800 index objects (or
+`config.maxQueryTargets`), which keeps one request inside the 1,000 Durable
+Object calls it can count on (see
+[Limits](/docs/reference/limits#fan-out-on-a-single-request)), and returns
+`next` when the page is full or the budget ran out first; pass it as `after`.
+`queryRuns` returns the rows of one page and throws `EngineError` when the
+budget ran out before the page filled. Pass the `index` you gave
+`createRunmill` as `config`: without it the default layout is read, which
+misses rows written under any other layout. `runs.list` provides the same
+pages without requiring a namespace and index configuration.
 
 ### RunsQuery
 
 ```ts
 interface RunsQuery {
   env: string;
-  /** Window over updated_at, epoch ms (virtual time). */
+  /** Window over listedAt, epoch ms (virtual time). */
   since: number;
   until: number;
   status?: RunStatus;
@@ -2116,7 +2472,13 @@ interface IndexRow {
   status: RunStatus;
   queue?: string;
   errorName?: string;
+  /** When the run was triggered. */
   createdAt: number;
+  /**
+   * When the run first entered the listing, fixed from then on. Listings
+   * are ordered by it and `since`/`until` bound it.
+   */
+  listedAt: number;
   updatedAt: number;
   /** First replay pass. Absent for a run that never executed. */
   startedAt?: number;
@@ -2124,13 +2486,17 @@ interface IndexRow {
   finishedAt?: number;
   /** Batch that started the run. Absent for a run no batch trigger started. */
   batchKey?: BatchId;
+  /** True when the run has recorded replay drift. */
+  drifted?: boolean;
+  /** Code version id of the run's latest pass, when it reported one. */
+  codeVersion?: string;
+  /** Tag of that version, when the Worker deploy set one with `--tag`. */
+  codeTag?: string;
 }
 ```
 
-`startedAt` and `finishedAt` arrived with storage format v10 and feed the
-duration percentiles in `metrics.runs`. Rows an older engine wrote leave both
-unset. `batchKey` arrived with v14 and backs `runs.list({ batchKey })` and the
-`batches` namespace, so a row an older engine wrote belongs to no batch.
+`startedAt` and `finishedAt` feed the duration percentiles in `metrics.runs`.
+`batchKey` backs `runs.list({ batchKey })` and the `batches` namespace.
 
 ### RunStatus
 
@@ -2162,7 +2528,7 @@ interface RunSnapshot {
   error?: SerializedError; // { name, message, stack? }
   runAttempts: number;
   steps: MemoEntry[];
-  /** SuperJSON-encoded values by key (metadata.set/append). */
+  /** SuperJSON-encoded values by key (metadata.set/append), keys in sorted order. */
   metadata: Record<string, string>;
   /** Trigger-time tags. */
   tags: string[];
@@ -2172,8 +2538,90 @@ interface RunSnapshot {
   replayOf?: string;
   /** Batch that started this run, set by a `batch.triggerAndWait` call. */
   batchId?: BatchId;
+  /**
+   * Code each pass ran on: the Worker version (with the version metadata
+   * binding) or an app's deployment id. Absent when no pass reported one.
+   */
+  version?: {
+    started?: CodeVersion; // first pass
+    latest?: CodeVersion;  // most recent pass
+    /** Each pass where the version changed, oldest first. */
+    history: { pass: number; at: number; version?: CodeVersion }[];
+  };
+  /** Replay drift findings, oldest first. Absent when no pass drifted. */
+  drift?: RunDriftRecord[];
+  /**
+   * Present while the run is `pending-version`: when it parked. Its queue
+   * shard checks for the task, so the run has no check time of its own.
+   */
+  pendingVersion?: RunPendingVersionInfo;
+  /**
+   * Replay passes that ended without settling, oldest first, at most the
+   * latest 10. Absent for a run with none.
+   */
+  interrupted?: RunInterruptedPass[];
+}
+
+interface RunPendingVersionInfo {
+  since: number;
+}
+
+interface RunInterruptedPass {
+  pass: number;
+  /** Body attempt the pass ran in. */
+  attempt: number;
+  /** When the pass opened. */
+  startedAt: number;
+  /**
+   * When it was first found cut off: by a read of the run, by the next pass
+   * opening, or by the write that ended the run.
+   */
+  foundAt: number;
 }
 ```
+
+A pass is interrupted when it ended without settling. Most often the run's
+object was reset while it ran (a deploy, an eviction, a crash) or the app
+running it went away; an error in the engine before the settle leaves one too.
+See
+[Interrupted passes](/docs/concepts/observability#interrupted-passes).
+
+```ts
+interface CodeVersion {
+  /** Worker version id, or the app's deployment id. */
+  id: string;
+  /** Version tag from `wrangler deploy --tag`, when one was set. */
+  tag?: string;
+  source: "worker" | "app";
+  /** App name, for `source: "app"`. */
+  app?: string;
+}
+
+interface RunDriftRecord {
+  kind: "reordered" | "missing";
+  /** Step and wait ids involved, at most 20. */
+  stepIds: string[];
+  /** How many there were in all. */
+  count: number;
+  /** Pass that first saw it, and the latest pass that saw it again. */
+  pass: number;
+  lastPass: number;
+  at: number;
+  /** Code version that pass ran on. */
+  version?: CodeVersion;
+  /**
+   * Code version the run ran on before its latest version change up to that
+   * pass, so a finding first seen a few passes after a deploy is still
+   * blamed on it. Equal to `version` when the run had run on one version only.
+   */
+  previousVersion?: CodeVersion;
+}
+```
+
+See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) for what each
+kind means, and [Deploying](/docs/guides/deploy#deploying-under-running-runs)
+for the binding that records versions. A run keeps at most 20 drift findings
+and 50 version changes.
 
 At this level, `output` and `metadata` values are SuperJSON strings.
 `RunHandle.result()`, `decodeRun` from `runmill/client`, and the React hooks
@@ -2200,10 +2648,15 @@ interface TaskContext<Env = unknown> {
   env: Env;                   // Worker environment
   run: RunInfo;               // current run details
   environment: EnvironmentInfo; // current Runmill environment
+  schedule?: ScheduleInfo;    // the tick, on runs a schedule created
   logger: LoggerApi;
   metadata: MetadataApi;
   stream(name: string, source: StreamSource): Promise<number>;
-  triggerAndWait(taskId: string, payload: unknown): Promise<ChildResult>;
+  triggerAndWait(
+    taskId: string,
+    payload: unknown,
+    options?: { idempotencyKey?: string }
+  ): Promise<ChildResult>;
   batchTriggerAndWait(
     items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
   ): Promise<BatchResult<unknown>>;

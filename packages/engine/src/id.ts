@@ -2,7 +2,10 @@
 // lowercase type prefix, an underscore, and a UUIDv7 in Crockford base32. The
 // prefix makes an id self-describing wherever it appears (logs, URLs, support
 // requests), and the UUIDv7 suffix sorts ids of the same type by creation
-// time at millisecond granularity. Implemented here rather than via the
+// time at millisecond granularity. The derived ids below
+// (a run's batches, its `triggerAndWait` children, and the children it starts
+// with `trigger`) keep the shape and give up that ordering; see
+// `deriveBatchId`. Implemented here rather than via the
 // typeid-js package because its transitive ESM imports do not resolve under
 // vitest-pool-workers, which runmill/test users depend on.
 
@@ -100,7 +103,9 @@ export function newBatchId(): BatchId {
 
 /**
  * Derive the batch id one logical spawn uses, from the run that made the call
- * and the memo key of the step that makes it.
+ * and the memo key of the step that makes it. That key names the call by its
+ * members (see `spawnMemoKey`), not by its place in the body, so branches that
+ * reach their batch calls in another order still each derive their own id.
  *
  * A batch trigger is a step, and a step that throws is retried. Minting a fresh
  * id per attempt means an attempt whose seal landed but whose response was lost
@@ -131,8 +136,109 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
   // The prefix keeps this derivation from ever colliding with some other use of
   // a SHA-256 over the same two values, and gives the scheme a version to move
   // if the inputs ever change.
-  const input = new TextEncoder().encode(`runmill/batch/v1\n${runId}\n${memoKey}`);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+  return `batch_${await derivedSuffix(`runmill/batch/v1\n${runId}\n${memoKey}`)}`;
+}
+
+/**
+ * Derive the run id of one child a `triggerAndWait` starts, from the run that
+ * made the call, the child's task, the memo key of its `$spawn` step, and the
+ * child's position in that spawn. That key names the call by its key or its
+ * payload (see `spawnMemoKey`), not by its place in the body. A run an older
+ * engine recorded keeps the position key it was recorded under.
+ *
+ * The spawn's memo entry is written after the queue answers. A reply lost on
+ * the way back, or a reset of the parent before the write, sends the next
+ * pass into the same spawn with nothing recorded. A minted id made that a
+ * second child, and the first one ran on with nobody waiting for it. A
+ * derived id makes the second spawn ask for the run that already exists, and
+ * the queue's `child:<runId>` key answers it with that run. The task id is
+ * part of the input so a spawn that a deploy pointed at another task can never
+ * be answered with the old task's run.
+ *
+ * The inputs are the ones `deriveBatchId` uses, for the same reasons, and the
+ * suffix is shaped the same way, so the result is an ordinary run id
+ * everywhere: `isRunId` accepts it and it names a Durable Object. What it
+ * gives up is the creation-time ordering of a minted id. Nothing reads time
+ * out of a run id: the index buckets and orders by `listed_at`, the time the
+ * run was first listed, breaks ties in one millisecond by id, and shards by a
+ * hash of the id.
+ */
+export async function deriveChildRunId(
+  parentRunId: string,
+  taskId: string,
+  memoKey: string,
+  position: number
+): Promise<RunId> {
+  return `run_${await derivedSuffix(
+    `runmill/child/v2\n${parentRunId}\n${taskId}\n${memoKey}\n${position}`
+  )}`;
+}
+
+/**
+ * Derive the run id of a child a task body starts with `trigger`, from the
+ * run whose memo records the call, the child's task, and the call's child key.
+ *
+ * The child key is what the executor hands the call (see `recordTrigger`):
+ * the call's scope (the run body, or the memo key of the step it is inside)
+ * and its identity there, which is the caller's idempotency key or the
+ * payload's digest and the call's occurrence among identical calls. Every
+ * pass, and every attempt of a step, that makes the same call derives the
+ * same id, so a call whose reply was lost, or whose run reset before the memo
+ * recorded it, asks the queue for the run that already exists instead of a
+ * second one. The task id is part of the input, so calls of two tasks never
+ * derive the same id, whatever keys they hold.
+ *
+ * The prefix differs from `deriveChildRunId`'s so a trigger and a
+ * `triggerAndWait` never derive the same id.
+ */
+export async function deriveTriggeredRunId(
+  parentRunId: string,
+  taskId: string,
+  childKey: string
+): Promise<RunId> {
+  return `run_${await derivedSuffix(`runmill/trigger/v2\n${parentRunId}\n${taskId}\n${childKey}`)}`;
+}
+
+/**
+ * Derive the run id a bulk replay gives the replay of one target, from the
+ * action and the run it replays.
+ *
+ * A bulk action records a target's outcome after the replay's enqueue
+ * answers. A reset of the action's object between the two leaves the target
+ * pending, and the next tick acts on it again. A minted id made that a second
+ * replay of the same run. A derived id makes the repeat name the run that
+ * already exists: its queue item is ignored as a repeat while the shard still
+ * holds it (`INSERT OR IGNORE` on the run id), and once the run has settled
+ * a repeated start is answered by the run object that holds it, which starts
+ * nothing. So one target makes one run however often it is acted on, with no
+ * deduplication key and no write beyond the repeat itself.
+ *
+ * An action holds each run at most once, so the pair names one target. Two
+ * actions replaying the same run derive different ids and make two runs,
+ * which is what two actions ask for.
+ *
+ * The protection is the queue item and the run object, and it lasts as long
+ * as one of them does. Once retention has pruned the replay run and its item
+ * is gone, a repeat finds nothing under the id and starts it again. A repeat
+ * follows the reset that caused it by a tick, or by the backoff of a callee
+ * in trouble (minutes), so this needs a retention shorter than that. It also
+ * assumes the task's queue and its shard count are the same on both
+ * attempts, since the shard is computed from them: a change in between sends
+ * the repeat to a shard that holds no item for the id, which admits it as a
+ * second item for the same run. Neither is guarded by a row of its own, which
+ * would cost a write per replay to cover a reset inside a tick.
+ *
+ * The prefix differs from the other derivations', so no other call derives
+ * the same id. The suffix is shaped as theirs are, and gives up the same
+ * creation-time ordering, which nothing reads (see `deriveChildRunId`).
+ */
+export async function deriveBulkReplayRunId(bulkId: string, sourceRunId: string): Promise<RunId> {
+  return `run_${await derivedSuffix(`runmill/bulk-replay/v1\n${bulkId}\n${sourceRunId}`)}`;
+}
+
+/** 128 bits of SHA-256 over `input`, shaped as a TypeID suffix. */
+async function derivedSuffix(input: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)));
   const bytes = digest.slice(0, 16);
   // The leading base32 character is the top three bits of the first byte, so it
   // lands in `[0-7]` on its own. These two writes only restore the version and
@@ -140,7 +246,7 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
   // sixteen arbitrary bytes wearing the same encoding.
   bytes[6] = (bytes[6]! & 0x0f) | 0x70;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  return `batch_${encodeSuffix(bytes)}`;
+  return encodeSuffix(bytes);
 }
 
 /** Mints a bulk action id, `bulk_` followed by a base32 UUIDv7. */

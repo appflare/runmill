@@ -48,16 +48,18 @@ lib/
   workload.ts               phases that steer where the kill lands
   invariants.ts             convergence waiting, the sweep, and recovery levers
   state.ts                  reads the .sqlite files directly
+  paths.ts                  the repository root and the scratch directory
 control-alarm.ts            does the kill kill workerd; do alarms survive
 control-touch.ts            which call revives which stuck object
 campaign-a.ts               kill and restart convergence
-campaign-b.ts               upgrade mid-flight, v17 to v18 and back
 campaign-c.ts               retention vacuum under restart pressure
 ```
 
 The fixture app runs in open mode (`RUNMILL_ENV=dev`, no `RUNMILL_API_KEY`), so
-the driver sends no credentials. State always lives under `/tmp`, never in the
-repo, via `--persist-to`.
+the driver sends no credentials. State always lives in a scratch directory,
+never in the repo, via `--persist-to`: `RUNMILL_DUR_DIR`, or `/tmp/runmill-dur`
+without it. The tools find the repository from their own location, so they run
+from any checkout.
 
 ## Running
 
@@ -65,7 +67,8 @@ Run one at a time. Each drives `workerd`, and two at once will fight over CPU
 and produce timing artifacts that look like findings.
 
 ```bash
-cd /home/mendy/runmill
+# From the repository root. Scratch state goes to $RUNMILL_DUR_DIR
+# (default /tmp/runmill-dur), shown below as $DUR.
 
 # Controls. Run these first; they decide how to read everything else.
 bun packages/runmill/durability/control-alarm.ts     # ~2 min
@@ -74,20 +77,12 @@ bun packages/runmill/durability/control-touch.ts     # ~6 min
 # A: kill and restart convergence, 5 cycles at varied kill points.
 bun packages/runmill/durability/campaign-a.ts --cycles=5 --port=8830 --fresh
 #   --cycles=N  --port=N  --state=DIR  --out=DIR  --seed=N  --fresh
-#   Artifacts: /tmp/runmill-dur/campaign-a/{results.json,driver.log,wrangler.log}
+#   Artifacts: $DUR/campaign-a/{results.json,driver.log,wrangler.log}
 #   Exit code is non-zero when any HARD violation fired.
-
-# B: upgrade mid-flight. Needs the old worktree first.
-git worktree add /tmp/runmill-old 152392c9
-(cd /tmp/runmill-old && bun install)
-bun packages/runmill/durability/campaign-b.ts
-#   Artifacts: /tmp/runmill-dur/campaign-b/{results.json,driver.log,old-1.log,new-1.log,old-2.log}
-#   Copies app/ into the old worktree itself; nothing to do by hand.
-git worktree remove --force /tmp/runmill-old
 
 # C: retention vacuum under restart pressure.
 bun packages/runmill/durability/campaign-c.ts
-#   Artifacts: /tmp/runmill-dur/campaign-c/{results.json,driver.log,w.log}
+#   Artifacts: $DUR/campaign-c/{results.json,driver.log,w.log}
 ```
 
 ## Campaign A
@@ -141,36 +136,6 @@ persisted alarm after a restart, so under this harness the recovery paths above
 still need something to arm the first alarm. What changed is that the recovery
 exists at all, and that the run and batch cases now have one.
 
-## Campaign B
-
-Builds mid-flight state on the checkpoint engine (storage v17), kills it, and
-brings up HEAD (v18) on the same state directory.
-
-**The campaign is void unless both builds address the same objects**, so that
-is checked from disk before anything else. `wrangler dev --persist-to DIR`
-stores objects at `DIR/v3/do/<worker-name>-<class-name>/<id>.sqlite`, so two
-builds share objects exactly when they agree on the Worker name and the class
-name. Both configs say `runmill-durability` and `Runmill`. The campaign asserts
-that exactly one namespace directory exists after both builds have run, that
-HEAD created no second directory, and that HEAD can read a run the old engine
-created. If any of those fail it reports the campaign void rather than
-continuing.
-
-The fixture app is copied into the old worktree verbatim. That is safe because
-the SDK surface did not move between the checkpoint and HEAD: the diff over
-`packages/runmill/src` touches only `src/test/index.ts`, which the fixture does
-not import.
-
-Migration evidence comes from the SQLite files, not from a log line. Every
-engine object carries `_rm_meta` with `format_version`, `do_role`, and
-`do_key`, so the campaign snapshots every object before the upgrade, again at
-the new engine's boot, and again after touching everything, and diffs the
-versions.
-
-Phase 3 puts the old engine back on the migrated storage to exercise
-`ensureFormat`'s reject-newer contract, records verbatim what it does to each
-probe, and then re-reads the files to confirm the refusal changed nothing.
-
 ## Campaign C
 
 Uses the short-retention entry point (completed 20s, failed 25s) so the vacuum
@@ -183,8 +148,17 @@ both directions:
 - the index row gone but storage remains, an orphan nothing can find, which is
   why the campaign reads the SQLite files instead of trusting the API.
 
-A late group of runs seeded after the kills must survive, which is what
-separates "retention works" from "everything vanished".
+A late group of runs seeded after the kills must still be readable once it has
+finished and before its retention is due, which is what separates "retention
+works" from "everything vanished". After the vacuum, with the process alive
+throughout, the same group should be gone.
+
+Whether the early runs were pruned (`retention-pruned-early`) is **not
+meaningful locally**, and the campaign says so in the finding. The kills drop
+their prune alarms (see above), and touching a run does not re-arm retention
+once its duty list is empty: `#reDriveDuties` returns early on a run that owes
+nothing. So under local dev an early run may be pruned or not for reasons that
+say nothing about the engine.
 
 ## Adding a phase or an invariant
 

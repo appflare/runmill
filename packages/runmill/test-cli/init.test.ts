@@ -35,6 +35,8 @@ describe("runmill init", () => {
     expect(config.compatibility_flags).toContain("nodejs_compat");
     expect(config.durable_objects.bindings).toEqual([{ name: "RUNMILL", class_name: "Runmill" }]);
     expect(config.migrations).toEqual([{ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] }]);
+    // Runs record which Worker version each pass ran on through this binding.
+    expect(config.version_metadata).toEqual({ binding: "CF_VERSION_METADATA" });
 
     // Without src/, scaffold under jobs/.
     expect(existsSync(join(dir, "jobs/example.ts"))).toBe(true);
@@ -66,6 +68,39 @@ describe("runmill init", () => {
     const after = JSON.parse(readFileSync(join(dir, "wrangler.jsonc"), "utf8"));
     expect(after.durable_objects.bindings).toHaveLength(1);
     expect(after.migrations).toHaveLength(1);
+    expect(after.version_metadata).toEqual({ binding: "CF_VERSION_METADATA" });
+  });
+
+  it("adds version metadata to a config that has everything else", () => {
+    const dir = project({
+      "wrangler.jsonc": JSON.stringify({
+        name: "my-app",
+        compatibility_flags: ["nodejs_compat"],
+        durable_objects: { bindings: [{ name: "RUNMILL", class_name: "Runmill" }] },
+        migrations: [{ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] }],
+      }),
+    });
+    const out = run(dir, "init");
+    expect(out).toContain("updated wrangler.jsonc");
+    const config = JSON.parse(readFileSync(join(dir, "wrangler.jsonc"), "utf8"));
+    expect(config.version_metadata).toEqual({ binding: "CF_VERSION_METADATA" });
+  });
+
+  it("leaves a version metadata binding under another name and says so", () => {
+    const dir = project({
+      "wrangler.jsonc": JSON.stringify({
+        name: "my-app",
+        compatibility_flags: ["nodejs_compat"],
+        durable_objects: { bindings: [{ name: "RUNMILL", class_name: "Runmill" }] },
+        migrations: [{ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] }],
+        version_metadata: { binding: "VERSION" },
+      }),
+    });
+    const out = run(dir, "init");
+    expect(out).toContain('binds version metadata as "VERSION"');
+    expect(out).toContain('versionBinding: "VERSION"');
+    const config = JSON.parse(readFileSync(join(dir, "wrangler.jsonc"), "utf8"));
+    expect(config.version_metadata).toEqual({ binding: "VERSION" });
   });
 
   it("preserves a commented config and writes a proposed file", () => {

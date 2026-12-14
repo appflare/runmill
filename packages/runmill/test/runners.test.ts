@@ -5,12 +5,20 @@
  * so the pool, the executor socket on the run object, placement by
  * capacity, and loss all run end to end in one isolate.
  */
-import { env, SELF } from "cloudflare:test";
+import { env, runInDurableObject, SELF } from "cloudflare:test";
 import superjson from "superjson";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { RunSnapshot, RunTrace, RunnerInstance } from "@runmill/engine";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  chaosFaults,
+  chaosMethodCounts,
+  queueDOName,
+  runDOName,
+  setChaosInjector,
+  tokenDOName,
+  type RunId,
+  type RunSnapshot, type RunTrace, type RunnerInstance } from "@runmill/engine";
 import { connect, type Runner, type RunnerSocket } from "../src/runner";
-import { appControl, gpuTask } from "./fixtures/worker";
+import { appControl, gpuHold, gpuQueued, gpuTask } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -42,7 +50,9 @@ async function selfSocket(url: string): Promise<RunnerSocket> {
 }
 
 const runners: Runner[] = [];
-function startRunner(over: { instance?: string; capacity?: number } = {}): Runner {
+function startRunner(
+  over: { instance?: string; capacity?: number; tasks?: Record<string, unknown>; residentWaits?: false } = {}
+): Runner {
   const runner = connect({
     tasks: { gpuTask },
     app: "gpu",
@@ -83,8 +93,8 @@ async function waitRunners(ok: (list: RunnerInstance[]) => boolean, what: string
   }
 }
 
-const trigger = async (payload: unknown) => {
-  const res = await api("/api/tasks/gpu-task/trigger", { method: "POST", body: JSON.stringify({ payload }) });
+const trigger = async (payload: unknown, taskId = "gpu-task") => {
+  const res = await api(`/api/tasks/${taskId}/trigger`, { method: "POST", body: JSON.stringify({ payload }) });
   expect(res.status).toBe(200);
   return ((await res.json()) as { runId: string }).runId;
 };
@@ -162,6 +172,29 @@ describe("a connected runner", () => {
     expect(done.session).toMatchObject({ instance: "gpu-late", pass: 1 });
   });
 
+  it("calls no pass cut off that only waited at the pool for a runner", async () => {
+    // No runner is connected: each pass waits at the pool until its leash
+    // runs out, is marked lost, and the next pass waits in its place. None
+    // of them ran any code.
+    const runId = await trigger({ n: 6 });
+    await waitRun(runId, (r) => r.session?.state === "queued", "queued");
+    const run = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName("sdktest", runId as RunId))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+    for (const pass of [2, 3, 4]) {
+      await run.advanceClock(11 * 60_000);
+      await waitRun(runId, (r) => r.session?.pass === pass && r.session.state === "queued", `pass ${pass} queued`);
+    }
+    expect((await waitRun(runId, () => true, "read")).interrupted).toBeUndefined();
+    const runner = startRunner({ instance: "gpu-leash" });
+    await runner.ready();
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(done.interrupted).toBeUndefined();
+    const trace = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace?: RunTrace } & RunTrace;
+    const spans = (trace.trace ?? trace).spans;
+    expect(spans.filter((s) => s.kind === "interrupted")).toEqual([]);
+  });
+
   it("gives a lost pass to the next runner", async () => {
     const dying = startRunner({ instance: "gpu-dying" });
     await dying.ready();
@@ -191,5 +224,151 @@ describe("a connected runner", () => {
       headers: { Upgrade: "websocket" },
     });
     expect(missing.status).toBe(401);
+  });
+});
+
+describe("a connected runner's pass on a queue", () => {
+  const DO_ENV = "sdktest";
+  const num = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
+  const doStub = (name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name));
+  const itemOf = (runId: string) =>
+    runInDurableObject(doStub(queueDOName(DO_ENV, "gpu-solo")), async (_i, state) => {
+      const row = state.storage.sql
+        .exec(`SELECT state, dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
+        .toArray()[0];
+      return row === undefined ? undefined : { state: String(row.state), lease: num(row.dispatch_lease)! };
+    });
+  const passLeaseOf = (runId: string) =>
+    runInDurableObject(doStub(runDOName(DO_ENV, runId as RunId)), async (_i, state) => {
+      // The run record, in the run object's key-value storage.
+      const v = state.storage.kv.get<{ passLease?: string }>("run")?.passLease;
+      return v === undefined || v === null ? undefined : Number(String(v).split(":")[1]);
+    });
+
+  it("serves the re-dispatch of a pass that outlived its lease, and parks under that lease", async () => {
+    // The fixture's lease is one second, and the step holds the pass for
+    // three, so the queue's watchdog re-dispatches the run while the runner
+    // still has it. The live session serves the re-dispatch and takes its
+    // lease (`#remotePass`), so the park that follows lands. Under the old
+    // lease the queue would set the park aside as a late copy, keep the item
+    // executing, and run the waiting run again when the new lease ran out.
+    // The lost-dispatch sweep's question would hand the session the lease
+    // too, so it fails here: only the dispatch can.
+    const warn = vi.spyOn(console, "warn");
+    const expired = (runId: string) =>
+      warn.mock.calls.filter((c) => String(c[0]).includes(`lease for ${runId} expired`)).length;
+    try {
+      const runner = startRunner({ instance: "gpu-q", tasks: { gpuQueued }, residentWaits: false });
+      await runner.ready();
+      const runId = await trigger({ holdMs: 3_000, waitFor: "1m" }, "gpu-queued");
+      setChaosInjector(DO_ENV, {
+        seed: 5,
+        rate: 1,
+        methods: ["checkDispatch"],
+        targets: [runDOName(DO_ENV, runId as RunId)],
+        modes: ["before"],
+      });
+      await waitRun(runId, (r) => r.session?.state === "attached", "attached");
+      const first = (await itemOf(runId))!;
+      expect(first.state).toBe("executing");
+
+      await waitRun(runId, (r) => r.status === "waiting", "waiting");
+      const redispatches = expired(runId);
+      expect(redispatches).toBeGreaterThanOrEqual(1);
+      const deadline = Date.now() + 10_000;
+      let item = await itemOf(runId);
+      while (item?.state !== "parked" && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+        item = await itemOf(runId);
+      }
+      expect(item?.state).toBe("parked");
+      expect(item!.lease).toBeGreaterThan(first.lease);
+      expect(await passLeaseOf(runId)).toBe(item!.lease);
+      // The park landed on its own: no further re-dispatch was needed.
+      expect(expired(runId)).toBe(redispatches);
+      const run = await waitRun(runId, (r) => r.status === "waiting", "waiting");
+      expect(run.session?.pass).toBe(1);
+
+      expect((await api(`/api/runs/${runId}/cancel`, { method: "POST" })).status).toBe(200);
+      await waitRun(runId, (r) => r.status === "canceled", "canceled");
+    } finally {
+      setChaosInjector(DO_ENV, undefined);
+      warn.mockRestore();
+    }
+  });
+
+  it("releases a pass under its own lease when the next pass opened before its settle", async () => {
+    // Pass 1 parks on a token, and its settle waits on the token's
+    // registration. Its session is marked ended first, so the watchdog's
+    // re-dispatch (the lease is one second) opens pass 2 under a newer lease.
+    // Pass 1's release must still carry pass 1's lease (`heldLease`), which
+    // the queue sets aside; carrying none, it would park the item under the
+    // pass 2 the runner is still running.
+    const token = `gpu-held-${Date.now()}`;
+    let open!: () => void;
+    let reached!: () => void;
+    const atPass2 = new Promise<void>((r) => (reached = r));
+    gpuHold.holdPass = 2;
+    gpuHold.passes = new Map();
+    gpuHold.reached = () => reached();
+    gpuHold.release = new Promise<void>((r) => (open = r));
+    setChaosInjector(DO_ENV, {
+      seed: 3,
+      rate: 1,
+      methods: ["registerToken"],
+      targets: [tokenDOName(DO_ENV, token)],
+      modes: ["delay"],
+      delayMs: 3_000,
+      maxFaults: 1,
+    });
+    try {
+      const runner = startRunner({ instance: "gpu-h", tasks: { gpuQueued }, residentWaits: false });
+      await runner.ready();
+      const runId = await trigger({ holdMs: 0, token }, "gpu-queued");
+      const deadline = Date.now() + 10_000;
+      while (chaosFaults(DO_ENV).length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(chaosFaults(DO_ENV)).toHaveLength(1);
+      const first = (await itemOf(runId))!;
+      expect(first.state).toBe("executing");
+
+      await atPass2;
+      // Pass 1's release goes out once the registration answers.
+      while ((chaosMethodCounts(DO_ENV)["queue.release"] ?? 0) === 0 && Date.now() < deadline + 5_000) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(chaosMethodCounts(DO_ENV)["queue.release"]).toBeGreaterThanOrEqual(1);
+      await new Promise((r) => setTimeout(r, 300));
+      const held = (await itemOf(runId))!;
+      expect(held.state).toBe("executing");
+      expect(held.lease).toBeGreaterThan(first.lease);
+      expect(await passLeaseOf(runId)).toBe(held.lease);
+
+      open();
+      const parkBy = Date.now() + 10_000;
+      let item = await itemOf(runId);
+      while (item?.state !== "parked" && Date.now() < parkBy) {
+        await new Promise((r) => setTimeout(r, 25));
+        item = await itemOf(runId);
+      }
+      expect(item?.state).toBe("parked");
+      for (;;) {
+        const res = await api(`/api/waitpoints/${encodeURIComponent(token)}/complete`, {
+          method: "POST",
+          body: JSON.stringify({ ok: true }),
+        });
+        if (res.status === 200) break;
+        if (Date.now() > parkBy + 10_000) throw new Error(`token never completable: ${res.status}`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+      expect(superjson.parse(done.output!)).toEqual({ ok: true });
+      expect(gpuHold.passes.get(runId)).toBeGreaterThanOrEqual(3);
+    } finally {
+      open();
+      gpuHold.holdPass = 0;
+      setChaosInjector(DO_ENV, undefined);
+    }
   });
 });

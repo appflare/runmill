@@ -3,6 +3,8 @@
  * Cloudflare dependency, so an app that runs task code outside a Worker can
  * import it through the package index without pulling in the Durable Object.
  */
+import { EngineError } from "../errors";
+import { idempotencyKeyTooLong, MAX_IDEMPOTENCY_KEY_LENGTH, reservedKeyPrefix } from "../keys";
 
 export type RunStatus =
   | "running"
@@ -68,3 +70,47 @@ export const BATCH_TASK_SAMPLE = 5;
  * a line in a listing and nothing else.
  */
 export const WAITPOINT_DIRECTORY_CAP = 2_000;
+
+export const MAX_TAGS_PER_RUN = 10;
+export const MAX_TAG_LENGTH = 128;
+export const MAX_CONCURRENCY_KEY_LENGTH = 128;
+
+/**
+ * The checks a trigger's tags and concurrency key pass. A dynamic schedule
+ * applies the same ones when it is created, so a bad value is refused there
+ * rather than failing every tick.
+ */
+/**
+ * Refuse labels a run may not be triggered with. `idempotencyKey` is the key
+ * as the queue received it: a caller's key is bounded (see
+ * `MAX_IDEMPOTENCY_KEY_LENGTH`), and one the engine derived (`child:`,
+ * `sched:`) is bounded by what it was derived from.
+ */
+export function validateRunLabels(
+  tags: string[] | undefined,
+  concurrencyKey: string | undefined,
+  idempotencyKey?: string
+): void {
+  if (idempotencyKey !== undefined && reservedKeyPrefix(idempotencyKey) === undefined) {
+    if (idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) throw idempotencyKeyTooLong(idempotencyKey.length);
+  }
+  if (concurrencyKey !== undefined) {
+    if (concurrencyKey.length === 0 || concurrencyKey.length > MAX_CONCURRENCY_KEY_LENGTH) {
+      throw new EngineError(
+        `invalid concurrencyKey ${JSON.stringify(concurrencyKey)}; expected 1 to ${MAX_CONCURRENCY_KEY_LENGTH} characters`
+      );
+    }
+  }
+  if (tags !== undefined) {
+    if (tags.length > MAX_TAGS_PER_RUN) {
+      throw new EngineError(`too many tags (${tags.length}); max ${MAX_TAGS_PER_RUN}`);
+    }
+    for (const tag of tags) {
+      if (tag.length === 0 || tag.length > MAX_TAG_LENGTH) {
+        throw new EngineError(
+          `invalid tag ${JSON.stringify(tag)}; expected 1 to ${MAX_TAG_LENGTH} characters`
+        );
+      }
+    }
+  }
+}

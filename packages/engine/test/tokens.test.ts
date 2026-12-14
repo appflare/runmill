@@ -36,6 +36,13 @@ interface RunStub {
 
 interface TokenStub {
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+    waitKey: string;
+    createdAt?: number;
+  }): Promise<{ buffered?: string }>;
   advanceClock(ms: number): Promise<void>;
 }
 
@@ -88,6 +95,17 @@ const complete = (key: string, payload: unknown): Promise<boolean> =>
   tokenDir(key).completeTokenById({ env: testEnv, key, resultJson: superjson.stringify(payload) });
 
 const output = (s: RunSnapshot) => (s.output === undefined ? undefined : superjson.parse(s.output));
+const settled = (s: RunSnapshot) => s.status !== "waiting" && s.status !== "running";
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await fn();
+    if (pred(value)) return value;
+    if (Date.now() > deadline) throw new Error(`waitFor timed out; last: ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
 
 describe("waitpoint token directory", () => {
   it("buffers a completion that arrives before any run waits", async () => {
@@ -111,13 +129,19 @@ describe("waitpoint token directory", () => {
     expect(second.status).toBe("waiting");
   });
 
-  it("keeps the first completion when a second arrives while buffered", async () => {
+  it("keeps a second completion that arrives while one is kept, and hands out the oldest", async () => {
     const key = "double-complete";
     expect(await complete(key, { note: "first" })).toBe(true);
-    expect(await complete(key, { note: "second" })).toBe(false);
+    expect(await complete(key, { note: "second" })).toBe(true);
 
     const snap = await startGate("run_run-first-wins", key);
     expect(output(snap)).toEqual({ token: key, decision: { note: "first" } });
+    // The id is used now, and the second arrived before this run was
+    // created, so it is not this run's.
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
+    const next = await startGate("run_run-second", key);
+    expect(next.status).toBe("waiting");
   });
 
   it("treats a buffered completion past the buffer window as absent", async () => {
@@ -131,23 +155,41 @@ describe("waitpoint token directory", () => {
     // Registration removed the expired row, so a fresh completion reaches the
     // waiting run instead of buffering behind it.
     expect(await complete(key, { note: "fresh" })).toBe(true);
-    expect(output(await runStub("run_run-stale").getState())).toEqual({
+    expect(output(await waitFor(() => runStub("run_run-stale").getState(), settled))).toEqual({
       token: key,
       decision: { note: "fresh" },
     });
   });
 
-  it("returns false for a completion of a token a run already consumed", async () => {
+  it("holds a completion of a token a run already consumed for a run created before it", async () => {
     const key = "consumed";
     const parked = await startGate("run_run-consumed", key);
     expect(parked.status).toBe("waiting");
 
     expect(await complete(key, { note: "one" })).toBe(true);
-    expect(await complete(key, { note: "two" })).toBe(false);
-    expect(output(await runStub("run_run-consumed").getState())).toEqual({
+    // The run keeps the result it resumed with. The second completion may be
+    // meant for a run on the id that exists and has not parked yet, such as
+    // a replay, so it is held rather than refused.
+    const before = Date.now() - 1;
+    expect(await complete(key, { note: "two" })).toBe(true);
+    expect(output(await waitFor(() => runStub("run_run-consumed").getState(), settled))).toEqual({
       token: key,
       decision: { note: "one" },
     });
+    // More than the allowance for clocks that disagree (`TOKEN_CLOCK_SKEW_MS`).
+    await new Promise((r) => setTimeout(r, 150));
+    // A run created after it, on an id runs have used, waits for its own.
+    expect((await startGate("run_run-consumed-next", key)).status).toBe("waiting");
+    // A run created before it takes it when its registration lands.
+    expect(
+      await tokenDir(key).registerToken({
+        env: testEnv,
+        key,
+        runId: "run_run-consumed-replay" as RunId,
+        waitKey: "k",
+        createdAt: before,
+      })
+    ).toEqual({ buffered: superjson.stringify({ note: "two" }) });
   });
 });
 
@@ -252,17 +294,18 @@ describe("waitpoint directory", () => {
     expect(await listTokens()).toEqual([]);
   });
 
-  it("drops a token whose run was canceled on the next completion attempt", async () => {
+  it("lists a completion a canceled run refused as buffered", async () => {
     const key = "canceled-approval";
     const runId: RunId = "run_run-canceled-token";
     await startGate(runId, key);
     await runStub(runId).cancel();
-    expect(await listTokens()).toMatchObject([{ tokenId: key }]);
+    expect(await listTokens()).toMatchObject([{ tokenId: key, state: "outstanding" }]);
 
-    // Nothing can resume a canceled run, so the completion is refused and the
-    // token stops being something outstanding.
-    expect(await complete(key, { note: "too late" })).toBe(false);
-    expect(await listTokens()).toEqual([]);
+    // Nothing can resume a canceled run, so the completion is held for the
+    // next run to park on the id, a replay for one, and listed that way.
+    expect(await complete(key, { note: "too late" })).toBe(true);
+    expect(await listTokens()).toMatchObject([{ tokenId: key, state: "buffered" }]);
+    expect((await runStub(runId).getState()).status).toBe("canceled");
   });
 
   it("keeps the newest rows when registrations pass the cap", async () => {
@@ -299,7 +342,7 @@ describe("waitpoint directory", () => {
     const parked = await startGate("run_run-unlisted", key);
     expect(parked.status).toBe("waiting");
     expect(await complete(key, { note: "still works" })).toBe(true);
-    expect(output(await runStub("run_run-unlisted").getState())).toEqual({
+    expect(output(await waitFor(() => runStub("run_run-unlisted").getState(), settled))).toEqual({
       token: key,
       decision: { note: "still works" },
     });

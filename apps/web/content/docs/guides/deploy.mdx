@@ -1,6 +1,6 @@
 ---
 title: Deploying
-description: Configure bindings, secrets, environments, schedules, and storage upgrades for a Runmill deployment.
+description: Configure bindings, secrets, environments, schedules, and the storage format for a Runmill deployment.
 ---
 
 Runmill deploys with your Worker. The package contains the engine, dashboard,
@@ -11,7 +11,8 @@ wrangler deploy
 ```
 
 The Wrangler configuration requires one Durable Object binding and its SQLite
-migration:
+migration. The version metadata binding is optional; see
+[Deploying under running runs](#deploying-under-running-runs).
 
 ```jsonc
 {
@@ -19,7 +20,9 @@ migration:
   "durable_objects": {
     "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
   },
-  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }],
+  // Optional: records which deployed version each run pass ran on.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" }
 }
 ```
 
@@ -86,18 +89,348 @@ export default {
 };
 ```
 
-## Storage upgrades
+## Storage format
 
-After you update the package and deploy, each Durable Object updates its stored
-format the next time Runmill accesses it. The object applies every missing
-migration in one transaction. You do not need to run a separate migration job.
+Every Durable Object records the storage format it was written in, and this
+engine writes and reads format 1. `GET /api/environment` reports
+`storageFormat`, the format this engine writes, and `runmill preflight` prints
+it for the deployed Worker.
 
-Do not roll back to code that predates a storage migration. Older code refuses
-to access newer storage and reports the supported and stored versions. Deploy
-the newer package again to restore access.
+An engine refuses an object whose format is newer than its own, whether a
+newer engine created the object or moved it to that format: every call fails
+with an error that names both versions (`409` over HTTP), and nothing in
+storage changes.
 
-Each run keeps the replay version it started with. Deploying new code does not
-change the replay rules for an existing run.
+Format 1 is the only format so far, so no deploy migrates anything. For a
+later one, every object but a run object applies the steps it lacks on its
+next access, each in its own transaction together with the version it
+produces, so a step that fails leaves the object at the last version it
+completed. Run objects have no such path yet; one that needs a format change
+will come with one.
+
+Compare `storageFormat` before and after a deploy: a deploy that raises it is
+the one-way kind (see [Rolling back](#rolling-back)).
+
+### Rolling back
+
+Rolling back past a storage format is an outage for every object the newer
+code created or moved to its format: each keeps all its data but cannot be
+read until a newer engine is deployed again.
+
+The objects' timers survive it. An alarm that cannot open its object's
+storage, because the format is newer or a migration step failed, logs the
+error, puts itself back and does nothing else: a minute out the first time,
+then twice as far each time, up to 15 minutes. So a sleeping run's wake, a
+schedule's next tick and a finished run's retention all run on the first
+firing after the newer package is deployed again, at most 15 minutes after
+it. The count of refusals is kept under a key of the object's key-value
+storage that no engine version uses for anything else, so what the newer
+engine stored is left exactly as it was. A step that runs out of CPU ends
+before it can be counted, so its alarm comes back every minute rather than
+backing off.
+
+Runs are not pinned to the code they started on. A run parked on a wait when
+you deploy resumes on the new code. See the next section.
+
+## Deploying under running runs
+
+Every pass of a run replays the task's code from the top against the results
+it has stored, and it uses the code deployed when that pass starts. Durable
+Objects run one version of your Worker at a time, so a deploy takes effect for
+a parked run at its next pass. If the new code reaches the same steps by the
+same ids, the run continues as if nothing changed. If it does not, Runmill
+records [replay drift](/docs/concepts/steps-and-waits#replay-drift) on the run
+and keeps going on the new path.
+
+To tell which code a run ran on, each run records the deployed version of each
+pass. Add the Worker's version metadata binding under the name
+`CF_VERSION_METADATA`:
+
+```jsonc
+{
+  "version_metadata": { "binding": "CF_VERSION_METADATA" }
+}
+```
+
+`npx runmill init` adds this binding. A Worker can have only one version
+metadata binding, so if your config already binds it under another name,
+`init` leaves it alone and tells you. Point Runmill at that name with
+`versionBinding`:
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [syncOrders],
+  versionBinding: "VERSION_METADATA",
+});
+```
+
+With the binding in place, the run snapshot carries `version.started` (the
+first pass), `version.latest` (the most recent pass), and `version.history`
+(each pass where the version changed). The version is the Worker version id
+from `wrangler deploy` or `wrangler versions upload`, with its tag when you set
+one (`--tag`). Trace spans carry the version id of their pass as `meta.codeVersion`,
+and the runs list shows the latest version (its tag when it has one) and can
+filter by it. A run keeps at most 50 version changes; past that, the oldest
+ones after the first collapse into one stretch that reads as unknown, so a
+span or a drift record from those passes names no version rather than a
+wrong one.
+
+Without the binding, runs carry no version: the fields are absent and nothing
+else changes. Under `wrangler dev`, Wrangler gives the binding a new random id
+each time it starts, so a local run that spans a restart records a version
+change.
+
+Tasks that run in an [app](/docs/guides/apps) record the app's deployment id
+instead, with `source: "app"`.
+
+### What drift cannot see
+
+Drift compares the step ids a pass reaches, and the order it reaches them in,
+with what earlier passes recorded. It does not look inside a step. A deploy
+that changes a step's body, its arguments, or the task a `triggerAndWait`
+starts, while keeping the step id, is not drift: a run that already recorded
+that step reads the stored result, and one that has not runs the new body.
+Neither is reported. Give a step a new id when its result from the old code
+should not be reused.
+
+## Checking runs in flight before a deploy
+
+Before you deploy a change to a task's body, find out which runs the change
+will reach. The workflow:
+
+1. Record versions with the `CF_VERSION_METADATA` binding above, so each run
+   says which code it last ran on.
+2. Run `npx runmill preflight` against the environment you are about to deploy
+   to, usually with `--task` for the tasks you changed.
+3. If it shows runs in flight, decide whether the new body replays cleanly for
+   them. If it might not, ship the change under a new task id (see below).
+4. After the deploy, watch for [replay drift](/docs/concepts/steps-and-waits#replay-drift)
+   on the runs it listed.
+
+```bash
+npx runmill preflight --task send-receipt
+```
+
+```text
+task          in flight  waiting  running  pending-version  drifted  longest wait
+send-receipt  3          2        1        0                0        2d4h (+1 untimed, oldest 3h in)
+
+task          last ran on      runs  drifted
+send-receipt  v41             2     0
+send-receipt  (not reported)  1     0
+
+not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 12
+
+checked 9 queue shards in production
+```
+
+A run is in flight when its queue has dispatched it and it has not finished:
+it is running a pass now, parked on a wait, waiting for a slot to resume, or
+parked as `pending-version`. Its next pass replays the deployed code against
+the steps it has stored, so these are the runs a change to the body can
+break. Some of them may have stored nothing yet, such as a run that parked as
+`pending-version` before its first step; the check counts them in flight
+anyway, because a gate should overcount rather than miss a run that holds
+steps. Runs their queue has never dispatched are counted on their own line:
+delayed, waiting for a free slot or the rate limit, or on a paused queue.
+They have no run object and nothing recorded, so no change to the body can
+break them, but they will run, on whatever code is deployed when they start.
+Finished runs are left out.
+
+"Last ran on" is the code version of each run's most recent pass, as the run
+last reported it to its queue, shown the way `runmill runs` shows it: the tag
+when the deploy set one, otherwise the first 8 characters of the version id
+(the whole id when it has 12 characters or fewer). `--json` carries the full
+id. A run reports it each time it parks. A run still in its first pass shows
+as "(not reported)". "Drifted" counts runs that already recorded drift; a run that
+drifted once is likely to drift again under further changes. "Longest wait" is
+how far away the latest timed wait among those runs is, which is how long the
+runs could stay in flight if nothing else wakes them. Waits with no timeout,
+such as a token with no expiry, have no end, so they are counted as untimed
+with how long the oldest has waited so far.
+
+When drift shows up after a deploy, the run did not stop: it used every stored
+result it could match and took the new path. Read the finding on the run. A
+`missing` step means the old code did work after that point which the new code
+skipped. A step that now has a new id runs again, with its side effect. Decide
+per run whether that is acceptable, and cancel or replay the runs where it is
+not.
+
+`--fail-on-runs` exits with status 2 when any run is in flight, which lets a
+deploy script stop and ask. Any error exits 1, so a gate never passes on a
+check that could not finish. A `--task` id that no deployed task or registered
+app serves, and that no run holds, is almost always a typo: the command warns
+about it, and with `--fail-on-runs` exits 3 for it when nothing is in flight.
+The other case is a task the deploy is about to add; a script that passes
+such ids can treat 3 as a pass. A task you removed whose runs are still
+draining has runs, so it is checked as usual:
+
+```bash
+npx runmill preflight --task send-receipt --fail-on-runs && npx wrangler deploy
+```
+
+The check reads the queues, never a run. Every run that has not finished holds
+an item on the queue shard that dispatched it, from its trigger until it
+settles, and each shard answers with a few grouped rows. The shards come from
+your configuration and from the environment's queue directory, a list of every
+queue shard that has held a run, which is how runs on a queue you no longer
+configure, such as the default queue of a task you removed, are still found.
+The check reads 40 shards per request, so one request stays inside the
+Workers Free plan's 50 subrequests; the CLI reads every page and adds them up.
+See [`runmill preflight`](/docs/reference/cli#runmill-preflight).
+
+What the count covers, and where it can fall short:
+
+- It is a snapshot. A run triggered after its shard was read is not in it,
+  so stop or drain the producers first if the gate has to be exact.
+- A shard joins the directory on the dispatch that follows its first run,
+  not before admitting it, so a trigger never fails because the directory is
+  unavailable. If the join fails, the shard retries every 10 seconds until it
+  lands. Until it does, the runs on that shard are missed if nothing in your
+  configuration names its queue: a queue you removed, a queue override passed
+  at trigger time, or an app's queue this Worker has not seen. Shards of
+  configured queues are always read.
+- "Last ran on" is what each run reported when it last parked, so a run in its
+  first pass shows as "(not reported)". It is still counted.
+
+## How `pending-version` runs recover
+
+A run parks as `pending-version` when a pass is due and this deployment does
+not serve its task: the task was removed from `createRunmill`, or its
+[app](/docs/guides/apps) was deleted or stopped serving it. The run keeps
+everything it has stored and gives its queue slot back, so other runs on the
+queue keep moving. It is an ordinary run otherwise: it has its own object and
+a row in the runs list, and cancel, bulk cancel, replay, and retention treat
+it like any other parked run.
+
+Its queue shard keeps track of it from then on. When a deploy or an app
+registration brings the task back, the run goes back in line on its own.
+Three things put it there:
+
+- **A deploy, once the queue runs the new code.** A queue's Durable Object
+  picks up new code when a fresh instance starts: after a plain
+  `wrangler deploy` that is its next event, and under a gradual deployment it
+  is when the object is moved to the new version. The first time a fresh
+  instance dispatches anything, it runs the shard's check (below) at once. A
+  queue with no traffic gets no event, so on a quiet queue this can come
+  late; the check's own timer covers that.
+- **An app registration.** `PUT /api/apps` with a changed manifest wakes the
+  parked runs of every task the app serves, on every shard of each task's own
+  queue, once. A run that was triggered on a different queue (a queue override
+  at trigger time) is not reached this way, and neither is one whose wake
+  failed; its shard's own check finds it within the hour at the latest. If
+  pushing the app's queue limits or arming its schedules fails, the next
+  registration of the app does those again.
+- **The queue shard's own check.** A shard that holds parked runs checks for
+  their tasks on a timer: first a minute after a task's first run parks
+  there, then at doubling intervals up to once an hour, and hourly from then
+  on for as long as such runs remain. One check covers every parked run on
+  the shard: it looks the tasks up in the Worker's registry and makes one
+  read of the app registry for the rest. The timer starts again at one
+  minute whenever a task that was not missing on the shard goes missing, so a
+  fresh break is noticed quickly once it is fixed. A task the shard itself put
+  back in line does not count as newly missing within its current interval,
+  or for as long as any of those runs has yet to run a pass: under a gradual
+  deployment the shard can run code that
+  serves the task while its runs still land on code that does not, and they
+  park again. The timer then keeps doubling rather than starting over, and
+  nothing is announced a second time. If the app
+  registry cannot be read, the check changes nothing and tries again at the
+  next interval.
+
+So after the fix is deployed or registered, a parked run is back in line
+within the hour at the latest, whether or not its queue sees any traffic.
+Under a gradual deployment, the check runs on whichever version the shard is
+on: a shard on the old version still finds the task missing, and the first
+check after the shard moves to the new version finds it.
+
+When a task goes missing on a queue shard, that shard logs one warning naming
+the task and the queue, and emits a [`task.missing` alert](/docs/guides/alerting#missing-tasks).
+The dashboard's run page shows a parked run's status, since when it has been
+parked, and that it resumes when a deploy or an app serves the task again.
+
+Every wake puts the run back in line on its queue. It starts like a newly
+queued run: concurrency limits, the rate limit, and a paused queue all apply,
+and a run woken several ways at once runs once. However many runs a missing
+task left parked, they come back at the queue's configured rate. The dispatch
+that found the task missing does not count against the rate limit: it ran
+none of your code, so the token it took is given back when the run parks. The pass that resumes the
+run sets it back to `running`. A lookup of the app registry that fails while a
+run is due is not taken to mean the task is gone: the pass ends without
+parking, and the queue dispatches the run again after its lease timeout.
+
+A parked run costs what any run costs once, its object, its row, and the pass
+that found the task missing, and nothing after that: it keeps no timer of
+its own, and the shard's hourly check is shared by every run parked there. The
+one exception is short-lived: while its queue has not yet confirmed that it
+is tracking the run, as after a hand-off that failed, the run retries the
+hand-off, backing off to every five minutes, until the queue confirms it.
+
+The cost that does grow is the runs themselves. Anything still pointed at a
+removed task (a schedule, a producer, a webhook, a parent task) keeps
+creating runs for it, and each one parks. They all execute when the task
+returns. Remove or repoint those producers when you remove a task, or cancel
+the parked runs you do not want before you bring the task back.
+
+To change the check's timings, pass `pendingVersion` to `createRunmill`:
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [sendReceipt],
+  pendingVersion: { firstCheck: "1m", maxCheck: "1h" },
+});
+```
+
+The run snapshot shows when the run parked under `pendingVersion.since`.
+Cancel works on a parked run as on any other: it ends the run and removes it
+from its queue, and a later deploy does not wake it.
+
+## Shipping a changed body under a new task id
+
+When a change could break runs in flight, do not change the task in place.
+Ship the new body under a new task id, move new work to it, and keep the old
+task until its runs finish:
+
+```ts
+// The old body, unchanged, so its runs replay exactly what they recorded.
+export const sendReceipt = task({
+  id: "send-receipt",
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    await step.do("send", () => sendEmail(payload.to, payload.orderId));
+  },
+});
+
+// The new body. New triggers and schedules point here.
+export const sendReceiptV2 = task({
+  id: "send-receipt-v2",
+  run: async (payload: { orderId: string; to: string }, { step, wait }) => {
+    const receipt = await step.do("render", () => renderReceipt(payload.orderId));
+    await wait.for("1m");
+    await step.do("send", () => sendEmail(payload.to, receipt));
+  },
+});
+
+export const Runmill = createRunmill({ tasks: [sendReceipt, sendReceiptV2] });
+```
+
+Change your trigger sites and schedules to use `sendReceiptV2` and deploy.
+Anything that still triggers `send-receipt` keeps creating runs for it: a
+schedule you did not move, a dynamic schedule, an app, another service calling
+the trigger API, or a run that triggers it as a child. Then check when the old
+task has drained:
+
+```bash
+npx runmill preflight --task send-receipt
+```
+
+The task has drained when the report lists nothing for `send-receipt`: no runs
+in flight and none waiting to start. Check that nothing still triggers it, or
+new runs will keep arriving after you look. Then remove it in a later deploy.
+If you remove it earlier, its runs park as `pending-version` until you bring
+it back, and every run triggered for it after that parks too, and runs when
+the task returns.
+`--fail-on-runs` alone is not the drain check: it passes while runs that have
+not started are still queued.
 
 ## Local development
 

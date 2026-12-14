@@ -19,6 +19,7 @@ import {
   type QueuesMetrics,
   type RunsMetrics,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -43,13 +44,13 @@ export const metrics = {
   /**
    * Runs by status over time plus per-task duration percentiles. Counts are
    * exact. Percentiles come from a capped sample of the newest finished runs
-   * per task, and `RunsMetrics.truncated` reports when a cap applied. Runs that
-   * finished before this deployment upgraded to storage v10 carry no duration
-   * stamps and are left out of the percentiles while still being counted.
+   * per task, and `RunsMetrics.truncated` reports when a cap applied. A run
+   * that never started (one canceled before its first pass) has no duration
+   * and is left out of the percentiles while still being counted.
    */
   async runs(opts: MetricsOptions = {}): Promise<RunsMetrics> {
     const { envName, ns } = resolveTarget(opts.env, "metrics.runs");
-    return queryRunsMetrics(ns, { env: envName, range: opts.range });
+    return queryRunsMetrics(ns, { env: envName, range: opts.range }, sdkConfig().index);
   },
 
   /** Depth series per queue, with each queue's shards summed by sample bucket. */

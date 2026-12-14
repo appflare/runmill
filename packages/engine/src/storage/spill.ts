@@ -50,6 +50,16 @@ export function spillObjectKey(env: string, runId: RunId, kind: SpillKind): stri
   return `${spillPrefix(env, runId)}${kind}-${newSpillSuffix()}`;
 }
 
+/**
+ * Object holding a dynamic schedule's payload. It belongs to the schedule,
+ * not to any run: each tick sends the payload itself, and the queue stores a
+ * copy for the run under the run's own prefix, so retention of a run never
+ * reaches it and replacing or deleting the schedule's never reaches a run's.
+ */
+export function scheduleSpillKey(env: string, scheduleKey: string): string {
+  return `runmill/spill/${env}/schedules/${encodeURIComponent(scheduleKey)}/payload-${newSpillSuffix()}`;
+}
+
 /** Encoded size of a stored string. R2 and SQLite both count bytes. */
 export function byteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;

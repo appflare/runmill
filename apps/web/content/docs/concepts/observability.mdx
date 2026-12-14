@@ -137,6 +137,10 @@ A trace contains these spans:
 - **Child.** A reference span for a run this run started, carrying the child's
   run id so a client can follow the link. See
   [Child runs](/docs/concepts/child-runs).
+- **Dispatch.** For a task an app serves, one span per pass from the engine's
+  request to the app's first frame.
+- **Interrupted.** A replay pass that ended without settling. See
+  [Interrupted passes](#interrupted-passes).
 
 Spans come back flat and ordered by start time, with parentage in a `parentId`
 field, so a client builds the tree in one pass. Log lines come with them and
@@ -169,6 +173,28 @@ moment reads.
 
 A run keeps its newest 20,000 span rows, configurable with `trace.keep`. A run
 that writes more drops the oldest and reports `truncated: true` on the trace.
+
+### Interrupted passes
+
+A pass can end without settling. Most often the run's Durable Object was reset
+while the pass ran (a deploy, an eviction, an out-of-memory crash) or the app
+running it went away; an error in the engine before the settle does it too. The
+run carries on with the next pass, which replays the steps that finished and
+runs the one that was cut off again.
+
+The trace shows such a pass as an `interrupted` span, from the pass's start to
+the moment it was first found cut off: by a read of the run, by the next pass
+opening, or by the write that ended the run. The pass ended somewhere along
+that bar, not at its end. A pass that waited for an app and never reached it
+ran nothing, and is not shown. The run snapshot lists the same passes as
+`interrupted`, and a run keeps its latest 10.
+
+A running step's start is not stored, because storing it would cost a row
+write for every step of every run. So an interrupted span does not say which
+step the pass was in. A pass that follows an interrupted one does store each
+step's start. If it is cut off too, the step it was in stays in the trace as a
+`running` step span under that pass, which is how a run that keeps dying in the
+same step shows which step that is.
 
 ### Reading a trace
 
@@ -223,7 +249,7 @@ Read run data from Worker code with `runs`:
 ```ts
 import { runs } from "runmill";
 
-const recent = await runs.list({ status: "failed", since: "24h" });
+const { runs: recent, next } = await runs.list({ status: "failed", since: "24h" });
 const detail = await runs.get(runId); // status, steps, metadata, tags, streams
 ```
 
@@ -235,6 +261,10 @@ A run is `running`, `waiting`, `completed`, `failed`, `canceled`, or
 `pending-version`. The last three terminal states end the run: `completed` and
 `canceled` expire on the completed-run retention period, and `failed` expires on
 the failed-run period.
+`pending-version` is not terminal: the run is parked because no deployed code
+serves its task, and it resumes when a deploy or an app registration brings the
+task back. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### Cancel and replay
 
@@ -245,10 +275,11 @@ const { canceled } = await runs.cancel(runId); // false when the run settled alr
 const replay = await runs.replay(runId);       // undefined when the run is unknown
 ```
 
-`runs.cancel` removes a queued run from its queue and marks a running or
-waiting run `canceled` with the error `RunCanceled`. The run releases its queue
-slot, broadcasts the status change on its live tail, and reports
-`{ ok: false }` to a parent waiting on it. A step already executing finishes,
+`runs.cancel` marks a run `canceled` with the error `RunCanceled`, whether it
+was still queued, running, or waiting. A queued run leaves its queue without
+running; a running or waiting run releases its queue slot. Either way the run
+broadcasts the status change on its live tail and reports `{ ok: false }` to a
+parent waiting on it. A step already executing finishes,
 and its result is discarded.
 
 `runs.replay` starts a new run of the same task with the same payload and tags,

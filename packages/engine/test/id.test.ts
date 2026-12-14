@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   deriveBatchId,
+  deriveChildRunId,
+  deriveTriggeredRunId,
+  digest128,
   isBatchId,
   isBulkId,
   isRunId,
@@ -135,5 +138,32 @@ describe("id guards", () => {
     expect(isRunId(bulkId)).toBe(false);
     expect(isBulkId("bulk_short")).toBe(false);
     expect(isBulkId("bulk_")).toBe(false);
+  });
+});
+
+describe("digest128", () => {
+  it("is the first 128 bits of SHA-256", async () => {
+    // FIPS 180-2 vectors, plus lengths around the padding boundary and text
+    // that is not ASCII, checked against the platform's own SHA-256.
+    expect(digest128("abc")).toBe("ba7816bf8f01cfea414140de5dae2223");
+    expect(digest128("")).toBe("e3b0c44298fc1c149afbf4c8996fb924");
+    for (const text of ["a".repeat(55), "a".repeat(56), "a".repeat(64), "é漢字🙂".repeat(50)]) {
+      const full = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+      const hex = [...new Uint8Array(full)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      expect(digest128(text)).toBe(hex.slice(0, 32));
+    }
+  });
+});
+
+describe("derived child run ids", () => {
+  it("differ by task, so two tasks never share one", async () => {
+    const parent = newRunId();
+    expect(await deriveTriggeredRunId(parent, "a", "body/k")).not.toBe(
+      await deriveTriggeredRunId(parent, "b", "body/k")
+    );
+    expect(await deriveChildRunId(parent, "a", "k#0", 0)).not.toBe(
+      await deriveChildRunId(parent, "b", "k#0", 0)
+    );
+    expect(isRunId(await deriveTriggeredRunId(parent, "a", "body/k"))).toBe(true);
   });
 });
