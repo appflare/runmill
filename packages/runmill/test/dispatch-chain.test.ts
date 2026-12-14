@@ -76,8 +76,7 @@ const idOf = (name: string) => env.RUNMILL_CHAIN.idFromName(name).toString();
  * request too, and would lower the depth the object it polls is charged with.
  */
 function finished(queue: string): number {
-  const id = idOf(queueDOName(ENV, queue));
-  return new Set(depth.calls.filter((c) => c.method === "finish" && c.obj === id).map((c) => c.key)).size;
+  return new Set(depth.settled.filter((s) => s.env === ENV && s.queue === queue).map((s) => s.runId)).size;
 }
 
 /** Distinct runs a queue sent `start`, by the run objects that received one. */
@@ -185,7 +184,7 @@ describe.each(RULES)("under the %s rule", (rule) => {
     it("starts every one of a hundred children without a rescue", { timeout: 180_000 }, async () => {
       const handle = await chainLoop.trigger({ n: 100 }, { env: chainEnv() });
       await waitFor(
-        () => depth.calls.some((c) => c.method === "finish" && c.key === handle.runId),
+        () => depth.settled.some((s) => s.env === ENV && s.runId === handle.runId),
         (done) => done,
         170_000
       );

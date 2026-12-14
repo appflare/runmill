@@ -96,10 +96,10 @@ interface RunText {
 /** A run record as stored: its payload and output as bytes, absent fields left out. */
 export type PackedRun<T extends RunText> = Omit<T, "payload" | "output"> & { payload: Uint8Array; output?: Uint8Array };
 
-export function packRun<T extends RunText>(run: T): PackedRun<T> {
+export function packRun<T extends RunText>(run: T, cachedPayloadBytes?: Uint8Array): PackedRun<T> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(run)) if (v !== undefined) out[k] = v;
-  out.payload = utf8(run.payload);
+  out.payload = cachedPayloadBytes ?? utf8(run.payload);
   if (run.output !== undefined) out.output = utf8(run.output);
   return out as PackedRun<T>;
 }
@@ -366,6 +366,11 @@ export interface PassSpans {
    * stays in the trace, as running.
    */
   durableStarts?: boolean;
+  /**
+   * Memo keys known to exist in storage during this pass. When present,
+   * looking up or writing a key outside this set skips the storage read.
+   */
+  knownKeys?: Set<string>;
 }
 
 const liveKey = (key: string, execution: number) => `${key}\u0000${execution}`;
@@ -428,6 +433,8 @@ export class SpanLog {
   readonly live = new Map<string, LiveSpan>();
   /** Spans each pass this instance has seen has numbered. */
   readonly #numbered = new Map<number, number>();
+  /** Spans already closed and written to their memo row during this pass. */
+  readonly #closed = new Set<string>();
 
   constructor(
     private readonly sql: SqlStorage,
@@ -442,6 +449,7 @@ export class SpanLog {
   reset(): void {
     this.live.clear();
     this.#numbered.clear();
+    this.#closed.clear();
   }
 
   /** A pass opened here: it has numbered nothing yet. */
@@ -453,6 +461,7 @@ export class SpanLog {
   endPass(pass: number): void {
     for (const [k, s] of this.live) if (s.pass === pass) this.live.delete(k);
     this.#numbered.delete(pass);
+    this.#closed.clear();
   }
 
   /**
@@ -506,6 +515,7 @@ export class SpanLog {
       };
       if (e.status !== "completed" && e.error !== undefined) span.error = JSON.stringify(e.error);
       if (e.status === "pending" && e.resumeAt !== undefined) span.resume_at = e.resumeAt;
+      this.#closed.add(k);
       return { span, history: stored !== undefined && stored.execution !== span.execution ? stored : undefined };
     }
     if (stored === undefined) {
@@ -541,7 +551,9 @@ export class SpanLog {
    * step's memo row can carry it, or kept in `run_span`.
    */
   event(ctx: PassSpans, ev: SpanEvent): void {
-    const row = this.memo.get(ev.key);
+    const k = liveKey(ev.key, ev.execution);
+    if (ev.endedAt !== undefined && this.#closed.has(k)) return;
+    const row = ctx.knownKeys !== undefined && !ctx.knownKeys.has(ev.key) ? undefined : this.memo.get(ev.key);
     const stored = row?.span;
     if (stored !== undefined && stored.execution === ev.execution) {
       if (stored.ended_at !== undefined || ev.endedAt === undefined) return;
@@ -549,6 +561,7 @@ export class SpanLog {
       if (ev.error !== undefined) closed.error = JSON.stringify(ev.error);
       if (closed.resume_at === undefined && ev.resumeAt !== undefined) closed.resume_at = ev.resumeAt;
       this.memo.put(ev.key, { ...row!, span: closed });
+      this.#closed.add(k);
       return;
     }
     if (
@@ -575,7 +588,6 @@ export class SpanLog {
       );
       return;
     }
-    const k = liveKey(ev.key, ev.execution);
     const live = this.live.get(k);
     if (ev.endedAt === undefined && live === undefined && ctx.durableStarts && ev.kind === "step") {
       // Kept in `run_span` from the start; its end is written there too (the
@@ -768,7 +780,8 @@ export class RunMemoStore implements MemoStore {
 
   constructor(
     kv: SyncKvStorage,
-    private readonly spans?: PassSpans
+    private readonly spans?: PassSpans,
+    private readonly onWrite?: () => void
   ) {
     this.#rows = new MemoRows(kv);
   }
@@ -795,6 +808,7 @@ export class RunMemoStore implements MemoStore {
       next.span = { ...next.span, status: "completed", ended_at: at };
     }
     this.#rows.put(key, next);
+    this.onWrite?.();
     return true;
   }
 
@@ -861,7 +875,8 @@ export class RunMemoStore implements MemoStore {
   put(e: MemoEntry): void {
     let span: StoredSpan | undefined;
     let history: StoredSpan | undefined;
-    const row = this.#rows.get(e.key);
+    const known = this.spans?.knownKeys;
+    const row = known !== undefined && !known.has(e.key) ? undefined : this.#rows.get(e.key);
     if (this.spans !== undefined) ({ span, history } = this.spans.log.onPut(e, this.spans, row));
     if (
       row !== undefined &&
@@ -899,6 +914,8 @@ export class RunMemoStore implements MemoStore {
     setOrDrop(next, "aborted", e.aborted ? (true as const) : undefined);
     if (span !== undefined) next.span = span;
     this.#rows.put(e.key, next);
+    known?.add(e.key);
+    this.onWrite?.();
     if (history !== undefined && row !== undefined) this.spans!.log.keep(e.key, row, history);
   }
 }

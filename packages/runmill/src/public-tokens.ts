@@ -33,6 +33,9 @@ export interface PublicClaims {
 }
 
 const encoder = new TextEncoder();
+const JWT_HEADER = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+const HMAC_KEY_CACHE_MAX = 16;
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 
 const b64url = (bytes: Uint8Array): string =>
   btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -42,14 +45,24 @@ const b64urlDecode = (s: string): Uint8Array => {
   return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
 };
 
-async function hmacKey(secret: string): Promise<CryptoKey> {
-  return crypto.subtle.importKey(
+function hmacKey(secret: string): Promise<CryptoKey> {
+  let cached = hmacKeyCache.get(secret);
+  if (cached !== undefined) return cached;
+  if (hmacKeyCache.size >= HMAC_KEY_CACHE_MAX) {
+    hmacKeyCache.delete(hmacKeyCache.keys().next().value!);
+  }
+  cached = crypto.subtle.importKey(
     "raw",
     encoder.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"]
   );
+  hmacKeyCache.set(secret, cached);
+  cached.catch(() => {
+    if (hmacKeyCache.get(secret) === cached) hmacKeyCache.delete(secret);
+  });
+  return cached;
 }
 
 export function signingSecret(vars: Record<string, unknown>): string | undefined {
@@ -104,11 +117,10 @@ export function parseScopeString(value: string): PublicScope | undefined {
 }
 
 async function sign(claims: PublicClaims, secret: string): Promise<string> {
-  const header = b64url(encoder.encode(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const body = b64url(encoder.encode(JSON.stringify(claims)));
   const key = await hmacKey(secret);
-  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(`${header}.${body}`));
-  return `${header}.${body}.${b64url(new Uint8Array(sig))}`;
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(`${JWT_HEADER}.${body}`));
+  return `${JWT_HEADER}.${body}.${b64url(new Uint8Array(sig))}`;
 }
 
 /** Mint a token from an explicit secret and environment. */

@@ -232,18 +232,21 @@ describe("terminal finalization as a duty list", () => {
 
 describe("a duty pass in flight", () => {
   it("keeps an alarm armed, so a reset mid-pass cannot leave an owed duty with none", async () => {
-    // The queue finish hangs and then fails without reaching the queue: the
-    // terminal pass is out, past its index write, with the finish owed.
-    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["finish"], modes: ["timeout"], delayMs: 3_000, maxFaults: 1 });
-    const { runId } = await queue("strand-reset").enqueue({
+    // Direct start drives the run's own `index` duty, which hangs and fails so
+    // the terminal pass is out with an owed duty.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["upsertIndexRun"], modes: ["timeout"], delayMs: 3_000, maxFaults: 1 });
+    const runId = `run_01strandreset${uniq}`.padEnd(30, "0") as RunId;
+    const startP = (run(runId) as unknown as {
+      start(args: { env: string; runId: RunId; taskId: string; payload: string }): Promise<unknown>;
+    }).start({
       env: testEnv,
-      queue: "strand-reset",
+      runId,
       taskId: "simple",
       payload: superjson.stringify({ n: 3 }),
     });
     const deadline = Date.now() + 10_000;
     while (chaosFaults(testEnv).length === 0) {
-      if (Date.now() > deadline) throw new Error("the finish was never sent");
+      if (Date.now() > deadline) throw new Error("the index write was never sent");
       await new Promise((r) => setTimeout(r, 5));
     }
     const runStub = run(runId) as unknown as DurableObjectStub;
@@ -253,17 +256,21 @@ describe("a duty pass in flight", () => {
     expect(alarm!).toBeLessThan(Date.now() + 60_000);
 
     // The object resets with the pass out. Nothing touches the run after
-    // this: only its alarm can bring the finish back.
+    // this: only its alarm can bring the owed duty back.
     await runInDurableObject(runStub, async (_i, state) => {
       state.abort("deploy");
     }).catch(() => {});
+    await startP.catch(() => {});
     setChaosInjector(testEnv, undefined);
     // A fresh stub: the old one went with the instance.
     expect(await runDurableObjectAlarm(run(runId) as unknown as DurableObjectStub)).toBe(true);
-    await waitDrained("strand-reset");
+    const remaining = await runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) =>
+      (readRun(state)?.duties as { p?: string[] } | undefined)?.p
+    );
+    expect(remaining).toEqual([]);
   });
 
-  it("takes the retry back once every duty landed, leaving retention as the run's alarm", async () => {
+  it("takes the retry back once every duty landed, leaving retention on the index shard", async () => {
     const { runId } = await queue("strand-clean").enqueue({
       env: testEnv,
       queue: "strand-clean",
@@ -276,44 +283,48 @@ describe("a duty pass in flight", () => {
         alarm: await state.storage.getAlarm(),
         duties: JSON.stringify(readRun(state)?.duties),
         pruneAt: Number(readRun(state)?.pruneAt),
+        shard: readRun(state)?.indexState?.at as string | undefined,
       }));
     const deadline = Date.now() + 10_000;
     while (JSON.parse(String((await read()).duties ?? "{}")).p?.length !== 0) {
       if (Date.now() > deadline) throw new Error("the duties never drained");
       await new Promise((r) => setTimeout(r, 5));
     }
-    // A retry left armed would be due within 200ms of the pass and fire then;
-    // read well inside that.
     await new Promise((r) => setTimeout(r, 30));
-    const { alarm, pruneAt } = await read();
-    expect(alarm).toBe(pruneAt);
+    const { alarm, pruneAt, shard } = await read();
+    expect(alarm).toBeNull();
+    const shardAlarm = await runInDurableObject(
+      env.RUNMILL.get(env.RUNMILL.idFromName(shard!)) as unknown as DurableObjectStub,
+      async (_i, state) => await state.storage.getAlarm()
+    );
+    expect(shardAlarm).not.toBeNull();
+    expect(shardAlarm!).toBeLessThanOrEqual(pruneAt);
   });
 });
 
 describe("touching a terminal run re-drives what it still owes", () => {
   it("completes the duties on a touch after its alarm is gone", async () => {
-    // Every `finish` fails while this is armed, so the duty cannot drain on its
-    // own and the queue item stays put.
-    fault(["finish"], ["before"]);
+    // Every `upsertIndexRun` fails while this is armed, so the duty cannot
+    // drain on its own on a direct start.
+    fault(["upsertIndexRun"], ["before"]);
 
-    const { runId } = await queue("strand-touch").enqueue({
+    const runId = `run_01strandtouch${uniq}`.padEnd(30, "0") as RunId;
+    const settled = await (run(runId) as unknown as {
+      start(args: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
+    }).start({
       env: testEnv,
-      queue: "strand-touch",
+      runId,
       taskId: "simple",
       payload: superjson.stringify({ n: 8 }),
     });
-    const settled = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(settled.status).toBe("completed");
     expect(superjson.parse(settled.output!)).toBe(16);
 
-    // The run is terminal and still owes its queue a finish. The run's duty
-    // list is what says so: the queue may clear the item on its own (from
-    // the start's reply, or its check of the dispatch), so the item is no
-    // witness to the debt.
     const duties = () =>
       runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) => {
         return (readRun(state)?.duties as { p?: string[] } | undefined)?.p ?? [];
       });
-    expect(await duties()).toContain("finish");
+    expect(await duties()).toContain("index");
 
     setChaosInjector(testEnv, undefined);
     // `advanceClock` deletes whatever alarm the run had armed, which is exactly
@@ -321,12 +332,6 @@ describe("touching a terminal run re-drives what it still owes", () => {
     // have to come back from the touch itself.
     await run(runId).advanceClock(1);
 
-    // Asserted with no polling: if the touch had not driven the list, the
-    // finish would still be owed and only a later alarm could drive it. When
-    // a pass is already out (the read that saw the run settle can start one),
-    // the touch asks it for one more pass and waits for it.
     expect(await duties()).toEqual([]);
-    const after = await queue("strand-touch").stats();
-    expect(after.pending + after.executing + after.parked).toBe(0);
   });
 });

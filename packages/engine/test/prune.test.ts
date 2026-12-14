@@ -57,8 +57,38 @@ const stateOf = (ns: NS, envName: string, runId: RunId) =>
   (runOf(ns, envName, runId) as unknown as { getState(): Promise<RunSnapshot> }).getState();
 const recordOf = (ns: NS, envName: string, runId: RunId) =>
   runInDurableObject(runOf(ns, envName, runId), async (_i, state) => readRun(state));
-const alarmOf = (ns: NS, envName: string, runId: RunId) =>
-  runInDurableObject(runOf(ns, envName, runId), async (_i, state) => (await state.storage.getAlarm()) ?? 0);
+const alarmOf = async (ns: NS, envName: string, runId: RunId) => {
+  const shardName = (await recordOf(ns, envName, runId))?.indexState?.at as string | undefined;
+  const target = shardName ? named(ns, shardName) : runOf(ns, envName, runId);
+  return runInDurableObject(target, async (_i, state) => (await state.storage.getAlarm()) ?? 0);
+};
+
+async function shardStubOf(ns: NS, envName: string, runId: RunId): Promise<DurableObjectStub | undefined> {
+  const shardName = (await recordOf(ns, envName, runId))?.indexState?.at as string | undefined;
+  return shardName ? named(ns, shardName) : undefined;
+}
+
+async function setPruneDue(ns: NS, envName: string, runId: RunId, at: number, editRunRecord = true): Promise<void> {
+  const shard = await shardStubOf(ns, envName, runId);
+  if (editRunRecord) {
+    await runInDurableObject(runOf(ns, envName, runId), async (_i, state) => {
+      editRun(state, (run) => {
+        run.pruneAt = at;
+      });
+    });
+  }
+  if (shard) {
+    await runInDurableObject(shard, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE index_run SET prune_at = ? WHERE run_id = ?`, at, runId);
+    });
+  }
+}
+
+async function firePrune(ns: NS, envName: string, runId: RunId): Promise<boolean> {
+  const shard = await shardStubOf(ns, envName, runId);
+  if (!shard) return false;
+  return runDurableObjectAlarm(shard).catch(() => false);
+}
 
 async function enqueue(
   ns: NS,
@@ -67,10 +97,18 @@ async function enqueue(
   taskId: string,
   payload: unknown,
   runId: RunId,
-  extra: { replayOf?: RunId; raw?: string } = {}
+  extra: { replayOf?: RunId; raw?: string; tags?: string[] } = {}
 ): Promise<void> {
   const q = named(ns, queueDOName(envName, queue)) as unknown as {
-    enqueue(item: { env: string; queue: string; taskId: string; payload: string; runId: RunId; replayOf?: RunId }): Promise<unknown>;
+    enqueue(item: {
+      env: string;
+      queue: string;
+      taskId: string;
+      payload: string;
+      runId: RunId;
+      replayOf?: RunId;
+      tags?: string[];
+    }): Promise<unknown>;
   };
   await q.enqueue({
     env: envName,
@@ -79,6 +117,7 @@ async function enqueue(
     payload: extra.raw ?? superjson.stringify(payload),
     runId,
     ...(extra.replayOf ? { replayOf: extra.replayOf } : {}),
+    ...(extra.tags ? { tags: extra.tags } : {}),
   });
 }
 
@@ -108,17 +147,18 @@ const withBucket = (ns: NS, envName: string, runId: RunId, make: (real: R2Bucket
     self.env = { ...self.env, R2_PAYLOADS: make(self.env.R2_PAYLOADS as R2Bucket) };
   });
 
-/** Fire the run's alarm until its storage is gone. */
-const prunedAway = (ns: NS, envName: string, runId: RunId, ms = 20_000) =>
-  waitFor(
-    () =>
-      runDurableObjectAlarm(runOf(ns, envName, runId))
-        .catch(() => false)
-        .then(() => recordOf(ns, envName, runId))
-        .catch(() => "reopening" as const),
+/** Fire the index shard's alarm until the run's storage is gone. */
+const prunedAway = async (ns: NS, envName: string, runId: RunId, ms = 20_000) => {
+  const shard = await shardStubOf(ns, envName, runId);
+  return waitFor(
+    async () => {
+      if (shard) await runDurableObjectAlarm(shard).catch(() => false);
+      return recordOf(ns, envName, runId).catch(() => "reopening" as const);
+    },
     (r) => r === undefined,
     ms
   );
+};
 
 const spilledOf = async (envName: string, runId: RunId) =>
   (await env.R2_PAYLOADS.list({ prefix: `runmill/spill/${envName}/${runId}/` })).objects.map((o) => o.key);
@@ -142,13 +182,16 @@ describe("a run's archive", () => {
         const self = instance as unknown as { env: Record<string, unknown> };
         self.env = { ...self.env, R2_ARCHIVE: { put: async () => void puts++ } };
       });
-      // The index row cannot be deleted, so every attempt keeps the run.
+      // The tag row cannot be deleted, so every attempt keeps the run.
       chaosEnvs.push(envName);
-      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteIndexRun"] });
-      await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId);
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteTagRun"] });
+      await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId, { tags: ["once"] });
       await waitFor(async () => chaosFaults(envName).length, (n) => n >= 3);
       await sleep(200);
-      for (let i = 0; i < 3; i++) await runDurableObjectAlarm(runOf(ns, envName, runId));
+      for (let i = 0; i < 3; i++) {
+        await setPruneDue(ns, envName, runId, Date.now() - 1, false);
+        await firePrune(ns, envName, runId);
+      }
       expect(chaosFaults(envName).length).toBeGreaterThanOrEqual(12);
       expect((await recordOf(ns, envName, runId))?.status).toBe("completed");
       expect(puts).toBe(1);
@@ -173,6 +216,7 @@ describe("a run's archive", () => {
       await env.R2_PAYLOADS.delete(spilled);
       await reset(ns, runDOName(envName, runId));
       setAlarmFault(undefined);
+      await setPruneDue(ns, envName, runId, Date.now() - 1);
       await prunedAway(ns, envName, runId);
       const archived = await archiveOf(envName, runId);
       expect((archived?.unreadable as string[]).sort()).toEqual([...spilled].sort());
@@ -200,8 +244,9 @@ describe("a run's archive", () => {
         },
       }));
       setAlarmFault(undefined);
+      await setPruneDue(ns, envName, runId, Date.now() - 1);
       await waitFor(
-        () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
+        () => firePrune(ns, envName, runId),
         () => errors.mock.calls.some((c) => String(c[0]).includes(`archive of ${runId} failed`))
       );
       expect((await recordOf(ns, envName, runId))?.status).toBe("completed");
@@ -226,19 +271,16 @@ describe("a run's archive", () => {
       await reset(ns, runDOName(envName, runId));
       await withBucket(ns, envName, runId, () => undefined);
       setAlarmFault(undefined);
+      await setPruneDue(ns, envName, runId, Date.now() - 1);
       await waitFor(
-        () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
+        () => firePrune(ns, envName, runId),
         () => errors.mock.calls.some((c) => String(c[0]).includes(`archive of ${runId} waits`))
       );
       expect((await recordOf(ns, envName, runId))?.status).toBe("completed");
       expect(await archiveOf(envName, runId)).toBeUndefined();
 
       // Eight days past its prune time, the run is archived without them.
-      await runInDurableObject(runOf(ns, envName, runId), async (_i, state) => {
-        editRun(state, (run) => {
-          run.pruneAt = Date.now() - 8 * 86_400_000;
-        });
-      });
+      await setPruneDue(ns, envName, runId, Date.now() - 8 * 86_400_000);
       await reset(ns, runDOName(envName, runId));
       await withBucket(ns, envName, runId, () => undefined);
       await prunedAway(ns, envName, runId);
@@ -282,6 +324,7 @@ describe("a run's archive", () => {
       await enqueue(ns, envName, "sq", "big-output", { size: 2_000, pad: "p".repeat(1_000) }, runId);
       await waitFor(async () => cuts, (n) => n > 0, 15_000);
       expect(await spilledOf(envName, runId)).toEqual([]);
+      await setPruneDue(ns, envName, runId, Date.now() - 1);
       await prunedAway(ns, envName, runId);
       // The summary is the one written before the values went.
       const archived = await archiveOf(envName, runId);
@@ -301,8 +344,8 @@ describe("a run's spilled values", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       chaosEnvs.push(envName);
-      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteIndexRun"] });
-      await enqueue(ns, envName, "sq", "big-output", { size: 2_000, pad: "p".repeat(1_000) }, runId);
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteTagRun"] });
+      await enqueue(ns, envName, "sq", "big-output", { size: 2_000, pad: "p".repeat(1_000) }, runId, { tags: ["kept"] });
       await waitFor(async () => chaosFaults(envName).length, (n) => n >= 3);
       await sleep(200);
       // A new instance, which reads the output from R2.
@@ -388,8 +431,8 @@ describe("a prune that cannot finish", () => {
     const hour = 3_600_000;
     try {
       chaosEnvs.push(envName);
-      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteIndexRun"] });
-      await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId);
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteTagRun"] });
+      await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId, { tags: ["retry"] });
       await waitFor(async () => chaosFaults(envName).length, (n) => n >= 3);
       await sleep(200);
       const first = (await alarmOf(ns, envName, runId)) - Date.now();
@@ -401,15 +444,11 @@ describe("a prune that cannot finish", () => {
         [10 * hour, 10 * hour, 12.5 * hour],
         [72 * hour, 24 * hour, 30 * hour],
       ] as const) {
-        await runInDurableObject(runOf(ns, envName, runId), async (_i, state) => {
-          editRun(state, (run) => {
-            run.pruneAt = Date.now() - waited;
-          });
-        });
+        await setPruneDue(ns, envName, runId, Date.now() - waited);
         await reset(ns, runDOName(envName, runId));
         const faults = chaosFaults(envName).length;
         await waitFor(
-          () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
+          () => firePrune(ns, envName, runId),
           () => chaosFaults(envName).length >= faults + 3
         );
         const next = (await alarmOf(ns, envName, runId)) - Date.now();
@@ -429,26 +468,21 @@ describe("a prune that cannot finish", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       chaosEnvs.push(envName);
-      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteIndexRun"] });
-      for (const runId of runIds) await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId);
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: ["deleteTagRun"] });
+      for (const runId of runIds) await enqueue(ns, envName, "pq", "simple", { n: 1 }, runId, { tags: ["jitter"] });
       await waitFor(async () => chaosFaults(envName).length, (n) => n >= 9);
       await sleep(200);
       // The three were due at the same moment ten hours ago, and are tried now.
       const due = Date.now() - 10 * 3_600_000;
       const waits: number[] = [];
       for (const runId of runIds) {
-        await runInDurableObject(runOf(ns, envName, runId), async (_i, state) => {
-          editRun(state, (run) => {
-            run.pruneAt = due;
-          });
-        });
+        await setPruneDue(ns, envName, runId, due);
         await reset(ns, runDOName(envName, runId));
-        const faults = chaosFaults(envName).length;
-        await waitFor(
-          () => runDurableObjectAlarm(runOf(ns, envName, runId)).catch(() => false),
-          () => chaosFaults(envName).length >= faults + 3
-        );
-        waits.push((await alarmOf(ns, envName, runId)) - due);
+        const res = await (runOf(ns, envName, runId) as unknown as {
+          pruneRun(callerDeletesIndex?: boolean): Promise<{ pruned: boolean; retryAt?: number }>;
+        }).pruneRun(true);
+        expect(res.pruned).toBe(false);
+        waits.push(res.retryAt! - due);
       }
       // Without the random part the three would be due within the few
       // seconds these attempts took of each other.

@@ -635,6 +635,15 @@ export class TaskHandle<P, O, Id extends string = string> {
     // Register enqueueing with waitUntil so an unawaited trigger may finish
     // after the request handler returns.
     ambient?.waitUntil?.(enqueued.catch(() => {}));
+    // When triggering outside a task body without an idempotency key, the
+    // minted runId is final, so mint the public token in parallel with enqueue.
+    const speculativeToken =
+      !inTask && idempotencyKey === undefined
+        ? mintPublicToken(
+            { run: mintedRunId },
+            { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
+          )
+        : undefined;
     const reply = await enqueued;
     const runId = reply.runId;
     // The queue was told not to record this child on its parent, so the
@@ -661,10 +670,12 @@ export class TaskHandle<P, O, Id extends string = string> {
     // accepts.
     const publicAccessToken = inTask
       ? undefined
-      : await mintPublicToken(
-          { run: runId },
-          { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
-        );
+      : speculativeToken !== undefined && runId === mintedRunId
+        ? await speculativeToken
+        : await mintPublicToken(
+            { run: runId },
+            { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
+          );
     return new RunHandle<O>(
       doBackend(ns, envInfo.name, runId, vars),
       runId,

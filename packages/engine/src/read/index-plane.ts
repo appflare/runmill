@@ -1,6 +1,6 @@
 import type { BatchId, RunId } from "../id";
 import { EngineError, IndexWindowTooWideError } from "../errors";
-import { hashStepId } from "../hash";
+import { hash32 } from "../hash";
 import { retryDOCall } from "../retry-call";
 import { indexDOName } from "../do/naming";
 import type { RunStatus } from "../do/model";
@@ -153,6 +153,8 @@ export interface IndexRow {
    * for an untagged version and an app deployment.
    */
   codeTag?: string;
+  /** Wall-clock retention expiry timestamp in ms, set once the run settles. */
+  pruneAt?: number;
 }
 
 export interface IndexConfig {
@@ -260,7 +262,7 @@ const WAVE_ROW_BUDGET = 20_000;
 const MAX_WAVE_TARGETS = 128;
 
 export function shardOf(runId: RunId, shards: number): number {
-  return parseInt(hashStepId(runId), 16) % shards;
+  return hash32(runId) % shards;
 }
 
 /** One index Durable Object: a time bucket crossed with a run-id shard. */

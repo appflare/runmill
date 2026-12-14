@@ -34,6 +34,7 @@ interface QueueStub {
     taskId: string;
     payload: string;
   }): Promise<{ runId: RunId }>;
+  stats(): Promise<{ executing: number }>;
 }
 
 interface ScheduleStub {
@@ -191,7 +192,7 @@ describe("alerting", () => {
     setChaosInjector(envName, {
       seed: 1,
       rate: 1,
-      methods: ["finish"],
+      methods: ["notifyAlert"],
       modes: ["delay"],
       delayMs: 2_500,
       maxFaults: 1,
@@ -223,7 +224,9 @@ describe("alerting", () => {
       // hub's occurrence key used to be what hid the second ask.
       const calls = chaosMethodCounts(envName);
       expect(calls["alert.notifyAlert"]).toBe(1);
-      expect(calls["queue.finish"]).toBe(1);
+      // Single-pass runs settle directly through the start/checkDispatch reply
+      // without a separate queue.finish RPC, and the queue item is cleared.
+      expect((await queueStub(envName, "boomq").stats()).executing).toBe(0);
     } finally {
       setChaosInjector(envName, undefined);
     }

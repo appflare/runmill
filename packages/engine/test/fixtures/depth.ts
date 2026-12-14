@@ -60,9 +60,12 @@ export interface DepthCall {
 export const depth = {
   rule: "newest" as DepthRule,
   calls: [] as DepthCall[],
+  /** Terminal runs recorded on index shards (supports both single and batched index writes). */
+  settled: [] as Array<{ env: string; runId: string; queue?: string }>,
   refused: [] as Array<{ method: string; depth: number; from?: string }>,
   reset(): void {
     this.calls.length = 0;
+    this.settled.length = 0;
     this.refused.length = 0;
   },
   /** Name of the object whose code is running, when the engine named it. */
@@ -241,6 +244,15 @@ function limitMethod(name: string, orig: (...a: unknown[]) => unknown) {
       chain: chainOf(name, args),
       key: typeof args[0] === "string" ? args[0] : undefined,
     });
+    if (name === "upsertIndexRun" || name === "upsertIndexRuns") {
+      const a = args[0] as { env?: string; row?: { runId: string; status: string; queue?: string }; rows?: Array<{ runId: string; status: string; queue?: string }> } | undefined;
+      const rows = a?.rows ?? (a?.row ? [a.row] : []);
+      for (const r of rows) {
+        if (r.status === "completed" || r.status === "failed" || r.status === "canceled") {
+          depth.settled.push({ env: a?.env ?? "", runId: r.runId, queue: r.queue });
+        }
+      }
+    }
     let result: unknown;
     try {
       result = als.run(s, () => orig.apply(this, args));

@@ -377,6 +377,7 @@ export const TABLES = {
       code_version TEXT,
       code_tag TEXT,
       listed_at INTEGER NOT NULL,
+      prune_at INTEGER,
       PRIMARY KEY (listed_at, run_id)
     ) WITHOUT ROWID`,
     indexes: [

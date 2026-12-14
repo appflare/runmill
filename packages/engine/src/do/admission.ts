@@ -176,6 +176,19 @@ function roomyLanes(
   first?: number
 ): RoomyLane[] {
   const [index, head] = resumable ? LANE_HEADS.resumable : LANE_HEADS.all;
+  if (first === undefined && limit > 0 && limit <= 4) {
+    const vals = Array.from({ length: limit }, (_, i) => i).join(", ");
+    const rows = sql
+      .exec(
+        `SELECT lane, executing FROM queue_lane INDEXED BY ${index}
+           WHERE ${head} IS NOT NULL AND executing IN (${vals}) AND ${head} <= ? AND lane <> ''`,
+        now
+      )
+      .toArray();
+    const out: RoomyLane[] = [];
+    for (const r of rows) out.push({ lane: laneOfKey(r.lane), executing: Number(r.executing) });
+    return out;
+  }
   const counts = sql
     .exec(
       `WITH RECURSIVE part(e) AS (
@@ -264,6 +277,7 @@ const cmp = (a: number, b: number) => (a < b ? -1 : a > b ? 1 : 0);
 interface DueItem extends Position {
   runId: RunId;
   fresh: boolean;
+  raw: Record<string, SqlStorageValue>;
 }
 
 /**
@@ -320,7 +334,7 @@ class DueLane {
     // asking for that many more is enough to find `want` after it.
     const rows = this.sql
       .exec(
-        `SELECT seq, run_id, score, dispatch_ack AS ack, leased_at AS leased, started, metered
+        `SELECT *
            FROM queue_item INDEXED BY ${index}
            WHERE ${waiting} AND concurrency_key IS ? AND score <= ?${after ? " AND score >= ?" : ""}
            ORDER BY ${ADMISSION_ORDER} LIMIT ?`,
@@ -330,9 +344,13 @@ class DueLane {
       )
       .toArray()
       .map((r) => ({
-        ...position(r),
+        score: Number(r.score),
+        ack: Number(r.dispatch_ack),
+        leased: r.leased_at === null ? Number.NEGATIVE_INFINITY : Number(r.leased_at),
+        seq: Number(r.seq),
         runId: String(r.run_id) as RunId,
         fresh: !Number(r.started) || Number(r.metered) === 1,
+        raw: r,
       }));
     const later = after ? rows.filter((r) => compare(r, after) > 0) : rows;
     return later.slice(0, want);
@@ -367,9 +385,52 @@ class DueLane {
 export function admitDue(
   sql: SqlStorage,
   now: number,
-  args: { limit: number; budget: number; defaultExecuting: () => number }
+  args: {
+    limit: number;
+    budget: number;
+    defaultExecuting: () => number;
+    keyedEmpty?: boolean;
+    onDefaultFullDue?: () => void;
+  }
 ): Array<{ runId: RunId; fresh: boolean }> {
+  return admitDueWithRows(sql, now, args).map(({ runId, fresh }) => ({ runId, fresh }));
+}
+
+export function admitDueWithRows(
+  sql: SqlStorage,
+  now: number,
+  args: {
+    limit: number;
+    budget: number;
+    defaultExecuting: () => number;
+    keyedEmpty?: boolean;
+    onDefaultFullDue?: () => void;
+  }
+): Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> {
   const { limit, budget } = args;
+  // Fast path when the shard is known to hold no keyed lanes: only the
+  // default lane can admit, so check its room first and read its due items
+  // directly in one query instead of querying `anyDue` + `roomyLanes` +
+  // `dueHead` + `DueLane`.
+  if (args.keyedEmpty) {
+    const running = Math.min(args.defaultExecuting(), limit);
+    const room = limit - running;
+    if (room <= 0) {
+      if (dueHead(sql, now, undefined, budget === 0) !== undefined) args.onDefaultFullDue?.();
+      return [];
+    }
+    const lane = new DueLane(sql, now, undefined, room, budget === 0);
+    const admitted: Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> = [];
+    let spent = 0;
+    for (;;) {
+      if (spent >= budget) lane.resumableOnly();
+      const item = lane.peek();
+      if (item === undefined) return admitted;
+      admitted.push({ runId: item.runId, fresh: item.fresh, raw: item.raw });
+      if (item.fresh) spent++;
+      lane.take();
+    }
+  }
   // Nothing due, nothing to read: a backlog that is all in the future costs
   // one seek here.
   if (!anyDue(sql, now)) return [];
@@ -384,22 +445,36 @@ export function admitDue(
     );
   }
   // The default lane is one more lane to consider whatever the budget: a lane
-  // read that admits nothing changes nothing (see above).
-  const fallback = dueHead(sql, now, undefined, budget === 0);
-  if (fallback !== undefined) {
-    const running = Math.min(args.defaultExecuting(), limit);
-    if (running < limit) found = [...found, { lane: undefined, executing: running }];
-  }
+  // read that admits nothing changes nothing (see above). Check room first so
+  // when there is room we read its DueLane directly without a separate `dueHead`.
   const executing = new Map<Lane, number>();
-  const lanes = found
-    .map((l) => ({ ...l, head: l.lane === undefined ? fallback : dueHead(sql, now, l.lane, budget === 0) }))
-    .filter((l): l is RoomyLane & { head: Position } => l.head !== undefined)
-    .sort((a, b) => compare(a.head, b.head))
-    .map((l) => {
+  const candidates: Array<{ due: DueLane; head: Position }> = [];
+  const defaultRunning = Math.min(args.defaultExecuting(), limit);
+  if (defaultRunning < limit) {
+    const due = new DueLane(sql, now, undefined, limit - defaultRunning, budget === 0);
+    const head = due.peek();
+    if (head !== undefined) {
+      executing.set(undefined, defaultRunning);
+      candidates.push({ due, head });
+    }
+  } else if (dueHead(sql, now, undefined, budget === 0) !== undefined) {
+    args.onDefaultFullDue?.();
+  }
+  // Read each roomy keyed lane once via DueLane and use its first item as the
+  // sort head, eliminating the redundant `dueHead` query per lane.
+  for (const l of found) {
+    const due = new DueLane(sql, now, l.lane, limit - l.executing, budget === 0);
+    const head = due.peek();
+    if (head !== undefined) {
       executing.set(l.lane, l.executing);
-      return new DueLane(sql, now, l.lane, limit - l.executing, budget === 0);
-    });
-  const admitted: Array<{ runId: RunId; fresh: boolean }> = [];
+      candidates.push({ due, head });
+    }
+  }
+  if (candidates.length > 1) {
+    candidates.sort((a, b) => compare(a.head, b.head));
+  }
+  const lanes = candidates.map((c) => c.due);
+  const admitted: Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> = [];
   let spent = 0;
   for (;;) {
     let progressed = false;
@@ -414,7 +489,7 @@ export function admitDue(
       if (item === undefined) continue;
       const running = executing.get(lane.lane) ?? 0;
       if (running >= limit) continue;
-      admitted.push({ runId: item.runId, fresh: item.fresh });
+      admitted.push({ runId: item.runId, fresh: item.fresh, raw: item.raw });
       if (item.fresh) spent++;
       lane.take();
       executing.set(lane.lane, running + 1);
@@ -638,10 +713,63 @@ export function minLease(sql: SqlStorage, where: string, ...bindings: SqlStorage
   return minOf(row?.k, row?.d);
 }
 
-/** The smallest of the values that are not NULL, or undefined. */
-function minOf(...vs: unknown[]): number | undefined {
-  const set = vs.filter((v) => v !== null && v !== undefined).map(Number);
-  return set.length === 0 ? undefined : Math.min(...set);
+/**
+ * Consolidated dispatch snapshot: oldest unacked/acked leases, earliest parked
+ * resume time, earliest future score, whether anything is due, and `pv_check_at`,
+ * all in one SQLite statement instead of 6+ separate queries.
+ */
+export interface DispatchSnapshot {
+  unacked: number | undefined;
+  oldest: number | undefined;
+  minParked: number | undefined;
+  nextScore: number | undefined;
+  anyDue: boolean;
+  pvCheck: string | undefined;
+}
+
+export function dispatchSnapshot(
+  sql: SqlStorage,
+  now: number,
+  nothingDue = false,
+  keyedEmpty = false
+): DispatchSnapshot {
+  const row = sql
+    .exec(
+      `SELECT
+         ${keyedEmpty ? "NULL" : `(SELECT MIN(leased_at) FROM ${leaseRun(0)} AND dispatch_ack = 0 AND leased_at IS NOT NULL)`} AS uk,
+         (SELECT MIN(leased_at) FROM ${leaseRun(1)} AND dispatch_ack = 0 AND leased_at IS NOT NULL) AS ud,
+         ${keyedEmpty ? "NULL" : `(SELECT MIN(leased_at) FROM ${leaseRun(0)} AND dispatch_ack = 1 AND leased_at IS NOT NULL)`} AS ak,
+         (SELECT MIN(leased_at) FROM ${leaseRun(1)} AND dispatch_ack = 1 AND leased_at IS NOT NULL) AS ad,
+         (SELECT MIN(resume_at) FROM queue_item INDEXED BY queue_item_park WHERE state = 'parked' AND resume_at IS NOT NULL) AS pk,
+         ${keyedEmpty ? "NULL" : `(SELECT MIN(score) FROM ${KEYED_WAITING} AND score > ?1)`} AS nk,
+         (SELECT MIN(score) FROM ${DEFAULT_WAITING} AND score > ?1) AS nd,
+         ${nothingDue ? "0" : keyedEmpty ? `(EXISTS (SELECT 1 FROM ${DEFAULT_WAITING} AND score <= ?1))` : ANY_DUE} AS due,
+         (SELECT value FROM _rm_meta WHERE key = 'pv_check_at') AS pv`,
+      now
+    )
+    .toArray()[0];
+  const unacked = minOf(row?.uk, row?.ud);
+  const acked = minOf(row?.ak, row?.ad);
+  return {
+    unacked,
+    oldest: minOf(unacked, acked),
+    minParked: row?.pk === null || row?.pk === undefined ? undefined : Number(row.pk),
+    nextScore: minOf(row?.nk, row?.nd),
+    anyDue: row !== undefined && Number(row.due) === 1,
+    pvCheck: row?.pv === null || row?.pv === undefined ? undefined : String(row.pv),
+  };
+}
+
+/** The smallest of two values that are not NULL, or undefined. */
+function minOf(a: unknown, b: unknown): number | undefined {
+  const ha = a !== null && a !== undefined;
+  const hb = b !== null && b !== undefined;
+  if (!ha && !hb) return undefined;
+  if (!ha) return Number(b);
+  if (!hb) return Number(a);
+  const na = Number(a);
+  const nb = Number(b);
+  return na < nb ? na : nb;
 }
 
 /**

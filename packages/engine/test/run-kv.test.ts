@@ -622,11 +622,11 @@ describe("a completion and a status write", () => {
     const small = await lists(1);
     const large = await lists(1_000);
     expect(large.status).toBe("completed");
-    // Each of the two passes (the one that parks and the one the completion
-    // owes) reads the steps to replay them, twice (`#replayMemo` and the
-    // executor), and the snapshot `start` answers with reads them once:
-    // five, and none for applying the completion.
-    expect(large.counts.lists).toBe(5);
+    // Pass 1 skips listing because a fresh run has no memos; Pass 2 lists
+    // once (`#replayMemo` returns a snapshot-backed store); and the `start`
+    // snapshot reads them once: two lists total, and none for applying the
+    // completion.
+    expect(large.counts.lists).toBe(2);
     expect(large.counts.lists).toBe(small.counts.lists);
   }, 120_000);
 
