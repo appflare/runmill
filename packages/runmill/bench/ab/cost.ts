@@ -149,7 +149,10 @@ export function usageAgrees(a: Usage, b: Usage): boolean {
 
 /**
  * Settled: the last two reads were both taken `ANALYTICS_SETTLE_MS` or more
- * after the window ended, both have every side, and they agree.
+ * after the window ended, both have every side, and they agree. A side with
+ * no Durable Object requests is not in yet: every deployed side serves runs
+ * through its objects, and two empty reads would otherwise agree. Analytics
+ * can lag well past the settle time.
  */
 export function analyticsSettled(reads: UsageRead[], windowEndMs: number, sides: Side[]): boolean {
   if (reads.length < 2) return false;
@@ -158,7 +161,7 @@ export function analyticsSettled(reads: UsageRead[], windowEndMs: number, sides:
   return sides.every((s) => {
     const x = a.usage[s];
     const y = b.usage[s];
-    return x !== undefined && y !== undefined && usageAgrees(x, y);
+    return x !== undefined && y !== undefined && x.doRequests > 0 && y.doRequests > 0 && usageAgrees(x, y);
   });
 }
 

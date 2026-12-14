@@ -62,6 +62,19 @@ describe("cost from analytics", () => {
     expect(analyticsSettled([{ atMs: late, usage: both(u) }, { atMs: late + 60_000, usage: both(u) }], end, ["base", "cand"])).toBe(true);
   });
 
+  test("two empty reads are not settled analytics", () => {
+    // Seen on a real run: the DO datasets had nothing 8 minutes after the
+    // window, the two zero reads agreed, and the report priced runs at $0.
+    const zero: Usage = { rowsWritten: 0, rowsRead: 0, doRequests: 0, gbSeconds: 0, cpuTimeUs: 0 };
+    const end = 1_000_000;
+    const late = end + ANALYTICS_SETTLE_MS;
+    const reads = [
+      { atMs: late, usage: { base: zero, cand: zero } },
+      { atMs: late + 60_000, usage: { base: zero, cand: zero } },
+    ];
+    expect(analyticsSettled(reads, end, ["base", "cand"])).toBe(false);
+  });
+
   test("the window is widened to whole minutes", () => {
     const start = Date.UTC(2026, 11, 14, 10, 0, 42, 500);
     const end = Date.UTC(2026, 11, 14, 10, 30, 1);
