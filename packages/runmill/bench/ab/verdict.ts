@@ -7,6 +7,12 @@
  * which is the one thing drift cannot fake. A large difference is only called
  * when every segment and both orderings point the same way; when they
  * disagree the call is "inconclusive", never the louder of the two.
+ *
+ * A segment that did not finish on either side (stopped at the wall
+ * ceiling, a driver crash, no drain observed) is not a number to compare:
+ * its placeholder row has no throughput, no backlog and no stuck runs, which
+ * would read as an improvement. Such a pair is left out of every numeric
+ * verdict and called "INCOMPLETE (worse)" on its own.
  */
 import type { Costs, SideCost } from "./cost";
 import { errorTotal, type SegmentMetrics } from "./metrics";
@@ -21,7 +27,13 @@ export interface Pair {
   firstSide: Side;
 }
 
-export type Call = "better" | "worse" | "within noise" | "inconclusive" | "no data";
+export type Call = "better" | "worse" | "within noise" | "inconclusive" | "no data" | "incomplete";
+
+/** How a call is printed; an incomplete segment counts as worse. */
+export const callText = (c: Call): string => (c === "incomplete" ? "INCOMPLETE (worse)" : c);
+
+/** A run whose verdicts include this fails: exit non-zero. */
+export const failingCall = (c: Call): boolean => c === "worse" || c === "incomplete";
 
 export interface Verdict {
   metric: string;
@@ -87,7 +99,7 @@ export function countVerdict(metric: string, base: number, cand: number): Verdic
   return { metric, call: cand < base ? "better" : "worse", detail };
 }
 
-interface PairedRow {
+export interface PairedRow {
   label: string;
   base?: SegmentMetrics;
   cand?: SegmentMetrics;
@@ -115,21 +127,39 @@ function pairsOf(rows: PairedRow[], pick: (m: SegmentMetrics) => number | undefi
   return out;
 }
 
+/** Why a pair cannot be compared, or undefined when both sides finished. */
+export function incompleteReason(r: PairedRow): string | undefined {
+  const why = (side: "base" | "cand"): string | undefined => {
+    const m = r[side];
+    if (m === undefined) return "not run";
+    return m.incomplete;
+  };
+  const b = why("base");
+  const c = why("cand");
+  if (b === undefined && c === undefined) return undefined;
+  return [b === undefined ? undefined : `base ${b}`, c === undefined ? undefined : `candidate ${c}`].filter(Boolean).join("; ");
+}
+
 export function computeVerdicts(metrics: SegmentMetrics[], costs?: Costs): Verdict[] {
-  const rows = pairRows(metrics);
-  const out: Verdict[] = [
+  const all = pairRows(metrics);
+  const rows = all.filter((r) => incompleteReason(r) === undefined);
+  const out: Verdict[] = all.flatMap((r) => {
+    const why = incompleteReason(r);
+    return why === undefined ? [] : [{ metric: `segment ${r.label}`, call: "incomplete" as const, detail: `${why}; left out of every figure below` }];
+  });
+  out.push(
     verdict("accept/s", "higher", pairsOf(rows, (m) => m.acceptPerSec), NOISE.throughput),
     verdict("completed/s", "higher", pairsOf(rows, (m) => m.completedPerSec), NOISE.throughput),
     verdict("peak backlog", "lower", pairsOf(rows, (m) => m.peakPending), NOISE.backlog),
     verdict("e2e p50", "lower", pairsOf(rows, (m) => m.e2e?.p50), NOISE.latency),
     verdict("e2e p95", "lower", pairsOf(rows, (m) => m.e2e?.p95), NOISE.latency),
-    verdict("e2e p99", "lower", pairsOf(rows, (m) => m.e2e?.p99), NOISE.latency),
-  ];
-  const paired = rows.filter((r) => r.base && r.cand);
-  const sum = (side: Side, f: (m: SegmentMetrics) => number): number =>
-    paired.reduce((a, r) => a + f(r[side]!), 0);
-  out.push(countVerdict("errors", sum("base", errorTotal), sum("cand", errorTotal)));
-  out.push(countVerdict("stuck runs", sum("base", (m) => m.stuck), sum("cand", (m) => m.stuck)));
+    verdict("e2e p99", "lower", pairsOf(rows, (m) => m.e2e?.p99), NOISE.latency)
+  );
+  const sum = (side: Side, f: (m: SegmentMetrics) => number): number => rows.reduce((a, r) => a + f(r[side]!), 0);
+  const count = (metric: string, f: (m: SegmentMetrics) => number): Verdict =>
+    rows.length === 0 ? { metric, call: "no data", detail: "no segment finished on both sides" } : countVerdict(metric, sum("base", f), sum("cand", f));
+  out.push(count("errors", errorTotal));
+  out.push(count("stuck runs", (m) => m.stuck));
 
   const b = costs?.base;
   const c = costs?.cand;
@@ -237,7 +267,7 @@ export function renderReport(input: {
     "",
     "## Verdict (candidate against base)",
     "",
-    ...input.verdicts.map((v) => `- ${v.metric}: **${v.call}**, ${v.detail}`),
+    ...input.verdicts.map((v) => `- ${v.metric}: **${callText(v.call)}**, ${v.detail}`),
     "",
   ].join("\n");
 }

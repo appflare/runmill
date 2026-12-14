@@ -87,7 +87,7 @@ import {
 } from "./ab/plan";
 import { probeReady, runProbe } from "./ab/probe";
 import { Session } from "./ab/session";
-import { computeVerdicts, renderReport } from "./ab/verdict";
+import { callText, computeVerdicts, failingCall, renderReport } from "./ab/verdict";
 
 const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
 const SIDES: Side[] = ["base", "cand"];
@@ -458,6 +458,11 @@ async function cmdRun(flags: Flags): Promise<void> {
   writeFileSync(join(runDir, "results.json"), JSON.stringify({ state, metrics, costs, verdicts }, null, 2));
   console.log(`\n${report}`);
   log(`report: ${join(runDir, "report.md")}`);
+  const failing = verdicts.filter((v) => failingCall(v.call));
+  if (failing.length > 0) {
+    log(`FAIL: ${failing.map((v) => `${v.metric} ${callText(v.call)}`).join("; ")}`);
+    process.exitCode = 1;
+  }
 }
 
 // ---------------------------------------------------------------- probe
@@ -557,7 +562,9 @@ const USAGE = `usage: bun packages/runmill/bench/ab.ts <command>
 
 run and probe spend money. Agents: never run them without the user's explicit
 approval in the conversation (AGENTS.md). --dry-run builds and verifies the
-bundles locally and never contacts Cloudflare.`;
+bundles locally and never contacts Cloudflare.
+
+run exits 1 when any verdict is worse or any segment incomplete.`;
 
 async function main(): Promise<void> {
   const { command, flags } = parseArgs(process.argv.slice(2));

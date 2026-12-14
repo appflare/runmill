@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { sideCost, type Usage } from "./cost";
 import { floodMetrics, sustainedMetrics, type SegmentMetrics } from "./metrics";
-import { computeVerdicts, countVerdict, renderReport, verdict, type Pair } from "./verdict";
+import { missingSegment } from "./drive";
+import { PROFILES } from "./plan";
+import { computeVerdicts, countVerdict, failingCall, renderReport, verdict, type Pair } from "./verdict";
 
 const p = (base: number, cand: number, firstSide: "base" | "cand"): Pair => ({ base, cand, firstSide });
 
@@ -140,5 +142,46 @@ describe("driver output", () => {
     );
     expect(undrained.incomplete).toBe("drain not observed");
     expect(undrained.e2e).toBeUndefined();
+  });
+});
+
+describe("segments that did not finish", () => {
+  const step = PROFILES.quick[1]!; // shard8-6k, candidate first
+  const flatBase = seg("flat-5k", "base", "base", 400, 300, 2000);
+  const flatCand = seg("flat-5k", "cand", "base", 400, 300, 2000);
+  const shardBase = seg("shard8-6k", "base", "cand", 800, 600, 1500);
+
+  test("a candidate stopped at the wall ceiling is INCOMPLETE (worse), not an improvement", () => {
+    // The reviewer's case: the placeholder row has NaN accept, no completion
+    // rate, a backlog of 0 and 0 stuck runs, which scored as better backlog
+    // and fewer stuck runs than a base that finished.
+    const dead = missingSegment(step, "cand", "stopped at the wall ceiling");
+    const vs = computeVerdicts([flatBase, flatCand, dead, shardBase]);
+    const byMetric = Object.fromEntries(vs.map((v) => [v.metric, v]));
+    expect(byMetric["segment shard8-6k"]?.call).toBe("incomplete");
+    expect(byMetric["segment shard8-6k"]?.detail).toMatch(/candidate stopped at the wall ceiling/);
+    // The dead pair is in no numeric verdict: only flat-5k (identical) is.
+    for (const m of ["peak backlog", "stuck runs", "accept/s", "completed/s"]) expect(byMetric[m]?.call).not.toBe("better");
+    expect(byMetric["peak backlog"]?.detail).toMatch(/over 1 pair/);
+    expect(vs.some((v) => failingCall(v.call))).toBe(true);
+    const report = renderReport({ header: [], metrics: [flatBase, flatCand, dead, shardBase], verdicts: vs });
+    expect(report).toContain("- segment shard8-6k: **INCOMPLETE (worse)**");
+  });
+
+  test("a side never run, or a drain never observed, is incomplete too", () => {
+    expect(computeVerdicts([flatBase]).find((v) => v.metric === "segment flat-5k")?.detail).toMatch(/candidate not run/);
+    const undrained = { ...flatCand, incomplete: "drain not observed" };
+    expect(computeVerdicts([flatBase, undrained]).find((v) => v.metric === "segment flat-5k")?.call).toBe("incomplete");
+  });
+
+  test("with nothing finished on both sides there is no data, never a pass", () => {
+    const vs = computeVerdicts([missingSegment(step, "base", "driver exited 1"), missingSegment(step, "cand", "driver exited 1")]);
+    expect(vs.find((v) => v.metric === "stuck runs")?.call).toBe("no data");
+    expect(vs.filter((v) => v.call === "better" || v.call === "within noise")).toEqual([]);
+    expect(vs.some((v) => failingCall(v.call))).toBe(true);
+  });
+
+  test("a clean run has no failing call", () => {
+    expect(computeVerdicts([flatBase, { ...flatCand, errors: [] }]).some((v) => failingCall(v.call))).toBe(false);
   });
 });

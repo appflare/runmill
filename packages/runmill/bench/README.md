@@ -247,7 +247,11 @@ candidate.
 A difference under 10% on throughput (15% on latency and backlog) is called
 noise unless both orderings show it in the same direction. A large difference
 is called only when every segment and both orderings agree; otherwise the call
-is "inconclusive".
+is "inconclusive". A segment that did not finish on either side (the wall
+ceiling, a driver crash, no drain observed) is left out of every figure and
+called "INCOMPLETE (worse)": its placeholder row would otherwise read as an
+empty backlog and no stuck runs. `run` exits 1 when any verdict is worse or
+any segment incomplete.
 
 ### Guards
 
