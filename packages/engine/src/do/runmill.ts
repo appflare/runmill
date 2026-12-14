@@ -2455,6 +2455,8 @@ const MAX_CONCURRENT_FINISH_FLUSHES = 8;
 const INITIAL_INDEX_DEFER_MS = 50;
 /** Crash-safety backstop alarm while a newly sealed batch drains its first chunk immediately. */
 const BATCH_SEAL_BACKSTOP_MS = 2_000;
+/** Grace window before re-arming an overdue alarm armed by this live instance (avoids alarm-reset starvation). */
+const ALARM_OVERDUE_REARM_MS = 5_000;
 /** Interval between sweeps while a cancellation unwinds a batch. */
 const BATCH_CANCEL_SWEEP_MS = 1_000;
 /**
@@ -2958,6 +2960,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** True while serving a queue `start`/`resume` whose caller will finish the queue item directly from our reply. */
     #callerFinishes = false;
     #callerIndexes = false;
+    /** True when the run settled with only an `"index"` duty to flush inline before replying (avoids a 3rd KV write). */
+    #inlineIndexNeeded = false;
     /** Earliest virtual time when a queue sweep (lost-dispatch, stale lease, parked, pv) is next due. */
     #queueSweepDueAt: number | undefined = undefined;
     /** Run ids currently queued or flushing in `#finishSettled` (deduplicates repeats, bounded by executing slots). */
@@ -2989,6 +2993,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #dispatchAgain = false;
     #dispatchScheduled = false;
     #dispatchNextChain = 0;
+    #dispatchPendingChain = false;
     /** Passes this instance is running or settling (see `#passHere`). */
     #passesHere = new Set<number>();
     /**
@@ -4025,13 +4030,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#chain = startOpts.chain ?? 0;
       const prevCallerFinishes = this.#callerFinishes;
       const prevCallerIndexes = this.#callerIndexes;
+      const prevInlineIndexNeeded = this.#inlineIndexNeeded;
       this.#callerFinishes = startOpts.callerFinishes === true;
       this.#callerIndexes = startOpts.callerIndexes === true;
+      this.#inlineIndexNeeded = false;
       try {
         return await this.#startBody(startOpts);
       } finally {
         this.#callerFinishes = prevCallerFinishes;
         this.#callerIndexes = prevCallerIndexes;
+        this.#inlineIndexNeeded = prevInlineIndexNeeded;
       }
     }
 
@@ -4078,6 +4086,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           (existing.pass === undefined || this.#rescuesPass(existing, startOpts.lease))
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
+        } else if (isTerminalStatus(existing.status) && this.#callerFinishes && !this.#callerIndexes) {
+          // A retried start reached a terminal run: ensure its index row landed
+          // in case the previous attempt reset mid-`#indexWrite()`.
+          this.#inlineIndexNeeded = true;
         }
         return this.#startReply(served, startOpts.lease, startOpts.brief);
       }
@@ -4214,6 +4226,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * discards.
      */
     async #startReply(served: boolean, lease: number | undefined, brief?: boolean): Promise<StartReply> {
+      await this.#flushInlineIndex();
       if (brief) {
         const run = this.#loadRun();
         const status = run?.status ?? "running";
@@ -4324,13 +4337,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#chain = args?.chain ?? 0;
       const prevCallerFinishes = this.#callerFinishes;
       const prevCallerIndexes = this.#callerIndexes;
+      const prevInlineIndexNeeded = this.#inlineIndexNeeded;
       this.#callerFinishes = args?.callerFinishes === true;
       this.#callerIndexes = args?.callerIndexes === true;
+      this.#inlineIndexNeeded = false;
       try {
         // The queue reached this run, so whatever the run's own resume retry was
         // waiting for has happened and its backoff starts over.
         this.#clearResumeRetry();
+        const before = this.#loadRun();
         await this.#replayPass({ lease: args?.lease });
+        if (before && isTerminalStatus(before.status) && this.#callerFinishes && !this.#callerIndexes) {
+          this.#inlineIndexNeeded = true;
+        }
+        await this.#flushInlineIndex();
         const run = this.#loadRun();
         if (run && isTerminalStatus(run.status)) {
           const indexWrite = this.#callerIndexes ? this.#indexWriteSpec(run) : undefined;
@@ -4344,6 +4364,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } finally {
         this.#callerFinishes = prevCallerFinishes;
         this.#callerIndexes = prevCallerIndexes;
+        this.#inlineIndexNeeded = prevInlineIndexNeeded;
       }
     }
 
@@ -5833,22 +5854,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const terminal = isTerminalStatus(fields.status);
       const attempt =
         before && fields.closeAttempt ? this.#closedAttempt(before, fields.closeAttempt) : undefined;
-      const duties: DutyRecord | undefined =
+      const rawDuties =
         terminal && fields.duties !== undefined
-          ? {
-              p: fields.duties.filter((d) => {
-                if (d === "finish") return before?.info.queue_name !== undefined && !this.#callerFinishes;
-                if (d === "index") return !this.#callerIndexes;
-                if (d === "notify") {
-                  if (before?.info.batch_id !== undefined) return !this.#callerIndexes;
-                  return before?.info.parent !== undefined;
-                }
-                if (d === "alert") return alertRules.some((r) => r.on === "run.failed");
-                return true;
-              }),
-              a: 0,
-            }
+          ? fields.duties.filter((d) => {
+              if (d === "finish") return before?.info.queue_name !== undefined && !this.#callerFinishes;
+              if (d === "index") return !this.#callerIndexes;
+              if (d === "notify") {
+                if (before?.info.batch_id !== undefined) return !this.#callerIndexes;
+                return before?.info.parent !== undefined;
+              }
+              if (d === "alert") return alertRules.some((r) => r.on === "run.failed");
+              return true;
+            })
           : undefined;
+      const inlineOnlyIndex =
+        rawDuties !== undefined &&
+        this.#callerFinishes &&
+        !this.#callerIndexes &&
+        rawDuties.length === 1 &&
+        rawDuties[0] === "index";
+      if (inlineOnlyIndex) this.#inlineIndexNeeded = true;
+      const duties: DutyRecord | undefined =
+        rawDuties !== undefined ? { p: inlineOnlyIndex ? [] : rawDuties, a: 0 } : undefined;
       const pruneAt =
         terminal && before
           ? (before.pruneAt ?? Date.now() + this.#retentionMs(fields.status as "completed" | "failed" | "canceled"))
@@ -6124,6 +6151,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (cleanups.length > 0) await Promise.all(cleanups);
       }
       return landed;
+    }
+
+    /**
+     * Flush a terminal run's index write inline on its own isolate when the
+     * queue holds the lease (`callerFinishes && !callerIndexes`). On the
+     * healthy path this avoids a 3rd run KV write and keeps Index DO RPCs off
+     * the Queue DO; on failure it records the `"index"` duty and arms retry.
+     */
+    async #flushInlineIndex(): Promise<void> {
+      if (!this.#inlineIndexNeeded) return;
+      this.#inlineIndexNeeded = false;
+      const landed = await this.#indexWrite();
+      if (!landed && !this.#runGone()) {
+        const cur = this.#loadRun();
+        if (cur && isTerminalStatus(cur.status)) {
+          const rec = this.#loadDuties(cur);
+          if (!rec.p.includes("index")) {
+            const attempts = rec.a + 1;
+            this.#patchRun({ duties: { p: [...rec.p, "index"], a: attempts } });
+            await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
+          }
+        }
+      }
     }
 
     /** The index object the row of a run listed at `listedAt` is written to. */
@@ -9708,6 +9758,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       hasKnownKey = false
     ): void {
       const kicked = chain + 1;
+      // Only batch members piggyback index/batch-settle writes onto the queue
+      // shard (cutting batchTriggerAndWait DO requests by ~75%). Single runs
+      // flush their own terminal index write inline on their own isolate so
+      // queue slots and the Queue DO output gate never wait on Index DOs.
+      const callerIndexes = row.batchId !== undefined;
       // Compute start args once outside the retry callback when not resuming.
       const startPayload = resume
         ? undefined
@@ -9717,15 +9772,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             chain: kicked,
             brief: true,
             callerFinishes: true,
-            callerIndexes: true,
+            callerIndexes,
           };
+      // `callerFinishes` receives the reply without an incoming RPC back into
+      // this queue shard, so a flat root run keeps the shard's call depth at
+      // `chain`. Runs with a parent or batch (or resumed runs) may trigger
+      // callbacks back into this shard via `completeWaitpoint`/`acquire`, so
+      // they advance the chain count as before.
+      const replyChain =
+        !resume && row.parent === undefined && row.batchId === undefined ? chain : kicked + 1;
       // Create a stub for each attempt because a reset invalidates the old stub.
       const kick = retryDOCall(async () => {
         const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
         const reply = resume
-          ? await stub.resume({ lease, chain: kicked, callerFinishes: true, callerIndexes: true })
+          ? await stub.resume({ lease, chain: kicked, callerFinishes: true, callerIndexes })
           : await stub.start(startPayload!);
-        await this.#finishSettled(runId, reply, kicked + 1, true);
+        await this.#finishSettled(runId, reply, replyChain, true);
       });
       this.ctx.waitUntil(
         kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
@@ -10396,7 +10458,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Coalesce background `#dispatch` triggers from concurrent finish slices. */
     #requestDispatch(chain: number): void {
-      if (chain > this.#dispatchNextChain) this.#dispatchNextChain = chain;
+      if (!this.#dispatchPendingChain) {
+        this.#dispatchNextChain = chain;
+        this.#dispatchPendingChain = true;
+      } else if (chain < this.#dispatchNextChain) {
+        this.#dispatchNextChain = chain;
+      }
       if (this.#dispatchInFlight) {
         this.#dispatchAgain = true;
         return;
@@ -10418,8 +10485,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         for (;;) {
           this.#dispatchAgain = false;
-          const chain = this.#dispatchNextChain;
+          const chain = this.#dispatchPendingChain ? this.#dispatchNextChain : 0;
           this.#dispatchNextChain = 0;
+          this.#dispatchPendingChain = false;
           await this.#dispatch(chain);
           if (!this.#dispatchAgain) return;
         }
@@ -10553,7 +10621,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         if (flushes.length > 0) await Promise.all(flushes);
         let anyDeleted = false;
-        let maxChain = 0;
+        let minChain = Number.POSITIVE_INFINITY;
+        const now = this.#now();
+        const rate = this.#rateLimit();
+        const paused = this.#paused();
+        const keyedEmpty = this.#joinedQueueDir ? this.#laneCheckEmpty() : false;
+        const toKick: Array<{ runId: RunId; row: QueueRow; lease: number }> = [];
+        let fastDispatched = false;
+        let dispatchChain = 0;
         this.#tx(() => {
           for (const item of batch) {
             if (failedIds.has(item.runId)) continue;
@@ -10569,12 +10644,75 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             if (deleted.length > 0) {
               if (deleted[0]!.state === "pending") this.#bumpPendingCount(-1);
               anyDeleted = true;
-              if (item.chain > maxChain) maxChain = item.chain;
+              if (item.chain < minChain) minChain = item.chain;
             }
           }
+          dispatchChain = Number.isFinite(minChain) ? minChain : 0;
+          // Combine finish deletes and replacement admissions into one SQLite
+          // transaction (one output gate on Cloudflare) on the warm default-lane path.
+          if (
+            anyDeleted &&
+            flushes.length === 0 &&
+            this.#joinedQueueDir &&
+            !paused &&
+            dispatchChain < DISPATCH_CHAIN_MAX &&
+            keyedEmpty &&
+            !this.#pendingVersionCheckDue(now) &&
+            !this.#laneCheckDue()
+          ) {
+            const due = this.#admitDue(now, true);
+            this.#handedOff = false;
+            if (due.length > 0) {
+              const fresh = due.filter((item) => item.fresh).length;
+              if (rate && fresh > 0) this.#rateSpend(now, fresh, rate);
+              for (const { runId, fresh: spent, raw } of due) {
+                const row = this.#queueRow(raw);
+                const lease =
+                  row.dispatchLease !== undefined && row.dispatchLease >= now ? row.dispatchLease + 1 : now;
+                this.#moving(
+                  runId,
+                  () =>
+                    this.#sql.exec(
+                      `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
+                           resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
+                      now,
+                      lease,
+                      rate && spent ? now : null,
+                      runId
+                    ),
+                  row.concurrencyKey === undefined ? 1 : 0
+                );
+                toKick.push({ runId, row, lease });
+              }
+              this.#bumpPendingCount(-due.length);
+            }
+            fastDispatched = true;
+          }
         });
+        for (const { runId, row, lease } of toKick) {
+          this.#kickAdmitted(runId, row, lease, now, dispatchChain, row.started);
+        }
         if (anyDeleted) {
-          this.#requestDispatch(maxChain);
+          if (fastDispatched) {
+            const leaseTimeoutMs = scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS);
+            const lostDispatchMs = this.#lostDispatchMs(leaseTimeoutMs);
+            const alarmCovered =
+              this.#queueSweepDueAt !== undefined &&
+              now < this.#queueSweepDueAt &&
+              this.#alarmCovers(now + lostDispatchMs - this.#clockOffset);
+            if (alarmCovered) {
+              this.#purgeExpiredKeys();
+              this.#checkDepth(
+                this.#sampleDepth({
+                  executing: this.#defaultExecuting,
+                })
+              );
+            } else {
+              this.#requestDispatch(dispatchChain);
+            }
+          } else {
+            this.#requestDispatch(dispatchChain);
+          }
         }
       } finally {
         for (const item of batch) {
@@ -11313,11 +11451,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                 `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
               );
               noteQueueEvent(this.#who().env, `lost-dispatch:${row.concurrencyKey === undefined ? "default" : "keyed"}`);
+              const callerIndexes = row.batchId !== undefined;
               const kick = retryDOCall(async () => {
                 const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
                 await this.#finishSettled(
                   runId,
-                  await stub.resume({ lease: fresh, chain: chain + 1, callerFinishes: true, callerIndexes: true }),
+                  await stub.resume({ lease: fresh, chain: chain + 1, callerFinishes: true, callerIndexes }),
                   chain + 2,
                   true
                 );
@@ -11344,6 +11483,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             console.warn(
               `[runmill] queue ${this.#who().key}: dispatch of ${runId} never landed; starting it again`
             );
+            const callerIndexes = row.batchId !== undefined;
+            const replyChain = row.parent === undefined && row.batchId === undefined ? chain : chain + 2;
             const kick = retryDOCall(async () => {
               const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
               const reply = await stub.start({
@@ -11352,9 +11493,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                 chain: chain + 1,
                 brief: true,
                 callerFinishes: true,
-                callerIndexes: true,
+                callerIndexes,
               });
-              await this.#finishSettled(runId, reply, chain + 2, true);
+              await this.#finishSettled(runId, reply, replyChain, true);
             });
             this.ctx.waitUntil(
               kick.catch((err) =>
@@ -11571,6 +11712,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           runId
         );
         console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
+        const callerIndexes = row.batchId !== undefined;
+        const startReplyChain = row.parent === undefined && row.batchId === undefined ? chain : kicked + 1;
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           const reply = await stub.start({
@@ -11579,15 +11722,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             chain: kicked,
             brief: true,
             callerFinishes: true,
-            callerIndexes: true,
+            callerIndexes,
           });
           if (reply !== undefined && isTerminalStatus(reply.status)) {
-            return this.#finishSettled(runId, reply, kicked + 1, true);
+            return this.#finishSettled(runId, reply, startReplyChain, true);
           }
           if (reply?.dispatchServed !== true) {
             await this.#finishSettled(
               runId,
-              await stub.resume({ lease, chain: kicked, callerFinishes: true, callerIndexes: true }),
+              await stub.resume({ lease, chain: kicked, callerFinishes: true, callerIndexes }),
               kicked + 1,
               true
             );
@@ -11659,15 +11802,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         const targetAlarm = Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset);
-        if (
-          !(
-            this.#alarmArmedHere &&
-            this.#alarmAt !== null &&
-            this.#alarmAt !== undefined &&
-            this.#alarmAt > Date.now() &&
-            this.#alarmAt <= targetAlarm
-          )
-        ) {
+        if (!this.#alarmCovers(targetAlarm)) {
           await this.#armQueueAlarm(targetAlarm);
         }
       }
@@ -11701,7 +11836,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * unrelated traffic. Nor is one this instance did not arm, once (see
      * `#alarmArmedHere`).
      */
+    /**
+     * Whether an alarm armed by this live instance already covers `at` —
+     * including a recently-overdue alarm still waiting for Cloudflare's alarm
+     * scheduler (avoids re-calling `setAlarm(Date.now() + 1)` and postponing it).
+     */
+    #alarmCovers(at: number): boolean {
+      if (!this.#alarmArmedHere || this.#alarmAt === null || this.#alarmAt === undefined) return false;
+      if (this.#alarmAt > at) return false;
+      const now = Date.now();
+      return this.#alarmAt > now || now - this.#alarmAt < scaledMs(ALARM_OVERDUE_REARM_MS);
+    }
+
     async #armQueueAlarm(at: number): Promise<void> {
+      if (this.#alarmCovers(at)) return;
       const pending = await this.#storedAlarm();
       if (pending !== null && pending > Date.now() && pending <= at && this.#alarmArmedHere) return;
       await this.#setAlarm(at);
