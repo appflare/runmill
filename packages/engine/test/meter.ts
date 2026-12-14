@@ -73,6 +73,32 @@ export type StatementKind =
 /** Key-value operations (see the header). */
 export const KV_KINDS: ReadonlySet<StatementKind> = new Set(["put", "delete", "get", "list"]);
 
+/** Storage operations that mutate durable state and pay Cloudflare's SQLite output gate. */
+const WRITE_KINDS: ReadonlySet<StatementKind> = new Set([
+  "DDL",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "setAlarm",
+  "deleteAlarm",
+  "deleteAll",
+  "put",
+  "delete",
+]);
+
+/**
+ * Optional per-object Cloudflare physics used by Layer 2 load simulations:
+ * - `outputGateMs`: serialized durable-commit latency per Durable Object when
+ *   flushing writes before an outbound RPC or reply (calibrated `outputGateMeanMs`).
+ * - `alarmFloorMs`: minimum scheduling latency for `setAlarm(at)`, while
+ *   `getAlarm()` still reports the logical `at` requested (so repeated overdue
+ *   `setAlarm(Date.now() + 1)` calls postpone the firing, as on Cloudflare).
+ */
+export interface SimPhysics {
+  outputGateMs?: number;
+  alarmFloorMs?: number;
+}
+
 export interface MeterEvent {
   seq: number;
   /** Durable Object id, as a string. */
@@ -117,6 +143,7 @@ interface EntryContext {
   entryId: number;
   label?: string;
   mark?: string;
+  wrote?: boolean;
 }
 
 /** A rewrite of DDL for a throwaway variant run. Returns the SQL to run instead. */
@@ -172,11 +199,43 @@ class Meter {
   paused = false;
   /** DDL rewrite for a variant run, applied by every metered object. */
   ddlRewrite: DdlRewrite | undefined;
+  /** Optional per-object Cloudflare physics for Layer 2 load simulation. */
+  simPhysics: SimPhysics | undefined;
+  /** Objects with unflushed writes executed outside an entry context (e.g. `ctx.waitUntil`). */
+  #dirtyOutside = new Set<string>();
+  /** Next wall time (ms) when an object's serialized output gate finishes flushing. */
+  #gateAt = new Map<string, number>();
+  /** Requested alarm timestamp per object when `simPhysics.alarmFloorMs` is active. */
+  logicalAlarm = new Map<string, number | null>();
 
   record(e: Omit<MeterEvent, "seq" | "at">): MeterEvent {
     const full = { ...e, seq: ++this.#seq, at: Date.now() };
     this.events.push(full);
+    if (this.simPhysics?.outputGateMs && WRITE_KINDS.has(e.kind)) {
+      const ec = als.getStore();
+      if (ec && ec.obj === e.obj) ec.wrote = true;
+      else this.#dirtyOutside.add(e.obj);
+    }
     return full;
+  }
+
+  /** Wait out an object's serialized output gate if the current entry (or background task) has unflushed writes. */
+  flushGate(obj: string, ec?: EntryContext): Promise<void> | undefined {
+    const ms = this.simPhysics?.outputGateMs;
+    if (!ms) return undefined;
+    let dirty = false;
+    if (ec && ec.obj === obj && ec.wrote) {
+      ec.wrote = false;
+      dirty = true;
+    } else if (this.#dirtyOutside.delete(obj)) {
+      dirty = true;
+    }
+    if (!dirty) return undefined;
+    const now = Date.now();
+    const next = Math.max(now, this.#gateAt.get(obj) ?? now) + ms;
+    this.#gateAt.set(obj, next);
+    const wait = next - now;
+    return wait > 0 ? new Promise((r) => setTimeout(r, wait)) : undefined;
   }
 
   recordEntry(e: Omit<EntryEvent, "seq" | "at">): void {
@@ -192,6 +251,9 @@ class Meter {
     this.events = [];
     this.entries = [];
     this.calls = [];
+    this.#dirtyOutside.clear();
+    this.#gateAt.clear();
+    this.logicalAlarm.clear();
   }
 
   /** The object's identity: its stored one, or else the one its name gives. */
@@ -474,11 +536,28 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
           label: labelOf(name, args),
         };
         if (!meter.paused) meter.recordEntry({ obj, method: name, entryId: store.entryId });
+        if (name === "alarm") meter.logicalAlarm.delete(obj);
         const done = () => learnIdentity(obj, ctx.storage);
         const result = als.run(store, () => orig.apply(this, args));
-        if (result instanceof Promise) return result.finally(done);
+        if (result instanceof Promise) {
+          return result.then(
+            async (v) => {
+              const gate = meter.flushGate(obj, store);
+              if (gate) await gate;
+              done();
+              return v;
+            },
+            async (err) => {
+              const gate = meter.flushGate(obj, store);
+              if (gate) await gate;
+              done();
+              throw err;
+            }
+          );
+        }
         done();
-        return result;
+        const gate = meter.flushGate(obj, store);
+        return gate ? gate.then(() => result) : result;
       },
     });
   }
@@ -536,13 +615,15 @@ function countingStub(stub: DurableObjectStub, to: string, from: string): Durabl
       const v = Reflect.get(target, prop);
       if (typeof prop === "symbol" || prop === "then" || prop === "id" || prop === "name" || typeof v !== "function") return v;
       return (...args: unknown[]) => {
+        const ec = als.getStore();
         if (!meter.paused) {
-          const ec = als.getStore();
           meter.recordCall({ from, fromEntry: ec?.obj === from ? ec.entry : undefined, to, method: prop });
         }
+        const gate = meter.flushGate(from, ec);
         // Called on the stub itself: an RPC method taken off it and applied
         // fails to serialize the stub as `this`.
-        return (target as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!(...args);
+        const send = () => (target as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!(...args);
+        return gate ? gate.then(send) : send();
       };
     },
   });
@@ -629,6 +710,16 @@ function instrument(ctx: DurableObjectState): void {
   });
   instrumentKv(ctx, obj, context);
   instrumentAsyncKv(ctx, obj, context);
+  const origGetAlarm = (storage.getAlarm as (...a: unknown[]) => Promise<number | null>).bind(storage);
+  Object.defineProperty(storage, "getAlarm", {
+    configurable: true,
+    value: (...args: unknown[]) => {
+      if (meter.simPhysics?.alarmFloorMs && meter.logicalAlarm.has(obj)) {
+        return Promise.resolve(meter.logicalAlarm.get(obj)!);
+      }
+      return origGetAlarm(...args);
+    },
+  });
   for (const op of ["setAlarm", "deleteAlarm", "deleteAll"] as const) {
     const fn = (storage[op] as (...a: unknown[]) => Promise<unknown>).bind(storage);
     Object.defineProperty(storage, op, {
@@ -644,6 +735,7 @@ function instrument(ctx: DurableObjectState): void {
             meter.paused = false;
           }
         }
+        const alarmAt = op === "setAlarm" ? Number(args[0] instanceof Date ? args[0].getTime() : args[0]) : undefined;
         meter.record({
           obj,
           entry: ec?.obj === obj ? ec.entry : "(outside)",
@@ -655,8 +747,16 @@ function instrument(ctx: DurableObjectState): void {
           table: op === "deleteAll" ? "(storage)" : "(alarm)",
           sql: op,
           dropped,
-          alarmAt: op === "setAlarm" ? Number(args[0] instanceof Date ? args[0].getTime() : args[0]) : undefined,
+          alarmAt,
         });
+        const floor = meter.simPhysics?.alarmFloorMs;
+        if (floor && op === "setAlarm" && alarmAt !== undefined) {
+          meter.logicalAlarm.set(obj, alarmAt);
+          return fn(Math.max(alarmAt, Date.now() + floor));
+        }
+        if (op === "deleteAlarm" || op === "deleteAll") {
+          meter.logicalAlarm.delete(obj);
+        }
         return fn(...args);
       },
     });

@@ -81,6 +81,7 @@ it("simulates sustained load", async () => {
   }
   setQueueWatch(e, true);
   meter.reset();
+  meter.simPhysics = sc.physics;
 
   // The harness's half of a Worker's round trip to an object, each way.
   const workerHalf = (): Promise<void> | undefined => {
@@ -379,6 +380,7 @@ it("simulates sustained load", async () => {
   };
 
   setLatencyModel(e, undefined);
+  meter.simPhysics = undefined;
   setGauges(e, false);
   setQueueWatch(e, false);
   setTimeCompression(1);

@@ -3,6 +3,7 @@
  * the CLI (under Bun) and the measure file (in workerd) share them.
  */
 import type { ScenarioCost } from "../ledger/report";
+import type { SimPhysics } from "../meter";
 
 /** One round-trip distribution, in ms (see `LatencyDistribution` in `src/test-hooks.ts`). */
 export interface Dist {
@@ -51,7 +52,7 @@ export interface SimLoad {
 export interface SimScenario {
   name: string;
   /** Queue in `worker.ts`. */
-  queue: "flat" | "shard8";
+  queue: "flat" | "flat100" | "shard8";
   shards: number;
   /** Slots per shard. */
   slots: number;
@@ -59,6 +60,8 @@ export interface SimScenario {
   /** Every recovery and pacing interval is divided by this (`setTimeCompression`). */
   compression: number;
   latency?: SimLatency;
+  /** Per-object Cloudflare physics (output gate serialization and DO alarm scheduling floor). */
+  physics?: SimPhysics;
   /** Longest wait for the backlog to drain once the load stops. */
   drainSeconds: number;
   seed: number;
@@ -162,14 +165,21 @@ export const SIM_MARKER = "RUNMILL_SIM_JSON ";
 export interface Calibration {
   measuredAt: string;
   measurements: Record<"workerToDo" | "doToDoWarm" | "doToDoFresh" | "sqlWriteThenRpc", Dist & { n: number; mean: number }>;
+  derived?: { outputGateMeanMs?: number; outputGateP50Ms?: number; freshObjectMeanMs?: number };
 }
 
 const dist = (d: Dist): Dist => ({ min: d.min, p50: d.p50, p90: d.p90, p99: d.p99, max: d.max });
 
 /** The latency model a calibration file gives, at `scale`. */
-export function latencyFrom(c: Calibration, scale: number, source: string, tail?: SimLatency["tail"]): SimLatency {
+export function latencyFrom(
+  c: Calibration,
+  scale: number,
+  source: string,
+  tail?: SimLatency["tail"],
+  warmKey: "sqlWriteThenRpc" | "doToDoWarm" = "sqlWriteThenRpc"
+): SimLatency {
   return {
-    warm: dist(c.measurements.sqlWriteThenRpc),
+    warm: dist(c.measurements[warmKey]),
     fresh: dist(c.measurements.doToDoFresh),
     workerToDo: dist(c.measurements.workerToDo),
     scale,
@@ -181,11 +191,31 @@ export function latencyFrom(c: Calibration, scale: number, source: string, tail?
 export interface ProfileOptions {
   /** The calibrated latency model, or undefined for none. Each scenario multiplies its scale by this one's. */
   latency: SimLatency | undefined;
+  /** Bare-RPC latency model (without output gate baked in) for scenarios with per-object `physics.outputGateMs`. */
+  bareLatency?: SimLatency | undefined;
+  /** Per-object Cloudflare output gate latency (ms) from calibration. */
+  outputGateMs?: number;
   compression: number;
 }
 
 /** Time compression of the default profile; see `defaultProfile`. */
 export const DEFAULT_COMPRESSION = 10;
+/** Minimum Cloudflare DO alarm scheduling latency (ms) used in deployed-shape scenarios. */
+export const CLOUD_ALARM_FLOOR_MS = 250;
+/**
+ * Fresh-object latency multiplier under 200 concurrent DO creations on
+ * Cloudflare: idle `doToDoFresh` mean is 63 ms (`cloudflare.json`), while
+ * deployed `shard8-6k` base drained 200 slots at 538/s (~372 ms/slot).
+ */
+export const CLOUD_FRESH_SCALE = 5;
+
+const scaleDist = (d: Dist, k: number): Dist => ({
+  min: d.min * k,
+  p50: d.p50 * k,
+  p90: d.p90 * k,
+  p99: d.p99 * k,
+  max: d.max * k,
+});
 
 /**
  * The default profile: the deployed A/B's two queue shapes, scaled to a
@@ -200,16 +230,21 @@ export const DEFAULT_COMPRESSION = 10;
  *   calibration does not see.
  * - `shard8`: eight shards of 200, a burst of 800 and 128 triggers in flight
  *   (closed loop), as the deployed eight-shard A/B ran.
- *
- * Time is compressed 10x: the lease is 6 s and the lost-dispatch interval
- * 500 ms. Locally a run's slot is held far more briefly than deployed (no
- * network, no fsync on tmpfs); at 10x the base engine's slot hold p99 sits
- * near a third of the interval, as deployed base's end-to-end p50 of 1.5 s
- * sits near a third of 5 s. At 4x or 6x a candidate that holds slots past
- * the interval under a burst (the incident) never reached it.
+ * - `flat-cloud` / `shard8-cloud`: deployed-shape closed-loop scenarios
+ *   (`c=64` on 1 shard, `c=128` on 8 shards, `compression: 1`) with per-object
+ *   Cloudflare output-gate serialization (`outputGateMeanMs`) and DO alarm
+ *   scheduling floor (`CLOUD_ALARM_FLOOR_MS`), avoiding local 10x single-thread
+ *   `checkDispatch` distortion while exposing queue-DO contention and alarm
+ *   handoff stalls.
  */
 export function defaultProfile(o: ProfileOptions): SimScenario[] {
   const lat = (scale: number) => o.latency && { ...o.latency, scale: o.latency.scale * scale };
+  const bare = o.bareLatency ?? o.latency;
+  const cloudLat = bare && { ...bare, fresh: scaleDist(bare.fresh, CLOUD_FRESH_SCALE) };
+  const cloudPhysics: SimPhysics | undefined =
+    cloudLat === undefined
+      ? undefined
+      : { outputGateMs: o.outputGateMs ?? 1.343, alarmFloorMs: CLOUD_ALARM_FLOOR_MS };
   const flat = (name: string, scale: number, seed: number): SimScenario => ({
     name,
     queue: "flat",
@@ -234,6 +269,30 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       latency: lat(1),
       drainSeconds: 90,
       seed: 3,
+    },
+    {
+      name: "flat-cloud",
+      queue: "flat100",
+      shards: 1,
+      slots: 100,
+      load: { mode: "closed", concurrency: 32, preload: 0, runs: 2_400, seconds: 60 },
+      compression: 1,
+      latency: cloudLat,
+      physics: cloudPhysics,
+      drainSeconds: 90,
+      seed: 4,
+    },
+    {
+      name: "shard8-cloud",
+      queue: "shard8",
+      shards: 8,
+      slots: 200,
+      load: { mode: "closed", concurrency: 128, preload: 600, runs: 2_400, seconds: 60 },
+      compression: 1,
+      latency: cloudLat,
+      physics: cloudPhysics,
+      drainSeconds: 90,
+      seed: 5,
     },
   ];
 }

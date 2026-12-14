@@ -181,7 +181,11 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
     candidate: `${c.completed}/${c.accepted}, ${c.failed} failed`,
     detail: c.failures.slice(0, 2).join(" | "),
   });
-  checks.push(relative(s, "completions/s under backlog", b.backlogCompletionRate, c.backlogCompletionRate, t.throughputPct, false));
+  if (b.backlogSeconds > 0 && c.backlogSeconds > 0) {
+    checks.push(relative(s, "completions/s under backlog", b.backlogCompletionRate, c.backlogCompletionRate, t.throughputPct, false));
+  }
+  const overallRate = (r: SimResult) => r.completed / Math.max(0.001, r.drainSeconds);
+  checks.push(relative(s, "completions/s overall", overallRate(b), overallRate(c), t.throughputPct, false));
   checks.push(relative(s, "drain time", b.drainSeconds, c.drainSeconds, t.throughputPct, true, " s", 1));
   // Slot hold: past the interval where base is not, or far past base where both are.
   const interval = c.lostDispatchMs;

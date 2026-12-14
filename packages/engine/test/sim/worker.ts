@@ -15,9 +15,10 @@ const tasks: TaskRegistry = {
   "sim-noop": { id: "sim-noop", run: async () => 1 },
 };
 
-/** The two queues, as in `packages/runmill/bench/ab/app/tasks.ts`. */
+/** The queues, as in `packages/runmill/bench/ab/app/tasks.ts` (plus `flat100` for 24-generation local scale). */
 export const SIM_QUEUES = {
   flat: { concurrency: 200 },
+  flat100: { concurrency: 100 },
   shard8: { concurrency: 200, shards: 8 },
 } as const;
 

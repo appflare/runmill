@@ -81,8 +81,17 @@ const num = (opts: Opts, k: string, d: number) => {
 
 function scenarios(opts: Opts): SimScenario[] {
   const cal = JSON.parse(readFileSync(CALIBRATION, "utf8")) as Calibration;
-  const latency = opts.has("no-latency") ? undefined : latencyFrom(cal, num(opts, "scale", 1), "bench/calibration/cloudflare.json");
-  const all = defaultProfile({ latency, compression: num(opts, "compression", DEFAULT_COMPRESSION) });
+  const scale = num(opts, "scale", 1);
+  const latency = opts.has("no-latency") ? undefined : latencyFrom(cal, scale, "bench/calibration/cloudflare.json");
+  const bareLatency = opts.has("no-latency")
+    ? undefined
+    : latencyFrom(cal, scale, "bench/calibration/cloudflare.json", undefined, "doToDoWarm");
+  const all = defaultProfile({
+    latency,
+    bareLatency,
+    outputGateMs: cal.derived?.outputGateMeanMs,
+    compression: num(opts, "compression", DEFAULT_COMPRESSION),
+  });
   const only = str(opts, "only")?.split(",").map((s) => s.trim());
   const picked = only ? all.filter((s) => only.includes(s.name)) : all;
   if (picked.length === 0) throw new Error(`no scenario named ${only}: ${all.map((s) => s.name).join(", ")}`);
