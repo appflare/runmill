@@ -539,9 +539,9 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         // explicit receiver is not the same call.
         const call = () =>
           (target as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
-        if (armedState === undefined) return delayed(latency!, name, call);
+        if (armedState === undefined) return delayed(latency!, name, role, call);
         const chaotic = () => chaosCall(armedState, call, method);
-        return latency === undefined ? chaotic() : delayed(latency, name, chaotic);
+        return latency === undefined ? chaotic() : delayed(latency, name, role, chaotic);
       };
       function chaosCall(state: ChaosState, call: () => unknown, method: string): unknown {
         const fault = decide(state, name, role, method);
@@ -654,6 +654,12 @@ export interface LatencyStats {
   realizedMs: number;
   /** How late each sleep fired, in ms, a sample of up to 4,096 sleeps. */
   lateMs: number[];
+  /**
+   * The same counts by the callee's role. Sleeps run in the caller, and an
+   * object's timers fire only when it is free, so a busy caller shows here
+   * as its callees' role running long.
+   */
+  byRole: Record<string, { calls: number; wantedMs: number; realizedMs: number }>;
 }
 
 interface LatencyState {
@@ -681,7 +687,7 @@ export function setLatencyModel(env: string, model: LatencyModel | undefined): v
       model,
       next: mulberry32(model.seed ?? 1),
       seen: new Set(),
-      stats: { calls: 0, fresh: 0, wantedMs: 0, realizedMs: 0, lateMs: [] },
+      stats: { calls: 0, fresh: 0, wantedMs: 0, realizedMs: 0, lateMs: [], byRole: {} },
       sleeps: 0,
     });
   }
@@ -691,7 +697,13 @@ export function setLatencyModel(env: string, model: LatencyModel | undefined): v
 /** What the latency model armed for `env` has done so far, or undefined. */
 export function latencyStats(env: string): LatencyStats | undefined {
   const s = latencyByEnv.get(env)?.stats;
-  return s === undefined ? undefined : { ...s, lateMs: s.lateMs.slice() };
+  return s === undefined
+    ? undefined
+    : {
+        ...s,
+        lateMs: s.lateMs.slice(),
+        byRole: Object.fromEntries(Object.entries(s.byRole).map(([k, v]) => [k, { ...v }])),
+      };
 }
 
 /** A draw from `d` at quantile `u` in [0, 1). */
@@ -719,7 +731,7 @@ export function latencyQuantile(d: LatencyDistribution, u: number): number {
  * rest of a fresh draw on the way out, before the target runs, which is where
  * starting an object costs. The tail, when drawn, is added on the way out.
  */
-function delayed(state: LatencyState, name: string, call: () => unknown): Promise<unknown> {
+function delayed(state: LatencyState, name: string, role: string, call: () => unknown): Promise<unknown> {
   const { model, stats } = state;
   const scale = model.scale ?? 1;
   const fresh = !state.seen.has(name);
@@ -732,11 +744,15 @@ function delayed(state: LatencyState, name: string, call: () => unknown): Promis
   stats.calls += 1;
   if (fresh) stats.fresh += 1;
   stats.wantedMs += out + back;
+  const mine = (stats.byRole[role] ??= { calls: 0, wantedMs: 0, realizedMs: 0 });
+  mine.calls += 1;
+  mine.wantedMs += out + back;
   const nap = (ms: number) => {
     const at = Date.now();
     return sleep(ms).then(() => {
       const spent = Date.now() - at;
       stats.realizedMs += spent;
+      mine.realizedMs += spent;
       const late = Math.max(0, spent - ms);
       // Reservoir sample, so a long run keeps a fair spread in bounded memory.
       const n = ++state.sleeps;
