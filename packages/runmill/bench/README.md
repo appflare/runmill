@@ -225,15 +225,20 @@ Analytics read).
    `RUNMILL_API_KEY` over stdin, and waits until both answer.
 5. Runs each segment on both sides, alternating which goes first, by running
    `sustained.ts` or `flood.ts` unchanged against each Worker.
-6. Deletes both Workers (and with them their Durable Object namespaces, which
+6. Reads cost from GraphQL analytics for the report while both Workers still
+   exist: Cloudflare drops a deleted namespace's Durable Object rows, so a
+   read after teardown always comes back empty. Nothing drives the Workers
+   during this wait, and they refuse every request after their expiry.
+7. Deletes both Workers (and with them their Durable Object namespaces, which
    it confirms), removes the base checkout, closes the allowance (the
-   estimate stays spent), reads cost from GraphQL analytics for the report,
-   and prints the comparison and a verdict per metric.
+   estimate stays spent), and prints the comparison and a verdict per metric.
 
 Analytics lag and arrive piecemeal, and nothing in them says a window is
 complete. The report calls them settled only when two consecutive reads, both
 at least 5 minutes after the load ended, agree (`--analytics-wait`, default 10
-minutes, bounds how long it tries). Otherwise every cost figure is labelled
+minutes, bounds how long it tries, and the wait ends early on a stop or 5
+minutes before the 90-minute ceiling). Two empty reads never count as settled.
+Otherwise every cost figure is labelled
 "analytics possibly incomplete", and a lower candidate figure is called
 "inconclusive", never "better": missing rows look exactly like a cheaper
 candidate.

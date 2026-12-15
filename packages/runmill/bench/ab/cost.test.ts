@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { CloudflareApi } from "./cloudflare";
-import { analyticsSettled, ANALYTICS_POLL_MS, ANALYTICS_SETTLE_MS, collectCosts, fetchUsage, minuteWindow, parseUsage, sideCost, USAGE_QUERY, type SideUsage, type Usage } from "./cost";
+import { analyticsSettled, ANALYTICS_POLL_MS, ANALYTICS_SETTLE_MS, collectCosts, fetchUsage, minuteWindow, parseUsage, sideCost, sleepUnlessStopped, USAGE_QUERY, type SideUsage, type Usage } from "./cost";
 
 // Shaped like the GraphQL analytics response, two periodic groups and two
 // invocation groups so the sums are exercised.
@@ -120,6 +120,46 @@ describe("collecting costs for the report", () => {
     expect(costs.base?.usage.rowsWritten).toBe(u.rowsWritten);
     expect(c.now() - end).toBeGreaterThanOrEqual(ANALYTICS_SETTLE_MS + ANALYTICS_POLL_MS);
     expect(costs.note).toMatch(/^settled/);
+  });
+
+  test("stops waiting when the run is stopping, and prices what it read", async () => {
+    // Analytics are read before teardown now, so a signal or the wall-time
+    // ceiling must not be held up by the wait.
+    const c = clock(10_000);
+    let stopped = false;
+    let reads = 0;
+    const costs = await collectCosts(
+      {
+        read: async () => { reads += 1; stopped = true; return { base: u, cand: u }; },
+        ...c,
+        stopped: () => stopped,
+        log: () => {},
+      },
+      { windowEndMs: 0, waitMs: 20 * 60_000, accepted: { base: 1, cand: 1 }, sides: ["base", "cand"] }
+    );
+    expect(reads).toBe(1);
+    expect(c.now()).toBe(10_000);
+    expect(costs.settled).toBe(false);
+    expect(costs.base).toBeDefined();
+  });
+
+  test("a passing read error is retried: costs are read before teardown, so there is no later chance", async () => {
+    const c = clock(ANALYTICS_SETTLE_MS);
+    let n = 0;
+    const costs = await collectCosts(
+      { read: async () => { n += 1; if (n === 1) throw new Error("GraphQL analytics: 502"); return { base: u, cand: u }; }, ...c, log: () => {} },
+      { windowEndMs: 0, waitMs: 20 * 60_000, accepted: { base: 1, cand: 1 }, sides: ["base", "cand"] }
+    );
+    expect(costs.settled).toBe(true);
+    expect(costs.note).not.toMatch(/502/);
+  });
+
+  test("sleepUnlessStopped wakes early once stopped", async () => {
+    let stopped = false;
+    setTimeout(() => { stopped = true; }, 50);
+    const t0 = Date.now();
+    await sleepUnlessStopped(60_000, () => stopped);
+    expect(Date.now() - t0).toBeLessThan(2_000);
   });
 
   test("gives up at the wait limit and says the figures are possibly incomplete", async () => {

@@ -64,7 +64,7 @@ import {
   type CfCreds,
   type Wrangler,
 } from "./ab/cloudflare";
-import { collectCosts, fetchUsage, type Costs, type SideUsage } from "./ab/cost";
+import { ANALYTICS_TEARDOWN_MARGIN_MS, collectCosts, fetchUsage, sleepUnlessStopped, type Costs, type SideUsage } from "./ab/cost";
 import { driveSegment, missingSegment } from "./ab/drive";
 import { deleteAndVerify, sweepRemote } from "./ab/leftovers";
 import type { SegmentMetrics } from "./ab/metrics";
@@ -344,6 +344,7 @@ async function cmdRun(flags: Flags): Promise<void> {
   const saveState = (): void => writeFileSync(join(runDir, "state.json"), JSON.stringify(state, null, 2));
   const metrics: SegmentMetrics[] = [];
   let api: CloudflareApi | undefined;
+  let costs: Costs | undefined;
   const candCommit = await commitLabel();
 
   try {
@@ -409,43 +410,59 @@ async function cmdRun(flags: Flags): Promise<void> {
         saveState();
       }
     }
+    state.windowEndMs = Date.now();
+    saveState();
+
+    // Analytics are read before teardown: Cloudflare drops a deleted
+    // namespace's Durable Object rows, so a read after the delete is always
+    // empty. Nothing drives the Workers now, and they refuse every request
+    // after RUNMILL_AB_EXPIRES_AT, so waiting here adds no load. The wait is
+    // cut short by the wall-time ceiling and by a stop.
+    const cf = api;
+    const windowStartMs = state.windowStartMs;
+    const windowEndMs = state.windowEndMs;
+    // A side without namespace ids can never settle: read once, don't hold the Workers.
+    const allIds = SIDES.every((side) => (state.namespaceIds[side]?.length ?? 0) > 0);
+    const waitMs = Math.max(0, allIds ? Math.min(analyticsWaitMs, startedAt + MAX_WALL_MS - ANALYTICS_TEARDOWN_MARGIN_MS - Date.now()) : 0);
+    if (session.stopped !== undefined) log(`not reading analytics: ${session.stopped}`);
+    else {
+      log(
+        waitMs > 0
+          ? `reading analytics before teardown (up to ${Math.round(waitMs / 6_000) / 10} min, until two reads 5 min or more after the window agree)`
+          : `reading analytics once before teardown (${allIds ? "no time left before the wall-time ceiling" : "a side has no namespace ids"})`
+      );
+      costs = await collectCosts(
+        {
+          read: async () => {
+            const out: SideUsage = {};
+            for (const side of SIDES) {
+              const ns = state.namespaceIds[side];
+              if (ns !== undefined && ns.length > 0) out[side] = await fetchUsage(cf, ns, windowStartMs, windowEndMs);
+            }
+            return out;
+          },
+          now: Date.now,
+          sleep: (ms) => sleepUnlessStopped(ms, () => session.stopped !== undefined),
+          stopped: () => session.stopped !== undefined,
+          log,
+        },
+        { windowEndMs, waitMs, accepted: state.accepted, sides: SIDES }
+      );
+      log(`analytics ${costs.note}`);
+    }
   } catch (err) {
     await session.teardown();
     session.finalize(`error: ${String(err).slice(0, 120)}`);
     throw err;
   } finally {
     await session.teardown();
-    state.windowEndMs = Date.now();
+    state.windowEndMs ??= Date.now();
     saveState();
     if (session.problems.length > 0) process.exitCode = 3;
   }
 
-  // The allowance is closed before analytics are read: they only feed the report.
+  // Analytics only feed the report: the estimate stays spent whatever they say.
   session.finalize(undefined);
-  let costs: Costs | undefined;
-  if (api !== undefined && state.windowStartMs !== undefined) {
-    const cf = api;
-    const windowStartMs = state.windowStartMs;
-    const windowEndMs = state.windowEndMs ?? Date.now();
-    log(`reading analytics for the report (up to ${analyticsWaitMs / 60_000} min, until two reads 5 min or more after the window agree)`);
-    costs = await collectCosts(
-      {
-        read: async () => {
-          const out: SideUsage = {};
-          for (const side of SIDES) {
-            const ns = state.namespaceIds[side];
-            if (ns !== undefined && ns.length > 0) out[side] = await fetchUsage(cf, ns, windowStartMs, windowEndMs);
-          }
-          return out;
-        },
-        now: Date.now,
-        sleep,
-        log,
-      },
-      { windowEndMs, waitMs: analyticsWaitMs, accepted: state.accepted, sides: SIDES }
-    );
-    log(`analytics ${costs.note}`);
-  }
 
   const verdicts = computeVerdicts(metrics, costs);
   const report = renderReport({
