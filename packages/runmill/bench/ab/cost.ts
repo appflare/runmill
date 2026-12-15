@@ -131,6 +131,14 @@ export function sideCost(usage: Usage, runs: number): SideCost {
 export const ANALYTICS_SETTLE_MS = 5 * 60_000;
 /** Time between reads while waiting for analytics to settle. */
 export const ANALYTICS_POLL_MS = 2 * 60_000;
+/**
+ * Analytics are read while the Workers still exist (a deleted namespace's
+ * rows are dropped), so the wait stops this long before the wall-time
+ * ceiling to leave teardown its time.
+ */
+export const ANALYTICS_TEARDOWN_MARGIN_MS = 5 * 60_000;
+/** Read errors in a row after which the wait gives up (a passing error is retried). */
+export const ANALYTICS_MAX_FAILURES = 3;
 /** Two reads agree when every figure is within this fraction of the other. */
 export const ANALYTICS_AGREE_WITHIN = 0.005;
 
@@ -179,24 +187,39 @@ export interface Costs {
  * the last read. For the report only: nothing here touches the allowance.
  */
 export async function collectCosts(
-  deps: { read: () => Promise<SideUsage>; now: () => number; sleep: (ms: number) => Promise<void>; log: (m: string) => void },
+  deps: {
+    read: () => Promise<SideUsage>;
+    now: () => number;
+    sleep: (ms: number) => Promise<void>;
+    log: (m: string) => void;
+    /** True once the run is stopping (signal, wall time): stop waiting and price what was read. */
+    stopped?: () => boolean;
+  },
   o: { windowEndMs: number; waitMs: number; accepted: Record<Side, number>; sides: Side[] }
 ): Promise<Costs> {
   const until = deps.now() + o.waitMs;
   const reads: UsageRead[] = [];
   let failure: string | undefined;
+  let failuresInARow = 0;
   for (;;) {
     try {
       reads.push({ atMs: deps.now(), usage: await deps.read() });
+      failure = undefined;
+      failuresInARow = 0;
     } catch (err) {
+      // Keep polling through a passing error: the Workers are deleted right
+      // after this, and with them any later chance to read their costs.
       failure = String(err);
+      failuresInARow += 1;
       deps.log(`analytics unavailable: ${failure}`);
-      break;
+      if (failuresInARow >= ANALYTICS_MAX_FAILURES) break;
     }
     if (analyticsSettled(reads, o.windowEndMs, o.sides)) break;
     if (deps.now() + ANALYTICS_POLL_MS > until) break;
+    if (deps.stopped?.() === true) break;
     deps.log("analytics not settled yet (two agreeing reads, both 5 min or more after the window, are needed)");
     await deps.sleep(ANALYTICS_POLL_MS);
+    if (deps.stopped?.() === true) break;
   }
   const last = reads.at(-1);
   const settled = analyticsSettled(reads, o.windowEndMs, o.sides);
@@ -215,4 +238,10 @@ export async function collectCosts(
     if (u !== undefined) out[side] = sideCost(u, o.accepted[side]);
   }
   return out;
+}
+
+/** Sleep `ms`, waking within a second once `stopped()` turns true. */
+export async function sleepUnlessStopped(ms: number, stopped: () => boolean): Promise<void> {
+  const until = Date.now() + ms;
+  while (!stopped() && Date.now() < until) await new Promise((r) => setTimeout(r, Math.min(1000, until - Date.now())));
 }
