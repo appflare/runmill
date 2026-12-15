@@ -2456,7 +2456,7 @@ const INITIAL_INDEX_DEFER_MS = 50;
 /** Crash-safety backstop alarm while a newly sealed batch drains its first chunk immediately. */
 const BATCH_SEAL_BACKSTOP_MS = 2_000;
 /** Grace window before re-arming an overdue alarm armed by this live instance (avoids alarm-reset starvation). */
-const ALARM_OVERDUE_REARM_MS = 5_000;
+const ALARM_OVERDUE_REARM_MS = 500;
 /**
  * Backlog-admission stride for rotating Queue DO's `IoContext` via a
  * `queue.finish()` RPC. Cloudflare caps simultaneous outgoing subrequests per
@@ -2473,7 +2473,7 @@ const IO_CONTEXT_REFRESH_STRIDE = 2;
  * cuts `queue.finish()` RPCs on saturated single-shard floods by 4x while still
  * leaving ~25 in-flight runs ready to rotate cleanly the instant `enqueue()` stops.
  */
-const IO_CONTEXT_REFRESH_FLOOD_STRIDE = 8;
+const IO_CONTEXT_REFRESH_FLOOD_STRIDE = 4;
 /** Window after the last `enqueue()` during which the lighter flood stride applies. */
 const IO_CONTEXT_FLOOD_WINDOW_MS = 100;
 /**
@@ -2966,6 +2966,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * show among the rows Cloudflare's analytics bill.
      */
     #alarmArmedHere = false;
+    /** Monotonic epoch guarding async `#alarmAt` updates against concurrent `alarm()` firings. */
+    #alarmEpoch = 0;
     /** Cached alarm timestamp (ms), `null` when known unset, `undefined` when unknown. */
     #alarmAt: number | null | undefined = undefined;
     /** Whether this run object has written any memo key (`false` on a fresh run until first put). */
@@ -3688,6 +3690,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async alarm(info?: AlarmInvocationInfo): Promise<void> {
+      this.#alarmEpoch += 1;
       this.#alarmArmedHere = true;
       this.#alarmAt = null;
       this.#queueSweepDueAt = undefined;
@@ -3894,16 +3897,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * (`#alarmArmedHere`).
      */
     async #setAlarm(at: number): Promise<void> {
+      const epoch = ++this.#alarmEpoch;
       await this.ctx.storage.setAlarm(at);
-      this.#alarmArmedHere = true;
-      this.#alarmAt = at;
+      if (this.#alarmEpoch === epoch) {
+        this.#alarmArmedHere = true;
+        this.#alarmAt = at;
+      }
       noteAlarmLive(this.ctx.id.toString());
     }
 
     async #deleteAlarm(): Promise<void> {
+      const epoch = ++this.#alarmEpoch;
       await this.ctx.storage.deleteAlarm();
-      this.#alarmArmedHere = true;
-      this.#alarmAt = null;
+      if (this.#alarmEpoch === epoch) {
+        this.#alarmArmedHere = true;
+        this.#alarmAt = null;
+      }
     }
 
     /**
@@ -12218,13 +12227,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // check storage once it is at or behind the clock.
         if (this.#alarmAt > Date.now()) return this.#alarmAt;
       }
+      const epoch = this.#alarmEpoch;
       const live = await this.ctx.storage.getAlarm();
       if (live !== null) {
         noteAlarmLive(this.ctx.id.toString());
-        this.#alarmAt = live;
+        if (this.#alarmEpoch === epoch) this.#alarmAt = live;
         return live;
       }
-      this.#alarmAt = null;
+      if (this.#alarmEpoch === epoch) this.#alarmAt = null;
       const dead = this.#named() ? deadAlarmAt(this.#who().env, this.ctx.id.toString()) : undefined;
       return dead ?? null;
     }
