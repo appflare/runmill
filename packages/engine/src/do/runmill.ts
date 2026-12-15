@@ -2468,6 +2468,15 @@ const ALARM_OVERDUE_REARM_MS = 5_000;
  */
 const IO_CONTEXT_REFRESH_STRIDE = 2;
 /**
+ * Lighter `IoContext` rotation stride while `enqueue()` is actively arriving:
+ * incoming `enqueue()` RPCs already refresh Queue DO's `IoContext`, so 1 in 8
+ * cuts `queue.finish()` RPCs on saturated single-shard floods by 4x while still
+ * leaving ~25 in-flight runs ready to rotate cleanly the instant `enqueue()` stops.
+ */
+const IO_CONTEXT_REFRESH_FLOOD_STRIDE = 8;
+/** Window after the last `enqueue()` during which the lighter flood stride applies. */
+const IO_CONTEXT_FLOOD_WINDOW_MS = 100;
+/**
  * Window after a recent `enqueue()` during which a non-backlog `callerFinishes`
  * completion may buffer its `DELETE FROM queue_item` to piggyback onto the very
  * next `enqueue()` transaction (cutting Queue DO SQLite output-gate commits on
@@ -9899,8 +9908,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // per-invocation limit without adding RPCs to non-backlog workloads.
       let refreshIoCtx = false;
       if (fromBacklog && flatRoot) {
+        const stride =
+          Date.now() - this.#lastEnqueueAt < scaledMs(IO_CONTEXT_FLOOD_WINDOW_MS)
+            ? IO_CONTEXT_REFRESH_FLOOD_STRIDE
+            : IO_CONTEXT_REFRESH_STRIDE;
         this.#ioCtxKicks += 1;
-        if (this.#ioCtxKicks >= IO_CONTEXT_REFRESH_STRIDE) {
+        if (this.#ioCtxKicks >= stride) {
           this.#ioCtxKicks = 0;
           refreshIoCtx = true;
         }
@@ -11936,11 +11949,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         !this.#handedOff &&
         this.#queueSweepDueAt !== undefined &&
         now < this.#queueSweepDueAt &&
-        this.#alarmArmedHere &&
-        this.#alarmAt !== null &&
-        this.#alarmAt !== undefined &&
-        this.#alarmAt > Date.now() &&
-        this.#alarmAt <= now + lostDispatchMs - this.#clockOffset
+        this.#alarmCovers(now + lostDispatchMs - this.#clockOffset)
       ) {
         this.#purgeExpiredKeys();
         this.#checkDepth(
