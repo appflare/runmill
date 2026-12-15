@@ -54,6 +54,8 @@ soak.ts             E: 20 minutes of mixed low-rate load with invariant probes
 sustained.ts        F: one long flood at one level, latency over time
 sweep.ts            the invariant sweep and final verdict, over HTTP
 destroy.ts          empty the environment and prove it is empty
+ab.ts               deployed A/B, calibration probe, sweep (see "Deployed A/B")
+ab/                 its modules, unit tests, the A/B fixture and the probe Worker
 ```
 
 Artifacts land in `/tmp/runmill-bench/<scenario>/`, never in the repository.
@@ -180,3 +182,134 @@ classified tally, put percentiles on `api.stats(label)` by passing a stable
 error classifier in `lib/api.ts` is the place to add a new platform failure
 mode; unknown failures are kept verbatim rather than folded into a neighbour,
 so a new one shows up as itself the first time it happens.
+
+## Deployed A/B
+
+A local benchmark once showed a change +50-100% faster. Deployed side by side
+on Cloudflare it was 2-10x slower at completing runs under load and ~17% more
+expensive per run. `ab.ts` automates the deployed comparison, because that is
+the only number worth trusting. It is the third of three layers; run the two
+free local ones first (`docs/verification.md`).
+
+**Agents: never run `ab.ts run` or `ab.ts probe`, and never create or edit the
+allowance file, without the user's explicit approval in the conversation.**
+See AGENTS.md.
+
+```bash
+bun packages/runmill/bench/ab.ts estimate --profile=quick     # free, touches nothing
+bun packages/runmill/bench/ab.ts run --profile=quick --dry-run # free: builds and verifies both bundles locally
+bun packages/runmill/bench/ab.ts run --profile=quick [--base=origin/main] [--out-dir=<dir>] [--expect=<marker>]
+bun packages/runmill/bench/ab.ts probe --out=<calibration.json>
+bun packages/runmill/bench/ab.ts sweep [--dry-run]
+bun test packages/runmill/bench/ab                             # unit tests, no network
+```
+
+`run`, `probe` and `sweep` need `CLOUDFLARE_ACCOUNT_ID` and
+`CLOUDFLARE_API_TOKEN` (Workers Scripts edit, Workers subdomain read, Account
+Analytics read, which the Analytics Engine SQL API needs).
+
+### What `run` does
+
+1. Checks out the base ref (default `origin/main`, since a local `main` can lag) as a temporary detached worktree
+   under the run directory and runs `bun install` there. The candidate is the
+   working tree `ab.ts` runs from, uncommitted changes included.
+2. Copies `ab/app/` (the A/B fixture) into the base checkout and writes one
+   wrangler config per side into the run directory, with `main` pointing into
+   that side's checkout, so each side bundles its own engine.
+3. Bundles both with `wrangler deploy --dry-run` and checks that every engine
+   module in each bundle resolves inside its own checkout, and that the
+   bundles differ when the engine source does. `--expect=<string>` adds the
+   hand-run check: a string that must be in the candidate's bundle and not the
+   base's.
+4. Deploys `runmill-ab-<id>-base` and `runmill-ab-<id>-cand`, sets a fresh
+   `RUNMILL_API_KEY` over stdin, and waits until both answer.
+5. Runs each segment on both sides, alternating which goes first, by running
+   `sustained.ts` or `flood.ts` unchanged against each Worker.
+6. Deletes both Workers (and with them their Durable Object namespaces, which
+   it confirms), removes the base checkout, and closes the allowance (the
+   estimate stays spent).
+7. Reads each side's cost meter and prints the comparison and a verdict per
+   metric.
+
+**Cost comes from the fixture's own meter** (`ab/app/meter.ts`), not from
+Cloudflare's GraphQL analytics, which cannot price a run: a deleted
+namespace's Durable Object rows are dropped, and on this account the datasets
+went days without new rows (December 2026). Each side counts, as Layer 1's
+meter does, rows read and written (from every SQL cursor, plus key-value
+operations), Durable Object requests (every entry from outside), Worker
+requests, and active time (an approximation of billed duration, labelled so,
+priced but given no verdict), including work handed to `waitUntil`,
+and writes them to the account's Workers Analytics Engine dataset
+`runmill_ab_meter` under its Worker's name. Analytics Engine is account-level,
+so the figures outlive teardown; sums are weighted by `_sample_interval`. On
+local workerd (600 runs a side, December 2026) it agreed with Layer 1: the base
+engine metered 5.19 requests, 8.48 rows written and 51 rows read per run
+(Layer 1: 5.2, 8, 51), the throughput branch 3.19, 6.49 and 10.7 (3.2, 6,
+5-15); the extra half row written is first-run schema setup.
+
+Points arrive within about a minute, and nothing says when a run's are all in.
+The report calls the meter settled only when two consecutive reads, both at
+least 5 minutes after the load ended, agree (`--analytics-wait`, default 10
+minutes, bounds how long it tries). Two empty reads never count as settled.
+Otherwise every cost figure is labelled "meter possibly incomplete", and a
+lower candidate figure is called "inconclusive", never "better": missing points
+look exactly like a cheaper candidate.
+
+| profile | segments | runs (both sides) | reserved |
+| --- | --- | --- | --- |
+| quick | flat 5k at c=64 base first; 8 shards 6k at c=128 candidate first | 22,000 | $0.60 |
+| full | flood 1,500/level at c=16..128; flat 15k; 8 shards 30k; then 8 shards 20k and flat 5k candidate first | 164,000 | $3.79 |
+| probe | four in-Cloudflare latency measurements, 300 samples each | 0 | $0.05 |
+
+A difference under 10% on throughput (15% on latency and backlog) is called
+noise unless both orderings show it in the same direction. A large difference
+is called only when every segment and both orderings agree; otherwise the call
+is "inconclusive". A segment that did not finish on either side (the wall
+ceiling, a driver crash, no drain observed) is left out of every figure and
+called "INCOMPLETE (worse)": its placeholder row would otherwise read as an
+empty backlog and no stuck runs. `run` exits 1 when any verdict is worse or
+any segment incomplete.
+
+### Guards
+
+- **Allowance.** `~/.config/runmill/cloud-allowance.json`, `{ "remainingUsd": n }`,
+  created and topped up only by a human; no flag points the tool elsewhere.
+  The estimate is runs x $15 per million x 1.5 + $0.10, a fixed formula, and
+  a run whose estimate does not fit is refused. The estimate is deducted
+  before anything is deployed and stays spent: the allowance is never
+  credited back from the meter, whose points arrive late, so a figure
+  read too early would hand back money that was spent. Only a run that fails
+  before its first Cloudflare call gets the whole reservation back. Every
+  movement is appended to `cloud-spend.jsonl` next to it.
+- **Ceilings.** 200,000 runs per invocation and 90 minutes of wall time (10 for
+  the probe), as constants. At the wall ceiling driving stops and teardown runs.
+- **Lock.** `cloud-ab.lock` next to the allowance: one `run`, `probe` or
+  `sweep` at a time. A lock whose process is gone is taken over, under a
+  short-lived `cloud-ab.lock.takeover` and only if it still names the dead
+  process, so of several processes taking over the same stale lock exactly
+  one holds it; a live one is never broken.
+- **Teardown** runs on return, on error, on SIGINT/SIGTERM/SIGHUP and on an
+  uncaught exception. Only SIGKILL skips it, which is what the next two are for.
+  Every wrangler call has a timeout (5 minutes, 2 for a secret or delete) and
+  is killed by a signal: a deploy in flight is killed and waited for, then
+  deleted. A delete counts as done only when the account's script and
+  namespace lists no longer show the Worker; anything left, or a list that
+  cannot be read, ends the run with a loud banner and exit code 3: run
+  `ab.ts sweep`.
+- **Expiry.** Each deployed Worker carries `RUNMILL_AB_EXPIRES_AT` (start + wall
+  ceiling + 15 minutes) and refuses every request after it, health included;
+  without one it refuses everything. The A/B fixture has no schedule, no
+  alerts and no R2 bucket, so a leftover costs nothing while idle.
+- **Names.** Everything is `runmill-ab-<8 chars>-(base|cand|probe)`. Deploy,
+  secret and delete refuse any other name, and `sweep` deletes only names
+  matching that pattern exactly.
+- **Secrets.** The API key is generated into a 0600 file in the run directory,
+  which must be outside the repository. The workers.dev subdomain is masked in
+  every line printed or logged, wrangler's output included.
+
+The base ref must support the fixture's small surface (`createRunmill`,
+`createRunmillHandler`, `withRunmill`, `queue`, `task`) and the admin API the
+drivers call. The probe writes p50/p90/p99/mean for Worker to Durable Object,
+Durable Object to Durable Object (warm and fresh object), and a SQL write
+followed by an outbound call, with the colo and time, to the path given by
+`--out`.

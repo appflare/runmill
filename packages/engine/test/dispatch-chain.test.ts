@@ -165,9 +165,9 @@ function report(head: number, scenario: string, extra: Record<string, unknown> =
  * so the chain the test means to measure would look shallower than it is.
  */
 function finishes(name: string, n: number) {
-  const id = ns().idFromName(queueDOName(testEnv, name)).toString();
   return waitFor(
-    async () => depth.calls.filter((c) => c.method === "finish" && c.obj === id).length,
+    async () =>
+      new Set(depth.settled.filter((s) => s.env === testEnv && s.queue === name).map((s) => s.runId)).size,
     (seen) => seen >= n,
     170_000
   );

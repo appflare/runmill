@@ -6,6 +6,12 @@
  * The budgets are today's measured numbers. They are ceilings, not targets:
  * lower each one to the new measurement as cuts land, so a change that adds
  * writes back fails here. `write-costs.test.ts` prints where the rows go.
+ *
+ * The last block holds every scenario of the cost ledger (`ledger/`) to the
+ * rows written and Durable Object requests in `ledger/budget.json`, counted
+ * on every object as Cloudflare bills them: no row for an alarm, and the
+ * depth sample apart. `bun run ledger:budget` rewrites that file from a
+ * measurement; `bun run ledger:compare` shows what a change costs.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -27,6 +33,9 @@ import {
   wakeOfSteps,
 } from "./meter-scenarios";
 import { meter, type MeterRow } from "./meter";
+import { backlogName, ledgerNs, measureLedger } from "./ledger/ledger";
+import { cheaper, keyOf, type Ledger } from "./ledger/report";
+import ledgerBudget from "./ledger/budget.json";
 
 const groupBy = (rows: MeterRow[]) => {
   const m = new Map<string, number>();
@@ -402,6 +411,59 @@ describe("row-write budget", () => {
     }
     // Printed so a cut can lower the budgets to what it measures.
     console.log(`new object schema + identity rows: ${JSON.stringify(Object.fromEntries(worst))}`);
+  });
+});
+
+describe("cost ledger budget", () => {
+  it("every ledger scenario stays within its rows written and requests, on every object", { timeout: 600_000 }, async () => {
+    const budgets: Record<string, { rowsWritten: number; requests: number }> = ledgerBudget.budgets;
+    const ns = ledgerNs(env);
+    // Rows written and requests do not depend on the clock minute, so the
+    // scenarios start at once rather than at the top of a minute.
+    let ledger: Ledger = await measureLedger(ns, { aligned: false });
+    const over = () =>
+      ledger.scenarios.filter((s) => {
+        const b = budgets[keyOf(s)];
+        return b !== undefined && (s.total.rowsWritten > b.rowsWritten || s.total.requests > b.requests);
+      });
+    // A timer racing the work it backs up can add a request (see `cheaper`):
+    // a scenario over budget is measured again before it fails.
+    for (let i = 0; i < 2 && over().length > 0; i++) {
+      const names = new Set(over().map((s) => s.scenario));
+      ledger = cheaper(ledger, await measureLedger(ns, { aligned: false, only: (n) => names.has(n) }));
+    }
+    expect(ledger.scenarios.map(keyOf).sort(), "every ledger scenario has a budget").toEqual(Object.keys(budgets).sort());
+    const under: string[] = [];
+    for (const s of ledger.scenarios) {
+      const b = budgets[keyOf(s)]!;
+      const roles = Object.entries(s.byRole)
+        .map(([role, c]) => `${role}: ${c.rowsWritten} rows, ${c.requests} requests (${JSON.stringify(c.requestsByMethod)})`)
+        .join("\n  ");
+      expect.soft(s.total.rowsWritten, `${keyOf(s)} wrote ${s.total.rowsWritten} rows\n  ${roles}`).toBeLessThanOrEqual(b.rowsWritten);
+      expect.soft(s.total.requests, `${keyOf(s)} made ${s.total.requests} requests\n  ${roles}`).toBeLessThanOrEqual(b.requests);
+      // Budgets are kept to the hundredth, rounded up (see `budget` in `ledger/cli.ts`).
+      const up = (n: number) => Math.ceil(n * 100 - 1e-9) / 100;
+      if (up(s.total.rowsWritten) < b.rowsWritten || up(s.total.requests) < b.requests) {
+        under.push(`${keyOf(s)}: ${s.total.rowsWritten} rows, ${s.total.requests} requests`);
+      }
+    }
+    // Printed so a cut can lower the budgets (`bun run ledger:budget`).
+    if (under.length) console.log(`under the ledger budget, lower it:\n${under.join("\n")}`);
+
+    // A run's cost on its queue shard does not grow with what the shard
+    // holds: the same rows written and requests behind 1,000 and 10,000
+    // pending items as behind none, and fewer extra rows read per run than
+    // the backlog holds, so no run scans it. (The shard counts its backlog
+    // on a pace of about a row a millisecond, which a slow trickle of runs
+    // sees as reads; see `#paced`.)
+    const queueOf = (backlog: number) => ledger.scenarios.find((s) => s.scenario === backlogName(backlog))!.byRole.queue!;
+    const none = queueOf(0);
+    for (const backlog of [1_000, 10_000]) {
+      const q = queueOf(backlog);
+      expect.soft(q.rowsWritten, `queue rows written per run behind ${backlog} pending`).toBe(none.rowsWritten);
+      expect.soft(q.requests, `queue requests per run behind ${backlog} pending`).toBe(none.requests);
+      expect.soft(q.rowsRead - none.rowsRead, `extra queue rows read per run behind ${backlog} pending`).toBeLessThan(backlog);
+    }
   });
 });
 

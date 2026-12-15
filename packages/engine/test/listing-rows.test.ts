@@ -101,12 +101,15 @@ const rowsOn = (name: string, ns: NS = prune()) =>
 const recordOf = (envName: string, runId: RunId, ns: NS = prune()) =>
   runInDurableObject(named(runDOName(envName, runId), ns), async (_i, state) => readRun(state));
 
-/** The run's record and alarm, read together. */
-const keptOf = (envName: string, runId: RunId) =>
-  runInDurableObject(named(runDOName(envName, runId)), async (_i, state) => ({
-    status: readRun(state)?.status,
-    alarm: (await state.storage.getAlarm()) ?? 0,
-  }));
+/** The run's record and its index shard's retention alarm. */
+const keptOf = async (envName: string, runId: RunId) => {
+  const run = await recordOf(envName, runId);
+  const shardName = run?.indexState?.at as string | undefined;
+  const alarm = shardName
+    ? await runInDurableObject(named(shardName), async (_i, state) => (await state.storage.getAlarm()) ?? 0)
+    : 0;
+  return { status: run?.status, alarm };
+};
 
 /** Where the run's index row is: its shard's name and key. */
 async function shardOf(envName: string, runId: RunId, ns: NS = prune()): Promise<{ name: string; key: string }> {
@@ -179,11 +182,11 @@ describe("a finished run kept past its retention period", () => {
       const kept = await runInDurableObject(named(runDOName(envName, runId)), async (_i, state) => ({
         status: readRun(state)?.status,
         pruneAt: readRun(state)?.pruneAt as number,
-        alarm: await state.storage.getAlarm(),
       }));
+      const shardAlarm = await runInDurableObject(named(shard.name), async (_i, state) => await state.storage.getAlarm());
       expect(kept.status).toBe("completed");
       expect(kept.pruneAt).toBeLessThan(Date.now());
-      expect(kept.alarm).toBeGreaterThan(Date.now() + 30 * 60_000);
+      expect(shardAlarm).toBeGreaterThan(Date.now() + 30 * 60_000);
 
       await writeAlongside(envName, shard, tag);
       expect(await rowsOn(shard.name)).toContain(runId);
@@ -195,31 +198,33 @@ describe("a finished run kept past its retention period", () => {
 });
 
 describe("a run's prune", () => {
-  for (const method of ["deleteIndexRun", "deleteTagRun"] as const) {
-    it(`keeps the run listed when its ${method === "deleteIndexRun" ? "index" : "tag"} row cannot be deleted, and deletes it all once it can`, async () => {
+  for (const method of ["pruneRun", "deleteTagRun"] as const) {
+    it(`keeps the run listed when its ${method === "pruneRun" ? "prune" : "tag row delete"} fails, and deletes it all once it can`, async () => {
       const envName = `rows-${method}-${++seq}`;
       const runId = `run_01rowsdelete${seq}`.padEnd(30, "0") as RunId;
       const tag = "held";
       const errors = vi.spyOn(console, "error").mockImplementation(() => {});
       try {
-        // Every delete of this kind fails, through its retries.
+        // Every delete/prune of this kind fails, through its retries.
         chaosEnvs.push(envName);
         setChaosInjector(envName, { seed: 1, rate: 1, modes: ["before"], methods: [method] });
         await completed(envName, runId, [tag]);
-        // The prune has tried the delete through its retries, and finished.
+        // The prune has tried through its retries, and backed off.
         await waitFor(async () => chaosFaults(envName).length, (n) => n >= 3);
         await sleep(200);
         const kept = await keptOf(envName, runId);
         expect(kept.status).toBe("completed");
         expect(kept.alarm).toBeGreaterThan(Date.now() + 30 * 60_000);
-        // A kept run keeps both its rows: a tag row deleted before the index
-        // delete failed is written back.
+        // A kept run keeps both its rows.
         expect(await listed(envName, runId, tag)).toEqual({ index: true, tag: true });
 
-        // The deletes go through again; the retry deletes the run.
+        // Once the fault clears and the row is due, the shard alarm deletes the run and its rows.
         const shard = await shardOf(envName, runId);
         setChaosInjector(envName, undefined);
-        expect(await runDurableObjectAlarm(named(runDOName(envName, runId)))).toBe(true);
+        await runInDurableObject(named(shard.name), async (_i, state) => {
+          state.storage.sql.exec(`UPDATE index_run SET prune_at = ? WHERE run_id = ?`, Date.now() - 1, runId);
+        });
+        expect(await runDurableObjectAlarm(named(shard.name))).toBe(true);
         expect(await recordOf(envName, runId)).toBeUndefined();
         expect(await rowsOn(shard.name)).not.toContain(runId);
         expect(await rowsOn(tagDOName(envName, tag))).not.toContain(runId);
@@ -229,15 +234,15 @@ describe("a run's prune", () => {
     });
   }
 
-  it("keeps the run listed when its index row is deleted but every answer is lost", async () => {
+  it("keeps the run listed when its prune answer is lost, and deletes cleanly on retry", async () => {
     const envName = `rows-lost-${++seq}`;
     const runId = `run_01rowslost${seq}`.padEnd(30, "0") as RunId;
     const tag = "lost";
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      // Each delete lands on the shard, and its answer does not come back.
+      // Each tag delete lands, and its answer does not come back.
       chaosEnvs.push(envName);
-      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["after-retry"], methods: ["deleteIndexRun"] });
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["after-retry"], methods: ["deleteTagRun"] });
       await completed(envName, runId, [tag]);
       await waitFor(async () => chaosFaults(envName).length, (n) => n >= 3);
       await sleep(200);
@@ -257,6 +262,7 @@ describe("a run's prune", () => {
     setAlarmFault(envName);
     try {
       await completed(envName, runId, [tag]);
+      const shard = await shardOf(envName, runId);
       const pruneAt = (await waitFor(() => recordOf(envName, runId), (r) => r?.duties?.p.length === 0))!.pruneAt!;
       await sleep(Math.max(0, pruneAt - Date.now()) + 50);
       // The tag delete fails, and so does every write back.
@@ -268,35 +274,41 @@ describe("a run's prune", () => {
         methods: ["deleteTagRun", "upsertTagRun", "upsertIndexRun"],
       });
       setAlarmFault(undefined);
-      await runDurableObjectAlarm(named(runDOName(envName, runId)));
+      await runDurableObjectAlarm(named(shard.name));
       expect(chaosFaults(envName).filter((f) => f.method === "deleteTagRun").length).toBe(3);
       expect((await keptOf(envName, runId)).status).toBe("completed");
-      // The index delete was never sent.
+      // The index row is still intact because pruneRun returned pruned: false.
       expect((await listed(envName, runId, tag)).index).toBe(true);
     } finally {
       errors.mockRestore();
     }
   });
 
-  it("cut off by a reset between its row deletes and deleting the run, runs again and leaves nothing", async () => {
+  it("cut off by a reset between its tag deletes and deleting the run, runs again and leaves nothing", async () => {
     const envName = `rows-reset-${++seq}`;
     const runId = `run_01rowsreset${seq}`.padEnd(30, "0") as RunId;
     const tag = "cut";
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      // The index delete, the last of the row deletes, lands and its answer
-      // is held, which is where the reset falls.
+      // The tag delete lands and its answer is held, which is where the reset falls.
       chaosEnvs.push(envName);
-      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["delay-after"], delayMs: 3_000, methods: ["deleteIndexRun"], maxFaults: 1 });
+      setChaosInjector(envName, { seed: 1, rate: 1, modes: ["delay-after"], delayMs: 3_000, methods: ["deleteTagRun"], maxFaults: 1 });
       await completed(envName, runId, [tag]);
       const shard = await shardOf(envName, runId);
-      await waitFor(() => rowsOn(shard.name), (rows) => !rows.includes(runId));
-      expect(await rowsOn(tagDOName(envName, tag))).not.toContain(runId);
+      await waitFor(() => rowsOn(tagDOName(envName, tag)), (rows) => !rows.includes(runId));
+      // Index row is still present while the run is being wiped.
+      expect(await rowsOn(shard.name)).toContain(runId);
       expect((await recordOf(envName, runId))?.status).toBe("completed");
       await reset(runDOName(envName, runId));
-      // The prune runs again, deletes rows already gone, and deletes the run.
+      // The shard's retry runs again, deletes rows already gone, deletes the run, and removes the index row.
+      await runInDurableObject(named(shard.name), async (_i, state) => {
+        state.storage.sql.exec(`UPDATE index_run SET prune_at = ? WHERE run_id = ?`, Date.now() - 1, runId);
+      });
       await waitFor(
-        () => recordOf(envName, runId).catch(() => "reopening" as const),
+        async () => {
+          await runDurableObjectAlarm(named(shard.name)).catch(() => false);
+          return recordOf(envName, runId).catch(() => "reopening" as const);
+        },
         (r) => r === undefined,
         20_000
       );
@@ -362,16 +374,20 @@ describe("a run canceled before it started", () => {
     expect(await listed(envName, runId, tag)).toEqual({ index: true, tag: true });
     const shard = await shardOf(envName, runId);
     // It keeps the cancellation's prune time, days out; that time comes.
+    const past = Date.now() - 1;
     await runInDurableObject(run(), async (_i, state) => {
       editRun(state, (r) => {
-        r.pruneAt = Date.now() - 1;
+        r.pruneAt = past;
       });
+    });
+    await runInDurableObject(named(shard.name), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE index_run SET prune_at = ? WHERE run_id = ?`, past, runId);
     });
     await reset(runDOName(envName, runId));
     setAlarmFault(undefined);
     await waitFor(
       () =>
-        runDurableObjectAlarm(run())
+        runDurableObjectAlarm(named(shard.name))
           .catch(() => false)
           .then(() => recordOf(envName, runId))
           .catch(() => "reopening" as const),

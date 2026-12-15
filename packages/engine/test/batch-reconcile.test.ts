@@ -110,7 +110,7 @@ function killSettleReports(): void {
     rate: 1,
     modes: ["before"],
     roles: ["batch"],
-    methods: ["settleBatchMember"],
+    methods: ["settleBatchMember", "settleBatchMembers"],
   });
 }
 
@@ -257,7 +257,7 @@ describe("a sealed batch whose member reports died", () => {
     // be one that slipped through.
     const faults = chaosFaults(testEnv);
     expect(faults.length).toBeGreaterThan(0);
-    expect(faults.every((f) => f.method === "settleBatchMember")).toBe(true);
+    expect(faults.every((f) => f.method === "settleBatchMember" || f.method === "settleBatchMembers")).toBe(true);
 
     // And the wake actually reached the parent, which is the whole point: a
     // batch that settles without waking its parent has moved the stall rather

@@ -352,10 +352,18 @@ describe("a reset at a run store write", () => {
      * list; the pass had landed the index write and written nothing since.
      */
     async function resetMidDuties() {
-      setChaosInjector(testEnv, { seed: 1, rate: 1, roles: ["queue"], methods: ["finish"], modes: ["delay"], delayMs: 1_500, maxFaults: 1 });
       const queue = object(queueDOName(testEnv, "solo")) as unknown as QueueStub;
-      const { runId } = await queue.enqueue({ env: testEnv, queue: "solo", taskId: "simple", payload: superjson.stringify({ n: 3 }) });
-      await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the finish was never held");
+      const { runId } = await queue.enqueue({ env: testEnv, queue: "solo", taskId: "approval", payload: superjson.stringify(null) });
+      await until(() => runStub(runId).getState(), (s) => s.status === "waiting", "the run never parked");
+      // Fail Pass 2's initial queue.finish() attempt so the run persists its
+      // retry alarm (`a: 1`) with duties still owed, then reset before the retry fires.
+      setChaosInjector(testEnv, { seed: 1, rate: 1, roles: ["queue"], methods: ["finish"], modes: ["before"], maxFaults: 3 });
+      const token = object(tokenDOName(testEnv, "tok-1")) as unknown as {
+        completeTokenById(a: { env: string; key: string; resultJson: string }): Promise<boolean>;
+      };
+      await token.completeTokenById({ env: testEnv, key: "tok-1", resultJson: superjson.stringify({ ok: true }) });
+      await until(async () => chaosFaults(testEnv).length, (n) => n >= 3, "the finish never faulted");
+      await until(() => rowOf(runId), (r) => r.duties.a >= 1 && r.alarm !== null, "retry alarm never armed");
       const settledState = await settled(() => runStub(runId).getState());
       expect(settledState.status).toBe("completed");
       await reset(runDOName(testEnv, runId));
@@ -367,6 +375,7 @@ describe("a reset at a run store write", () => {
         return {
           duties: row.duties as { p: string[]; a: number },
           pruneAt: row.pruneAt as number | undefined,
+          indexShard: row.indexState?.at as string | undefined,
           alarm: await state.storage.getAlarm(),
         };
       });
@@ -376,7 +385,10 @@ describe("a reset at a run store write", () => {
       // The run's retry alarm, armed before the duties, brings the pass back.
       const after = await until(() => rowOf(runId), (r) => r.duties.p.length === 0, "the duties never drained");
       expect(after.pruneAt).toBeDefined();
-      expect(after.alarm).toBe(after.pruneAt);
+      expect(after.alarm).toBeNull();
+      const indexAlarm = await runInDurableObject(object(after.indexShard!), async (_i, state) => state.storage.getAlarm());
+      expect(indexAlarm).toBeGreaterThan(Date.now());
+      expect(indexAlarm).toBeLessThanOrEqual(after.pruneAt!);
       // The attempt's end went with the status, so the reset did not reopen it.
       const state = await settled(() => runStub(runId).getState());
       expect(state.attempts).toEqual(settledState.attempts);

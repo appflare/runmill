@@ -39,6 +39,16 @@
  *   call's arguments where one call serves several phases, and a mark the task
  *   body sets with `meterMark` so a pass can be split step by step.
  *
+ * Requests and calls: every entry into an object (an RPC method called from
+ * outside it, or its alarm) is kept as an `EntryEvent`, which is what
+ * Cloudflare bills as a Durable Object request. Every call an object makes on
+ * another object's stub is kept as a `CallEvent`, from the caller's side: the
+ * subclass hands the engine an `env` whose Durable Object namespaces return
+ * counting stubs. A call the harness makes (standing in for the Worker) has an
+ * entry but no call, which is how the two are told apart. The namespace also
+ * learns each id's name, so an object that never stores an identity still has
+ * a role.
+ *
  * Production code is untouched: the subclass exists only in the test worker.
  * Each counted object belongs to the global `meter`, which a test resets and
  * reads; objects are told apart by id, and scenarios by environment name.
@@ -62,6 +72,40 @@ export type StatementKind =
 
 /** Key-value operations (see the header). */
 export const KV_KINDS: ReadonlySet<StatementKind> = new Set(["put", "delete", "get", "list"]);
+
+/** Storage operations that mutate durable state and pay Cloudflare's SQLite output gate. */
+const WRITE_KINDS: ReadonlySet<StatementKind> = new Set([
+  "DDL",
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "setAlarm",
+  "deleteAlarm",
+  "deleteAll",
+  "put",
+  "delete",
+]);
+
+/**
+ * Optional per-object Cloudflare physics used by Layer 2 load simulations:
+ * - `outputGateMs`: serialized durable-commit latency per Durable Object when
+ *   flushing writes before an outbound RPC or reply (calibrated `outputGateMeanMs`).
+ * - `alarmFloorMs`: minimum scheduling latency for `setAlarm(at)`, while
+ *   `getAlarm()` still reports the logical `at` requested (so repeated overdue
+ *   `setAlarm(Date.now() + 1)` calls postpone the firing, as on Cloudflare).
+ * - `maxConcurrentPerIoContext`: Cloudflare's 6 simultaneous outgoing
+ *   subrequests limit per invocation (`IoContext`), shared by any `waitUntil`
+ *   or microtask continuation running under the same incoming request.
+ * - `freshBootMs`: fresh Durable Object cold-start / provisioning time charged
+ *   inside the RPC on an object's first entry (so outbound callers hold an
+ *   in-flight connection slot while the fresh DO boots, as on Cloudflare).
+ */
+export interface SimPhysics {
+  outputGateMs?: number;
+  alarmFloorMs?: number;
+  maxConcurrentPerIoContext?: number;
+  freshBootMs?: number;
+}
 
 export interface MeterEvent {
   seq: number;
@@ -90,6 +134,8 @@ export interface MeterEvent {
   cursor?: SqlStorageCursor<Record<string, SqlStorageValue>>;
   /** For `deleteAll`: the table and index rows it dropped, and the keys. */
   dropped?: number;
+  /** For `setAlarm`: the time it set, in epoch ms. */
+  alarmAt?: number;
   /** For a key-value operation: the rows it wrote and read (a `list` counts as it is read). */
   kv?: { written: number; read: number };
   /** For a `put` of the run record: the record before it and the record it wrote. */
@@ -105,12 +151,18 @@ interface EntryContext {
   entryId: number;
   label?: string;
   mark?: string;
+  wrote?: boolean;
+  inFlight?: number;
+  waiters?: Array<() => void>;
 }
 
 /** A rewrite of DDL for a throwaway variant run. Returns the SQL to run instead. */
 export type DdlRewrite = (sql: string) => string;
 
 const als = new AsyncLocalStorage<EntryContext>();
+/** An engine object name: environment, role, key (see `parseDOName`). */
+const DO_NAME =
+  /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/;
 let entrySeq = 0;
 
 export interface ObjectInfo {
@@ -120,8 +172,35 @@ export interface ObjectInfo {
   key?: string;
 }
 
+/** One entry into an object: a Durable Object request as Cloudflare bills it. */
+export interface EntryEvent {
+  seq: number;
+  obj: string;
+  /** RPC method name, or `alarm`. */
+  method: string;
+  entryId: number;
+  at: number;
+}
+
+/** One call an object made on another object's stub, seen from the caller. */
+export interface CallEvent {
+  seq: number;
+  /** Caller's id. */
+  from: string;
+  /** The entry of the caller the call was made in, if any. */
+  fromEntry?: string;
+  /** Callee's id. */
+  to: string;
+  method: string;
+  at: number;
+}
+
 class Meter {
   events: MeterEvent[] = [];
+  entries: EntryEvent[] = [];
+  calls: CallEvent[] = [];
+  /** Object names, by id, learned from `idFromName` calls the engine and the harness make. */
+  names = new Map<string, string>();
   objects = new Map<string, ObjectInfo>();
   /** Objects creating their schema: between their first DDL and their `format_version` write. */
   schemaOpen = new Set<string>();
@@ -130,16 +209,96 @@ class Meter {
   paused = false;
   /** DDL rewrite for a variant run, applied by every metered object. */
   ddlRewrite: DdlRewrite | undefined;
+  /** Optional per-object Cloudflare physics for Layer 2 load simulation. */
+  simPhysics: SimPhysics | undefined;
+  /** Objects with unflushed writes executed outside an entry context (e.g. `ctx.waitUntil`). */
+  #dirtyOutside = new Set<string>();
+  /** Next wall time (ms) when an object's serialized output gate finishes flushing. */
+  #gateAt = new Map<string, number>();
+  /** Requested alarm timestamp per object when `simPhysics.alarmFloorMs` is active. */
+  logicalAlarm = new Map<string, number | null>();
+  /**
+   * Most recent incoming request context per Durable Object (`workerd`'s
+   * `IoContext::getCurrentIncomingRequest`, matching `depth.ts`'s `newest` rule):
+   * background `waitUntil` work after incoming requests stop shares this context.
+   */
+  currentEntry = new Map<string, EntryContext>();
+  /** Objects that have already paid their cold-start boot in this measurement. */
+  booted = new Set<string>();
 
   record(e: Omit<MeterEvent, "seq" | "at">): MeterEvent {
     const full = { ...e, seq: ++this.#seq, at: Date.now() };
     this.events.push(full);
+    if (this.simPhysics?.outputGateMs && WRITE_KINDS.has(e.kind)) {
+      const ec = als.getStore();
+      if (ec && ec.obj === e.obj) ec.wrote = true;
+      else this.#dirtyOutside.add(e.obj);
+    }
     return full;
+  }
+
+  /** Wait out an object's serialized output gate if the current entry (or background task) has unflushed writes. */
+  flushGate(obj: string, ec?: EntryContext): Promise<void> | undefined {
+    const ms = this.simPhysics?.outputGateMs;
+    if (!ms) return undefined;
+    let dirty = false;
+    if (ec && ec.obj === obj && ec.wrote) {
+      ec.wrote = false;
+      dirty = true;
+    } else if (this.#dirtyOutside.delete(obj)) {
+      dirty = true;
+    }
+    if (!dirty) return undefined;
+    const now = Date.now();
+    const next = Math.max(now, this.#gateAt.get(obj) ?? now) + ms;
+    this.#gateAt.set(obj, next);
+    const wait = next - now;
+    return wait > 0 ? new Promise((r) => setTimeout(r, wait)) : undefined;
+  }
+
+  recordEntry(e: Omit<EntryEvent, "seq" | "at">): void {
+    this.entries.push({ ...e, seq: ++this.#seq, at: Date.now() });
+  }
+
+  recordCall(c: Omit<CallEvent, "seq" | "at">): void {
+    this.calls.push({ ...c, seq: ++this.#seq, at: Date.now() });
   }
 
   /** Forget every event so far. Object identities are kept. */
   reset(): void {
     this.events = [];
+    this.entries = [];
+    this.calls = [];
+    this.#dirtyOutside.clear();
+    this.#gateAt.clear();
+    this.logicalAlarm.clear();
+    this.currentEntry.clear();
+    this.booted.clear();
+  }
+
+  /** The object's identity: its stored one, or else the one its name gives. */
+  identity(obj: string): ObjectInfo | undefined {
+    const known = this.objects.get(obj);
+    if (known?.role !== undefined) return known;
+    const name = this.names.get(obj);
+    const m = name === undefined ? null : DO_NAME.exec(name);
+    return m ? { obj, env: m[1], role: m[2], key: m[3] } : known;
+  }
+
+  /** Entries into objects of `env`, with their role. */
+  entryRows(env?: string): EntryRow[] {
+    return this.entries
+      .map((e) => ({ e, info: this.identity(e.obj) }))
+      .filter(({ info }) => env === undefined || info?.env === env)
+      .map(({ e, info }) => ({ ...e, role: info?.role ?? "?" }));
+  }
+
+  /** Calls objects of `env` made, with the caller's and callee's roles. */
+  callRows(env?: string): CallRow[] {
+    return this.calls
+      .map((c) => ({ c, from: this.identity(c.from), to: this.identity(c.to) }))
+      .filter(({ from, to }) => env === undefined || (from ?? to)?.env === env)
+      .map(({ c, from, to }) => ({ ...c, fromRole: from?.role ?? "?", toRole: to?.role ?? "?" }));
   }
 
   /** Events of objects in `env`, read from their cursors now. */
@@ -172,6 +331,9 @@ class Meter {
     return 0;
   }
 }
+
+export type EntryRow = EntryEvent & { role: string };
+export type CallRow = CallEvent & { fromRole: string; toRole: string };
 
 export interface MeterRow extends MeterEvent {
   role: string;
@@ -268,7 +430,7 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
   const Metered = class extends (Base as new (ctx: DurableObjectState, env: unknown) => object) {
     constructor(ctx: DurableObjectState, env: unknown) {
       instrument(ctx);
-      super(ctx, env);
+      super(ctx, countingEnv(env, ctx.id.toString()));
     }
 
     /** Size, identity, and pending alarm of this object, read without counting. */
@@ -393,15 +555,127 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
           entryId: ++entrySeq,
           label: labelOf(name, args),
         };
+        if (!meter.paused) meter.recordEntry({ obj, method: name, entryId: store.entryId });
+        meter.currentEntry.set(obj, store);
+        if (name === "alarm") meter.logicalAlarm.delete(obj);
         const done = () => learnIdentity(obj, ctx.storage);
-        const result = als.run(store, () => orig.apply(this, args));
-        if (result instanceof Promise) return result.finally(done);
-        done();
-        return result;
+        const bootMs = meter.simPhysics?.freshBootMs;
+        const needBoot =
+          bootMs !== undefined && bootMs > 0 && name !== "alarm" && !meter.booted.has(obj);
+        if (needBoot) meter.booted.add(obj);
+        const invoke = () => {
+          const result = als.run(store, () => orig.apply(this, args));
+          if (result instanceof Promise) {
+            return result.then(
+              async (v) => {
+                const gate = meter.flushGate(obj, store);
+                if (gate) await gate;
+                done();
+                return v;
+              },
+              async (err) => {
+                const gate = meter.flushGate(obj, store);
+                if (gate) await gate;
+                done();
+                throw err;
+              }
+            );
+          }
+          done();
+          const gate = meter.flushGate(obj, store);
+          return gate ? gate.then(() => result) : result;
+        };
+        if (needBoot) {
+          return new Promise<void>((r) => setTimeout(r, bootMs)).then(invoke);
+        }
+        return invoke();
       },
     });
   }
   return Metered as unknown as T;
+}
+
+/** A Durable Object namespace, told apart from the other bindings by shape. */
+function isNamespace(v: unknown): v is DurableObjectNamespace {
+  return typeof v === "object" && v !== null && typeof (v as Record<string, unknown>).idFromName === "function" &&
+    typeof (v as Record<string, unknown>).get === "function";
+}
+
+/**
+ * `env` with every Durable Object namespace replaced by one that learns the
+ * names of the ids it makes and returns stubs that count each call `from`
+ * makes on them (see the header). Every other binding is passed through.
+ */
+function countingEnv(env: unknown, from: string): unknown {
+  if (typeof env !== "object" || env === null) return env;
+  const wrapped = new Map<PropertyKey, unknown>();
+  return new Proxy(env as Record<PropertyKey, unknown>, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop);
+      if (!isNamespace(v)) return v;
+      if (!wrapped.has(prop)) wrapped.set(prop, countingNamespace(v, from));
+      return wrapped.get(prop);
+    },
+  });
+}
+
+/** A namespace whose stubs count the calls made on them; see `countingEnv`. */
+export function countingNamespace(ns: DurableObjectNamespace, from?: string): DurableObjectNamespace {
+  return new Proxy(ns, {
+    get(target, prop) {
+      if (prop === "idFromName") {
+        return (name: string) => {
+          const id = target.idFromName(name);
+          meter.names.set(id.toString(), name);
+          return id;
+        };
+      }
+      if (prop === "get" && from !== undefined) {
+        return (id: DurableObjectId, opts?: unknown) =>
+          countingStub(target.get(id, opts as DurableObjectNamespaceGetDurableObjectOptions), id.toString(), from);
+      }
+      const v = Reflect.get(target, prop);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+function countingStub(stub: DurableObjectStub, to: string, from: string): DurableObjectStub {
+  return new Proxy(stub, {
+    get(target, prop) {
+      const v = Reflect.get(target, prop);
+      if (typeof prop === "symbol" || prop === "then" || prop === "id" || prop === "name" || typeof v !== "function") return v;
+      return (...args: unknown[]) => {
+        const ec = als.getStore();
+        if (!meter.paused) {
+          meter.recordCall({ from, fromEntry: ec?.obj === from ? ec.entry : undefined, to, method: prop });
+        }
+        const gate = meter.flushGate(from, ec);
+        // Called on the stub itself: an RPC method taken off it and applied
+        // fails to serialize the stub as `this`.
+        const send = () => (target as unknown as Record<string, (...a: unknown[]) => unknown>)[prop]!(...args);
+        const cap = meter.simPhysics?.maxConcurrentPerIoContext;
+        const ioCtx = meter.currentEntry.get(from) ?? (ec?.obj === from ? ec : undefined);
+        if (cap && ioCtx) {
+          return (async () => {
+            if (gate) await gate;
+            while ((ioCtx.inFlight ?? 0) >= cap) {
+              await new Promise<void>((r) => (ioCtx.waiters ??= []).push(r));
+            }
+            ioCtx.inFlight = (ioCtx.inFlight ?? 0) + 1;
+            try {
+              return await send();
+            } finally {
+              ioCtx.inFlight--;
+              const next = ioCtx.waiters?.shift();
+              if (next) next();
+            }
+          })();
+        }
+        return gate ? gate.then(send) : send();
+      };
+    },
+  });
 }
 
 function identityOf(storage: DurableObjectStorage): { env?: string; role?: string; key?: string } {
@@ -485,6 +759,16 @@ function instrument(ctx: DurableObjectState): void {
   });
   instrumentKv(ctx, obj, context);
   instrumentAsyncKv(ctx, obj, context);
+  const origGetAlarm = (storage.getAlarm as (...a: unknown[]) => Promise<number | null>).bind(storage);
+  Object.defineProperty(storage, "getAlarm", {
+    configurable: true,
+    value: (...args: unknown[]) => {
+      if (meter.simPhysics?.alarmFloorMs && meter.logicalAlarm.has(obj)) {
+        return Promise.resolve(meter.logicalAlarm.get(obj)!);
+      }
+      return origGetAlarm(...args);
+    },
+  });
   for (const op of ["setAlarm", "deleteAlarm", "deleteAll"] as const) {
     const fn = (storage[op] as (...a: unknown[]) => Promise<unknown>).bind(storage);
     Object.defineProperty(storage, op, {
@@ -500,6 +784,7 @@ function instrument(ctx: DurableObjectState): void {
             meter.paused = false;
           }
         }
+        const alarmAt = op === "setAlarm" ? Number(args[0] instanceof Date ? args[0].getTime() : args[0]) : undefined;
         meter.record({
           obj,
           entry: ec?.obj === obj ? ec.entry : "(outside)",
@@ -511,7 +796,16 @@ function instrument(ctx: DurableObjectState): void {
           table: op === "deleteAll" ? "(storage)" : "(alarm)",
           sql: op,
           dropped,
+          alarmAt,
         });
+        const floor = meter.simPhysics?.alarmFloorMs;
+        if (floor && op === "setAlarm" && alarmAt !== undefined) {
+          meter.logicalAlarm.set(obj, alarmAt);
+          return fn(Math.max(alarmAt, Date.now() + floor));
+        }
+        if (op === "deleteAlarm" || op === "deleteAll") {
+          meter.logicalAlarm.delete(obj);
+        }
         return fn(...args);
       },
     });

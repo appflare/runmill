@@ -1,9 +1,12 @@
 import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+import { configDefaults } from "vitest/config";
 
 // Run engine tests on workerd because their behavior depends on Durable
 // Objects, alarms, SQLite storage, and WebSockets.
 export default defineWorkersConfig({
   test: {
+    // Tests of the local compares' plumbing run under Bun (`bun test`), not workerd.
+    exclude: [...configDefaults.exclude, "test/**/*.bun.test.ts"],
     // Every historical flake in this suite was a timeout, never a failed
     // assertion: a full sequential workerd run slows tests well past the 5s
     // default on a loaded machine. Real hangs still fail, just later.
@@ -45,6 +48,7 @@ export default defineWorkersConfig({
             RUNMILL_METER: { className: "TestRunmillMeter", useSQLite: true },
             RUNMILL_METER_PRUNE: { className: "TestRunmillMeterPrune", useSQLite: true },
             RUNMILL_CHAIN: { className: "TestRunmillChain", useSQLite: true },
+            RUNMILL_LEDGER: { className: "LedgerRunmill", useSQLite: true },
           },
           r2Buckets: ["R2_ARCHIVE", "R2_PAYLOADS"],
         },

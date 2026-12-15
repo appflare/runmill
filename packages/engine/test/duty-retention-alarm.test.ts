@@ -23,8 +23,8 @@ declare module "cloudflare:test" {
     RUNMILL: DurableObjectNamespace;
   }
 }
-interface QueueStub {
-  enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+interface RunStartStub {
+  start(args: { env: string; runId: RunId; taskId: string; payload: string; queue?: string }): Promise<unknown>;
 }
 let uniq = 0;
 let testEnv = "";
@@ -39,18 +39,21 @@ const stub = <T>(name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name)) 
 describe("a duty pass that outlasts the retry alarm standing for it", () => {
   // Seeds whose first two faults are a timeout and then a delay.
   for (const seed of [1, 2]) {
-    it(`arms retention once every duty has landed (seed ${seed})`, async () => {
+    it(`clears the run's retry alarm and arms retention on its index shard once every duty has landed (seed ${seed})`, async () => {
       setChaosInjector(testEnv, {
         seed,
         rate: 1,
-        methods: ["finish"],
+        methods: ["upsertIndexRun"],
         modes: ["timeout", "delay"],
         delayMs: 1_200,
         maxFaults: 2,
       });
-      const { runId } = await stub<QueueStub>(queueDOName(testEnv, "solo")).enqueue({
+      const runId = `run_01dutyalarm${seed}${uniq}`.padEnd(30, "0") as RunId;
+      // Direct start drives the run's own `index` duty so the timeout/delay
+      // sequence exercises `#dutyPassOnce` directly.
+      await stub<RunStartStub>(runDOName(testEnv, runId)).start({
         env: testEnv,
-        queue: "solo",
+        runId,
         taskId: "simple",
         payload: superjson.stringify({ n: 3 }),
       });
@@ -59,7 +62,8 @@ describe("a duty pass that outlasts the retry alarm standing for it", () => {
           const run = readRun(state);
           const duties = run?.duties === undefined ? undefined : JSON.stringify(run.duties);
           const pruneAt = Number(run?.pruneAt ?? NaN);
-          return { alarm: await state.storage.getAlarm(), duties, pruneAt };
+          const shard = run?.indexState?.at as string | undefined;
+          return { alarm: await state.storage.getAlarm(), duties, pruneAt, shard };
         });
       const deadline = Date.now() + 15_000;
       for (;;) {
@@ -69,13 +73,16 @@ describe("a duty pass that outlasts the retry alarm standing for it", () => {
         if (Date.now() > deadline) throw new Error(`duties never landed: ${JSON.stringify(s)}`);
         await new Promise((r) => setTimeout(r, 10));
       }
-      // The sequence this test is about, so a change to how the injector
-      // picks a mode fails here instead of passing without testing anything.
       expect(chaosFaults(testEnv).map((f) => f.mode)).toEqual(["timeout", "delay"]);
       const after = await read();
       expect(JSON.parse(after.duties!).p).toEqual([]);
-      expect(after.alarm).not.toBeNull();
-      expect(after.alarm).toBe(after.pruneAt);
+      expect(after.alarm).toBeNull();
+      const shardAlarm = await runInDurableObject(
+        stub<DurableObjectStub>(after.shard!),
+        async (_i, state) => await state.storage.getAlarm()
+      );
+      expect(shardAlarm).not.toBeNull();
+      expect(shardAlarm!).toBeLessThanOrEqual(after.pruneAt);
     });
   }
 });
@@ -101,22 +108,23 @@ async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: str
   }
 }
 
-const enqueueSimple = async () =>
-  (
-    await stub<QueueStub>(queueDOName(testEnv, "solo")).enqueue({
-      env: testEnv,
-      queue: "solo",
-      taskId: "simple",
-      payload: superjson.stringify({ n: 3 }),
-    })
-  ).runId;
+const startDirect = async () => {
+  const runId = `run_01dutyret${++uniq}`.padEnd(30, "0") as RunId;
+  await stub<RunStartStub>(runDOName(testEnv, runId)).start({
+    env: testEnv,
+    runId,
+    taskId: "simple",
+    payload: superjson.stringify({ n: 3 }),
+  });
+  return runId;
+};
 
 describe("retention", () => {
   it("starts with the first duty pass, while a duty that does not land stays owed", async () => {
-    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["finish"], modes: ["timeout"], maxFaults: 1_000 });
-    const runId = await enqueueSimple();
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["upsertIndexRun"], modes: ["timeout"], maxFaults: 1_000 });
+    const runId = await startDirect();
     const s = await until(() => readDuties(runId), (v) => v.pruneAt !== undefined, "retention never started");
-    expect(s.duties!.p).toContain("finish");
+    expect(s.duties!.p).toContain("index");
     expect(s.pruneAt! - Date.now()).toBeGreaterThan(60_000);
     setChaosInjector(testEnv, undefined);
   });
