@@ -69,7 +69,7 @@ const seg = (label: string, side: "base" | "cand", firstSide: "base" | "cand", a
   missing: 0,
 });
 
-const usage = (rowsWritten: number): Usage => ({ rowsWritten, rowsRead: 0, doRequests: 50_000, gbSeconds: 100, cpuTimeUs: 1e6, activeTimeUs: 1e6 });
+const usage = (rowsWritten: number): Usage => ({ rowsWritten, rowsRead: 0, doRequests: 50_000, workerRequests: 13_000, gbSeconds: 100, points: 60_000 });
 
 describe("comparison", () => {
   const metrics = [
@@ -91,17 +91,17 @@ describe("comparison", () => {
     expect(byMetric["$ per run"]).toBe("worse");
   });
 
-  test("unsettled analytics are labelled possibly incomplete and never make the candidate better", () => {
+  test("an unsettled meter is labelled possibly incomplete and never make the candidate better", () => {
     // The candidate's rows are only partly in: it looks 40% cheaper.
     const partial = { base: sideCost(usage(100_000), 11_000), cand: sideCost(usage(60_000), 11_000), settled: false, note: "possibly incomplete: 1 read(s)" };
     const vs = computeVerdicts(metrics, partial);
-    const rows = vs.find((v) => v.metric === "rows written per run (analytics possibly incomplete)");
+    const rows = vs.find((v) => v.metric === "rows written per run (meter possibly incomplete)");
     expect(rows?.call).toBe("inconclusive");
     expect(rows?.detail).toMatch(/not settled/);
-    expect(vs.some((v) => v.metric.includes("analytics possibly incomplete") && v.call === "better")).toBe(false);
+    expect(vs.some((v) => v.metric.includes("meter possibly incomplete") && v.call === "better")).toBe(false);
     // Settled, the same figures are a real improvement.
     expect(computeVerdicts(metrics, { ...partial, settled: true }).find((v) => v.metric === "rows written per run")?.call).toBe("better");
-    expect(renderReport({ header: [], metrics, costs: partial, verdicts: vs })).toContain("**Analytics possibly incomplete**");
+    expect(renderReport({ header: [], metrics, costs: partial, verdicts: vs })).toContain("**Meter possibly incomplete**");
     expect(computeVerdicts(metrics).find((v) => v.metric === "$ per run")?.call).toBe("no data");
   });
 
@@ -109,7 +109,7 @@ describe("comparison", () => {
     const report = renderReport({ header: ["# A/B"], metrics, verdicts: computeVerdicts(metrics) });
     expect(report).toContain("| flat-5k | base | yes |");
     expect(report).toContain("- flat-5k cand: 50 x do-overloaded");
-    expect(report).toContain("Analytics unavailable");
+    expect(report).toContain("Meter unavailable");
     expect(report).toMatch(/- completed\/s: \*\*worse\*\*/);
   });
 });

@@ -49,7 +49,12 @@ export const PROBE_MAX_WALL_MS = 10 * 60_000;
 /** A deployed fixture refuses every request once deploy time + wall ceiling + this has passed. */
 export const EXPIRY_MARGIN_MS = 15 * 60_000;
 
-/** Starting price per million runs, a margin over the ~$10-12 observed by hand. */
+/**
+ * Starting price per million runs, a margin over the ~$10-12 observed by hand.
+ * It also covers the cost meter (`app/meter.ts`): 5-7 Analytics Engine
+ * points a run (measured locally), $0.25 per million past the 10 million a
+ * month included, so under $2 per million runs.
+ */
 export const BASE_USD_PER_MILLION_RUNS = 15;
 export const SAFETY_FACTOR = 1.5;
 /** Health controls, depth polling, harvests, readiness checks. */

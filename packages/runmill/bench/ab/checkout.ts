@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { METER_DATASET } from "./app/meter";
 
 export const FIXTURE_DIR = "packages/runmill/bench/ab/app";
 export const PROBE_DIR = "packages/runmill/bench/ab/probe-app";
@@ -92,7 +93,9 @@ export function fixtureConfig(o: { name: string; main: string; expiresAt: number
     name: o.name,
     main: o.main,
     ...common,
-    vars: { RUNMILL_ENV: "production", RUNMILL_AB_EXPIRES_AT: String(o.expiresAt) },
+    vars: { RUNMILL_ENV: "production", RUNMILL_AB_EXPIRES_AT: String(o.expiresAt), RUNMILL_AB_METER_TAG: o.name },
+    // The cost meter (`app/meter.ts`): account-level, so it outlives the Worker.
+    analytics_engine_datasets: [{ binding: "AB_METER", dataset: METER_DATASET }],
     durable_objects: { bindings: [{ name: "RUNMILL", class_name: "Runmill" }] },
     migrations: [{ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] }],
   };

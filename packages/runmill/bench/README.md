@@ -206,7 +206,7 @@ bun test packages/runmill/bench/ab                             # unit tests, no 
 
 `run`, `probe` and `sweep` need `CLOUDFLARE_ACCOUNT_ID` and
 `CLOUDFLARE_API_TOKEN` (Workers Scripts edit, Workers subdomain read, Account
-Analytics read).
+Analytics read, which the Analytics Engine SQL API needs).
 
 ### What `run` does
 
@@ -225,23 +225,35 @@ Analytics read).
    `RUNMILL_API_KEY` over stdin, and waits until both answer.
 5. Runs each segment on both sides, alternating which goes first, by running
    `sustained.ts` or `flood.ts` unchanged against each Worker.
-6. Reads cost from GraphQL analytics for the report while both Workers still
-   exist: Cloudflare drops a deleted namespace's Durable Object rows, so a
-   read after teardown always comes back empty. Nothing drives the Workers
-   during this wait, and they refuse every request after their expiry.
-7. Deletes both Workers (and with them their Durable Object namespaces, which
-   it confirms), removes the base checkout, closes the allowance (the
-   estimate stays spent), and prints the comparison and a verdict per metric.
+6. Deletes both Workers (and with them their Durable Object namespaces, which
+   it confirms), removes the base checkout, and closes the allowance (the
+   estimate stays spent).
+7. Reads each side's cost meter and prints the comparison and a verdict per
+   metric.
 
-Analytics lag and arrive piecemeal, and nothing in them says a window is
-complete. The report calls them settled only when two consecutive reads, both
-at least 5 minutes after the load ended, agree (`--analytics-wait`, default 10
-minutes, bounds how long it tries, and the wait ends early on a stop or 5
-minutes before the 90-minute ceiling). Two empty reads never count as settled.
-Otherwise every cost figure is labelled
-"analytics possibly incomplete", and a lower candidate figure is called
-"inconclusive", never "better": missing rows look exactly like a cheaper
-candidate.
+**Cost comes from the fixture's own meter** (`ab/app/meter.ts`), not from
+Cloudflare's GraphQL analytics, which cannot price a run: a deleted
+namespace's Durable Object rows are dropped, and on this account the datasets
+went days without new rows (December 2026). Each side counts, as Layer 1's
+meter does, rows read and written (from every SQL cursor, plus key-value
+operations), Durable Object requests (every entry from outside), Worker
+requests, and active time (an approximation of billed duration, labelled so,
+priced but given no verdict), including work handed to `waitUntil`,
+and writes them to the account's Workers Analytics Engine dataset
+`runmill_ab_meter` under its Worker's name. Analytics Engine is account-level,
+so the figures outlive teardown; sums are weighted by `_sample_interval`. On
+local workerd (600 runs a side, December 2026) it agreed with Layer 1: the base
+engine metered 5.19 requests, 8.48 rows written and 51 rows read per run
+(Layer 1: 5.2, 8, 51), the throughput branch 3.19, 6.49 and 10.7 (3.2, 6,
+5-15); the extra half row written is first-run schema setup.
+
+Points arrive within about a minute, and nothing says when a run's are all in.
+The report calls the meter settled only when two consecutive reads, both at
+least 5 minutes after the load ended, agree (`--analytics-wait`, default 10
+minutes, bounds how long it tries). Two empty reads never count as settled.
+Otherwise every cost figure is labelled "meter possibly incomplete", and a
+lower candidate figure is called "inconclusive", never "better": missing points
+look exactly like a cheaper candidate.
 
 | profile | segments | runs (both sides) | reserved |
 | --- | --- | --- | --- |
@@ -265,7 +277,7 @@ any segment incomplete.
   The estimate is runs x $15 per million x 1.5 + $0.10, a fixed formula, and
   a run whose estimate does not fit is refused. The estimate is deducted
   before anything is deployed and stays spent: the allowance is never
-  credited back from analytics, which arrive late and piecemeal, so a figure
+  credited back from the meter, whose points arrive late, so a figure
   read too early would hand back money that was spent. Only a run that fails
   before its first Cloudflare call gets the whole reservation back. Every
   movement is appended to `cloud-spend.jsonl` next to it.

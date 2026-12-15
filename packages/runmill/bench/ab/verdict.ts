@@ -165,19 +165,17 @@ export function computeVerdicts(metrics: SegmentMetrics[], costs?: Costs): Verdi
   const c = costs?.cand;
   const costPair = (f: (s: SideCost) => number): Pair[] => (b && c ? [{ base: f(b), cand: f(c), firstSide: "base" }] : []);
   const settled = costs?.settled === true;
-  const label = b && c && !settled ? " (analytics possibly incomplete)" : "";
+  const label = b && c && !settled ? " (meter possibly incomplete)" : "";
   // Rows not yet reported look exactly like a cheaper candidate, so a figure
   // that has not settled never earns "better".
   const costVerdict = (metric: string, f: (s: SideCost) => number): Verdict => {
     const v = verdict(`${metric}${label}`, "lower", costPair(f), NOISE.cost);
     if (settled || v.call !== "better") return v;
-    return { ...v, call: "inconclusive", detail: `${v.detail}; lower, but analytics had not settled, so it may be rows not yet reported` };
+    return { ...v, call: "inconclusive", detail: `${v.detail}; lower, but the meter had not settled, so it may be points not yet reported` };
   };
   out.push(costVerdict("$ per run", (s) => s.perRun.usdPerMillion));
   out.push(costVerdict("rows written per run", (s) => s.perRun.rowsWritten));
   out.push(costVerdict("DO requests per run", (s) => s.perRun.doRequests));
-  out.push(costVerdict("CPU ms per run", (s) => s.perRun.cpuMs));
-  out.push(costVerdict("GB-s per run", (s) => s.perRun.gbSeconds));
   return out;
 }
 
@@ -227,8 +225,8 @@ export function renderReport(input: {
     const col = (s: SideCost | undefined, f: (s: SideCost) => number | string): string | number => (s ? f(s) : "n/a");
     costLines.push(
       input.costs?.settled
-        ? `Analytics ${input.costs.note}.`
-        : `**Analytics possibly incomplete** (${input.costs?.note ?? "not read"}): every figure below may be missing rows, so a lower candidate figure is not called better.`,
+        ? `Meter ${input.costs.note}.`
+        : `**Meter possibly incomplete** (${input.costs?.note ?? "not read"}): every figure below may be missing points, so a lower candidate figure is not called better.`,
       "",
       table(
         ["", "base", "candidate"],
@@ -237,17 +235,18 @@ export function renderReport(input: {
           ["rows written / run", col(b, (s) => round(s.perRun.rowsWritten, 2)), col(c, (s) => round(s.perRun.rowsWritten, 2))],
           ["rows read / run", col(b, (s) => round(s.perRun.rowsRead, 2)), col(c, (s) => round(s.perRun.rowsRead, 2))],
           ["DO requests / run", col(b, (s) => round(s.perRun.doRequests, 2)), col(c, (s) => round(s.perRun.doRequests, 2))],
-          ["CPU ms / run", col(b, (s) => round(s.perRun.cpuMs, 3)), col(c, (s) => round(s.perRun.cpuMs, 3))],
-          ["GB-s / run", col(b, (s) => round(s.perRun.gbSeconds, 4)), col(c, (s) => round(s.perRun.gbSeconds, 4))],
+          ["Worker requests / run", col(b, (s) => round(s.perRun.workerRequests, 2)), col(c, (s) => round(s.perRun.workerRequests, 2))],
+          ["GB-s / run (approx.)", col(b, (s) => round(s.perRun.gbSeconds, 4)), col(c, (s) => round(s.perRun.gbSeconds, 4))],
           ["$ / million runs", col(b, (s) => round(s.perRun.usdPerMillion, 2)), col(c, (s) => round(s.perRun.usdPerMillion, 2))],
+          ["meter points kept", col(b, (s) => s.usage.points), col(c, (s) => s.usage.points)],
           ["$ total", col(b, (s) => round(s.usd.total, 4)), col(c, (s) => round(s.usd.total, 4))],
         ]
       ),
       "",
-      "Worker requests are estimated from runs, not read from analytics; list prices, no free tier."
+      "Counted by each side's own meter (Analytics Engine, sample-weighted), counting as Layer 1 does; GB-s is active request time at 128 MB, an approximation of billed duration, priced but given no verdict. Analytics Engine samples heavy writers; few points kept means a noisier figure. List prices, no free tier."
     );
   } else {
-    costLines.push(`Analytics unavailable (${input.costs?.note ?? "not read"}). They never affect the allowance, which keeps the pre-flight estimate.`);
+    costLines.push(`Meter unavailable (${input.costs?.note ?? "not read"}). It never affects the allowance, which keeps the pre-flight estimate.`);
   }
 
   return [
@@ -261,7 +260,7 @@ export function renderReport(input: {
     "",
     errorLines,
     "",
-    "## Cost (Cloudflare analytics)",
+    "## Cost (fixture meter)",
     "",
     ...costLines,
     "",

@@ -281,10 +281,11 @@ of 6. The defaults stay at 10x and 800 a second.
 
 `packages/runmill/bench/README.md`, "Deployed A/B". Both engines deployed as
 separate Workers on Cloudflare, the same load driven against each, both
-orders, cost read from billing analytics for the report (labelled possibly
-incomplete until two late reads agree; the allowance keeps the pre-flight
-estimate whatever analytics say; read before teardown, since Cloudflare drops
-a deleted namespace's rows), everything deleted afterwards. It
+orders, cost read from each side's own meter in Workers Analytics Engine
+(Cloudflare's GraphQL Durable Object analytics drop a deleted namespace's rows
+and have gone days without data on this account; labelled possibly incomplete
+until two late reads agree; the allowance keeps the pre-flight estimate
+whatever the meter says), everything deleted afterwards. It
 is the final word, and it costs money: **only with the user's explicit
 approval**, and only for a change that already passes Layers 1 and 2. `ab.ts
 estimate` and `ab.ts run --dry-run` are free and touch nothing.

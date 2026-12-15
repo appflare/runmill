@@ -10,7 +10,7 @@
  * side on Cloudflare it was 2-10x slower at completing runs under load and
  * ~17% more expensive per run. This tool automates the deployed comparison:
  * two Workers built from two checkouts, driven in alternating order, costed
- * from Cloudflare's analytics, then deleted.
+ * from the fixture's own cost meter, then deleted.
  *
  * `run` and `probe` spend money on a shared account. They refuse to start
  * without a human-granted allowance, deduct their estimate from it before
@@ -64,7 +64,7 @@ import {
   type CfCreds,
   type Wrangler,
 } from "./ab/cloudflare";
-import { ANALYTICS_TEARDOWN_MARGIN_MS, collectCosts, fetchUsage, sleepUnlessStopped, type Costs, type SideUsage } from "./ab/cost";
+import { collectCosts, fetchMeter, type Costs } from "./ab/cost";
 import { driveSegment, missingSegment } from "./ab/drive";
 import { deleteAndVerify, sweepRemote } from "./ab/leftovers";
 import type { SegmentMetrics } from "./ab/metrics";
@@ -410,59 +410,31 @@ async function cmdRun(flags: Flags): Promise<void> {
         saveState();
       }
     }
-    state.windowEndMs = Date.now();
-    saveState();
-
-    // Analytics are read before teardown: Cloudflare drops a deleted
-    // namespace's Durable Object rows, so a read after the delete is always
-    // empty. Nothing drives the Workers now, and they refuse every request
-    // after RUNMILL_AB_EXPIRES_AT, so waiting here adds no load. The wait is
-    // cut short by the wall-time ceiling and by a stop.
-    const cf = api;
-    const windowStartMs = state.windowStartMs;
-    const windowEndMs = state.windowEndMs;
-    // A side without namespace ids can never settle: read once, don't hold the Workers.
-    const allIds = SIDES.every((side) => (state.namespaceIds[side]?.length ?? 0) > 0);
-    const waitMs = Math.max(0, allIds ? Math.min(analyticsWaitMs, startedAt + MAX_WALL_MS - ANALYTICS_TEARDOWN_MARGIN_MS - Date.now()) : 0);
-    if (session.stopped !== undefined) log(`not reading analytics: ${session.stopped}`);
-    else {
-      log(
-        waitMs > 0
-          ? `reading analytics before teardown (up to ${Math.round(waitMs / 6_000) / 10} min, until two reads 5 min or more after the window agree)`
-          : `reading analytics once before teardown (${allIds ? "no time left before the wall-time ceiling" : "a side has no namespace ids"})`
-      );
-      costs = await collectCosts(
-        {
-          read: async () => {
-            const out: SideUsage = {};
-            for (const side of SIDES) {
-              const ns = state.namespaceIds[side];
-              if (ns !== undefined && ns.length > 0) out[side] = await fetchUsage(cf, ns, windowStartMs, windowEndMs);
-            }
-            return out;
-          },
-          now: Date.now,
-          sleep: (ms) => sleepUnlessStopped(ms, () => session.stopped !== undefined),
-          stopped: () => session.stopped !== undefined,
-          log,
-        },
-        { windowEndMs, waitMs, accepted: state.accepted, sides: SIDES }
-      );
-      log(`analytics ${costs.note}`);
-    }
   } catch (err) {
     await session.teardown();
     session.finalize(`error: ${String(err).slice(0, 120)}`);
     throw err;
   } finally {
     await session.teardown();
-    state.windowEndMs ??= Date.now();
+    state.windowEndMs = Date.now();
     saveState();
     if (session.problems.length > 0) process.exitCode = 3;
   }
 
-  // Analytics only feed the report: the estimate stays spent whatever they say.
+  // The meter only feeds the report: the estimate stays spent whatever it says.
   session.finalize(undefined);
+  // The fixture's meter lives in Analytics Engine, which outlives the Workers,
+  // so it is read after teardown and nothing is kept alive for it.
+  if (api !== undefined && state.windowStartMs !== undefined) {
+    const cf = api;
+    const windowEndMs = state.windowEndMs;
+    log(`reading the cost meter (up to ${analyticsWaitMs / 60_000} min, until two reads 5 min or more after the load ended agree)`);
+    costs = await collectCosts(
+      { read: () => fetchMeter(cf, names), now: Date.now, sleep, log },
+      { windowEndMs, waitMs: analyticsWaitMs, accepted: state.accepted, sides: SIDES }
+    );
+    log(`meter ${costs.note}`);
+  }
 
   const verdicts = computeVerdicts(metrics, costs);
   const report = renderReport({
@@ -471,7 +443,7 @@ async function cmdRun(flags: Flags): Promise<void> {
       "",
       `- run ${runId}, ${new Date(startedAt).toISOString()}, ${Math.round((Date.now() - startedAt) / 60_000)} min wall`,
       `- base ${baseRef} at ${state.baseSha.slice(0, 10)}; candidate working tree at ${candCommit}`,
-      `- reserved and spent $${g.reservedUsd.toFixed(2)} (the pre-flight estimate; never credited back from analytics)${costs?.base && costs.cand ? `; analytics say $${(costs.base.usd.total + costs.cand.usd.total).toFixed(4)}${costs.settled ? "" : " (possibly incomplete)"}` : ""}`,
+      `- reserved and spent $${g.reservedUsd.toFixed(2)} (the pre-flight estimate; never credited back from analytics)${costs?.base && costs.cand ? `; the meter says $${(costs.base.usd.total + costs.cand.usd.total).toFixed(4)}${costs.settled ? "" : " (possibly incomplete)"}` : ""}`,
       ...(session.stopped ? [`- **stopped early: ${session.stopped}**`] : []),
     ],
     metrics,

@@ -125,19 +125,21 @@ export class CloudflareApi {
     return (await this.listNamespaces()).filter((n) => n.script === script).map((n) => n.id);
   }
 
-  async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
-    const res = await this.fetchImpl(`${API}/graphql`, {
+  /** A Workers Analytics Engine SQL query (read-only). */
+  async analyticsSql<T>(query: string): Promise<T> {
+    const res = await this.fetchImpl(`${API}${this.acct}/analytics_engine/sql`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${this.creds.apiToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ query, variables }),
+      headers: { Authorization: `Bearer ${this.creds.apiToken}`, "content-type": "text/plain" },
+      body: query,
       signal: AbortSignal.timeout(60_000),
     });
-    const body = (await res.json().catch(() => ({}))) as { data?: T; errors?: Array<{ message?: string }> | null };
-    if (!res.ok || (body.errors && body.errors.length > 0)) {
-      throw new Error(maskText(`GraphQL analytics: ${(body.errors ?? []).map((e) => e.message).join("; ") || `status ${res.status}`}`));
+    const text = await res.text();
+    if (!res.ok) throw new Error(maskText(`Analytics Engine SQL: status ${res.status}: ${text.slice(0, 200)}`));
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error(`Analytics Engine SQL: non-JSON response`);
     }
-    if (body.data === undefined) throw new Error("GraphQL analytics: empty response");
-    return body.data;
   }
 }
 
