@@ -40,11 +40,15 @@ type PlainEnv = InferEnv<(typeof plain)["worker"]>;
 const env = {} as PlainEnv;
 void env.CF_VERSION_METADATA;
 void env.RUNMILL_API_KEY;
+// @ts-expect-error RUNMILL_SIGNING_KEY is declared only with signingKey: true
 void env.RUNMILL_SIGNING_KEY;
 // @ts-expect-error the helper declares no binding to the class
 void env.RUNMILL;
 // @ts-expect-error RUNMILL_ENV is declared only when environment is given
 void env.RUNMILL_ENV;
+
+const signed = runmill({ signingKey: true });
+void signed.env.RUNMILL_SIGNING_KEY;
 
 const named = runmill({ environment: "staging" });
 const staging: "staging" = named.env.RUNMILL_ENV.value;

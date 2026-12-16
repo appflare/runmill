@@ -28,8 +28,16 @@
  * value comes from `.dev.vars`:
  *
  * - `CF_VERSION_METADATA`, so each run records the Worker version it ran on.
- * - `RUNMILL_API_KEY` and `RUNMILL_SIGNING_KEY`, as secrets. Production
- *   refuses the API until the key is set.
+ * - `RUNMILL_API_KEY`, as a secret. Production refuses the API until it is
+ *   set.
+ * - `RUNMILL_SIGNING_KEY`, as a secret, only with `signingKey: true`.
+ *   Runmill signs tokens and callbacks with the API key when it is not set.
+ *
+ * `cf` treats a declared secret as required: a deploy is refused while one
+ * has no value. A Worker's first deploy therefore brings them along, with
+ * `cf deploy --secrets-file .secrets.json` (a JSON object of names to
+ * values); `cf workers secrets update` sets a secret on a Worker that
+ * already exists. Keep the file out of git.
  * - `RUNMILL_ENV`, when `environment` is given. Unnamed, the environment is
  *   `"production"`.
  *
@@ -53,30 +61,32 @@ export interface RunmillCfOptions {
    * production unnamed: `mode === "development" ? "development" : undefined`.
    */
   environment?: string;
+  /** Declares `RUNMILL_SIGNING_KEY` too, as a second required secret. */
+  signingKey?: boolean;
 }
 
 /** What {@link runmill} returns: spread each part into the matching `worker` field. */
-export interface RunmillCf<E extends string | undefined = undefined> {
+export interface RunmillCf<E extends string | undefined = undefined, S extends boolean = false> {
   exports: { Runmill: { type: "durable-object"; storage: "sqlite" } };
   env: {
     CF_VERSION_METADATA: { type: "version-metadata" };
     RUNMILL_API_KEY: { type: "secret" };
-    RUNMILL_SIGNING_KEY: { type: "secret" };
-  } & (E extends string ? { RUNMILL_ENV: { type: "text"; value: E } } : unknown);
+  } & (E extends string ? { RUNMILL_ENV: { type: "text"; value: E } } : unknown) &
+    (S extends true ? { RUNMILL_SIGNING_KEY: { type: "secret" } } : unknown);
 }
 
 /** Runmill's `exports` and `env` entries for a `cloudflare.config.ts`. */
-export function runmill<const E extends string | undefined = undefined>(
-  options: { environment?: E } = {}
-): RunmillCf<E> {
+export function runmill<const E extends string | undefined = undefined, const S extends boolean = false>(
+  options: { environment?: E; signingKey?: S } = {}
+): RunmillCf<E, S> {
   const env: Record<string, object> = {
     CF_VERSION_METADATA: { type: "version-metadata" },
     RUNMILL_API_KEY: { type: "secret" },
-    RUNMILL_SIGNING_KEY: { type: "secret" },
   };
+  if (options.signingKey === true) env.RUNMILL_SIGNING_KEY = { type: "secret" };
   if (options.environment !== undefined) env.RUNMILL_ENV = { type: "text", value: options.environment };
   return {
     exports: { Runmill: { type: "durable-object", storage: "sqlite" } },
     env,
-  } as unknown as RunmillCf<E>;
+  } as unknown as RunmillCf<E, S>;
 }

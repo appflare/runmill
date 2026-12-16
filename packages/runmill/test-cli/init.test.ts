@@ -153,7 +153,11 @@ export default defineConfig({ worker: { name: "shop-api", compatibilityDate: "20
       // cf next steps, on the Vite plugin's port, in its default development mode.
       expect(out).toContain("npx cf workers types");
       expect(out).toMatch(/npx cf dev\s+# dashboard at http:\/\/localhost:5173\/admin\/runmill/);
-      expect(out).toContain("cf workers secrets update RUNMILL_API_KEY");
+      // The first deploy brings its secrets in a file: cf refuses it otherwise.
+      expect(out).toContain("npx cf deploy --secrets-file .secrets.json");
+      expect(out).toContain(`{"RUNMILL_API_KEY": "<a long random key>"}`);
+      expect(out).toContain("RUNMILL_SIGNING_KEY");
+      expect(out).toContain("cf workers secrets update <name> --worker");
       expect(out).not.toContain("wrangler dev");
     });
 

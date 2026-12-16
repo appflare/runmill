@@ -18,9 +18,13 @@ describe("runmill/cf", () => {
       env: {
         CF_VERSION_METADATA: bindings.versionMetadata(),
         RUNMILL_API_KEY: bindings.secret(),
-        RUNMILL_SIGNING_KEY: bindings.secret(),
       },
     });
+  });
+
+  it("declares RUNMILL_SIGNING_KEY only with signingKey, since cf requires every declared secret", () => {
+    expect(runmill({ signingKey: true }).env).toMatchObject({ RUNMILL_SIGNING_KEY: bindings.secret() });
+    expect(Object.keys(runmill({ signingKey: false }).env)).not.toContain("RUNMILL_SIGNING_KEY");
   });
 
   it("declares no binding to the class: Runmill reaches it through ctx.exports", () => {

@@ -34,8 +34,9 @@ The config names the local environment `development` (`cf dev` runs in
 development mode), so the API is open without a key. `cf` exposes only the
 variables a config declares, also during `cf dev`: a `RUNMILL_ENV` line in
 `.dev.vars` would not reach the Worker. `cf dev` warns that the declared
-`RUNMILL_API_KEY` and `RUNMILL_SIGNING_KEY` secrets are missing; put them in
-`.dev.vars` to test authentication and signed callbacks locally.
+`RUNMILL_API_KEY` secret is missing; put it in `.dev.vars` to test
+authentication locally. Tokens are signed with the API key; pass
+`signingKey: true` to `runmill()` to declare a separate `RUNMILL_SIGNING_KEY`.
 
 ## Trigger the task
 
@@ -68,9 +69,14 @@ test drives the task with `runmill/test`.
 ## Deploy
 
 ```sh
-cf deploy --secrets-file .secrets.json   # {"RUNMILL_API_KEY": "<a long random key>", "RUNMILL_SIGNING_KEY": "<another>"}
+echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json
+cf deploy --secrets-file .secrets.json
 ```
 
-Or set the key on a deployed Worker with
-`cf workers secrets update RUNMILL_API_KEY --worker runmill-example-cf`. The
-deployed API refuses requests until the key is set.
+`cf` refuses to deploy while a declared secret has no value, and a Worker that
+does not exist yet cannot have a secret set in advance, so the first deploy
+passes them in a file (JSON or `.env` format; `.secrets.json` is
+gitignored). Add `RUNMILL_SIGNING_KEY` to it when the config passes
+`signingKey: true`. Once the Worker exists,
+`cf workers secrets update RUNMILL_API_KEY --worker runmill-example-cf` changes
+the key.

@@ -330,6 +330,17 @@ function cfDevCommand() {
   return usesVitePlugin() ? "cf dev" : "cf dev --mode development";
 }
 
+// cf refuses a deploy while a declared secret has no value, and a Worker
+// that does not exist yet cannot have one set in advance (read from cf's
+// deploy code), so the first deploy brings its secrets in a file.
+const CF_FIRST_DEPLOY =
+  `cf refuses to deploy while a declared secret has no value. For the first deploy, put the secrets\n` +
+  `in a file kept out of git and pass it along:\n\n` +
+  `  echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json\n` +
+  `  npx cf deploy --secrets-file .secrets.json\n\n` +
+  `Add "RUNMILL_SIGNING_KEY" to the file if the config passes signingKey: true. Once the Worker\n` +
+  `exists, npx cf workers secrets update <name> --worker <your Worker's name> changes one.`;
+
 const CF_SNIPPET = `  import { defineConfig } from "cf/config";
   import { runmill } from "runmill/cf";
 
@@ -379,7 +390,8 @@ function initCfConfig() {
     console.log(
       `\njobs.exports declares the Runmill class with SQLite storage; Runmill reaches it through\n` +
         `ctx.exports, so env binds nothing to it. jobs.env declares CF_VERSION_METADATA, the\n` +
-        `RUNMILL_API_KEY and RUNMILL_SIGNING_KEY secrets, and RUNMILL_ENV.`
+        `RUNMILL_API_KEY secret, and RUNMILL_ENV. runmill({ signingKey: true }) also declares\n` +
+        `RUNMILL_SIGNING_KEY; without it, tokens are signed with the API key.`
     );
   }
   const date = /\bcompatibilityDate\s*:\s*["'`](\d{4}-\d{2}-\d{2})["'`]/.exec(text)?.[1];
@@ -461,7 +473,7 @@ Wire your Worker entry:
 Then:
 ${steps}
   npx runmill trigger hello-runmill --payload '{"name":"world"}'
-${cf ? `\nThe deployed API stays locked until RUNMILL_API_KEY is set: pass it to cf deploy --secrets-file,\nor run npx cf workers secrets update RUNMILL_API_KEY --worker <your Worker's name>\n` : ""}`);
+${cf ? `\n${CF_FIRST_DEPLOY}\n` : ""}`);
 }
 
 // Trigger and run commands
