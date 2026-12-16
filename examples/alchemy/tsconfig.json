@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": ["ES2024"],
+    "module": "preserve",
+    "types": ["@cloudflare/workers-types", "bun"],
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src", "alchemy.run.ts"]
+}

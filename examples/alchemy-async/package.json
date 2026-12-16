@@ -1,0 +1,26 @@
+{
+  "name": "@runmill/example-alchemy-async",
+  "version": "0.0.0",
+  "description": "A Runmill Worker in Alchemy's async form: a plain module that exports the Runmill class.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "alchemy dev",
+    "typecheck": "tsc --noEmit",
+    "runmill": "bun ../../packages/runmill/bin/runmill.mjs"
+  },
+  "dependencies": {
+    "runmill": "workspace:*"
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@cloudflare/workers-types": "^4.20250904.0",
+    "@effect/platform-bun": "4.1.5",
+    "@effect/platform-node": "4.1.5",
+    "@types/bun": "^1.2.0",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "4.1.5",
+    "typescript": "^5.6.0"
+  }
+}
