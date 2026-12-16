@@ -1,12 +1,17 @@
 /**
  * End to end, under each local dev server a Runmill user runs: `cf dev` with
  * the Vite plugin on examples/cf, `cf dev --mode development` with Wrangler's
- * bundler on examples/cf-wrangler, and `wrangler dev` on examples/basic. Each
- * starts on its default port when that port is free (another free port when
- * it is not) with fresh local state, and the run is driven only through the
- * Runmill CLI and the HTTP API, as a user would: trigger, watch the step
- * retry, see the run park on its token, complete the token, read the output,
- * and find the run in `runmill runs` and `runmill trace`.
+ * bundler on examples/cf-wrangler, `wrangler dev` on examples/basic, and
+ * `alchemy dev` on examples/alchemy (an Effect-native Worker, where Runmill
+ * runs inside an Effect Durable Object) and examples/alchemy-async (an async
+ * Worker that exports the class). Each starts on its default port when that
+ * port is free (another free port when it is not) with fresh local state, and
+ * the run is driven only through the Runmill CLI and the HTTP API, as a user
+ * would: trigger, watch the step retry, see the run park on its token, watch
+ * it over the live-update WebSocket, complete the token, read the output, and
+ * find the run in `runmill runs` and `runmill trace`. The Alchemy examples'
+ * task also triggers a child run and waits for it, and their server is
+ * restarted with a run asleep, whose wake must survive the restart.
  *
  * Run with `bun run test:e2e`. Not part of `test`: each server is a workerd
  * process and a few hundred megabytes, so the servers start one at a time and
@@ -38,9 +43,39 @@ interface DevServerSpec {
   defaultPort: number;
   /**
    * The command line for a server on `port` that keeps its local state in
-   * `state`, a fresh directory, where the server lets it.
+   * `state`, a fresh directory, where the server lets it. `fresh` is false
+   * when the server restarts on the state it left.
    */
-  command(port: number, state: string): string[];
+  command(port: number, state: string, fresh: boolean): string[];
+  /** For a server that picks its own port: its Runmill mount, read from what it printed. */
+  printedMount?: (output: string) => string | undefined;
+  /** The child task `approve-order` triggers and waits for, where the example's task has one. */
+  child?: string;
+  /** Restart the server with a run asleep, and see the run wake after it. */
+  restart?: boolean;
+}
+
+/** `alchemy dev` on an example: the URL it prints, and its state removed for a fresh start. */
+function alchemyDev(name: string, example: string, worker: string): DevServerSpec {
+  const cwd = join(REPO, "examples", example);
+  return {
+    name,
+    cwd,
+    defaultPort: 1337,
+    // alchemy dev takes no port: each Worker gets 1337, or the next free
+    // port when it is taken, and says which. Its state is the project's
+    // .alchemy directory, with no flag to move it.
+    command(_port, _state, fresh) {
+      if (fresh) rmSync(join(cwd, ".alchemy"), { recursive: true, force: true });
+      return [bin("alchemy"), "dev", "--stage", "e2e"];
+    },
+    printedMount: (output) => {
+      const url = new RegExp(`\\[${worker}\\] ready at (http://localhost:\\d+)`).exec(output)?.[1];
+      return url && `${url}${MOUNT}`;
+    },
+    child: "notify-warehouse",
+    restart: true,
+  };
 }
 
 const bin = (name: string) => join(REPO, "node_modules/.bin", name);
@@ -86,6 +121,8 @@ const DEV_SERVERS: DevServerSpec[] = [
     defaultPort: 8787,
     command: (port, state) => [bin("wrangler"), "dev", "--port", String(port), "--persist-to", state],
   },
+  alchemyDev("alchemy dev, Effect-native Worker", "alchemy", "Api"),
+  alchemyDev("alchemy dev, async Worker", "alchemy-async", "Jobs"),
 ];
 
 /** Whether something already listens on `port` on localhost, over either family. */
@@ -129,6 +166,7 @@ function childEnv(): Record<string, string> {
     CF_SEND_TELEMETRY: "0",
     WRANGLER_SEND_METRICS: "false",
     DO_NOT_TRACK: "1",
+    ALCHEMY_TELEMETRY_DISABLED: "1",
     CI: "1",
   };
 }
@@ -179,16 +217,28 @@ for (const spec of DEV_SERVERS) {
     const orderId = `e2e-${crypto.randomUUID().slice(0, 8)}`;
     let runId = "";
 
-    beforeAll(async () => {
-      onDefaultPort = !(await portTaken(spec.defaultPort));
-      const port = onDefaultPort ? spec.defaultPort : await freePort();
-      url = `http://localhost:${port}${MOUNT}`;
+    let port = 0;
+    const start = async (fresh: boolean) => {
       server = await startDevServer({
-        argv: spec.command(port, state),
+        argv: spec.command(port, state, fresh),
         cwd: spec.cwd,
         env: childEnv(),
-        readyUrl: `${url}/api/environment`,
+        readyUrl: spec.printedMount
+          ? (output) => {
+              const mount = spec.printedMount!(output);
+              return mount && `${mount}/api/environment`;
+            }
+          : `http://localhost:${port}${MOUNT}/api/environment`,
       });
+      url = server.readyUrl.slice(0, -"/api/environment".length);
+    };
+
+    beforeAll(async () => {
+      onDefaultPort = !(await portTaken(spec.defaultPort));
+      port = onDefaultPort ? spec.defaultPort : await freePort();
+      await start(true);
+      // The CLI reads the URL alchemy dev recorded in .alchemy, whatever port it took.
+      if (spec.printedMount) onDefaultPort = true;
     }, 180_000);
 
     afterAll(async () => {
@@ -222,6 +272,23 @@ for (const spec of DEV_SERVERS) {
       expect(run.steps.find((s) => s.kind === "token")?.tokenId).toBe(`approve-${orderId}`);
     });
 
+    it("streams the waiting run over the live-update WebSocket", async () => {
+      const ws = new WebSocket(`${url.replace(/^http/, "ws")}/api/runs/${runId}/stream`);
+      const first = await new Promise<{ type?: string; run?: { id?: string; status?: string } }>((done, fail) => {
+        const timer = setTimeout(() => fail(new Error("no message on the run's stream within 15 seconds")), 15_000);
+        ws.onmessage = (e) => {
+          clearTimeout(timer);
+          done(JSON.parse(String(e.data)));
+        };
+        ws.onerror = () => {
+          clearTimeout(timer);
+          fail(new Error("the run's stream refused the WebSocket"));
+        };
+      });
+      ws.close();
+      expect(first).toMatchObject({ type: "snapshot", run: { id: runId, status: "waiting" } });
+    });
+
     it("completes once the token is completed over the API, with the right output", async () => {
       const res = await fetch(`${url}/api/waitpoints/approve-${orderId}/complete`, {
         method: "POST",
@@ -232,6 +299,11 @@ for (const spec of DEV_SERVERS) {
       const run = await waitForRun(url, runId, (r) => r.status === "completed" || r.status === "failed");
       expect(run.status).toBe("completed");
       expect(JSON.parse(run.output ?? "null").json).toEqual({ orderId, attempts: 2, approved: true });
+      if (spec.child) {
+        const listed = await fetch(`${url}/api/runs?task=${spec.child}`);
+        const page = (await listed.json()) as { runs: { status: string }[] };
+        expect(page.runs.map((r) => r.status)).toEqual(["completed"]);
+      }
     });
 
     it("shows the run in runmill runs and runmill trace", async () => {
@@ -270,5 +342,21 @@ for (const spec of DEV_SERVERS) {
       expect(code).toBe(0);
       expect(stdout).toContain(`run ${runId}  approve-order  completed`);
     });
+
+    it("keeps the runs and a sleeping run's wake across a restart", async () => {
+      if (!spec.restart) return;
+      const sleeper = `${orderId}-restart`;
+      const triggered = await cli(spec.cwd, ["trigger", "approve-order", "--payload", JSON.stringify({ orderId: sleeper }), "--url", url]);
+      const sleeperId = /^run (run_\w+)/.exec(triggered.stdout)?.[1] ?? "";
+      expect(sleeperId).not.toBe("");
+      // Asleep for its two seconds once the step is done: stop the server then.
+      await waitForRun(url, sleeperId, (r) => r.steps.some((s) => s.id === "reserve-stock" && s.status === "completed"));
+      await server!.stop();
+      await start(false);
+      expect((await readRun(url, runId)).status).toBe("completed");
+      const woke = await waitForRun(url, sleeperId, (r) => r.steps.some((s) => s.kind === "token"));
+      expect(woke.steps.find((s) => s.kind === "sleep")?.status).toBe("completed");
+      expect(woke.status).toBe("waiting");
+    }, 180_000);
   });
 }

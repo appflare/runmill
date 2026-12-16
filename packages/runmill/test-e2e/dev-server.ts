@@ -10,6 +10,8 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 
 export interface DevServer {
+  /** The URL it answered at: `readyUrl`, or what it printed. */
+  readonly readyUrl: string;
   /** The last lines the server printed, for a failure message. */
   log(): string;
   stop(): Promise<void>;
@@ -19,8 +21,12 @@ export interface DevServerOptions {
   argv: string[];
   cwd: string;
   env: Record<string, string>;
-  /** `<mount>/api/environment`, polled until Runmill's handler answers it. */
-  readyUrl: string;
+  /**
+   * `<mount>/api/environment`, polled until Runmill's handler answers it. A
+   * function reads it from what the server has printed so far, for a server
+   * that picks its own port; `undefined` means not yet.
+   */
+  readyUrl: string | ((output: string) => string | undefined);
   timeoutMs?: number;
 }
 
@@ -116,26 +122,29 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     while (tree.some(isAlive) && Date.now() < deadline) await Bun.sleep(100);
     signal(tree.filter(isAlive), "SIGKILL");
   };
-  const server: DevServer = { log: () => output.split("\n").slice(-40).join("\n"), stop };
+  const log = () => output.split("\n").slice(-40).join("\n");
 
   const deadline = Date.now() + (opts.timeoutMs ?? 150_000);
   while (true) {
     if (exited !== undefined) {
       await stop();
-      throw new Error(`${opts.argv.join(" ")} ${exited} before it served Runmill:\n${server.log()}`);
+      throw new Error(`${opts.argv.join(" ")} ${exited} before it served Runmill:\n${log()}`);
     }
+    const readyUrl = typeof opts.readyUrl === "string" ? opts.readyUrl : opts.readyUrl(output);
     try {
-      const res = await fetch(opts.readyUrl, { signal: AbortSignal.timeout(5_000) });
-      // Runmill's handler answers with the environment's name: a 200, or a
-      // 401 or 403 carrying a JSON error. Anything else is not Runmill yet.
-      const body = (await res.json().catch(() => undefined)) as { name?: unknown; error?: unknown } | undefined;
-      if (body && (typeof body.name === "string" || typeof body.error === "string")) return server;
+      if (readyUrl !== undefined) {
+        const res = await fetch(readyUrl, { signal: AbortSignal.timeout(5_000) });
+        // Runmill's handler answers with the environment's name: a 200, or a
+        // 401 or 403 carrying a JSON error. Anything else is not Runmill yet.
+        const body = (await res.json().catch(() => undefined)) as { name?: unknown; error?: unknown } | undefined;
+        if (body && (typeof body.name === "string" || typeof body.error === "string")) return { readyUrl, log, stop };
+      }
     } catch {
       // Not listening yet.
     }
     if (Date.now() > deadline) {
       await stop();
-      throw new Error(`${opts.argv.join(" ")} did not serve Runmill at ${opts.readyUrl}:\n${server.log()}`);
+      throw new Error(`${opts.argv.join(" ")} did not serve Runmill at ${readyUrl ?? "a URL it printed"}:\n${log()}`);
     }
     await Bun.sleep(500);
   }
