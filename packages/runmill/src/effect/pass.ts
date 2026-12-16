@@ -1,0 +1,491 @@
+/**
+ * One replay pass of an Effect task body: the fiber it runs in, how its
+ * operations reach the engine, and what its `Exit` becomes for the engine.
+ */
+import * as Cause from "effect/Cause";
+import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
+import * as Scheduler from "effect/Scheduler";
+import type * as Scope from "effect/Scope";
+import {
+  AbortRunError,
+  EngineError,
+  engineWorkOf,
+  markConcurrentOf,
+  passEndOf,
+  type LoggerApi,
+  type TaskContext,
+} from "@runmill/engine";
+import { AbortRun, errorInfoOf } from "./errors";
+import { decodeJson, encodeJson, unserializablePart, type AnySchema } from "./codec";
+import { Bindings, CurrentRun, currentRunOf, PassLock, PassStateKey, type PassState } from "./services";
+
+/**
+ * The scheduler every fiber of a pass runs on: it dispatches through
+ * microtasks. The default one dispatches through `setImmediate`, a
+ * macrotask, and the engine reads a macrotask that goes by with nothing of
+ * its own in flight as the body awaiting work outside the engine, after
+ * which a call in the run body is no longer matched by its order (see
+ * "Which recorded entry a call in the run body takes" in the executor).
+ */
+export const passScheduler = (): Scheduler.Scheduler => new Scheduler.MixedScheduler("sync");
+
+/**
+ * The engine error a failure stands for, when it stands for one: a restored
+ * step failure or `StepFailed` maps to the `StepError` the engine threw, a
+ * `WaitTimeout` to the `WaitpointTimeoutError`. An uncaught one is thrown as
+ * that error, so the engine fails the run the way it does for core code,
+ * without a body retry.
+ */
+export const engineErrors = new WeakMap<object, Error>();
+
+/** An operation's promise as an Effect whose failure is what it rejected with. */
+export const settle = <A>(promise: Promise<A>): Effect.Effect<A, unknown> =>
+  Effect.callback<A, unknown>((resume) => {
+    promise.then(
+      (value) => resume(Effect.succeed(value)),
+      (err) => resume(Effect.fail(err))
+    );
+  });
+
+/** Whether `interrupted` came from the pass ending or the run being canceled. */
+export const endedOrCanceled = (state: PassState): boolean =>
+  state.passEnd?.aborted === true || state.cancel?.aborted === true;
+
+/**
+ * `promise` as an Effect for an engine call of the pass, which ends itself
+ * once the pass is over or the run is canceled: interrupted, even inside an
+ * uninterruptible region, where a fiber interrupt would wait for a promise
+ * that never settles (a parked wait). `after` runs when the promise
+ * settles, once the fiber waiting on it has been resumed with the result:
+ * the caller has seen how the call ended before anything else gets its turn.
+ */
+const engineResult = <A>(state: PassState, promise: Promise<A>, after: (() => void) | undefined): Effect.Effect<A, unknown> =>
+  Effect.callback<A, unknown>((resume) => {
+    let resumed = false;
+    const finish = (effect: Effect.Effect<A, unknown>) => {
+      if (resumed) return;
+      resumed = true;
+      unsubscribe();
+      resume(effect);
+    };
+    // In a microtask of its own, like a fiber interrupt (see
+    // `interruptOnPassOver`), and never throwing out of the abort event.
+    const onOver = () =>
+      queueMicrotask(() => {
+        try {
+          finish(Effect.interrupt);
+        } catch {
+          // The fiber is gone; nothing to resume.
+        }
+      });
+    const unsubscribe = () => {
+      state.passEnd?.removeEventListener("abort", onOver);
+      state.cancel?.removeEventListener("abort", onOver);
+    };
+    promise.then(
+      (value) => {
+        finish(Effect.succeed(value));
+        after?.();
+      },
+      (err) => {
+        finish(Effect.fail(err));
+        after?.();
+      }
+    );
+    if (endedOrCanceled(state)) {
+      onOver();
+    } else {
+      state.passEnd?.addEventListener("abort", onOver, { once: true });
+      state.cancel?.addEventListener("abort", onOver, { once: true });
+    }
+    return Effect.sync(() => {
+      resumed = true;
+      unsubscribe();
+    });
+  });
+
+/**
+ * Make one engine call of a pass in turn with the others (see `PassLock`).
+ * `call` must reach the engine synchronously. `hold` says how long the lock
+ * is held: `"call"` until the call returns its promise (a wait: the engine
+ * parks synchronously inside the call), `"settle"` until that promise has
+ * settled and its result reached the caller (a step, or a call that runs
+ * one: `triggerAndWait`, a batch, a token made without an id).
+ *
+ * `sameId`, for a call the engine tells apart from others under its id only
+ * by the order they reach it (a step): a second such call while one is
+ * running or waiting its turn dies, since on a replay the two could take
+ * each other's stored results.
+ *
+ * Once the pass is over or the run is canceled, the call ends itself as
+ * interrupted, inside an uninterruptible region too, and a call made after
+ * that (in a finalizer of the pass, say) never reaches the engine.
+ *
+ * An operation interrupted while the pass goes on was cut short by user code
+ * (`Effect.timeout`, `Effect.race`, a failing sibling). A replay would take
+ * a different path, so the run log says so; the engine call itself is not
+ * undone.
+ */
+export const engineCall = <A>(
+  state: PassState,
+  what: string,
+  call: () => Promise<A>,
+  hold: "call" | "settle",
+  sameId?: string
+): Effect.Effect<A, unknown> =>
+  Effect.suspend(() => {
+    if (sameId !== undefined) {
+      if (state.inFlight.has(sameId)) return Effect.die(new EngineError(sameIdMessage(what)));
+      state.inFlight.add(sameId);
+    }
+    const ticket = state.lock.ticket();
+    const release = () => state.lock.release(ticket);
+    let called = false;
+    return Effect.uninterruptibleMask((restore) =>
+      Effect.flatMap(restore(state.lock.acquire(ticket)), () => {
+        // A call another branch's park or a cancel overtook: the pass is
+        // over, and the engine would only skip the call with a warning.
+        if (endedOrCanceled(state)) return Effect.interrupt;
+        called = true;
+        let promise: Promise<A>;
+        try {
+          promise = call();
+        } catch (err) {
+          promise = Promise.reject(err);
+        }
+        if (hold === "call") release();
+        return restore(engineResult(state, promise, hold === "settle" ? release : undefined)).pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => {
+              if (endedOrCanceled(state)) return;
+              state.body.logger.warn(
+                `${what} was interrupted by the task body while the pass went on (Effect.timeout, ` +
+                  `Effect.race, or a failing sibling). A replay cannot take that path: the engine keeps ` +
+                  `the operation's result and hands it back on the next pass. Put a timeout inside the ` +
+                  `step (its \`timeout\` option applies Effect.timeout to each attempt) instead.`
+              );
+            })
+          )
+        );
+      })
+    ).pipe(
+      Effect.onExit(() =>
+        Effect.sync(() => {
+          // A call that never reached the engine hands its turn on here; one
+          // that did, when the engine is done with it (`engineResult`).
+          if (!called) release();
+          if (sameId !== undefined) state.inFlight.delete(sameId);
+        })
+      )
+    );
+  });
+
+const sameIdMessage = (what: string): string =>
+  `${what} was called while another call with the same id is running or waiting its turn in this ` +
+  `pass. The engine tells calls with the same id apart only by the order they reach it, which in ` +
+  `concurrent code can change from one pass to the next, so on a replay each could get the other's ` +
+  `stored result. Put what tells them apart in the id, such as the key of the item a branch works ` +
+  "on: Runmill.step(`notify-${user.id}`, ...).";
+
+/**
+ * The pass state of the body a call is made in, dying at once inside a
+ * step: a step, wait or spawn there would wait for the lock the step holds.
+ */
+export const bodyState = (what: string): Effect.Effect<PassState, never, CurrentRun> =>
+  Effect.flatMap(CurrentRun, (current) => outsideStep(current[PassStateKey], what));
+
+/** `state`, or a defect naming the step a call was made inside of. */
+export const outsideStep = (state: PassState, what: string): Effect.Effect<PassState> =>
+  state.inStep === undefined
+    ? Effect.succeed(state)
+    : Effect.die(
+        new EngineError(
+          `${what} was called inside step "${state.inStep}". A step runs to completion before ` +
+            `anything else in the run body: call ${what} from the body, before or after the step.`
+        )
+      );
+
+/**
+ * Interrupt `fiber` once the pass ends or the run is canceled, in a
+ * microtask of its own: the signal fires inside the engine call that parked,
+ * which runs inside one of this pass's fibers. A fiber the sync scheduler
+ * ran up to a park before this is called has already seen the signal fire,
+ * so an aborted signal interrupts at once. Returns the unsubscribe.
+ */
+export function interruptOnPassOver(
+  fiber: { interruptUnsafe(): void },
+  passEnd: AbortSignal | undefined,
+  cancel: AbortSignal | undefined
+): () => void {
+  const interrupt = () =>
+    queueMicrotask(() => {
+      try {
+        fiber.interruptUnsafe();
+      } catch {
+        // Nothing left to interrupt.
+      }
+    });
+  if (passEnd?.aborted || cancel?.aborted) {
+    interrupt();
+    return () => {};
+  }
+  passEnd?.addEventListener("abort", interrupt, { once: true });
+  cancel?.addEventListener("abort", interrupt, { once: true });
+  return () => {
+    passEnd?.removeEventListener("abort", interrupt);
+    cancel?.removeEventListener("abort", interrupt);
+  };
+}
+
+/** What a task body definition needs to run. */
+export interface BodyDef {
+  readonly id: string;
+  readonly payload: AnySchema | undefined;
+  readonly success: AnySchema | undefined;
+  readonly run: (payload: any) => Effect.Effect<unknown, unknown, any>;
+}
+
+/**
+ * Where a body's services come from on each pass: a layer built in the pass
+ * scope, a `ManagedRuntime`'s context, or nothing.
+ */
+export type ServiceSource = (scope: Scope.Scope) => Effect.Effect<Context.Context<any>, unknown, Bindings>;
+
+/**
+ * `effect` run as the engine's own work (see `engineWorkOf`): the services
+ * a pass builds before its body runs (a layer, a runtime's context), so a
+ * layer that awaits a timer or a connection is not seen as the body
+ * awaiting work outside the engine, after which a call is no longer matched
+ * by its order.
+ */
+function asEngineWork<A, E>(ctx: TaskContext, effect: Effect.Effect<A, E>): Effect.Effect<A, E> {
+  const work = engineWorkOf(ctx);
+  if (work === undefined) return effect;
+  return Effect.flatMap(Effect.context<never>(), (context) =>
+    Effect.callback<A, E>((resume) => {
+      let fiber: Fiber.Fiber<A, E> | undefined;
+      let interrupted = false;
+      work(
+        () =>
+          new Promise<Exit.Exit<A, E>>((done) => {
+            if (interrupted) return done(Exit.interrupt());
+            fiber = Effect.runForkWith(context)(effect);
+            fiber.addObserver(done);
+          })
+      ).then(
+        (exit) => resume(exit),
+        (err) => resume(Effect.die(err))
+      );
+      return Effect.suspend(() => {
+        interrupted = true;
+        return fiber === undefined ? Effect.void : Fiber.interrupt(fiber);
+      });
+    })
+  );
+}
+
+/** The function a task handle runs: one pass of an Effect body. */
+export function runBody(def: BodyDef, source: ServiceSource) {
+  return (payload: unknown, ctx: TaskContext): Promise<unknown> => {
+    const passEnd = passEndOf(ctx);
+    const cancel = ctx.signal;
+    let state: PassState | undefined;
+    const bindings = { env: ctx.env };
+    const program = Effect.scoped(
+      Effect.gen(function* () {
+        const scope = yield* Effect.scope;
+        const markConcurrent = markConcurrentOf(ctx);
+        // Calls queued behind one another are concurrent code the engine
+        // never sees side by side: say so, or it judges their order.
+        const lock = new PassLock(() => {
+          try {
+            markConcurrent?.();
+          } catch {
+            // A pass that is over has nothing left to judge.
+          }
+        });
+        state = { ctx, body: ctx, lock, passEnd, cancel, inStep: undefined, scope, inFlight: new Set() };
+        const services = yield* asEngineWork(ctx, Effect.provideService(source(scope), Bindings, bindings));
+        let input = payload;
+        if (def.payload !== undefined) {
+          const decoded = decodeJson(def.payload, payload);
+          if (!decoded.ok) {
+            return yield* Effect.die(
+              new EngineError(
+                `the stored payload of task "${def.id}" does not decode with its payload schema: ${decoded.message}`
+              )
+            );
+          }
+          input = decoded.value;
+        }
+        const existing = yield* Effect.provideContext(Logger.CurrentLoggers, services);
+        const loggers = new Set([...existing].filter((l) => l !== Logger.defaultLogger));
+        loggers.add(runLogger(ctx.logger));
+        return yield* Effect.suspend(() => def.run(input)).pipe(
+          Effect.provideService(CurrentRun, currentRunOf(state)),
+          Effect.provideService(Bindings, bindings),
+          Effect.provideService(Logger.CurrentLoggers, loggers),
+          Effect.provideContext(services)
+        );
+      })
+    ) as Effect.Effect<unknown, unknown>;
+
+    const fiber = Effect.runFork(program, { scheduler: passScheduler() });
+    const unsubscribe = interruptOnPassOver(fiber, passEnd, cancel);
+    return new Promise<unknown>((resolve, reject) => {
+      fiber.addObserver((exit) => {
+        unsubscribe();
+        const result = bodyResult(def, exit, passEnd, cancel);
+        if (result === NEVER) return;
+        if (result.ok) resolve(result.value);
+        else reject(result.error);
+      });
+    });
+  };
+}
+
+const NEVER = Symbol("never");
+
+/**
+ * What a body's `Exit` becomes for the engine.
+ *
+ * - Success: the output, encoded with `success` when the task has one.
+ * - `AbortRun` anywhere in the cause, or an `AbortRunError` defect: an
+ *   `AbortRunError`, which fails the run as aborted.
+ * - A failure that stands for an engine error (an exhausted step, a token
+ *   timeout): that error, which fails the run without a body retry.
+ * - `EngineError` defects: as they are.
+ * - Any other typed failure: an `Error` named after its `_tag`, which the
+ *   engine retries under the task's budget. Other defects: as they are.
+ * - Interrupted because the pass is over: nothing. The engine has moved on,
+ *   and a body that settles after its pass suspended draws a warning.
+ *   Because the run was canceled: an error, which a canceled run ignores.
+ */
+function bodyResult(
+  def: BodyDef,
+  exit: Exit.Exit<unknown, unknown>,
+  passEnd: AbortSignal | undefined,
+  cancel: AbortSignal | undefined
+): typeof NEVER | { ok: true; value: unknown } | { ok: false; error: unknown } {
+  if (passEnd?.aborted) return NEVER;
+  if (Exit.isSuccess(exit)) {
+    const out = encodeOutput(`the output of task "${def.id}"`, def.success, exit.value);
+    return out.ok ? { ok: true, value: out.value } : { ok: false, error: new EngineError(out.message) };
+  }
+  const error = errorOfCause(exit.cause);
+  if (error !== undefined) return { ok: false, error };
+  if (cancel?.aborted) return { ok: false, error: new Error("the run was canceled") };
+  return { ok: false, error: new Error(`the body of task "${def.id}" was interrupted`) };
+}
+
+/**
+ * What a failed `Cause` throws to the engine, or undefined for one that
+ * holds only interruptions. Shared by the body and a step attempt.
+ */
+export function errorOfCause(cause: Cause.Cause<unknown>): Error | undefined {
+  for (const reason of cause.reasons) {
+    const value = Cause.isFailReason(reason) ? reason.error : Cause.isDieReason(reason) ? reason.defect : undefined;
+    if (value instanceof AbortRun) return new AbortRunError(value.message);
+    if (value instanceof AbortRunError) return value;
+  }
+  for (const reason of cause.reasons) {
+    if (Cause.isFailReason(reason)) {
+      const e = reason.error;
+      if (e !== null && typeof e === "object") {
+        const mapped = engineErrors.get(e);
+        if (mapped) return mapped;
+      }
+      return typedFailureError(e);
+    }
+    if (Cause.isDieReason(reason)) {
+      const d = reason.defect;
+      return d instanceof Error ? d : typedFailureError(d);
+    }
+  }
+  return undefined;
+}
+
+/** A typed failure as an `Error` the engine stores: named after its tag. */
+export function typedFailureError(e: unknown): Error {
+  const info = errorInfoOf(e);
+  const err = new Error(info.message, { cause: e });
+  err.name = info.name;
+  return err;
+}
+
+/**
+ * A value as it is stored: encoded with `schema` when there is one, and
+ * otherwise as it is, provided SuperJSON reads it back as itself.
+ */
+export function encodeOutput(
+  what: string,
+  schema: AnySchema | undefined,
+  value: unknown
+): { ok: true; value: unknown } | { ok: false; message: string } {
+  if (schema !== undefined) {
+    const encoded = encodeJson(schema, value);
+    return encoded.ok ? encoded : { ok: false, message: `${what} does not encode with its schema: ${encoded.message}` };
+  }
+  const bad = unserializablePart(value);
+  if (bad === undefined) return { ok: true, value };
+  return {
+    ok: false,
+    message:
+      `${what} holds ${bad.what} at ${bad.path}, which Runmill's storage (SuperJSON) does not read ` +
+      `back as itself. Give it an Effect schema (the \`success\` option) to store it through ` +
+      `Schema.toCodecJson.`,
+  };
+}
+
+/** A value read back from storage, decoded with `schema` when there is one. */
+export function decodeStored(
+  what: string,
+  schema: AnySchema | undefined,
+  value: unknown
+): Effect.Effect<unknown> {
+  if (schema === undefined) return Effect.succeed(value);
+  const decoded = decodeJson(schema, value);
+  return decoded.ok
+    ? Effect.succeed(decoded.value)
+    : Effect.die(new EngineError(`${what} does not decode with its schema: ${decoded.message}`));
+}
+
+/**
+ * An Effect logger that writes to the run's stored log: the message parts
+ * joined with spaces, and the fiber's annotations, spans and cause as data.
+ */
+function runLogger(logger: LoggerApi): Logger.Logger<unknown, void> {
+  return Logger.make(({ message, logLevel, cause, fiber, date }) => {
+    const parts = Array.isArray(message) ? message : [message];
+    const text = parts.map((p) => (typeof p === "string" ? p : jsonText(p))).join(" ");
+    const data: Record<string, unknown> = { ...fiber.getRef(References.CurrentLogAnnotations) };
+    const spans = fiber.getRef(References.CurrentLogSpans);
+    if (spans.length > 0) {
+      data.spans = Object.fromEntries(spans.map(([label, start]) => [label, date.getTime() - start]));
+    }
+    if (cause.reasons.length > 0) data.cause = Cause.pretty(cause);
+    const level =
+      logLevel === "Fatal" || logLevel === "Error"
+        ? "error"
+        : logLevel === "Warn"
+          ? "warn"
+          : logLevel === "Info"
+            ? "info"
+            : "debug";
+    logger[level](text, Object.keys(data).length > 0 ? data : undefined);
+  });
+}
+
+function jsonText(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+

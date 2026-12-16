@@ -21,6 +21,7 @@ import {
 } from "../../src/worker";
 import { createServeHandler } from "../../src/serve/index";
 import type { AlertChannel, AlertDelivery } from "../../src/alerts";
+import { effectTasks } from "./effect";
 
 export const receipts: string[] = [];
 
@@ -1030,11 +1031,11 @@ export const appTokenThenTrigger = task({
   },
 });
 
-const ENGINE_URL = "https://app/admin/runmill";
+export const ENGINE_URL = "https://app/admin/runmill";
 const APP_URL = "https://bots.local/api/runmill";
 
 /** The Worker's own handler, called in process, as the app's fetch. */
-const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+export const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
   const isTrigger = /\/api\/tasks\/[^/]+\/trigger$/.test(new URL(url).pathname);
   if (new URL(url).pathname.endsWith("/api/tokens")) {
@@ -1122,6 +1123,7 @@ export const Runmill = createRunmill({
     tokensThenTrigger,
     handleShape,
     spawnTwice,
+    ...effectTasks,
   ],
   queues: {
     emails: { concurrency: 10 },

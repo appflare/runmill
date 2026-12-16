@@ -37,7 +37,9 @@ const scheduleStub = (id: string): ScheduleStub => ({
 describe("schedules", () => {
   it("arms by default and applies enabled per environment", async () => {
     const states = await reconcileSchedules(testVars());
-    expect(states).toHaveLength(3);
+    // heartbeat, nightly-cleanup, spread-beat, and fx-schedule from the
+    // runmill/effect fixtures.
+    expect(states).toHaveLength(4);
 
     // A schedule without `enabled` is active in any environment.
     const hb = await scheduleStub("heartbeat").scheduleState();
