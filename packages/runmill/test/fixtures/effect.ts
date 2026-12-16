@@ -337,13 +337,15 @@ export const fxConcurrent = Runmill.task({
     }
     if (payload.mode === "waits") {
       const [, token] = yield* Effect.all(
-        [Runmill.sleep("1 hour"), Runmill.waitForToken<{ v: number }>({ id: `fx-cw-${payload.key}` })],
+        [Runmill.sleep("1 hour", { id: "hour" }), Runmill.waitForToken<{ v: number }>({ id: `fx-cw-${payload.key}` })],
         { concurrency: "unbounded" }
       );
       return token.v;
     }
     if (payload.mode === "two-sleeps") {
-      yield* Effect.all([Runmill.sleep("1 hour"), Runmill.sleep("2 hours")], { concurrency: "unbounded" });
+      yield* Effect.all([Runmill.sleep("1 hour", { id: "short" }), Runmill.sleep("2 hours", { id: "long" })], {
+        concurrency: "unbounded",
+      });
       return "slept";
     }
     if (payload.mode === "nested") {
@@ -661,6 +663,124 @@ export const fxDrift = Runmill.task({
   }),
 });
 
+// Round 2 fixes
+
+/** A sequential body: two steps, then a child whose payload changes every pass. */
+export const fxSeqChild = Runmill.task({
+  id: "fx-seq-child",
+  run: Effect.fn("fx-seq-child")(function* (payload: { key: string; mode: "trigger" | "trigger-and-wait" }) {
+    const pass = fx.of(`${payload.key}:passes`).length;
+    yield* record(`${payload.key}:passes`, pass);
+    yield* Runmill.step("load", Effect.succeed("loaded"));
+    yield* Runmill.step("prep", Effect.succeed("prepared"));
+    if (payload.mode === "trigger") {
+      const child = yield* fxLeaf.trigger({ n: pass }).pipe(Effect.orDie);
+      yield* record(payload.key, child.runId);
+    } else {
+      const receipt = yield* fxChild.triggerAndWait({ orderId: `${payload.key}-${pass}`, fail: false }).pipe(Effect.orDie);
+      yield* record(payload.key, receipt.orderId);
+    }
+    yield* Runmill.sleep("1 minute");
+    yield* Runmill.step("after", Effect.succeed("after"));
+    yield* Runmill.sleep("1 minute");
+    return "done";
+  }),
+});
+
+/** Two branches with sleeps of different lengths: a step then 7 days, pure work then 2 hours. */
+export const fxBranchSleeps = Runmill.task({
+  id: "fx-branch-sleeps",
+  run: Effect.fn("fx-branch-sleeps")(function* (payload: { key: string; named: boolean }) {
+    const log = (what: string) => record(payload.key, what);
+    const id = (name: string) => (payload.named ? { id: name } : {});
+    const escalation = Runmill.step("charge", Effect.succeed("charged")).pipe(
+      Effect.andThen(Runmill.sleep("7 days", id("escalate-wait"))),
+      Effect.andThen(Runmill.step("escalate", log("escalate")))
+    );
+    const reminder = Effect.sync(() => Array.from({ length: 1000 }, (_, i) => i * i).reduce((a, b) => a + b, 0)).pipe(
+      Effect.andThen(Runmill.sleep("2 hours", id("remind-wait"))),
+      Effect.andThen(Runmill.step("remind", log("remind")))
+    );
+    yield* Effect.all([escalation, reminder], { concurrency: "unbounded" });
+    return "done";
+  }),
+});
+
+/** A pass that ends while a call holds the lock, with engine calls in finalizers and an uninterruptible waiter. */
+export const fxLockAtPassEnd = Runmill.task({
+  id: "fx-lock-at-pass-end",
+  run: Effect.fn("fx-lock-at-pass-end")(function* (payload: { key: string; mode: "retry" | "trigger-and-wait" }) {
+    const log = (what: string) => record(payload.key, what);
+    yield* Counter;
+    yield* Effect.addFinalizer(() => log("outer finalizer"));
+    yield* Effect.addFinalizer(() => Runmill.step("cleanup", log("cleanup ran")).pipe(Effect.ignore));
+    const first =
+      payload.mode === "retry"
+        ? Runmill.step(
+            "flaky",
+            ({ attempt }) => (attempt === 1 ? Effect.die(new Error("first attempt fails")) : Effect.succeed("ok")),
+            { retry: { maxAttempts: 2, minDelay: "1 second" } }
+          )
+        : fxChild.triggerAndWait({ orderId: `${payload.key}-child`, fail: false }).pipe(Effect.orDie);
+    yield* Effect.all([first, Effect.uninterruptible(Runmill.step("b", log("b ran")))], { concurrency: "unbounded" });
+    return "done";
+  }),
+});
+
+/** One id in two branches that do not overlap in time: no error. */
+export const fxSameIdLate = Runmill.task({
+  id: "fx-same-id-late",
+  run: Effect.fn("fx-same-id-late")(function* (_payload: { key: string }) {
+    const late = (n: number): Effect.Effect<void> => (n === 0 ? Effect.void : Effect.yieldNow.pipe(Effect.andThen(late(n - 1))));
+    return yield* Effect.all(
+      [Runmill.step("x", Effect.succeed("A")), late(50).pipe(Effect.andThen(Runmill.step("x", Effect.succeed("B"))))],
+      { concurrency: "unbounded" }
+    );
+  }),
+});
+
+// Served by the test app (`appHandler`), not by the Worker.
+
+/**
+ * A typed step failure, then a body failure that retries the run: the
+ * second attempt restores the failure from the error the engine stored.
+ */
+export const fxAppCharge = Runmill.task({
+  id: "fx-app-charge",
+  retry: { maxAttempts: 2, minDelay: "10ms" },
+  run: Effect.fn("fx-app-charge")(function* (payload: { key: string }) {
+    const exit = yield* Effect.exit(
+      Runmill.step("charge", Effect.fail(new CardDeclinedS({ last4: "4242" })), {
+        retry: { maxAttempts: 1 },
+        error: CardDeclinedS,
+      })
+    );
+    const failure = Exit.isFailure(exit) ? Option.getOrUndefined(Cause.findErrorOption(exit.cause)) : undefined;
+    yield* record(payload.key, { instance: failure instanceof CardDeclinedS, last4: (failure as CardDeclinedS).last4 });
+    if (fx.of(payload.key).length === 1) return yield* new Oops({ reason: "first attempt" });
+    return "done";
+  }),
+});
+
+/** A token wait beside a step, in one pass that stays on the app while it waits. */
+export const fxAppApproval = Runmill.task({
+  id: "fx-app-approval",
+  run: Effect.fn("fx-app-approval")(function* (payload: { key: string }) {
+    yield* record(payload.key, "pass");
+    const [asked, decision] = yield* Effect.all(
+      [
+        Runmill.step("ask", Effect.succeed("asked")),
+        Runmill.waitForToken({ id: payload.key, timeout: "1 minute", success: Decision }),
+      ],
+      { concurrency: "unbounded" }
+    );
+    return `${asked}, ${decision.approved ? "approved" : "rejected"} by ${decision.by}`;
+  }),
+});
+
+/** The Effect fixtures the test app serves. */
+export const effectAppTasks = Runmill.provide([fxAppCharge, fxAppApproval]);
+
 /** Every Effect fixture, as the handles the Worker registers. */
 export const effectTasks = [
   ...Runmill.provide(
@@ -689,6 +809,10 @@ export const effectTasks = [
       fxFailValues,
       fxFailThenPark,
       fxDrift,
+      fxSeqChild,
+      fxBranchSleeps,
+      fxLockAtPassEnd,
+      fxSameIdLate,
     ],
     CounterLive
   ),

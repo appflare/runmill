@@ -86,7 +86,7 @@ import {
   type RunTrace,
   type SpanRow,
 } from "./trace";
-import { boundError, serializeError, type SerializedError } from "../serialize";
+import { boundError, serializeError, withoutDetail, type SerializedError } from "../serialize";
 import {
   BATCH_TASK_SAMPLE,
   DEFAULT_CONCURRENCY,
@@ -4784,6 +4784,9 @@ export function defineRunmill<Env = unknown>(
       const steps = this.#memo().all();
       for (const step of steps) {
         if (step.result !== undefined) step.result = await this.#resolve(step.result, unreadable);
+        // A step error's detail is the SDK's, read back from the memo when it
+        // replays; readers get the name, message and stack.
+        if (step.error !== undefined) step.error = withoutDetail(step.error);
       }
       const task = registry[run.taskId];
       return {

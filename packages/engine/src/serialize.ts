@@ -37,6 +37,17 @@ export function withErrorDetail<E extends Error>(err: E, detail: string): E {
   return err;
 }
 
+/**
+ * `se` as readers get it, without its detail: a trace, a snapshot or the
+ * dashboard shows an error's name, message and stack, and the detail stays
+ * with the step's memo entry, where the SDK that wrote it reads it back.
+ */
+export function withoutDetail<E extends SerializedError | undefined>(se: E): E {
+  if (se === undefined || se.detail === undefined) return se;
+  const { detail: _detail, ...rest } = se;
+  return rest as E;
+}
+
 /** The detail `err` carries (see `withErrorDetail`), or undefined. */
 export function errorDetailOf(err: unknown): string | undefined {
   if (err === null || (typeof err !== "object" && typeof err !== "function")) return undefined;

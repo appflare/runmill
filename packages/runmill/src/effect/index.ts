@@ -48,23 +48,36 @@
  * **Do not race or time out a step or a wait.** `Effect.timeout` or
  * `Effect.race` around `step` or a wait cannot be honored: a replay would
  * take a different path from the pass that recorded it. Around a step the
- * run log carries a warning. Around a wait nothing is logged: the wait
- * parks the run at once, the timeout never fires, and the run waits for the
- * wait. Put the timeout inside the step (its `timeout` option applies one
- * to each attempt), and give a token wait its own `timeout` option.
+ * run log carries a warning. Around a wait it depends on the host: on a
+ * Worker the wait parks the run at once, the timeout never fires and
+ * nothing is logged; on an app host a wait can stay resident for a few
+ * seconds (5 by default) before it parks, and a shorter `Effect.timeout`
+ * does fire there, taking a path the next pass will not. Put the timeout
+ * inside the step (its `timeout` option applies one to each attempt), and
+ * give a token wait its own `timeout` option.
  *
- * **Steps run one at a time.** Concurrent steps (`Effect.all` with
+ * **Engine calls run one at a time.** Concurrent steps (`Effect.all` with
  * `concurrency`) run one after the other, and a wait or `triggerAndWait`
- * waits for a running step. Two steps with the same id may not run side by
- * side: the second dies, since a replay could hand each the other's result.
- * Put the item's key in the id (`Runmill.step(\`notify-${user.id}\`, ...)`);
- * a loop that runs the same id one at a time is fine. Inside a step's
- * effect, `step`, the waits, `triggerAndWait` and batches die at once.
+ * waits for a running step; a step beside a wait an app host keeps
+ * resident waits for the wait. Inside a step's effect, `step`, the waits,
+ * `triggerAndWait` and batches die at once.
  *
- * **Concurrent waits run one after another.** The first wait a pass reaches
- * parks the run; the next pass gets past it and parks on the next. So
- * `Effect.all([sleep("1 hour"), sleep("2 hours")], { concurrency:
- * "unbounded" })` waits three hours, not two: the total is the sum.
+ * **Ids must be unique across concurrent branches.** The engine tells two
+ * steps with the same id apart only by the order they reach it, and waits
+ * without an id only by their position, and concurrent branches can reach
+ * them in another order on the next pass, swapping their results or wake
+ * times. So a step in a branch that runs beside others needs an id no
+ * other branch uses (put the item's key in it:
+ * `Runmill.step(\`notify-${user.id}\`, ...)`), and so does every wait in
+ * one (`Runmill.sleep("7 days", { id: "escalate" })`,
+ * `Runmill.waitForToken({ id })`). Concurrent waits still run one after
+ * another: the first parks the run, the next pass gets past it and parks
+ * on the next, so the total is the sum of their durations. A step whose id
+ * is already running, and a wait without an id entered while another call
+ * is pending, die saying so; but that guard is best effort, since it sees
+ * only calls that overlap in time: two branches that use one id without
+ * overlapping on this pass get no error, and may swap on the next. A loop
+ * that runs one id one call at a time is fine.
  *
  * **Values are stored as JSON or SuperJSON.** Give a step, a task payload,
  * a task output or a token wait an Effect schema to store values through
@@ -109,6 +122,7 @@ export {
   stream,
   waitForToken,
   type CreateTokenOptions,
+  type SleepOptions,
   type Schema,
   type StepEffect,
   type StepOptions,

@@ -11,11 +11,8 @@ import {
   serializeError,
   StepError,
   withErrorDetail,
-  type SpanEvent,
+  withoutDetail,
 } from "../src/index";
-import { executeReplay } from "../src/replay/executor";
-import { MemoryMemoStore } from "../src/replay/memory-store";
-import superjson from "superjson";
 import { createHarness } from "./harness";
 
 describe("error detail", () => {
@@ -66,23 +63,14 @@ describe("error detail", () => {
     expect(seen).toEqual(["the record", "the record"]);
   });
 
-  it("keeps the detail out of step spans", async () => {
-    const spans: SpanEvent[] = [];
-    const outcome = await executeReplay({
-      run: async (_p: null, ctx) =>
-        ctx.step.do("charge", { retry: { maxAttempts: 1 } }, () => {
-          throw withErrorDetail(new Error("declined"), "the record");
-        }),
-      payload: superjson.stringify(null),
-      store: new MemoryMemoStore(),
-      now: () => 1_000_000,
-      runAttempts: 0,
-      env: undefined,
-      emitSpan: (span) => spans.push(span),
-    });
-    expect(outcome.type).toBe("failed");
-    const failed = spans.find((s) => s.status === "failed");
-    expect(failed?.error?.message).toBe("declined");
-    expect(failed?.error && "detail" in failed.error).toBe(false);
+  it("leaves the detail out of what readers get, without touching the stored error", () => {
+    const stored = serializeError(withErrorDetail(new Error("declined"), "the record"));
+    const shown = withoutDetail(stored);
+    expect(shown).toMatchObject({ name: "Error", message: "declined" });
+    expect("detail" in shown).toBe(false);
+    expect(stored.detail).toBe("the record");
+    const plain = serializeError(new Error("plain"));
+    expect(withoutDetail(plain)).toBe(plain);
+    expect(withoutDetail(undefined)).toBeUndefined();
   });
 });

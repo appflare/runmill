@@ -64,6 +64,7 @@ export {
   withErrorDetail,
   errorDetailOf,
   MAX_ERROR_DETAIL,
+  withoutDetail,
   type SerializedError,
 } from "./serialize";
 export { retryDOCall, isOverloadedDOError, isRetryableDOError } from "./retry-call";
@@ -211,6 +212,7 @@ export type {
   StepOptions,
   StepContext,
   TokenOptions,
+  SleepOptions,
   StepApi,
   WaitApi,
   TaskContext,
