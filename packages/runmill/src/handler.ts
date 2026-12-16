@@ -379,7 +379,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         {
           error:
             "RUNMILL_API_KEY is not set. The API is locked in production. " +
-            "Set it with `wrangler secret put RUNMILL_API_KEY`.",
+            "Set it with `wrangler secret put RUNMILL_API_KEY` or " +
+            "`cf workers secrets update RUNMILL_API_KEY --worker <name>`. " +
+            "For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, " +
+            "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare.",
         },
         403
       );
