@@ -131,6 +131,27 @@ export function engineLinkOf(ctx: TaskContext): EngineLink | undefined {
 }
 
 /**
+ * Where a run body's context carries its pass-end signal, the same way as
+ * its `EngineWork`: a registered symbol, enumerable so a scoped context
+ * keeps it, and off the `TaskContext` type.
+ */
+const PASS_END = Symbol.for("runmill.passEnd");
+
+/**
+ * A signal that aborts when the pass is over for the body `ctx` belongs to:
+ * the pass suspended (a wait parked, a step is retried later, the host
+ * detached), the engine failed the run, or the body settled. A body whose
+ * pass suspended is never resumed, and its promise never settles, so this is
+ * the only way it learns that the code still running in it, and any
+ * resource it holds, will not be continued. An SDK adapter uses it to stop
+ * the body and release what it holds; a body has no reason to read it.
+ * Undefined for a context no pass made.
+ */
+export function passEndOf(ctx: TaskContext): AbortSignal | undefined {
+  return (ctx as { [PASS_END]?: AbortSignal })[PASS_END];
+}
+
+/**
  * `ctx` without its `EngineWork`, for the context a step body runs with:
  * inside a step everything is already the step's work.
  */
@@ -287,6 +308,20 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   let onSuspend!: (o: ReplayOutcome) => void;
   const suspensionP = new Promise<ReplayOutcome>((r) => (onSuspend = r));
+  /** Aborts when the pass is over for the body (see `passEndOf`). */
+  const passEnd = new AbortController();
+  const endPass = (): void => {
+    if (passEnd.signal.aborted) return;
+    try {
+      passEnd.abort();
+    } catch (err) {
+      // workerd rethrows a listener's exception from abort(): it must not
+      // change how the pass ends. Node and Bun do not rethrow it, they
+      // report it as an uncaught exception, which this cannot catch; a
+      // listener must not throw.
+      warn(`a pass-end listener threw: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const never = () => new Promise<never>(() => {});
 
@@ -294,6 +329,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (!closed && !done) {
       closed = true;
       onSuspend(outcome);
+      endPass();
     }
     return never();
   }
@@ -307,6 +343,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (!closed && !done) {
       closed = true;
       onSuspend({ type: "failed", error: serializeError(err), aborted: false, runAttempts });
+      endPass();
     }
     return never();
   }
@@ -1862,6 +1899,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   };
   (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK] = engineWork;
   if (opts.link) (ctx as { [ENGINE_LINK]?: EngineLink })[ENGINE_LINK] = opts.link;
+  (ctx as { [PASS_END]?: AbortSignal })[PASS_END] = passEnd.signal;
 
   const bodyP: Promise<ReplayOutcome> = (async () => {
     let payloadValue: P;
@@ -1908,6 +1946,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   let outcome = await Promise.race([bodyP, suspensionP]);
   done = true;
+  // The body settled, or the pass ended without it: either way the pass is
+  // over for the body (a no-op when a suspension already said so).
+  endPass();
 
   if (outcome.type === "suspended" && outcome.reason !== "run-retry") {
     // If Promise.race lets the task body continue past a wait, give it a few

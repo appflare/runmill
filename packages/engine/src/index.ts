@@ -58,7 +58,11 @@ export {
   childIdemKey,
   reservedKeyPrefix,
 } from "./keys";
-export { serializeError, deserializeError, type SerializedError } from "./serialize";
+export {
+  serializeError,
+  deserializeError,
+  type SerializedError,
+} from "./serialize";
 export { retryDOCall, isOverloadedDOError, isRetryableDOError } from "./retry-call";
 export {
   setStepFailureInjector,
@@ -119,6 +123,7 @@ export {
   stepRecordTrigger,
   engineWorkOf,
   engineLinkOf,
+  passEndOf,
   withoutEngineWork,
   type EngineWork,
   batchIdentity,
