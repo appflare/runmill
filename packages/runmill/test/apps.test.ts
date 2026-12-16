@@ -380,7 +380,7 @@ describe("an app registered with the engine", () => {
     expect(done.session?.pass).toBe(1);
   });
 
-  it("runs an Effect body on the app: a token wait beside a step stays resident", async () => {
+  it("runs an Effect body on the app: a step behind a resident token wait starts only after it", async () => {
     await api("/api/apps", { method: "PUT", body: JSON.stringify({ manifest: appHandler.manifest() }) });
     const key = `fx-app-${crypto.randomUUID().slice(0, 8)}`;
     const triggered = await api("/api/tasks/fx-app-approval/trigger", {
@@ -393,16 +393,20 @@ describe("an app registered with the engine", () => {
       (r) => r.status === "waiting" && r.session?.state === "attached",
       "waiting while attached"
     );
-    expect(waiting.steps.find((s) => s.id === "ask")?.status).toBe("completed");
+    // The step behind the wait has not started: the wait holds the turn
+    // for as long as it stays on the app.
+    expect(waiting.steps.find((s) => s.id === "tell")).toBeUndefined();
+    expect(fx.of(key)).toEqual(["pass"]);
     const completed = await api(`/api/waitpoints/${key}/complete`, {
       method: "POST",
       body: JSON.stringify({ approved: true, by: "reviewer" }),
     });
     expect(completed.status).toBe(200);
     const done = await waitRun(runId, (r) => r.status === "completed", "completed");
-    expect(superjson.parse(done.output!)).toBe("asked, approved by reviewer");
-    // The completion reached the pass that was waiting: no second pass.
-    expect(fx.of(key)).toEqual(["pass"]);
+    expect(superjson.parse(done.output!)).toBe("approved by reviewer, told");
+    // The completion reached the pass that was waiting: no second pass, and
+    // the step ran once, after it.
+    expect(fx.of(key)).toEqual(["pass", "tell started"]);
     expect(done.session?.pass).toBe(1);
   });
 

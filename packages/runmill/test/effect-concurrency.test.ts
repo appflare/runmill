@@ -10,6 +10,7 @@ import { runs } from "../src/index";
 import { createTestEngine } from "../src/test";
 import {
   fx,
+  fxBareSleeps,
   fxCancel,
   fxConcurrent,
   fxDrift,
@@ -325,6 +326,24 @@ describe("runmill/effect concurrency", () => {
     expect(snap!.error?.name).toBe("EngineError");
     expect(snap!.error?.message).toContain("Runmill.sleep without an id was called while another call");
     expect(snap!.error?.message).toContain('Runmill.sleep("7 days", { id: "remind-customer" })');
+  });
+
+  it("warns on the first pass when a sleep without an id sits behind another branch's park", async () => {
+    const engine = await createTestEngine();
+    const run = await engine.trigger(fxBareSleeps.handle, { key: fresh() });
+    await engine.settle();
+    // The first sleep parked the run before the second was reached, so
+    // nothing could refuse the second yet: the run waits, and its log says
+    // what the pass that wakes it will do.
+    expect((await run.refresh())!.status).toBe("waiting");
+    const trace = await runs.trace(run.runId as never, { env: engine.bindings });
+    const warning = trace!.logs.find((l) => l.message.includes("sleep without an id was reached after another branch"));
+    expect(warning?.level).toBe("warn");
+    await engine.advance("7 days");
+    await engine.settle();
+    const snap = await run.refresh();
+    expect(snap!.status).toBe("failed");
+    expect(snap!.error?.message).toContain("Runmill.sleep without an id was called while another call");
   });
 
   for (const mode of ["retry", "trigger-and-wait"] as const) {

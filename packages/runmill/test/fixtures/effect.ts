@@ -727,6 +727,15 @@ export const fxLockAtPassEnd = Runmill.task({
   }),
 });
 
+/** Two sleeps without ids side by side: the first parks the run before the second is reached. */
+export const fxBareSleeps = Runmill.task({
+  id: "fx-bare-sleeps",
+  run: Effect.fn("fx-bare-sleeps")(function* (_payload: { key: string }) {
+    yield* Effect.all([Runmill.sleep("7 days"), Runmill.sleep("1 hour")], { concurrency: "unbounded" });
+    return "done";
+  }),
+});
+
 /** One id in two branches that do not overlap in time: no error. */
 export const fxSameIdLate = Runmill.task({
   id: "fx-same-id-late",
@@ -762,19 +771,24 @@ export const fxAppCharge = Runmill.task({
   }),
 });
 
-/** A token wait beside a step, in one pass that stays on the app while it waits. */
+/**
+ * A token wait with a step behind it, in one pass that stays on the app
+ * while it waits. The wait comes first, so the step has to wait its turn:
+ * started while the wait is resident, it would be cut off when the wait
+ * detached and run again on the next pass.
+ */
 export const fxAppApproval = Runmill.task({
   id: "fx-app-approval",
   run: Effect.fn("fx-app-approval")(function* (payload: { key: string }) {
     yield* record(payload.key, "pass");
-    const [asked, decision] = yield* Effect.all(
+    const [decision, told] = yield* Effect.all(
       [
-        Runmill.step("ask", Effect.succeed("asked")),
         Runmill.waitForToken({ id: payload.key, timeout: "1 minute", success: Decision }),
+        Runmill.step("tell", record(payload.key, "tell started").pipe(Effect.as("told"))),
       ],
       { concurrency: "unbounded" }
     );
-    return `${asked}, ${decision.approved ? "approved" : "rejected"} by ${decision.by}`;
+    return `${decision.approved ? "approved" : "rejected"} by ${decision.by}, ${told}`;
   }),
 });
 
@@ -813,6 +827,7 @@ export const effectTasks = [
       fxBranchSleeps,
       fxLockAtPassEnd,
       fxSameIdLate,
+      fxBareSleeps,
     ],
     CounterLive
   ),

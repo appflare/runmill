@@ -174,10 +174,23 @@ export const engineCall = <A>(
   options: EngineCallOptions = {}
 ): Effect.Effect<A, unknown> =>
   Effect.suspend(() => {
+    const { sameId, orderOnly } = options;
     // A call another branch's park or a cancel overtook: the pass is over,
     // and the engine would only skip the call with a warning.
-    if (endedOrCanceled(state)) return Effect.interrupt;
-    const { sameId, orderOnly } = options;
+    if (endedOrCanceled(state)) {
+      // A wait without an id reached after another branch parked the run is
+      // in a concurrent branch. The guard below can only refuse it on the
+      // pass that reaches it while another call is pending, which may be
+      // days away, so the run log says so now.
+      if (orderOnly !== undefined && state.cancel?.aborted !== true) {
+        state.body.logger.warn(
+          `${what} without an id was reached after another branch had parked the run, so it runs in a ` +
+            `concurrent branch. A later pass that reaches it while another call is pending fails the ` +
+            `run. Give every wait in a concurrent branch an id, unique in the run body.`
+        );
+      }
+      return Effect.interrupt;
+    }
     if (state.calls.pending > 0) {
       if (orderOnly !== undefined) return Effect.die(new EngineError(orderOnly));
       state.markConcurrent();
