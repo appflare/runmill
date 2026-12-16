@@ -115,6 +115,21 @@ describe("the URL the CLI calls with none set", () => {
     expect((await cli(jsonc, ["runs"])).stdout).toContain(" real ");
   });
 
+  it("takes no port from a Wrangler file beside cloudflare.config.ts when cf dev runs Vite", async () => {
+    const vite = runmillServer("vite", { hostname: "::1" });
+    const wrangler = runmillServer("wrangler");
+    const dir = project({
+      vitePlugin: true,
+      files: {
+        "cloudflare.config.ts": "export default {};\n",
+        "vite.config.ts": viteConfig(vite.port),
+        "wrangler.jsonc": wranglerConfig(wrangler.port),
+      },
+    });
+    expect((await cli(dir, ["runs"])).stdout).toContain(" vite ");
+    expect(wrangler.hits).toEqual([]);
+  });
+
   it("names the URL, the file that implied it, both dev servers and RUNMILL_URL when the call fails", async () => {
     const port = await closedPort();
     const dir = project({ files: { "wrangler.jsonc": wranglerConfig(port) } });
@@ -126,12 +141,32 @@ describe("the URL the CLI calls with none set", () => {
     expect(stderr).toContain("cf dev");
     expect(stderr).toContain("wrangler dev");
     expect(stderr).toContain("RUNMILL_URL");
-    expect(Date.now() - started).toBeLessThan(3_000);
+    // No probe and no timeout to wait out: a refused connection fails at
+    // once. The bound only catches a wait, so it allows for a loaded machine.
+    expect(Date.now() - started).toBeLessThan(15_000);
 
     const plain = project({ vitePlugin: true });
     expect((await cli(plain, ["runs"], { RUNMILL_URL: `http://localhost:${port}/admin/runmill` })).stderr).toContain(
       "(RUNMILL_URL in the environment)"
     );
+  });
+});
+
+describe("a server on that URL that is not Runmill", () => {
+  it("is reported as answering, but not as Runmill, with why the URL was chosen", async () => {
+    const other = Bun.serve({ port: 0, hostname: "localhost", fetch: () => new Response("<!doctype html><p>hi</p>", { headers: { "content-type": "text/html" } }) });
+    servers.push(other);
+    const dir = project({ files: { "wrangler.jsonc": wranglerConfig(other.port) } });
+    for (const args of [["runs"], ["trigger", "some-task"]]) {
+      const { code, stdout, stderr } = await cli(dir, args);
+      expect(code).toBe(1);
+      expect(stdout).not.toContain("undefined");
+      expect(stderr).toContain(
+        `http://localhost:${other.port}/admin/runmill answered, but not as Runmill ` +
+          `(no URL is set, and the port in wrangler.jsonc (dev.port)): 200 text/html`
+      );
+      expect(stderr).not.toContain("TypeError");
+    }
   });
 });
 

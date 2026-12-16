@@ -112,7 +112,17 @@ async function api(conn, path, init) {
         `Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
     );
   }
-  const body = await res.json().catch(() => ({}));
+  // Runmill's API answers every request with a JSON object. Anything else
+  // is another server on that address, such as a different dev server on
+  // the port the project implied.
+  const body = await res.json().catch(() => undefined);
+  if (body === null || typeof body !== "object") {
+    fail(
+      `${conn.url} answered, but not as Runmill (${conn.reason}): ${res.status} ` +
+        `${res.headers.get("content-type") ?? "with no content type"} for ${path}.\n` +
+        `Check that this is the Worker's Runmill mount, or set --url or RUNMILL_URL.`
+    );
+  }
   if (!res.ok) {
     fail(`${res.status} from ${conn.url}${path}: ${body.error ?? JSON.stringify(body)}`);
   }
