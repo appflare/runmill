@@ -733,9 +733,12 @@ waking pass will do.
 **Concurrent waits run one after another.** The first parks the run; the next
 pass gets past it and parks on the next. The total is the sum of their
 durations, not the longest. A branch can therefore continue later than its
-own sleep says: in the example above, the 7-day sleep starts only after the
-2-hour one is over. Named waits do keep their own entries, so each branch wakes
-on its own sleep, never on the other's.
+own sleep says. In the example above the 7-day sleep is reached first and
+parks the run; the 2-hour sleep starts only on the pass after it, so the
+escalation runs after 7 days and the reminder 2 hours after that. Named waits
+keep their own entries, so neither branch takes the other's wake time, but
+they do not overlap. Branches that need timers of their own belong in child
+runs: trigger one per branch, and each sleeps on its own.
 
 ### Do not race or time out a step or a wait
 

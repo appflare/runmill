@@ -707,9 +707,14 @@ interface AmbientWait extends WaitApi {
 }
 
 interface WaitApi {
-  for(duration: DurationInput): Promise<void>;
-  until(date: Date): Promise<void>;
+  for(duration: DurationInput, opts?: SleepOptions): Promise<void>;
+  until(date: Date, opts?: SleepOptions): Promise<void>;
   forToken<T = unknown>(opts?: TokenOptions): Promise<T>;
+}
+
+interface SleepOptions {
+  /** Names the sleep in place of its position among the body's sleeps. */
+  id?: string;
 }
 
 interface TokenOptions {
@@ -725,6 +730,12 @@ interface TokenOptions {
   Calling these methods outside a task throws. `forToken` returns the
   completion payload or throws `WaitpointTimeoutError` after its timeout. It
   also accepts the object returned by `wait.createToken`.
+- A sleep without an `id` is known by its position among the body's sleeps.
+  Sleeps in branches that run side by side (`Promise.all`) can be reached in
+  another order on the next pass and take each other's wake times; give each
+  one an `id`, unique in the run body, and it keeps its own. An empty id
+  fails the run with `EngineError`. See
+  [Naming a sleep](/docs/concepts/steps-and-waits#naming-a-sleep).
 - `wait.createToken(opts?)` creates a waitpoint for a frontend or third
   party and returns `{ id, publicAccessToken, url }`. Pass that object to
   `wait.forToken` to park. Inside a task it stores the id across replay passes

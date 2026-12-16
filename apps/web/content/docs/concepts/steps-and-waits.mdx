@@ -158,6 +158,37 @@ await wait.until(new Date("2026-09-01T09:00:00Z"));
 Worker invocation ends, and the run releases its queue slot. Its stored state
 survives deployments.
 
+### Naming a sleep
+
+A sleep is known by its position among the body's sleeps: the first one the
+pass reaches, the second, and so on. That is right for a body that does one
+thing at a time. Sleeps in branches that run side by side, such as the
+branches of a `Promise.all`, can be reached in another order on the next
+pass, and then take each other's stored wake times: a 2-hour sleep can take
+another branch's elapsed 1-hour one and wake at once.
+
+Give each such sleep an `id`, unique in the run body:
+
+```ts
+await Promise.all(
+  payload.reviewers.map((reviewer) =>
+    wait
+      .forToken({ id: `review-${payload.docId}-${reviewer}` })
+      .then(() => wait.for("1 hour", { id: `grace-${reviewer}` }))
+  )
+);
+```
+
+Here the order in which the one-hour sleeps are reached depends on when each
+review arrived, which a later pass need not repeat. Without the ids, a
+reviewer's sleep could take another reviewer's wake time.
+
+`wait.for(duration, { id })` and `wait.until(date, { id })` are recorded under
+the id, as a named `wait.forToken` is, so each keeps its own wake time
+whatever order it is reached in. An empty id fails the run with an
+`EngineError`. Two sleeps with the same id are told apart by order again, so
+the id must be unique. Without an id nothing changes.
+
 ## Waitpoints with `wait.forToken`
 
 A waitpoint pauses a run until a human, webhook, or another system completes
@@ -467,10 +498,11 @@ Runmill only sees branches through the operations they call. Two branches that
 reach the engine only after awaiting something else, such as a `fetch` outside
 a step, can interleave differently on every pass without either looking
 concurrent, and can read as `reordered` or `missing`. Code like that also risks matching the
-wrong stored result, because `wait.for`, `wait.until`, unnamed tokens, and a
+wrong stored result, because sleeps without an id, unnamed tokens, and a
 step id used in more than one branch take their keys in call order, so keep
 those calls in concurrent branches behind other engine calls or give them
-stable, distinct ids. Triggers, `triggerAndWait`, and batches are named by
+stable, distinct ids ([`{ id }` on a sleep](#naming-a-sleep), `id` on a
+token, a distinct step id). Triggers, `triggerAndWait`, and batches are named by
 what they ask for, not their order (see
 [Child runs](/docs/concepts/child-runs#what-identifies-a-triggerandwait)).
 
