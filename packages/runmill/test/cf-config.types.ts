@@ -6,9 +6,8 @@
 import { bindings, defineConfig, exports, type InferEnv } from "cf/config";
 import { runmill } from "../src/cf";
 
-// The plain object form, with Runmill's defaults beside the project's own
-// bindings and exports.
-const jobs = runmill({ worker: "my-app" });
+// The plain object form, beside the project's own bindings and exports.
+const jobs = runmill();
 const plain = defineConfig({
   worker: {
     name: "my-app",
@@ -16,21 +15,13 @@ const plain = defineConfig({
     compatibilityFlags: ["nodejs_compat"],
     entrypoint: "./src/index.ts",
     exports: { ...jobs.exports, Counter: exports.durableObject({ storage: "sqlite" }) },
-    env: { ...jobs.env, WORLD: bindings.text("World") },
+    env: { ...jobs.env, WORLD: bindings.text("World"), RUNMILL_BUCKET: bindings.r2({ name: "my-bucket" }) },
   },
 });
 
-// The function form, with every option, a mode-dependent environment name,
-// and a binding that is left out in production.
-defineConfig(({ mode, isPreview }) => {
-  const fragments = runmill({
-    worker: "my-app",
-    binding: "JOBS",
-    className: "JobsEngine",
-    versionBinding: "VERSION",
-    payloads: { binding: "RUNMILL_BUCKET", bucket: "my-app-runmill" },
-    environment: mode === "development" ? "development" : undefined,
-  });
+// The function form, with a mode-dependent environment name.
+defineConfig(({ mode }) => {
+  const fragments = runmill({ environment: mode === "development" ? "development" : undefined });
   return {
     worker: {
       name: "my-app",
@@ -38,33 +29,23 @@ defineConfig(({ mode, isPreview }) => {
       compatibilityFlags: ["nodejs_compat"],
       entrypoint: "./src/index.ts",
       exports: { ...fragments.exports },
-      env: {
-        ...fragments.env,
-        RUNMILL_SIGNING_KEY: isPreview ? undefined : bindings.secret(),
-      },
+      env: { ...fragments.env },
     },
   };
 });
 
-// The fragments are the builders' own shapes, so a hand-written binding and
-// the helper's are interchangeable.
-const handWritten: typeof jobs.env.RUNMILL = bindings.durableObject({ worker: "my-app", exportName: "Runmill" });
-void handWritten;
-
 // `cf workers types` infers `Env` from the config; the helper's literal keys
-// must survive into it.
+// must survive into it, and there is no RUNMILL binding.
 type PlainEnv = InferEnv<(typeof plain)["worker"]>;
 const env = {} as PlainEnv;
-const ns: DurableObjectNamespace = env.RUNMILL;
-void ns;
 void env.CF_VERSION_METADATA;
 void env.RUNMILL_API_KEY;
-// @ts-expect-error a binding the config does not declare is not on Env
-void env.RUNMILL_BUCKET;
+void env.RUNMILL_SIGNING_KEY;
+// @ts-expect-error the helper declares no binding to the class
+void env.RUNMILL;
+// @ts-expect-error RUNMILL_ENV is declared only when environment is given
+void env.RUNMILL_ENV;
 
-// Named options keep their literal keys in the returned types.
-const named = runmill({ worker: "my-app", binding: "JOBS", className: "JobsEngine" });
-void named.env.JOBS;
-void named.exports.JobsEngine;
-// @ts-expect-error the default name is gone once another is given
-void named.env.RUNMILL;
+const named = runmill({ environment: "staging" });
+const staging: "staging" = named.env.RUNMILL_ENV.value;
+void staging;

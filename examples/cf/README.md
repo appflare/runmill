@@ -2,8 +2,15 @@
 
 A Worker set up the way `cf init` sets one up, with the Cloudflare Vite
 plugin, that hosts Runmill. `cloudflare.config.ts` declares the Runmill
-Durable Object through `runmill/cf`, and `src/index.ts` exports the class and
-mounts the dashboard and HTTP API at `/admin/runmill`.
+Durable Object class through `runmill/cf`, and `src/index.ts` exports the class
+and mounts the dashboard and HTTP API at `/admin/runmill`. No binding names the
+class: Runmill reaches it through `ctx.exports`, which needs a compatibility
+date of 2025-11-17 or later.
+
+[`examples/cf-wrangler`](../cf-wrangler) is the same Worker without the Vite
+plugin, as `cf migrate` leaves a project: `cf dev` runs Wrangler there, and its
+dev script passes `--mode development`, since Wrangler's bundler gives the
+config no mode otherwise.
 
 `cf init` also adds Vite+ (`vite-plus`) for formatting and linting; this
 example uses plain Vite and Vitest instead, so it shares the workspace's
@@ -27,8 +34,8 @@ The config names the local environment `development` (`cf dev` runs in
 development mode), so the API is open without a key. `cf` exposes only the
 variables a config declares, also during `cf dev`: a `RUNMILL_ENV` line in
 `.dev.vars` would not reach the Worker. `cf dev` warns that the declared
-`RUNMILL_API_KEY` secret is missing; put it in `.dev.vars` to test
-authentication locally.
+`RUNMILL_API_KEY` and `RUNMILL_SIGNING_KEY` secrets are missing; put them in
+`.dev.vars` to test authentication and signed callbacks locally.
 
 ## Trigger the task
 
@@ -44,7 +51,8 @@ curl -s -X POST localhost:5173/admin/runmill/api/waitpoints/approve-o-1/complete
 bun runmill trace <run-id>
 ```
 
-The CLI finds the dev server on port 5173 by itself; pass `--url` for another
+With no URL set, the CLI calls port 5173, because `package.json` lists
+`@cloudflare/vite-plugin`; pass `--url` or set `RUNMILL_URL` for another
 address.
 
 ## Test it
@@ -60,7 +68,7 @@ test drives the task with `runmill/test`.
 ## Deploy
 
 ```sh
-cf deploy --secrets-file .secrets.json   # {"RUNMILL_API_KEY": "<a long random key>"}
+cf deploy --secrets-file .secrets.json   # {"RUNMILL_API_KEY": "<a long random key>", "RUNMILL_SIGNING_KEY": "<another>"}
 ```
 
 Or set the key on a deployed Worker with

@@ -1,7 +1,8 @@
 /**
  * A Runmill Worker run by the cf CLI. `cloudflare.config.ts` declares the
- * Runmill Durable Object class and its binding; this module exports the class
- * and mounts the dashboard and HTTP API at /admin/runmill.
+ * Runmill Durable Object class, which Runmill reaches through ctx.exports;
+ * this module exports the class and mounts the dashboard and HTTP API at
+ * /admin/runmill.
  */
 import { createRunmill, createRunmillHandler, task, wait, withRunmill } from "runmill/worker";
 
