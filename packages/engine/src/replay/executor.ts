@@ -33,6 +33,7 @@ import {
   type StepOptions,
   type TaskContext,
   type TokenOptions,
+  type SleepOptions,
   type TriggerAndWaitOptions,
   type TriggeredChild,
   type TriggerIdentity,
@@ -713,6 +714,18 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       emitSpan(waitSpan(entry, { endedAt: now(), status: "completed" }));
       return entry.kind === "token" ? superjson.parse(entry.result ?? "null") : undefined;
     });
+  }
+
+  /**
+   * The memo id of a sleep: `$sleep` for one known by its position among
+   * the body's sleeps, `$sleep:<id>` for a named one, as a named token wait
+   * is `$token:<id>`.
+   */
+  function sleepId(sleepOpts: SleepOptions | undefined, what: string): string {
+    const id = sleepOpts?.id;
+    if (id === undefined) return "$sleep";
+    if (typeof id !== "string" || id.length === 0) throw new EngineError(`${what}: id must be a non-empty string`);
+    return `$sleep:${id}`;
   }
 
   function parkSleep(id: string, resumeAtOf: () => number): Promise<void> {
@@ -1872,8 +1885,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   const ctx: TaskContext<Env> = {
     step: { do: stepDo as TaskContext["step"]["do"] },
     wait: {
-      for: (duration: DurationInput) => parkSleep("$sleep", () => now() + parseDuration(duration)),
-      until: (date: Date) => parkSleep("$sleep", () => date.getTime()),
+      for: (duration: DurationInput, sleepOpts?: SleepOptions) =>
+        parkSleep(sleepId(sleepOpts, "wait.for"), () => now() + parseDuration(duration)),
+      until: (date: Date, sleepOpts?: SleepOptions) => parkSleep(sleepId(sleepOpts, "wait.until"), () => date.getTime()),
       forToken: forToken as TaskContext["wait"]["forToken"],
     },
     env: opts.env as Env,

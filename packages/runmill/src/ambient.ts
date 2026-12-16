@@ -165,8 +165,8 @@ async function registerWaitpoint(
 }
 
 export const wait: AmbientWait = {
-  for: async (duration) => requireCtx("wait.for").wait.for(duration),
-  until: async (date) => requireCtx("wait.until").wait.until(date),
+  for: async (duration, opts) => requireCtx("wait.for").wait.for(duration, opts),
+  until: async (date, opts) => requireCtx("wait.until").wait.until(date, opts),
   forToken: async (opts) => requireCtx("wait.forToken").wait.forToken(opts),
   createToken: async (opts = {}) => {
     if (opts.id !== undefined) assertTokenId(opts.id, "wait.createToken");

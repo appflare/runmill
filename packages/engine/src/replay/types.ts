@@ -78,7 +78,7 @@ export interface SpanEvent {
   key: string;
   /** `child` marks the wait a `triggerAndWait` parks on. */
   kind: "step" | "wait" | "child";
-  /** Step id, `$sleep`, or the token step id. */
+  /** Step id, `$sleep` (`$sleep:<id>` for a named sleep), or the token step id. */
   name: string;
   /** Execution number inside the memo entry. A wait always reports 1. */
   execution: number;
@@ -133,9 +133,22 @@ export interface StepApi {
   do<T>(id: string, opts: StepOptions, fn: (step: StepContext) => T | Promise<T>): Promise<T>;
 }
 
+/** Options of `wait.for` and `wait.until`. */
+export interface SleepOptions {
+  /**
+   * Names the sleep in place of its position among the body's sleeps. A
+   * sleep without one is the n-th sleep the pass reaches, which is right
+   * for a body that does one thing at a time. Branches that run side by
+   * side can reach their sleeps in another order on the next pass, and
+   * would then take each other's wake times: give each such sleep an id,
+   * unique in the run body (a repeated id is told apart by order again).
+   */
+  id?: string;
+}
+
 export interface WaitApi {
-  for(duration: DurationInput): Promise<void>;
-  until(date: Date): Promise<void>;
+  for(duration: DurationInput, opts?: SleepOptions): Promise<void>;
+  until(date: Date, opts?: SleepOptions): Promise<void>;
   forToken<T = unknown>(opts?: TokenOptions): Promise<T>;
 }
 

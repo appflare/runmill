@@ -211,6 +211,7 @@ export type {
   StepOptions,
   StepContext,
   TokenOptions,
+  SleepOptions,
   StepApi,
   WaitApi,
   TaskContext,
