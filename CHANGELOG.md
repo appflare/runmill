@@ -67,6 +67,51 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `.env`, the first file that sets one winning, the order in which the Vite
   plugin lets them override each other.
 
+### Alchemy
+
+- **`runmill/alchemy` sets Runmill up in a project deployed with Alchemy
+  v2** (`alchemy` and `@alchemy.run/cloudflare` 2.0.0-beta.87 or later,
+  optional peers; Alchemy 0.x is not supported). For an async Worker
+  (`main` and `env`), `env()` returns the entries to spread into its `env`:
+  the `RUNMILL` Durable Object binding (SQLite storage), `CF_VERSION_METADATA`,
+  `RUNMILL_ENV`, `RUNMILL_API_KEY`, and on request `RUNMILL_SIGNING_KEY`
+  (`signingKey: true` generates one) and a payload bucket as
+  `RUNMILL_BUCKET`. Under `alchemy dev` the environment is named
+  `development` and no key is bound, so the local API is open; under
+  `alchemy deploy` it is unnamed (`production`) and the key is one Alchemy
+  generates once and keeps in the stack's state as `RunmillApiKey`.
+  `apiKey` takes your own, which is then bound under `alchemy dev` too. The
+  module loads in Bun at plan time and imports the engine only inside the
+  Worker.
+- **`engine(config)` hosts Runmill in an Effect-native Worker**
+  (`Cloudflare.Worker<Self>()(...)`), whose generated entry cannot export a
+  class of its own. It returns `durableObject`, an Effect Durable Object that
+  builds the real engine around the object's state and forwards every call,
+  alarm and WebSocket event to it, to yield in the Worker's construction;
+  `env()`, the variables without the binding; `bindings`, a `Bindings` layer
+  from the Worker's environment; and `mount`, which answers `/admin/runmill`
+  in front of the app's `HttpEffect` and gives the app `Bindings`. Errors from
+  the engine cross Alchemy's bridge as themselves, and a throwing alarm fails
+  the alarm so the platform retries it.
+- **`mount(handler)` in `runmill/effect`** serves a Runmill handler in front
+  of any Effect `HttpEffect`, outside the app's middleware, keeping a `101`
+  WebSocket upgrade intact.
+- **The CLI finds `alchemy dev`.** With an `alchemy.run.ts` and no URL set,
+  it calls the URL `alchemy dev` recorded in `.alchemy` state for the Worker
+  that binds the Runmill class (the newest stage), else
+  `localhost:1337`, and names `alchemy dev` when nothing answers. `runmill
+  init` there scaffolds an Effect task and prints the lines for both Worker
+  shapes rather than creating a `wrangler.jsonc`.
+- **Examples** `examples/alchemy` (Effect-native, Effect tasks with a
+  retried step, a sleep, a token wait and a child run) and
+  `examples/alchemy-async` run end to end under `alchemy dev` in `test:e2e`,
+  including the dashboard, the live-update WebSocket, the CLI with no URL,
+  and a sleeping run that wakes after the dev server restarts. Verified with
+  alchemy 2.0.0-beta.87 and effect 4.1.5, whose local runtime accepts
+  compatibility dates up to 2026-11-01. Not verified: `alchemy deploy` (no
+  test touches a Cloudflare account), so the generated API key on a real
+  deploy and the deployed Effect Durable Object are untested.
+
 ## 0.1.0-alpha.0
 
 The first release, a preview published under the `next` tag. There is no
