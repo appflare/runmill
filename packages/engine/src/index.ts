@@ -387,6 +387,7 @@ export {
   type TaskDurationStats,
 } from "./read/metrics-plane";
 export { DO_MIGRATIONS } from "./do/schema";
+export { findRunmillNamespace, missingNamespaceMessage, type NamespaceSource } from "./namespace";
 export { MAX_DRIFT_STEP_IDS, MAX_SPAWN_MISSES, UNORDERED_SEQ } from "./replay/types";
 export {
   appCodeVersion,
