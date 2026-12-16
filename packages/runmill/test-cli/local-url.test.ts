@@ -8,7 +8,7 @@
  * hold, are never called. One server listens on `[::1]` only, as Vite does.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,6 +149,77 @@ describe("the URL the CLI calls with none set", () => {
     expect((await cli(plain, ["runs"], { RUNMILL_URL: `http://localhost:${port}/admin/runmill` })).stderr).toContain(
       "(RUNMILL_URL in the environment)"
     );
+  });
+});
+
+/** A state row as `alchemy dev` writes one for a Worker on `port`, binding the Runmill class unless `className` says otherwise. */
+function alchemyRow(port: number, opts: { className?: string; scriptName?: string } = {}) {
+  const binding = { type: "durable_object_namespace", name: "RUNMILL", className: opts.className ?? "Runmill", scriptName: opts.scriptName };
+  return JSON.stringify({
+    resourceType: "Cloudflare.Worker",
+    providerMode: "local",
+    attr: { url: `http://localhost:${port}` },
+    bindings: [{ sid: "Runmill", data: { bindings: [binding] } }],
+  });
+}
+
+/** Write a state row at .alchemy/state/<stack>/<stage>/<id>.json, `age` seconds old. */
+function writeState(dir: string, path: string, row: string, age = 0) {
+  const file = join(dir, ".alchemy/state", path);
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, row);
+  const at = Date.now() / 1000 - age;
+  utimesSync(file, at, at);
+}
+
+describe("an Alchemy project", () => {
+  it("calls the URL alchemy dev recorded for the Worker that binds the Runmill class", async () => {
+    const api = runmillServer("api");
+    const other = runmillServer("other");
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n", "wrangler.jsonc": wranglerConfig(other.port) } });
+    writeState(dir, "App/dev_me/Api.json", alchemyRow(api.port));
+    // Newer, but a Worker that binds another class, or Runmill in another script.
+    writeState(dir, "App/dev_me/Web.json", alchemyRow(other.port, { className: "Counter" }));
+    writeState(dir, "App/dev_me/Calls.json", alchemyRow(other.port, { scriptName: "jobs" }));
+    const { code, stdout } = await cli(dir, ["runs"]);
+    expect(code).toBe(0);
+    expect(stdout).toContain(" api ");
+    expect(other.hits).toEqual([]);
+  });
+
+  it("calls the stage alchemy dev ran last", async () => {
+    const old = runmillServer("old");
+    const recent = runmillServer("recent");
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    writeState(dir, "App/dev_me/Api.json", alchemyRow(old.port), 60);
+    writeState(dir, "App/e2e/Api.json", alchemyRow(recent.port));
+    expect((await cli(dir, ["runs"])).stdout).toContain(" recent ");
+    expect(old.hits).toEqual([]);
+  });
+
+  it("names the state file and alchemy dev when the call fails", async () => {
+    const port = await closedPort();
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    writeState(dir, "App/dev_me/Api.json", alchemyRow(port));
+    const { code, stderr } = await cli(dir, ["runs"]);
+    expect(code).toBe(1);
+    expect(stderr).toContain(`could not reach http://localhost:${port}/admin/runmill`);
+    expect(stderr).toContain(`the URL alchemy dev recorded in ${join(".alchemy/state/App/dev_me/Api.json")}`);
+    expect(stderr).toContain("Start the Worker with alchemy dev");
+  });
+
+  it("calls alchemy dev's port, 1337, before any state is recorded, and says why", async () => {
+    if (await new Promise<boolean>((done) => {
+      const s = createServer().once("error", () => done(true)).listen(1337, () => s.close(() => done(false)));
+    })) {
+      console.warn("skipped: port 1337 is busy");
+      return;
+    }
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    const { code, stderr } = await cli(dir, ["runs"]);
+    expect(code).toBe(1);
+    expect(stderr).toContain("could not reach http://localhost:1337/admin/runmill");
+    expect(stderr).toContain("alchemy.run.ts is here, so alchemy dev serves on 1337");
   });
 });
 

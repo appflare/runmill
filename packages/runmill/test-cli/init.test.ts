@@ -241,6 +241,34 @@ export default defineConfig({ worker: { name: "shop-api", compatibilityDate: "20
     });
   });
 
+  describe("in an Alchemy project", () => {
+    it("prints the lines for both Worker shapes, scaffolds an Effect task, and creates no Wrangler file", () => {
+      const dir = project({ "alchemy.run.ts": "export default {};\n", "src/.keep": "" });
+      const out = run(dir, "init");
+      expect(existsSync(join(dir, "wrangler.jsonc"))).toBe(false);
+      expect(readFileSync(join(dir, "src/jobs/example.ts"), "utf8")).toContain(`id: "hello-runmill"`);
+      // Effect-native: the engine module, the Worker's props and its construction.
+      expect(out).toContain(`export const runmill = RunmillAlchemy.engine({ tasks: provide([helloRunmill]) });`);
+      expect(out).toContain(`env: { ...(yield* runmill.env()) },`);
+      expect(out).toContain("yield* runmill.durableObject;");
+      expect(out).toContain("return { fetch: http.pipe(runmill.mount) };");
+      // Async: the stack's env and the class export.
+      expect(out).toContain(`env: { ...(yield* RunmillAlchemy.env()) },`);
+      expect(out).toContain(`import { helloRunmill } from "./jobs/example.ts";`);
+      expect(out).toContain("export const Runmill = createRunmill({ tasks: provide([helloRunmill]) });");
+      expect(out).toContain("npx alchemy dev           # dashboard at http://localhost:1337/admin/runmill");
+      expect(out).toContain("RunmillApiKey");
+    });
+
+    it("leaves the task to the app with --engine", () => {
+      const dir = project({ "alchemy.run.ts": "export default {};\n" });
+      const out = run(dir, "init", "--engine");
+      expect(existsSync(join(dir, "jobs/example.ts"))).toBe(false);
+      expect(out).toContain("RunmillAlchemy.engine({ tasks: [] })");
+      expect(out).not.toContain("helloRunmill");
+    });
+  });
+
   it("rejects a directory without package.json", () => {
     const dir = mkdtempSync(join(tmpdir(), "runmill-empty-"));
     expect(() => run(dir, "init")).toThrow(/no package\.json/);

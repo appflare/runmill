@@ -2,6 +2,13 @@
  * The local URL a project's own dev server serves Runmill at, read from the
  * project's files, for when no URL is configured.
  *
+ * A project with an `alchemy.run.ts` is run by `alchemy dev`, which records
+ * each Worker's local URL in its state, `.alchemy/state/<stack>/<stage>/<id>.json`
+ * (`attr.url`): the URL is that of the Worker whose state binds the Runmill
+ * class, the most recently written when there are several (one per stage).
+ * Before `alchemy dev` has run there is no state, and the URL is Alchemy's
+ * default port, 1337.
+ *
  * `cf dev` picks its dev server by what package.json lists: the Cloudflare
  * Vite plugin runs Vite (port 5173), and otherwise Wrangler runs it (port
  * 8787), as `wrangler dev` does. This module applies the same rule, with
@@ -15,14 +22,17 @@
  * Each source of a URL is one function returning `{ url, reason }` or
  * undefined; another dev server is another such function.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 export const MOUNT = "/admin/runmill";
 const VITE_PORT = 5173;
 const WRANGLER_PORT = 8787;
+const ALCHEMY_PORT = 1337;
 
 const VITE_CONFIGS = ["vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs"];
 const WRANGLER_CONFIGS = ["wrangler.jsonc", "wrangler.json", "wrangler.toml"];
+const ALCHEMY_STACKS = ["alchemy.run.ts", "alchemy.run.mts", "alchemy.run.js", "alchemy.run.mjs"];
 
 function readText(file) {
   try {
@@ -77,8 +87,76 @@ function wranglerPort() {
   return undefined;
 }
 
-/** The dev server the project's files imply: Vite with the Cloudflare plugin, else Wrangler. */
+/** The Alchemy stack file in the working directory, if there is one. */
+export function alchemyStack() {
+  return ALCHEMY_STACKS.find((f) => existsSync(f));
+}
+
+/** Files directly inside `dir`, or none when it cannot be read. */
+function entries(dir) {
+  try {
+    return readdirSync(dir).map((name) => join(dir, name));
+  } catch {
+    return [];
+  }
+}
+
+/** Whether a state row is a Worker `alchemy dev` runs that binds the Runmill class. */
+function hostsRunmill(row) {
+  if (row?.resourceType !== "Cloudflare.Worker" || row.providerMode !== "local") return false;
+  if (typeof row.attr?.url !== "string") return false;
+  return (row.bindings ?? []).some((b) =>
+    (b?.data?.bindings ?? []).some((d) => d?.type === "durable_object_namespace" && d.className === "Runmill" && !d.scriptName)
+  );
+}
+
+/** The URL `alchemy dev` last recorded for the Worker that hosts Runmill, and the file it is in. */
+function alchemyState() {
+  let found;
+  for (const stack of entries(join(".alchemy", "state"))) {
+    for (const stage of entries(stack)) {
+      for (const file of entries(stage)) {
+        if (!file.endsWith(".json")) continue;
+        let row;
+        try {
+          row = JSON.parse(readFileSync(file, "utf8"));
+        } catch {
+          continue;
+        }
+        if (!hostsRunmill(row)) continue;
+        const written = statSync(file).mtimeMs;
+        if (found === undefined || written > found.written) found = { url: row.attr.url, file, written };
+      }
+    }
+  }
+  return found;
+}
+
+/** The dev server `alchemy dev` runs for a project with an `alchemy.run.ts`. */
+function alchemyDevServer(stack) {
+  const state = alchemyState();
+  if (state !== undefined) {
+    return {
+      url: `${state.url.replace(/\/+$/, "")}${MOUNT}`,
+      reason: `the URL alchemy dev recorded in ${state.file}`,
+      command: "alchemy dev",
+    };
+  }
+  return {
+    url: `http://localhost:${ALCHEMY_PORT}${MOUNT}`,
+    reason: `${stack} is here, so alchemy dev serves on ${ALCHEMY_PORT} (no .alchemy state records a Worker that binds the Runmill class yet)`,
+    command: "alchemy dev",
+  };
+}
+
+/**
+ * The dev server the project's files imply: `alchemy dev` with an
+ * `alchemy.run.ts`, else Vite with the Cloudflare plugin, else Wrangler.
+ * `command` is what starts it.
+ */
 export function projectDevServer() {
+  const stack = alchemyStack();
+  if (stack !== undefined) return alchemyDevServer(stack);
   if (usesVitePlugin()) {
     const set = vitePort();
     return {
@@ -86,6 +164,7 @@ export function projectDevServer() {
       reason: set
         ? `the port in ${set.file}`
         : `package.json lists @cloudflare/vite-plugin, so cf dev runs Vite on ${VITE_PORT}`,
+      command: "cf dev",
     };
   }
   const set = wranglerPort();
@@ -94,6 +173,7 @@ export function projectDevServer() {
     reason: set
       ? `the port in ${set.file}`
       : `package.json lists no @cloudflare/vite-plugin, so wrangler dev and cf dev serve on ${WRANGLER_PORT}`,
+    command: "cf dev or wrangler dev",
   };
 }
 

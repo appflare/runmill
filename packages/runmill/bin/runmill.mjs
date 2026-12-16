@@ -3,7 +3,8 @@
  * Dependency-free CLI for Node.js 18 and newer.
  *
  *   npx runmill init       configures Wrangler, or prints the cloudflare.config.ts
- *                          lines for cf, and creates a starter task
+ *                          lines for cf or the lines an Alchemy stack needs, and
+ *                          creates a starter task
  *   npx runmill init --engine   configures an engine-only Worker; tasks live in your app
  *   npx runmill trigger    starts a task through the HTTP API
  *   npx runmill runs       lists runs through the HTTP API
@@ -19,7 +20,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
-import { localPort, MOUNT, projectDevServer, usesVitePlugin, withoutJsComments, wranglerFiles } from "./local-url.mjs";
+import {
+  alchemyStack,
+  localPort,
+  MOUNT,
+  projectDevServer,
+  usesVitePlugin,
+  withoutJsComments,
+  wranglerFiles,
+} from "./local-url.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -89,15 +98,15 @@ function readDotEnv() {
 function connection(flags) {
   const dotenv = readDotEnv();
   const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY?.value;
-  const [url, reason] =
+  const [url, reason, command] =
     flags.url !== undefined
       ? [flags.url, "--url"]
       : process.env.RUNMILL_URL !== undefined
         ? [process.env.RUNMILL_URL, "RUNMILL_URL in the environment"]
         : dotenv.RUNMILL_URL !== undefined
           ? [dotenv.RUNMILL_URL.value, `RUNMILL_URL in ${dotenv.RUNMILL_URL.file}`]
-          : (({ url, reason }) => [url, `no URL is set, and ${reason}`])(projectDevServer());
-  return { url: String(url).replace(/\/+$/, ""), key, reason };
+          : (({ url, reason, command }) => [url, `no URL is set, and ${reason}`, command])(projectDevServer());
+  return { url: String(url).replace(/\/+$/, ""), key, reason, command: command ?? "cf dev or wrangler dev" };
 }
 
 async function api(conn, path, init) {
@@ -109,7 +118,7 @@ async function api(conn, path, init) {
   } catch (err) {
     fail(
       `could not reach ${conn.url} (${conn.reason}).\n` +
-        `Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
+        `Start the Worker with ${conn.command}, or set --url or RUNMILL_URL.\n  ${err.message}`
     );
   }
   // Runmill's API answers every request with a JSON object. Anything else
@@ -302,15 +311,13 @@ export const Runmill = createRunmill({ tasks: [] });
 export const runmillHandler = createRunmillHandler();
 `;
 
-function scaffold(engineOnly) {
-  const root = existsSync("src") ? "src" : ".";
-  const dir = join(root, "jobs");
-  const files = engineOnly
-    ? [[join(dir, "runmill.ts"), ENGINE_ENTRY]]
-    : [
-        [join(dir, "example.ts"), EXAMPLE_TASK],
-        [join(dir, "runmill.ts"), RUNMILL_ENTRY],
-      ];
+/** Where init puts its files: `src/jobs` when there is a `src`, else `jobs`. */
+function jobsDir() {
+  return join(existsSync("src") ? "src" : ".", "jobs");
+}
+
+/** Write each file that does not exist yet. */
+function writeNew(files) {
   for (const [path, content] of files) {
     if (existsSync(path)) {
       console.log(`${path} already exists. Left it unchanged.`);
@@ -320,6 +327,18 @@ function scaffold(engineOnly) {
     writeFileSync(path, content);
     console.log(`scaffolded ${path}`);
   }
+}
+
+function scaffold(engineOnly) {
+  const dir = jobsDir();
+  writeNew(
+    engineOnly
+      ? [[join(dir, "runmill.ts"), ENGINE_ENTRY]]
+      : [
+          [join(dir, "example.ts"), EXAMPLE_TASK],
+          [join(dir, "runmill.ts"), RUNMILL_ENTRY],
+        ]
+  );
   return dir;
 }
 
@@ -415,11 +434,94 @@ function initCfConfig() {
   }
 }
 
+// Alchemy projects
+
+const EFFECT_TASK = `import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Runmill from "runmill/effect";
+
+export const helloRunmill = Runmill.task({
+  id: "hello-runmill",
+  payload: Schema.Struct({ name: Schema.String }),
+  run: Effect.fn("hello-runmill")(function* ({ name }) {
+    const greeting = yield* Runmill.step("compose", Effect.succeed(\`Hello, \${name}!\`));
+    yield* Runmill.sleep("5 seconds"); // The wake time persists while the Worker is inactive.
+    return { greeting };
+  }),
+});
+`;
+
+/**
+ * Print what an Alchemy project needs, for both shapes of Worker. The stack
+ * and the Worker are TypeScript the project owns, so init edits neither and
+ * creates no Wrangler config: Alchemy writes the Worker's settings itself.
+ */
+function initAlchemy(stack, engineOnly) {
+  const dir = jobsDir();
+  if (!engineOnly) writeNew([[join(dir, "example.ts"), EFFECT_TASK]]);
+  const jobs = `./${dir.replace(/^src\//, "")}`;
+  const tasks = engineOnly ? "[]" : "provide([helloRunmill])";
+  // The task's imports, from the engine module beside it or from the Worker's module.
+  const imports = (from) =>
+    engineOnly ? "" : `\n  import { provide } from "runmill/effect";\n  import { helloRunmill } from "${from}/example.ts";`;
+  const dashboard = projectDevServer().url;
+  console.log(`
+${stack} is here: Runmill runs in one of the stack's Workers. Pick the lines for its shape.
+
+An Effect-native Worker (a class extending Cloudflare.Worker), which hosts the engine
+as an Effect Durable Object:
+
+  // ${dir}/runmill.ts
+  import * as RunmillAlchemy from "runmill/alchemy";${imports(".")}
+
+  export const runmill = RunmillAlchemy.engine({ tasks: ${tasks} });
+
+  // the Worker: its props, and its construction effect
+  env: { ...(yield* runmill.env()) },
+
+  yield* runmill.durableObject;
+  return { fetch: http.pipe(runmill.mount) };   // http: your app's HttpEffect
+
+An async Worker (main and env in ${stack}), whose module exports the class:
+
+  // ${stack}
+  import * as RunmillAlchemy from "runmill/alchemy";
+  env: { ...(yield* RunmillAlchemy.env()) },
+
+  // the Worker's main module
+  import { createRunmill, createRunmillHandler, withRunmill } from "runmill/worker";${imports(jobs)}
+
+  export const Runmill = createRunmill({ tasks: ${tasks} });
+  const runmillHandler = createRunmillHandler();
+
+  export default {
+    async fetch(req, env, ctx) {
+      return withRunmill(env, ctx, async () => (await runmillHandler(req, env)) ?? new Response("app routes here"));
+    },
+  };
+
+Use a compatibility date the local runtime of your alchemy release accepts (2026-11-01 for
+2.0.0-beta.87), and the nodejs_compat flag. Then:
+
+  npx alchemy dev           # dashboard at ${dashboard}
+  ${engineOnly ? "# tasks live in your app: serve them with runmill/next or runmill/node" : `npx runmill trigger hello-runmill --payload '{"name":"world"}'`}
+
+Under alchemy dev the environment is "development" and the API is open without a key.
+alchemy deploy leaves it "production" and binds RUNMILL_API_KEY, a key Alchemy generates
+once and keeps in the stack's state as RunmillApiKey. env({ apiKey }) takes your own.
+`);
+}
+
 function initCommand(rest = []) {
   if (!existsSync("package.json")) {
     fail("no package.json found. Run this command at your project root");
   }
   const engineOnly = rest.includes("--engine");
+  const stack = alchemyStack();
+  if (stack !== undefined) {
+    initAlchemy(stack, engineOnly);
+    return;
+  }
   const cf = existsSync(CF_CONFIG);
   const wrangler = wranglerFiles().length > 0;
   // A Wrangler file is kept up to date whenever there is one, as after cf
@@ -687,8 +789,9 @@ const HELP = `runmill runs background jobs, schedules, and durable workflows on 
 
 Usage:
   runmill init [--engine]                   update the Wrangler config, print the lines a
-                                            cloudflare.config.ts needs, and create a starter task,
-                                            or an engine-only Worker whose tasks live in an app
+                                            cloudflare.config.ts or an Alchemy stack needs, and
+                                            create a starter task, or an engine-only Worker whose
+                                            tasks live in an app
   runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
                             [--queue q] [--concurrency-key k]
   runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--drifted]
@@ -711,7 +814,9 @@ RUNMILL_API_KEY from the process environment, then from the files a local dev
 server reads: .dev.vars (or .dev.vars.development), .env.development.local,
 .env.development, .env.local and .env, the first that sets one winning. With
 no URL set, the CLI calls the dev server the project's files imply, at
-/admin/runmill: port 5173 when package.json lists @cloudflare/vite-plugin
+/admin/runmill: with an alchemy.run.ts, the URL alchemy dev recorded in
+.alchemy/state for the Worker that binds the Runmill class (1337 before it
+has run); else port 5173 when package.json lists @cloudflare/vite-plugin
 (cf dev runs Vite), else 8787 (wrangler dev, or cf dev on Wrangler's bundler),
 or the port in vite.config's server.port or Wrangler's dev.port.
 `;
