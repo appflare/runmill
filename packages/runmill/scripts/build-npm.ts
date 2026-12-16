@@ -44,8 +44,13 @@ await build({
   format: "esm",
   platform: "neutral",
   target: "es2022",
-  // Eager, so the compiler also emits declarations for the engine sources it
-  // reaches through the workspace link.
+  // The compiler skips declarations for files it reaches through node_modules,
+  // which is how the workspace link reaches the engine. Eager mode makes every
+  // file the tsconfig lists a root of one program, so the engine sources must be
+  // listed: for a file outside that list the plugin builds a whole new program,
+  // one per engine module, which ran this build out of memory.
+  // tsconfig.build.json lists src and ../engine/src only.
+  tsconfig: join(ROOT, "tsconfig.build.json"),
   dts: { tsc: { eager: true } },
   deps: {
     alwaysBundle: [/^@runmill\/engine/],
