@@ -546,8 +546,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       startedAt,
       status: "running",
       ...patch,
-      // A trace shows an error's name and message; its detail is the SDK's.
-      ...(patch.error?.detail !== undefined ? { error: (({ detail: _detail, ...rest }) => rest)(patch.error) } : {}),
     });
     emitSpan(stepSpan({}));
     try {

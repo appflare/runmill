@@ -4,6 +4,7 @@
  * body becomes, and which values survive storage.
  */
 import { describe, expect, it } from "vitest";
+import { runs } from "../src/index";
 import { createTestEngine } from "../src/test";
 import { fx, fxAbort, fxCharge, fxExit, fxFailThenPark, fxFailValues, fxValues } from "./fixtures/effect";
 
@@ -218,6 +219,14 @@ describe("runmill/effect steps", () => {
     await engine.settle();
     // The pass that saw the failure parked before the body looked at it.
     expect(fx.of(key)).toEqual([]);
+    // The failure record stays in the memo: readers see name and message only.
+    const snap = await run.refresh();
+    const charge = snap!.steps.find((s) => s.id === "charge");
+    expect(charge?.error?.message).toBeDefined();
+    expect(JSON.stringify(snap!.steps)).not.toContain('"detail"');
+    const trace = await runs.trace(run.runId as never, { env: engine.bindings });
+    expect(trace!.spans.some((s) => s.status === "failed" && s.error !== undefined)).toBe(true);
+    expect(JSON.stringify(trace)).not.toContain('"detail"');
     await engine.advance("1 minute");
     await engine.settle();
     expect(await run.result()).toBe("done");
