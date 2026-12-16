@@ -25,6 +25,7 @@
   "scripts": {
     "test": "vitest run && bun test test-cli",
     "test:chaos": "vitest run --config vitest.chaos.config.ts",
+    "test:e2e": "bun test test-e2e --timeout 120000",
     "build:npm": "bun scripts/build-npm.ts",
     "typecheck": "tsc --noEmit"
   },
