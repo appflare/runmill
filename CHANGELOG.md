@@ -7,35 +7,52 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### The cf CLI
 
+- **Runmill finds its Durable Object namespace through `ctx.exports` when
+  `env` binds none.** The engine and the SDK read `env.RUNMILL` first, as
+  before, and otherwise `ctx.exports.Runmill`, the class the Worker's entry
+  exports. `defineRunmill` and `createRunmill` take a `className` option for
+  a class exported under another name. `ctx.exports` needs a compatibility
+  date of 2025-11-17 or later, or the `enable_ctx_exports` flag. With neither
+  a binding nor an export, the error names both fixes. A Wrangler project
+  with its `RUNMILL` binding works as before.
 - **`runmill/cf` declares Runmill in a `cloudflare.config.ts`.**
-  `runmill({ worker: "my-app" })` returns an `exports` and an `env`
-  fragment to spread into `defineConfig`: the `Runmill` Durable Object class
-  with SQLite storage, the `RUNMILL` binding to it (which names this Worker,
-  as `cf` requires), `CF_VERSION_METADATA`, and the `RUNMILL_API_KEY` secret.
-  `binding`, `className` and `versionBinding` rename them, `payloads` adds
-  an R2 bucket, and `environment` sets `RUNMILL_ENV`. `cf` exposes only the
-  variables a config declares, also under `cf dev`, so a `RUNMILL_ENV` line
-  in `.dev.vars` alone does not reach the Worker. The module loads in plain
-  Node.js and imports nothing from `cf`. `compatibilityFlags` stays the
-  project's own: add `"nodejs_compat"` to it.
-- **`runmill init` in a `cf` project prints the config lines and writes no
-  Wrangler file.** With a `cloudflare.config.ts`, it prints the `runmill/cf`
-  lines (or only `nodejs_compat`, once the config imports `runmill/cf`),
-  scaffolds the same starter files, and prints `cf workers types`, `cf dev`
-  and the dashboard URL on the port that project uses. Beside a Wrangler
-  file, it says which file `cf` and Wrangler each read, and edits neither.
-  A project that lists `cf` but has no config gets the same lines and a
-  pointer to `cf init`.
-- **The CLI finds a local dev server under `cf dev` as well as
-  `wrangler dev`.** With no `--url` or `RUNMILL_URL`, it asks
-  `localhost:5173` and `localhost:8787` at once, the one the project uses
-  first (5173 when the Cloudflare Vite plugin is a dependency, or the port
-  in `vite.config`'s `server.port` or Wrangler's `dev.port`), and uses the
-  first that answers as Runmill. When none does, the error names `cf dev`,
-  `wrangler dev` and the URLs it tried. It reads `RUNMILL_URL` and
-  `RUNMILL_API_KEY` from `.env.development.local`, `.env.development` and
-  `.env.local` too, before `.env`, and from `.dev.vars.development` in place
-  of `.dev.vars`.
+  `runmill({ environment })` returns an `exports` and an `env` fragment to
+  spread into `defineConfig`: the `Runmill` class with SQLite storage,
+  `CF_VERSION_METADATA`, the `RUNMILL_API_KEY` and `RUNMILL_SIGNING_KEY`
+  secrets, and `RUNMILL_ENV` when `environment` is given. It binds nothing to
+  the class, so a Preview gets its own Durable Object namespace rather than
+  the deployed Worker's. `cf` exposes only the variables a config declares,
+  also under `cf dev`, so a `RUNMILL_ENV` line in `.dev.vars` does not reach
+  the Worker: name the local environment with `environment`. A payload
+  bucket is a `bindings.r2()` line of the project's own. The module loads in
+  plain Node.js and imports nothing from `cf`.
+- **`runmill init` in a `cf` project prints the config lines.** With a
+  `cloudflare.config.ts`, it prints the `runmill/cf` lines (or only what an
+  existing `runmill/cf` config lacks: `nodejs_compat`, or the `environment`
+  option), warns when the compatibility date is older than 2025-11-17 or
+  unreadable, scaffolds the same starter files, and prints `cf workers types`,
+  the dev command and the dashboard URL. The dev command is `cf dev` with
+  the Cloudflare Vite plugin and `cf dev --mode development` without it, as
+  `cf migrate` leaves a project, because Wrangler's bundler passes the config
+  no mode unless asked; both run end to end in `test:e2e`, the second with
+  wrangler 4.174.0. Beside a Wrangler file, init updates that file as before,
+  also prints the `cf` lines, and says which tool reads which file.
+- **The 403 of a locked production API names the `cf` command too**
+  (`cf workers secrets update RUNMILL_API_KEY --worker <name>`), and says that
+  a local environment is opened by naming it with `RUNMILL_ENV`, through
+  `runmill/cf`'s `environment` option under `cf`.
+- **With no URL set, the CLI calls the one local dev server the project's
+  files imply.** That is `localhost:5173` when `package.json` lists
+  `@cloudflare/vite-plugin` (`cf dev` runs Vite), `localhost:8787` otherwise
+  (`wrangler dev`, or `cf dev` on Wrangler's bundler), or the port in
+  `vite.config`'s `server.port` or Wrangler's `dev.port`; commented-out lines
+  are skipped. When that server does not answer, the error names the URL,
+  the file that implied it, `cf dev`, `wrangler dev` and `RUNMILL_URL`.
+  `--url` and `RUNMILL_URL` still win. The CLI reads `RUNMILL_URL` and
+  `RUNMILL_API_KEY` from `.dev.vars` (or `.dev.vars.development` in its
+  place), `.env.development.local`, `.env.development`, `.env.local` and
+  `.env`, the first file that sets one winning, the order in which the Vite
+  plugin lets them override each other.
 
 ## 0.1.0-alpha.0
 
