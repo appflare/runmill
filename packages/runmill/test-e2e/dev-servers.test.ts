@@ -25,6 +25,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -55,6 +56,8 @@ interface DevServerSpec {
   restart?: boolean;
   /** Run a task served by an app connected as a runner (`connect` from runmill/node). */
   runner?: boolean;
+  /** The Worker binds RUNMILL_OPEN=loopback: its keyless API answers localhost only. */
+  loopbackOnly?: boolean;
 }
 
 /** The stage the Alchemy examples run under, apart from any a contributor deployed. */
@@ -95,6 +98,7 @@ function alchemyDev(name: string, example: string, worker: string): DevServerSpe
     },
     child: "notify-warehouse",
     restart: true,
+    loopbackOnly: true,
   };
 }
 
@@ -361,6 +365,25 @@ for (const spec of DEV_SERVERS) {
       expect(reportsError(stderr)).toBe(false);
       expect(code).toBe(0);
       expect(stdout).toContain(`run ${runId}  approve-order  completed`);
+    });
+
+    it("refuses the keyless API to a request for another host, which the dev proxy passes through", async () => {
+      if (!spec.loopbackOnly) return;
+      const { port } = new URL(url);
+      const status = (host: string) =>
+        new Promise<number>((done, fail) => {
+          const req = request(
+            { host: "localhost", port, path: `${MOUNT}/api/tasks`, headers: { host } },
+            (res) => {
+              res.resume();
+              done(res.statusCode ?? 0);
+            }
+          );
+          req.on("error", fail);
+          req.end();
+        });
+      expect(await status(`localhost:${port}`)).toBe(200);
+      expect(await status("jobs.example.com")).toBe(403);
     });
 
     it("runs a task served by an app connected as a runner", async () => {
