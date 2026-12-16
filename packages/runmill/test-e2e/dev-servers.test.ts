@@ -53,6 +53,8 @@ interface DevServerSpec {
   child?: string;
   /** Restart the server with a run asleep, and see the run wake after it. */
   restart?: boolean;
+  /** Run a task served by an app connected as a runner (`connect` from runmill/node). */
+  runner?: boolean;
 }
 
 /** The stage the Alchemy examples run under, apart from any a contributor deployed. */
@@ -139,7 +141,7 @@ const DEV_SERVERS: DevServerSpec[] = [
     defaultPort: 8787,
     command: (port, state) => [bin("wrangler"), "dev", "--port", String(port), "--persist-to", state],
   },
-  alchemyDev("alchemy dev, Effect-native Worker", "alchemy", "Api"),
+  { ...alchemyDev("alchemy dev, Effect-native Worker", "alchemy", "Api"), runner: true },
   alchemyDev("alchemy dev, async Worker", "alchemy-async", "Jobs"),
 ];
 
@@ -360,6 +362,32 @@ for (const spec of DEV_SERVERS) {
       expect(code).toBe(0);
       expect(stdout).toContain(`run ${runId}  approve-order  completed`);
     });
+
+    it("runs a task served by an app connected as a runner", async () => {
+      if (!spec.runner) return;
+      const app = Bun.spawn(["bun", join(import.meta.dir, "runner-app.ts")], {
+        env: { ...childEnv(), RUNMILL_URL: url },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        // The task exists once the runner has registered its app.
+        const deadline = Date.now() + 30_000;
+        let triggered = await cli(spec.cwd, ["trigger", "e2e-runner-shout", "--payload", '{"text":"hi"}', "--url", url]);
+        while (triggered.code !== 0 && Date.now() < deadline) {
+          await Bun.sleep(500);
+          triggered = await cli(spec.cwd, ["trigger", "e2e-runner-shout", "--payload", '{"text":"hi"}', "--url", url]);
+        }
+        expect(triggered.stderr).toBe("");
+        const id = /^run (run_\w+)/.exec(triggered.stdout)?.[1] ?? "";
+        const run = await waitForRun(url, id, (r) => r.status === "completed" || r.status === "failed");
+        expect(run.status).toBe("completed");
+        expect(JSON.parse(run.output ?? "null").json).toMatchObject({ loud: "HI", pid: app.pid });
+      } finally {
+        app.kill();
+        await app.exited;
+      }
+    }, 60_000);
 
     it("keeps the runs and a sleeping run's wake across a restart", async () => {
       if (!spec.restart) return;
