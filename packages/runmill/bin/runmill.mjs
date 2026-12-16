@@ -112,6 +112,25 @@ function hasComments(text) {
   return /(^|[^:"])\/\/|\/\*/.test(text);
 }
 
+/**
+ * The fields Wrangler requires before it will run a Worker, for a project that
+ * has no config yet. `main` names the entry file the quickstart has you write.
+ */
+function newWranglerConfig() {
+  const { name } = JSON.parse(readFileSync("package.json", "utf8"));
+  const workerName = String(name ?? "")
+    .replace(/^@[^/]*\//, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .slice(0, 54)
+    .replace(/^-+|-+$/g, "");
+  return {
+    name: workerName || "runmill-worker",
+    main: existsSync("src") ? "src/worker.ts" : "worker.ts",
+    compatibility_date: new Date().toISOString().slice(0, 10),
+  };
+}
+
 function initWranglerConfig() {
   const candidates = ["wrangler.jsonc", "wrangler.json"];
   const found = candidates.find((f) => existsSync(f));
@@ -141,7 +160,7 @@ function initWranglerConfig() {
   const original = found ? readFileSync(file, "utf8") : undefined;
   let config;
   try {
-    config = original !== undefined ? parseJsonc(original) : {};
+    config = original !== undefined ? parseJsonc(original) : newWranglerConfig();
   } catch (err) {
     fail(`could not parse ${file}: ${err.message}`);
   }
@@ -285,7 +304,7 @@ Wire your Worker entry:
 
 Then, in the app that holds your tasks:
 
-  npm install runmill
+  npm install runmill@next
   # app/api/runmill/route.ts
   import { serve } from "runmill/next";
   import * as jobs from "@/jobs";
@@ -315,6 +334,7 @@ Wire your Worker entry:
 
 Then:
   npx wrangler types        # adds RUNMILL: DurableObjectNamespace to Env
+  echo "RUNMILL_ENV=dev" >> .dev.vars   # opens the API locally, without a key
   npx wrangler dev          # dashboard at http://localhost:8787/admin/runmill
   npx runmill trigger hello-runmill --payload '{"name":"world"}'
 `);

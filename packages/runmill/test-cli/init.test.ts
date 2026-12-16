@@ -43,6 +43,18 @@ describe("runmill init", () => {
     expect(readFileSync(join(dir, "jobs/runmill.ts"), "utf8")).toContain("createRunmill");
   });
 
+  it("creates a config Wrangler accepts: name, main, and compatibility date", () => {
+    const dir = project({
+      "package.json": JSON.stringify({ name: "@acme/My_App" }),
+      "src/.keep": "",
+    });
+    run(dir, "init");
+    const config = JSON.parse(readFileSync(join(dir, "wrangler.jsonc"), "utf8"));
+    expect(config.name).toBe("my-app");
+    expect(config.main).toBe("src/worker.ts");
+    expect(config.compatibility_date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+
   it("merges into an existing comment-free config and is idempotent", () => {
     const dir = project({
       "src/index.ts": "// entry",
