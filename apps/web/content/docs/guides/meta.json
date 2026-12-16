@@ -12,6 +12,7 @@
     "large-payloads",
     "deploy",
     "environments",
+    "sst",
     "coming-from-trigger-dev"
   ]
 }
