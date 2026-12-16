@@ -670,8 +670,8 @@ interface LoggerApi {
 ```
 
 Inside a run, Runmill stores log lines with the run and sends them to dashboard
-and WebSocket subscribers. It also writes them to the console for `wrangler
-tail`. Outside a run, `logger` writes only to the console.
+and WebSocket subscribers. It also writes them to the console for
+`cf observability tail` or `wrangler tail`. Outside a run, `logger` writes only to the console.
 
 ### metadata
 
@@ -2157,9 +2157,11 @@ function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars): EnvIn
 
 Runmill first reads `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, and finally uses
 `"production"`. Workers Builds supplies `WORKERS_CI_BRANCH` for branch
-deployments. Plain `wrangler dev` also falls back to `"production"`, so set
-`RUNMILL_ENV=development` in `.dev.vars` when local code should receive
-`isProduction: false`.
+deployments. A local dev server with no name set also falls back to
+`"production"`, so name the local environment when local code should receive
+`isProduction: false`: with `runmill/cf`'s `environment` option under `cf`
+(which drops a `RUNMILL_ENV` line in `.dev.vars`, since the config does not
+declare it), or `RUNMILL_ENV=development` in `.dev.vars` under Wrangler.
 
 ### EnvInfo
 
@@ -2590,7 +2592,7 @@ See
 interface CodeVersion {
   /** Worker version id, or the app's deployment id. */
   id: string;
-  /** Version tag from `wrangler deploy --tag`, when one was set. */
+  /** Version tag from `cf deploy --tag` or `wrangler deploy --tag`, when one was set. */
   tag?: string;
   source: "worker" | "app";
   /** App name, for `source: "app"`. */

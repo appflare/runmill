@@ -4,8 +4,8 @@ description: Serve the Runmill operations dashboard from your Worker.
 ---
 
 The `runmill` package includes the dashboard assets. `createRunmillHandler`
-serves them at its mount path, so `wrangler deploy` publishes the dashboard
-with the Worker.
+serves them at its mount path, so `cf deploy` or `wrangler deploy` publishes
+the dashboard with the Worker.
 
 ```ts
 import { withRunmill } from "runmill";
@@ -24,8 +24,10 @@ export default {
 };
 ```
 
-Open `https://your-worker.example.com/admin/runmill`. Under `wrangler dev`,
-open `http://localhost:8787/admin/runmill`. The mount root and any unknown path
+Open `https://your-worker.example.com/admin/runmill`. Locally, open
+`http://localhost:5173/admin/runmill` under `cf dev` with the Cloudflare Vite
+plugin, or `http://localhost:8787/admin/runmill` under `wrangler dev` and under
+`cf dev` on Wrangler's bundler. The mount root and any unknown path
 land on the runs list.
 
 ## The shell
@@ -486,9 +488,16 @@ production, admin requests return `403`. If `RUNMILL_SIGNING_KEY` is set,
 routes that accept scoped public tokens still work and admin routes return
 `401`. Set the admin key with:
 
-```bash
-wrangler secret put RUNMILL_API_KEY
+```bash tab="cf"
+npx cf workers secrets update RUNMILL_API_KEY --worker my-app
 ```
+
+```bash tab="Wrangler"
+npx wrangler secret put RUNMILL_API_KEY
+```
+
+A `cf` Worker's first deploy has to bring its declared secrets along with
+`cf deploy --secrets-file`; see [Secrets](/docs/guides/deploy#secrets).
 
 ## Configuration
 

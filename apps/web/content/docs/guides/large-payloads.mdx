@@ -18,9 +18,17 @@ export const Runmill = createRunmill({
 });
 ```
 
-Add the binding to your Wrangler configuration:
+Add the binding to your config:
 
-```jsonc
+```ts tab="cf"
+// cloudflare.config.ts, inside worker
+env: {
+  ...jobs.env,
+  R2_PAYLOADS: bindings.r2({ name: "my-runmill-payloads" }), // bindings from cf/config
+},
+```
+
+```jsonc tab="Wrangler"
 {
   "r2_buckets": [{ "binding": "R2_PAYLOADS", "bucket_name": "my-runmill-payloads" }]
 }

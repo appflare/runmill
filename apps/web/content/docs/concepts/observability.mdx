@@ -34,7 +34,7 @@ message and an optional data object. Runmill serializes the data with
 SuperJSON.
 
 Inside a run, Runmill stores log lines and mirrors them to `console` for
-`wrangler tail` and Workers Logs. Outside a run, `logger` writes only to the
+`cf observability tail`, `wrangler tail`, and Workers Logs. Outside a run, `logger` writes only to the
 console. Shared helpers can therefore call the same logger in both places.
 
 Runmill stores at most 2,000 log lines per run and removes the oldest lines
