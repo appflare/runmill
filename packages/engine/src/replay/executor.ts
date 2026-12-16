@@ -151,6 +151,21 @@ export function passEndOf(ctx: TaskContext): AbortSignal | undefined {
   return (ctx as { [PASS_END]?: AbortSignal })[PASS_END];
 }
 
+/** Where a run body's context carries its concurrency mark, like `PASS_END`. */
+const PASS_CONCURRENT = Symbol.for("runmill.passConcurrent");
+
+/**
+ * Marks the pass `ctx` belongs to as running operations side by side, as
+ * the executor does itself when one starts while another is in flight (see
+ * `concurrent`). For an SDK adapter that queues the body's operations and
+ * runs them one at a time: the executor then sees one at a time, and would
+ * judge their order as if the body's code had fixed it. Undefined for a
+ * context no pass made.
+ */
+export function markConcurrentOf(ctx: TaskContext): (() => void) | undefined {
+  return (ctx as { [PASS_CONCURRENT]?: () => void })[PASS_CONCURRENT];
+}
+
 /**
  * `ctx` without its `EngineWork`, for the context a step body runs with:
  * inside a step everything is already the step's work.
@@ -1902,6 +1917,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK] = engineWork;
   if (opts.link) (ctx as { [ENGINE_LINK]?: EngineLink })[ENGINE_LINK] = opts.link;
   (ctx as { [PASS_END]?: AbortSignal })[PASS_END] = passEnd.signal;
+  (ctx as { [PASS_CONCURRENT]?: () => void })[PASS_CONCURRENT] = () => {
+    concurrent = true;
+  };
 
   const bodyP: Promise<ReplayOutcome> = (async () => {
     let payloadValue: P;

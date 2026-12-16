@@ -127,6 +127,7 @@ export {
   engineWorkOf,
   engineLinkOf,
   passEndOf,
+  markConcurrentOf,
   withoutEngineWork,
   type EngineWork,
   batchIdentity,
