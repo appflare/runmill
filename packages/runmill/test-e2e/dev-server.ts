@@ -8,8 +8,6 @@
  * process exits or is interrupted, so a failed run leaves no workerd behind.
  */
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-// @ts-expect-error the CLI ships plain ESM without type declarations
-import { isRunmillAnswer } from "../bin/local-url.mjs";
 
 export interface DevServer {
   /** The last lines the server printed, for a failure message. */
@@ -99,6 +97,9 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   child.once("exit", (code, sig) => {
     exited = `exited with ${sig ?? code}`;
   });
+  child.once("error", (err) => {
+    exited = `could not start: ${err.message}`;
+  });
 
   const pid = child.pid!;
   // Synchronous, for the exit hook: signal the tree and leave it.
@@ -125,7 +126,10 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     }
     try {
       const res = await fetch(opts.readyUrl, { signal: AbortSignal.timeout(5_000) });
-      if (isRunmillAnswer(res.status, await res.json().catch(() => undefined))) return server;
+      // Runmill's handler answers with the environment's name: a 200, or a
+      // 401 or 403 carrying a JSON error. Anything else is not Runmill yet.
+      const body = (await res.json().catch(() => undefined)) as { name?: unknown; error?: unknown } | undefined;
+      if (body && (typeof body.name === "string" || typeof body.error === "string")) return server;
     } catch {
       // Not listening yet.
     }

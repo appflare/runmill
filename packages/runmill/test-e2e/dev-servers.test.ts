@@ -1,7 +1,9 @@
 /**
- * End to end, under each local dev server a Runmill user runs: `cf dev` on
- * examples/cf and `wrangler dev` on examples/basic. Each starts on a port of
- * its own with fresh local state, and the run is driven only through the
+ * End to end, under each local dev server a Runmill user runs: `cf dev` with
+ * the Vite plugin on examples/cf, `cf dev --mode development` with Wrangler's
+ * bundler on examples/cf-wrangler, and `wrangler dev` on examples/basic. Each
+ * starts on its default port when that port is free (another free port when
+ * it is not) with fresh local state, and the run is driven only through the
  * Runmill CLI and the HTTP API, as a user would: trigger, watch the step
  * retry, see the run park on its token, complete the token, read the output,
  * and find the run in `runmill runs` and `runmill trace`.
@@ -9,8 +11,9 @@
  * Run with `bun run test:e2e`. Not part of `test`: each server is a workerd
  * process and a few hundred megabytes, so the servers start one at a time and
  * every one is stopped, also when a case fails. The servers run without
- * Cloudflare credentials in their environment and with telemetry off; nothing
- * here talks to a Cloudflare account.
+ * Cloudflare credentials in their environment, with a temporary HOME so no
+ * stored login is found, and with telemetry off; nothing here talks to a
+ * Cloudflare account.
  *
  * A dev server is one entry in DEV_SERVERS: add one there to cover another
  * way of running the Worker.
@@ -31,11 +34,11 @@ interface DevServerSpec {
   name: string;
   /** The project it runs in. */
   cwd: string;
-  /** The port the server uses when told nothing, which the CLI finds unaided. */
+  /** The port the server uses when told nothing, which the CLI derives from the project's files. */
   defaultPort: number;
   /**
    * The command line for a server on `port` that keeps its local state in
-   * `state`, a fresh directory.
+   * `state`, a fresh directory, where the server lets it.
    */
   command(port: number, state: string): string[];
 }
@@ -62,6 +65,18 @@ const DEV_SERVERS: DevServerSpec[] = [
       );
       return [bin("cf"), "dev", "--port", String(port), "--strictPort", "--config", config];
     },
+  },
+  {
+    // The layout `cf migrate` leaves: no Vite plugin, so cf runs Wrangler,
+    // which sets no mode unless asked; the example's config names the local
+    // environment only in mode "development".
+    name: "cf dev --mode development",
+    cwd: join(REPO, "examples/cf-wrangler"),
+    defaultPort: 8787,
+    // cf dev refuses --persist-to, so this server keeps the project's own
+    // local state; the order id is fresh each run, which is all the cases
+    // below rely on.
+    command: (port) => [bin("cf"), "dev", "--mode", "development", "--port", String(port)],
   },
   {
     name: "wrangler dev",
@@ -91,15 +106,33 @@ async function freePort(): Promise<number> {
   });
 }
 
-/** The environment a child gets: no Cloudflare credentials, no Runmill URL or key, no telemetry. */
+const HOME = mkdtempSync(join(tmpdir(), "runmill-e2e-home-"));
+afterAll(() => rmSync(HOME, { recursive: true, force: true }));
+
+/**
+ * The environment a child gets: no Cloudflare credentials, a home directory
+ * holding no stored login, no Runmill URL or key, no telemetry.
+ */
 function childEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || k.startsWith("CLOUDFLARE_") || k.startsWith("RUNMILL_")) continue;
+    if (k === "CF_API_TOKEN" || k === "CF_ACCOUNT_ID") continue;
     env[k] = v;
   }
-  return { ...env, CF_SEND_TELEMETRY: "0", WRANGLER_SEND_METRICS: "false", DO_NOT_TRACK: "1", CI: "1" };
+  return {
+    ...env,
+    HOME,
+    XDG_CONFIG_HOME: join(HOME, ".config"),
+    CF_SEND_TELEMETRY: "0",
+    WRANGLER_SEND_METRICS: "false",
+    DO_NOT_TRACK: "1",
+    CI: "1",
+  };
 }
+
+/** Whether a CLI's stderr reports a failure; dev tooling may print notices there. */
+const reportsError = (stderr: string) => /error|could not reach|failed/i.test(stderr);
 
 async function cli(cwd: string, args: string[]) {
   const child = Bun.spawn(["node", BIN, ...args], { cwd, env: childEnv(), stdout: "pipe", stderr: "pipe" });
@@ -170,7 +203,7 @@ for (const spec of DEV_SERVERS) {
         "--url",
         url,
       ]);
-      expect(stderr).toBe("");
+      expect(reportsError(stderr)).toBe(false);
       expect(code).toBe(0);
       runId = /^run (run_\w+)/.exec(stdout)?.[1] ?? "";
       expect(runId).not.toBe("");
@@ -178,7 +211,7 @@ for (const spec of DEV_SERVERS) {
 
     it("retries the failed step and parks the run on its token", async () => {
       const run = await waitForRun(url, runId, (r) =>
-        r.steps.some((s) => s.kind === "token" && s.status !== "completed")
+        r.status === "waiting" && r.steps.some((s) => s.kind === "token" && s.status !== "completed")
       );
       expect(run.status).toBe("waiting");
       const stock = run.steps.find((s) => s.id === "reserve-stock");
@@ -219,13 +252,13 @@ for (const spec of DEV_SERVERS) {
       expect(await res.text()).toContain(`<base href="${MOUNT}/">`);
     });
 
-    it("is found by the CLI with no URL configured, on its default port", async () => {
+    it("is reached by the CLI with no URL configured, at the URL it derives from the project", async () => {
       if (!onDefaultPort) {
         console.warn(`skipped: port ${spec.defaultPort} was busy, so ${spec.name} ran elsewhere`);
         return;
       }
       const { code, stdout, stderr } = await cli(spec.cwd, ["runs", "--task", "approve-order"]);
-      expect(stderr).toBe("");
+      expect(reportsError(stderr)).toBe(false);
       expect(code).toBe(0);
       expect(stdout).toContain(runId.slice(0, 8));
     });
