@@ -382,7 +382,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             "Set it with `wrangler secret put RUNMILL_API_KEY` or " +
             "`cf workers secrets update RUNMILL_API_KEY --worker <name>`. " +
             "For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, " +
-            "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare.",
+            "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. " +
+            "A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config " +
+            "no mode: start it with `cf dev --mode development`.",
         },
         403
       );
