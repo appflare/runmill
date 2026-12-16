@@ -12,14 +12,24 @@ dashboard would notice. Internal fixes that change no answer are left out.
   before, and otherwise `ctx.exports.Runmill`, the class the Worker's entry
   exports. `defineRunmill` and `createRunmill` take a `className` option for
   a class exported under another name. `ctx.exports` needs a compatibility
-  date of 2025-11-17 or later, or the `enable_ctx_exports` flag. With neither
-  a binding nor an export, the error names both fixes. A Wrangler project
-  with its `RUNMILL` binding works as before.
+  date of 2025-11-17 or later, or the `enable_ctx_exports` flag. Only a
+  namespace counts: a class exported without storage declared for it is
+  passed over. A `binding` given without `className` gets no fallback,
+  since the `Runmill` export may be another Runmill class in the same
+  Worker. With neither a binding nor an export, the error names the `cf`
+  fix (declare the class in `worker.exports` through `runmill/cf`) and then
+  the Wrangler one. A Wrangler project with its `RUNMILL` binding works as
+  before. `runmill/test` reads the Worker's exports itself, so a test that
+  imports only a task module finds the class.
 - **`runmill/cf` declares Runmill in a `cloudflare.config.ts`.**
-  `runmill({ environment })` returns an `exports` and an `env` fragment to
-  spread into `defineConfig`: the `Runmill` class with SQLite storage,
-  `CF_VERSION_METADATA`, the `RUNMILL_API_KEY` and `RUNMILL_SIGNING_KEY`
-  secrets, and `RUNMILL_ENV` when `environment` is given. It binds nothing to
+  `runmill({ environment, signingKey })` returns an `exports` and an `env`
+  fragment to spread into `defineConfig`: the `Runmill` class with SQLite
+  storage, `CF_VERSION_METADATA`, the `RUNMILL_API_KEY` secret, the
+  `RUNMILL_SIGNING_KEY` secret only with `signingKey: true` (tokens are
+  signed with the API key otherwise), and `RUNMILL_ENV` when `environment`
+  is given. `cf` refuses a deploy while a declared secret has no value, and
+  a Worker that does not exist yet cannot have one set in advance, so the
+  first deploy passes them with `cf deploy --secrets-file`; `init` says so. It binds nothing to
   the class, so a Preview gets its own Durable Object namespace rather than
   the deployed Worker's. `cf` exposes only the variables a config declares,
   also under `cf dev`, so a `RUNMILL_ENV` line in `.dev.vars` does not reach
@@ -30,7 +40,7 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `cloudflare.config.ts`, it prints the `runmill/cf` lines (or only what an
   existing `runmill/cf` config lacks: `nodejs_compat`, or the `environment`
   option), warns when the compatibility date is older than 2025-11-17 or
-  unreadable, scaffolds the same starter files, and prints `cf workers types`,
+  unreadable (commented-out lines count for nothing), scaffolds the same starter files, and prints `cf workers types`,
   the dev command and the dashboard URL. The dev command is `cf dev` with
   the Cloudflare Vite plugin and `cf dev --mode development` without it, as
   `cf migrate` leaves a project, because Wrangler's bundler passes the config
@@ -40,14 +50,17 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **The 403 of a locked production API names the `cf` command too**
   (`cf workers secrets update RUNMILL_API_KEY --worker <name>`), and says that
   a local environment is opened by naming it with `RUNMILL_ENV`, through
-  `runmill/cf`'s `environment` option under `cf`.
+  `runmill/cf`'s `environment` option under `cf`, and that a `cf` project on
+  Wrangler's bundler is started with `cf dev --mode development`.
 - **With no URL set, the CLI calls the one local dev server the project's
   files imply.** That is `localhost:5173` when `package.json` lists
   `@cloudflare/vite-plugin` (`cf dev` runs Vite), `localhost:8787` otherwise
   (`wrangler dev`, or `cf dev` on Wrangler's bundler), or the port in
   `vite.config`'s `server.port` or Wrangler's `dev.port`; commented-out lines
   are skipped. When that server does not answer, the error names the URL,
-  the file that implied it, `cf dev`, `wrangler dev` and `RUNMILL_URL`.
+  the file that implied it, `cf dev`, `wrangler dev` and `RUNMILL_URL`; when
+  something else answers there, as HTML or anything but a JSON object, the
+  error says it answered but not as Runmill, and why that URL was chosen.
   `--url` and `RUNMILL_URL` still win. The CLI reads `RUNMILL_URL` and
   `RUNMILL_API_KEY` from `.dev.vars` (or `.dev.vars.development` in its
   place), `.env.development.local`, `.env.development`, `.env.local` and
