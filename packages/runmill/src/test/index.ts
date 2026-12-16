@@ -36,7 +36,7 @@ import {
   type TaskHandle,
   type TriggerOptions,
 } from "../task";
-import type { EnvInfo } from "../env";
+import { runmillNamespace, type EnvInfo } from "../env";
 import { queueNameOf, queueShardsOf, type QueueInput } from "../queue";
 
 interface ClockStub {
@@ -569,11 +569,13 @@ export async function createTestEngine(opts: TestEngineOptions = {}): Promise<Te
   }
   const doEnv = `test-${crypto.randomUUID().slice(0, 8)}`;
   const vars: Record<string, unknown> = { ...poolEnv, ...opts.env, RUNMILL_ENV: doEnv };
-  const ns = vars[binding] as DurableObjectNamespace | undefined;
+  // The binding by name when the test names one; otherwise the same lookup
+  // the SDK makes, which falls back to the Worker's own exported class.
+  const ns = opts.binding !== undefined ? (vars[binding] as DurableObjectNamespace | undefined) : runmillNamespace(vars);
   if (!ns) {
     throw new Error(
-      `createTestEngine: no DO namespace binding "${binding}" found. Run under ` +
-        `@cloudflare/vitest-pool-workers, or pass it explicitly via { env: { ${binding} } }`
+      `createTestEngine: no DO namespace binding "${binding}" and no exported Runmill class found. ` +
+        `Run under the Workers Vitest integration, or pass it explicitly via { env: { ${binding} } }`
     );
   }
   setTestEnvOverride(doEnv, vars);

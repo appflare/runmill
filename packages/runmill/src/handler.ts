@@ -65,7 +65,7 @@ import {
 } from "./apps";
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
-import { resolveEnvInfo } from "./env";
+import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
@@ -341,8 +341,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
     const vars = env as Record<string, unknown>;
     const envInfo = resolveEnvInfo(vars);
-    const ns = vars[sdkConfig().binding] as DurableObjectNamespace | undefined;
-    if (!ns) return json({ error: `missing DO binding "${sdkConfig().binding}"` }, 500);
+    const ns = runmillNamespace(vars);
+    if (!ns) return json({ error: missingNamespaceMessage() }, 500);
 
     // The API key grants access to every route. Public JWTs grant one scope.
     // WebSocket clients may pass a scoped JWT in the query string because

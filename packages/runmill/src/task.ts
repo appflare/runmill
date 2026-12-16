@@ -22,7 +22,7 @@ import { type RunId,
 } from "@runmill/engine";
 import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
-import { resolveEnvInfo, type EnvInfo } from "./env";
+import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { sdkConfig } from "./config";
 import { mintPublicToken, publicToken, signingSecretOrFallback } from "./public-tokens";
 import { QueueHandle, queueNameOf, queueShardsOf, type QueueInput } from "./queue";
@@ -492,14 +492,13 @@ export class TaskHandle<P, O, Id extends string = string> {
       }
       vars = app.vars;
     }
-    const ns = vars[sdkConfig().binding] as DurableObjectNamespace | undefined;
+    const ns = runmillNamespace(vars);
     return { vars, ns, app };
   }
 
   #missingBinding(): Error {
     return new Error(
-      `missing DO namespace binding "${sdkConfig().binding}". Check the Wrangler config, or set ` +
-        `RUNMILL_URL to trigger through the engine's API from an app`
+      `${missingNamespaceMessage()}. From an app, set RUNMILL_URL to trigger through the engine's API`
     );
   }
 

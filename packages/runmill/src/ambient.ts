@@ -26,7 +26,7 @@ import { engineError, engineFetch, resolveAppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
 import { sdkConfig } from "./config";
 import { startBatch } from "./batches";
-import { resolveEnvInfo } from "./env";
+import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { mintPublicToken, signingSecretOrFallback } from "./public-tokens";
 import type { BoundInvocation } from "./task";
 
@@ -131,7 +131,7 @@ async function registerWaitpoint(
   args: { tokenId: string; runId?: RunId; taskId?: string; timeout?: DurationInput }
 ): Promise<void> {
   try {
-    const ns = vars[sdkConfig().binding] as DurableObjectNamespace | undefined;
+    const ns = runmillNamespace(vars);
     if (!ns) return;
     const envName = resolveEnvInfo(vars).name;
     const createdAt = Date.now();
@@ -206,7 +206,7 @@ export const wait: AmbientWait = {
       );
       // In a Worker the URL is the handler's own mount, made absolute by
       // RUNMILL_PUBLIC_URL. In an app it is the engine the app talks to.
-      const app = vars[sdkConfig().binding] === undefined ? resolveAppConfig(vars) : undefined;
+      const app = runmillNamespace(vars) === undefined ? resolveAppConfig(vars) : undefined;
       const base =
         typeof vars.RUNMILL_PUBLIC_URL === "string" ? vars.RUNMILL_PUBLIC_URL.replace(/\/+$/, "") : "";
       const path = app
@@ -235,11 +235,10 @@ export const wait: AmbientWait = {
       );
     }
     const envInfo = resolveEnvInfo(vars);
-    const binding = sdkConfig().binding;
-    const ns = vars[binding] as DurableObjectNamespace | undefined;
+    const ns = runmillNamespace(vars);
     if (!ns) {
       const app = resolveAppConfig(vars);
-      if (!app) throw new Error(`missing DO namespace binding "${binding}"`);
+      if (!app) throw new Error(missingNamespaceMessage());
       const res = await engineFetch(app, `/api/waitpoints/${encodeURIComponent(tokenId)}/complete`, {
         method: "POST",
         headers: { "x-runmill-superjson": "1" },

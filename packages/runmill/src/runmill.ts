@@ -38,8 +38,18 @@ export interface RunmillConfig {
    * handler resolve task IDs from this list.
    */
   tasks: Array<TaskHandle<any, any>>;
-  /** Durable Object namespace binding name. Defaults to `"RUNMILL"`. */
+  /**
+   * Durable Object namespace binding name. Defaults to `"RUNMILL"`. Without
+   * such a binding in `env`, Runmill uses the class this Worker exports under
+   * `className` (`ctx.exports`), which is how a `cf` project runs it.
+   */
   binding?: string;
+  /**
+   * The name the Worker's entry module exports this class under. Defaults to
+   * `"Runmill"`. Read only when `env` has no `binding`; `ctx.exports` needs a
+   * compatibility date of 2025-11-17 or later.
+   */
+  className?: string;
   /**
    * Queues not attached to a task. Pass `queue()` handles or a map from queue
    * name to config. Task queue handles register automatically.
@@ -137,6 +147,7 @@ export interface RunmillConfig {
  */
 export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClass<Env> {
   const binding = config.binding ?? "RUNMILL";
+  const className = config.className ?? "Runmill";
   // Validate before anything registers, so a rejected config leaves no
   // partially registered deployment behind.
   const payloads =
@@ -191,6 +202,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
 
   configureSdk({
     binding,
+    className,
     queues: [...queueNames],
     queueConfigs: queues,
     index: config.index,
@@ -219,6 +231,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
   }
   return defineRunmill<Env>(registry, {
     binding,
+    className,
     queues,
     index: config.index,
     leaseTimeoutMs: config.leaseTimeoutMs,
