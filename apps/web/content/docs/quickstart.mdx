@@ -145,6 +145,9 @@ container instead of the Worker: the Worker becomes the engine, and the app serv
 the tasks. The `tasks` array may then be empty. See
 [Run tasks in your app](/docs/guides/apps).
 
+An app written with Effect v4 defines its tasks with `runmill/effect` instead
+and registers them through `Runmill.provide`. See [Effect](/docs/guides/effect).
+
 ## Wire your Worker entry
 
 Export the `Runmill` class from the Worker's entry module, mount the handler,
