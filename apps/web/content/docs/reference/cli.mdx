@@ -7,7 +7,7 @@ The `runmill` npm package includes the CLI. It requires Node 18 or newer and
 runs through `npx` without a separate global installation.
 
 ```bash
-npx runmill init                          # update Wrangler config and create a starter task
+npx runmill init [--engine]               # set up Runmill's config and create a starter task
 npx runmill trigger <task-id> [flags]     # trigger a task over the HTTP API
 npx runmill runs [flags]                  # list runs over the HTTP API
 npx runmill trace <run-id> [flags]        # print one run's span tree
@@ -25,11 +25,65 @@ code 3 when nothing is in flight but a requested task id is unknown.
 
 ## runmill init
 
+```bash
+runmill init [--engine]
+```
+
 Run this command at the project root. It exits with an error if the current
 directory has no `package.json`. Re-running it does not duplicate Wrangler
 entries or overwrite existing starter files.
 
-### 1. Wrangler config
+What it configures depends on the files it finds:
+
+| Files at the root | What `init` does |
+|---|---|
+| `cloudflare.config.ts` only | Prints the `runmill/cf` lines to add to it, and creates no Wrangler file. See [cf config](#1-cf-config). |
+| A Wrangler config only, or no config at all | Updates or creates the Wrangler config. See [Wrangler config](#2-wrangler-config). |
+| Both | Updates the Wrangler config as before, prints the `cf` lines too, and says which tool reads which file: `cf dev` and `cf deploy` read `cloudflare.config.ts` only, `wrangler dev` and `wrangler deploy` read the Wrangler file only. |
+
+It then creates the [starter files](#3-starter-files) and prints the next
+steps. `--engine` writes an engine-only Worker whose tasks live in an
+[app](/docs/guides/apps) instead.
+
+### 1. cf config
+
+`cloudflare.config.ts` is TypeScript your project owns, so `init` never edits
+it. It reads the file with its comments removed (a commented-out line counts
+for nothing) and prints what is missing:
+
+- **No `runmill/cf` in the config.** It prints the lines to add:
+
+  ```ts
+  import { defineConfig } from "cf/config";
+  import { runmill } from "runmill/cf";
+
+  export default defineConfig(({ mode }) => {
+    // cf exposes only declared variables, also under cf dev, so the local
+    // environment is named here: RUNMILL_ENV in .dev.vars is not read.
+    // Unnamed, it is "production", locked until RUNMILL_API_KEY is set.
+    const jobs = runmill({ environment: mode === "development" ? "development" : undefined });
+    return {
+      worker: {
+        compatibilityFlags: ["nodejs_compat"],
+        exports: { ...jobs.exports },
+        env: { ...jobs.env },
+        // name, entrypoint, compatibilityDate and your other settings stay as they are
+      },
+    };
+  });
+  ```
+
+- **The config already uses `runmill/cf`.** It says so, and prints only the
+  `nodejs_compat` flag if the config lacks it, and the `environment` option if
+  the config passes none.
+
+- **The compatibility date.** Runmill reaches its class through `ctx.exports`,
+  which needs a compatibility date of 2025-11-17 or later. When
+  `compatibilityDate` is older, or `init` cannot read it, and
+  `compatibilityFlags` does not contain `"enable_ctx_exports"`, it prints a
+  warning naming the date it read.
+
+### 2. Wrangler config
 
 The command looks for `wrangler.jsonc`, then `wrangler.json`.
 
@@ -75,7 +129,7 @@ The command looks for `wrangler.jsonc`, then `wrangler.json`.
   unchanged because JSON serialization would remove those comments. It writes
   the merged config to `wrangler.runmill.jsonc` for you to review and apply.
 
-### 2. Starter files
+### 3. Starter files
 
 Creates two starter files under `src/jobs/` when a `src/` directory exists, otherwise `jobs/`:
 
@@ -86,13 +140,35 @@ Creates two starter files under `src/jobs/` when a `src/` directory exists, othe
 
 Existing files are not overwritten.
 
-Finally, it prints the Worker entry changes you must make. Re-export `Runmill`,
+Finally, it prints the Worker entry changes you must make. Export `Runmill`,
 wrap `fetch()` in `withRunmill`, and mount `runmillHandler`. It also prints
-these follow-up commands:
+these follow-up commands. In a `cf` project:
 
 ```bash
-npx wrangler types   # adds RUNMILL: DurableObjectNamespace to Env
-npx wrangler dev     # dashboard at http://localhost:8787/admin/runmill
+npx cf workers types     # adds Runmill's variables to Env in .cloudflare/types
+npx cf dev               # dashboard at http://localhost:5173/admin/runmill
+npx runmill trigger hello-runmill --payload '{"name":"world"}'
+```
+
+The dev command is `cf dev` when `package.json` lists
+`@cloudflare/vite-plugin`, and `cf dev --mode development` otherwise, with the
+dashboard on port 8787: Wrangler's bundler passes the config no mode unless
+asked, and the config's `environment` line keys on it. The port follows
+[the derived URL](#the-local-dev-server). A `cf` project's output ends with
+the first deploy, which brings the declared secrets in a file because `cf`
+refuses to deploy while one has no value:
+
+```bash
+echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json
+npx cf deploy --secrets-file .secrets.json
+```
+
+In a Wrangler project:
+
+```bash
+npx wrangler types        # adds RUNMILL: DurableObjectNamespace to Env
+echo "RUNMILL_ENV=dev" >> .dev.vars   # opens the API locally, without a key
+npx wrangler dev          # dashboard at http://localhost:8787/admin/runmill
 npx runmill trigger hello-runmill --payload '{"name":"world"}'
 ```
 
@@ -365,10 +441,19 @@ available value in this order:
 
 1. `--url` / `--key` flags
 2. `RUNMILL_URL` / `RUNMILL_API_KEY` in the process environment
-3. `RUNMILL_URL` / `RUNMILL_API_KEY` from `.env`, then `.dev.vars`, in the
-   current directory. `.env` wins when both files define a variable. The CLI
-   strips single or double quotes around values.
-4. Default URL `http://localhost:8787/admin/runmill`
+3. `RUNMILL_URL` / `RUNMILL_API_KEY` from the files a local dev server reads,
+   in the current directory, the first file that sets the variable winning:
+   1. `.dev.vars`, or `.dev.vars.development` in its place when that file
+      exists
+   2. `.env.development.local`
+   3. `.env.development`
+   4. `.env.local`
+   5. `.env`
+
+   This is the order in which the Cloudflare Vite plugin lets them override
+   each other. The CLI strips single or double quotes around values.
+4. For the URL, the local dev server the project's files imply. See
+   [The local dev server](#the-local-dev-server).
 
 Trailing slashes on the URL are stripped. The URL should include your mount
 path, which defaults to `/admin/runmill`.
@@ -378,5 +463,38 @@ Omitting the key works only when the server has no `RUNMILL_API_KEY` and its
 environment is not production. A production deployment without a key returns
 `403`. When the CLI resolves a key, it sends `Authorization: Bearer <key>`.
 
-If it cannot reach the deployment, the CLI reports the target URL and suggests
-checking `wrangler dev`, `--url`, and `RUNMILL_URL`.
+### The local dev server
+
+With no URL set, the CLI calls one URL, derived from the project's files, at
+`http://localhost:<port>/admin/runmill`:
+
+| Project | Port |
+|---|---|
+| `package.json` lists `@cloudflare/vite-plugin` (`cf dev` runs Vite) | `5173`, or `server.port` from `vite.config.ts`, `.mts`, `.js`, or `.mjs` |
+| Anything else (`wrangler dev`, or `cf dev` on Wrangler's bundler) | `8787`, or `dev.port` from `wrangler.jsonc`, `wrangler.json`, or `wrangler.toml` |
+
+Commented-out lines are skipped when the CLI reads a port. The host is always
+`localhost`, because Vite listens on `localhost` over IPv6 only and refuses
+`127.0.0.1`. A dev server started with `--port` on the command line is not
+seen: pass the same address with `--url` or `RUNMILL_URL`.
+
+### Connection errors
+
+If nothing answers, the CLI names the URL and why it chose it, and suggests
+starting the Worker or setting the URL:
+
+```text
+runmill: could not reach http://localhost:5173/admin/runmill (no URL is set, and package.json lists @cloudflare/vite-plugin, so cf dev runs Vite on 5173).
+Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.
+  <the network error>
+```
+
+Runmill's API answers every request with a JSON object. When something else
+answers at the URL, such as another dev server on that port, or the Worker
+without the Runmill handler at that path, the CLI says so, with the status,
+the content type, and why it chose the URL:
+
+```text
+runmill: http://localhost:5173/admin/runmill answered, but not as Runmill (no URL is set, and package.json lists @cloudflare/vite-plugin, so cf dev runs Vite on 5173): <status> <content type> for /api/runs.
+Check that this is the Worker's Runmill mount, or set --url or RUNMILL_URL.
+```
