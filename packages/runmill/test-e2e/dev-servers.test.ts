@@ -11,9 +11,9 @@
  * Run with `bun run test:e2e`. Not part of `test`: each server is a workerd
  * process and a few hundred megabytes, so the servers start one at a time and
  * every one is stopped, also when a case fails. The servers run without
- * Cloudflare credentials in their environment, with a temporary HOME so no
- * stored login is found, and with telemetry off; nothing here talks to a
- * Cloudflare account.
+ * Cloudflare credentials (no CLOUDFLARE_* or CF_* variable) in their
+ * environment, with a temporary HOME so no stored login is found, and with
+ * telemetry off; nothing here talks to a Cloudflare account.
  *
  * A dev server is one entry in DEV_SERVERS: add one there to cover another
  * way of running the Worker.
@@ -73,10 +73,12 @@ const DEV_SERVERS: DevServerSpec[] = [
     name: "cf dev --mode development",
     cwd: join(REPO, "examples/cf-wrangler"),
     defaultPort: 8787,
-    // cf dev refuses --persist-to, so this server keeps the project's own
-    // local state; the order id is fresh each run, which is all the cases
-    // below rely on.
-    command: (port) => [bin("cf"), "dev", "--mode", "development", "--port", String(port)],
+    // cf dev refuses --persist-to, so the project's own local state is
+    // removed instead, for a fresh start like the other servers'.
+    command(port) {
+      rmSync(join(REPO, "examples/cf-wrangler/.cloudflare/state"), { recursive: true, force: true });
+      return [bin("cf"), "dev", "--mode", "development", "--port", String(port)];
+    },
   },
   {
     name: "wrangler dev",
@@ -117,7 +119,7 @@ function childEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined || k.startsWith("CLOUDFLARE_") || k.startsWith("RUNMILL_")) continue;
-    if (k === "CF_API_TOKEN" || k === "CF_ACCOUNT_ID") continue;
+    if (k.startsWith("CF_")) continue;
     env[k] = v;
   }
   return {
@@ -233,9 +235,14 @@ for (const spec of DEV_SERVERS) {
     });
 
     it("shows the run in runmill runs and runmill trace", async () => {
+      // The table shortens run ids to a prefix that runs created close
+      // together share, so the run is matched by its full id over the API.
+      const listed = await fetch(`${url}/api/runs?task=approve-order&since=1h`);
+      const page = (await listed.json()) as { runs: { runId: string; status: string }[] };
+      expect(page.runs.find((r) => r.runId === runId)?.status).toBe("completed");
       const runs = await cli(spec.cwd, ["runs", "--task", "approve-order", "--url", url]);
       expect(runs.code).toBe(0);
-      expect(runs.stdout).toMatch(new RegExp(`${runId.slice(0, 8)}\\s+approve-order\\s+completed`));
+      expect(runs.stdout).toMatch(/approve-order\s+completed/);
 
       const trace = await cli(spec.cwd, ["trace", runId, "--url", url]);
       expect(trace.code).toBe(0);
@@ -257,10 +264,11 @@ for (const spec of DEV_SERVERS) {
         console.warn(`skipped: port ${spec.defaultPort} was busy, so ${spec.name} ran elsewhere`);
         return;
       }
-      const { code, stdout, stderr } = await cli(spec.cwd, ["runs", "--task", "approve-order"]);
+      // trace takes the full run id and prints it back.
+      const { code, stdout, stderr } = await cli(spec.cwd, ["trace", runId]);
       expect(reportsError(stderr)).toBe(false);
       expect(code).toBe(0);
-      expect(stdout).toContain(runId.slice(0, 8));
+      expect(stdout).toContain(`run ${runId}  approve-order  completed`);
     });
   });
 }
