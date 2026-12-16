@@ -1,0 +1,855 @@
+---
+title: Effect
+description: Define, run, and trigger Runmill tasks as Effect v4 programs with runmill/effect.
+---
+
+`runmill/effect` lets an app written with [Effect](https://effect.website) v4
+define tasks, steps, and waits as Effects, provide their services with a
+`Layer`, and trigger runs with typed errors. The engine underneath is the same
+one the rest of these docs describe: a task body runs from the top on every
+pass, `step` results are stored and handed back, and a wait parks the run. Only
+the surface changes.
+
+This guide assumes a Worker set up as in the [Quickstart](/docs/quickstart).
+Read [Steps and waits](/docs/concepts/steps-and-waits) first if replay is new
+to you; everything there holds here, and [The model](#the-model) below adds
+what is particular to Effect.
+
+## Install
+
+```bash
+npm install runmill@next effect
+```
+
+`effect` is an optional peer dependency of `runmill`, at `>=4.1 <5`. Only the
+`runmill/effect` entry point imports it; the rest of the SDK and the engine do
+not. Effect v3 is not supported.
+
+## Define a task
+
+```ts
+// src/jobs/receipts.ts
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Runmill from "runmill/effect";
+
+export class Order extends Schema.Class<Order>("Order")({
+  id: Schema.String,
+  email: Schema.String,
+}) {}
+
+export class Receipt extends Schema.Class<Receipt>("Receipt")({
+  orderId: Schema.String,
+  sentAt: Schema.DateTimeUtc,
+}) {}
+
+export class MailRejected extends Schema.TaggedError<MailRejected>()("MailRejected", {
+  reason: Schema.String,
+}) {}
+
+export class Orders extends Context.Service<
+  Orders,
+  { readonly get: (id: string) => Effect.Effect<Order> }
+>()("my-app/Orders") {}
+
+export class Mailer extends Context.Service<
+  Mailer,
+  { readonly send: (order: Order) => Effect.Effect<void, MailRejected> }
+>()("my-app/Mailer") {}
+
+export const sendReceipt = Runmill.task({
+  id: "send-receipt",
+  payload: Schema.Struct({ orderId: Schema.String }),
+  success: Receipt,
+  run: Effect.fn("send-receipt")(function* (payload) {
+    const orders = yield* Orders;
+    const mailer = yield* Mailer;
+    const order = yield* Runmill.step("load-order", orders.get(payload.orderId), { success: Order });
+    yield* Runmill.sleep("1 day");
+    const sentAt = yield* Runmill.step("send", mailer.send(order).pipe(Effect.andThen(DateTime.now)), {
+      retry: { maxAttempts: 3 },
+      timeout: "30 seconds",
+      success: Schema.DateTimeUtc,
+      error: MailRejected,
+    });
+    return new Receipt({ orderId: order.id, sentAt });
+  }),
+});
+```
+
+`Runmill.task` takes the same `id`, `queue`, `retry`, and `enabled` options as
+the core [`task`](/docs/concepts/tasks), and two Effect schemas:
+
+- `payload` types the trigger and the body. Triggers take the schema's `Type`.
+  The run stores the payload in its JSON form, encoded with
+  `Schema.toCodecJson(payload)`, and the body gets it decoded again on every
+  pass, so a `DateTime` or an `Option` in the payload arrives as itself.
+  Without a schema the payload type is the `run` parameter's type, and the
+  payload is stored through SuperJSON as it is.
+- `success` types the output. The run stores it in its JSON form;
+  `triggerAndWait` and `Run.result` decode it.
+
+`run` returns an Effect. Its requirements are the services it uses, here
+`Orders` and `Mailer`. Runmill provides `CurrentRun`, `Bindings`, and `Scope`
+itself, so they never need a layer. A typed failure of the body fails the
+attempt, and the engine retries the body under the task's `retry`.
+
+## Steps
+
+```ts
+Runmill.step(id, effect, options?)
+```
+
+A step runs its effect once, stores the result, and hands the stored result
+to every later pass. Put every side effect of a task in one: anything else
+between steps runs again on every pass. `effect` can also be a function of the
+attempt, `({ attempt }) => Effect`.
+
+| Option | Meaning |
+| --- | --- |
+| `retry` | The step's retry budget, over the task's. Every failed attempt counts, a typed failure or a defect. |
+| `timeout` | Time each attempt may take. An attempt that runs longer is interrupted and counts as a failed attempt. |
+| `success` | Schema of the result. The step stores it through `Schema.toCodecJson`, so a `Schema.Class` instance, an `Option`, or a `DateTime` comes back as itself. |
+| `error` | Schema of the typed failure, used to store it when the step is exhausted and restore it on every later pass. |
+
+A `success` or `error` schema must describe every value the effect can succeed
+or fail with. One that does not is a compile error that names the uncovered
+type.
+
+Between failed attempts the run suspends, as with a core step. When the budget
+is exhausted, what comes back depends on how the last attempt failed:
+
+- **A typed failure comes back as itself, in the error channel.** It comes back
+  the same on the pass that saw it and on every replay, so `Effect.catchTag`
+  behaves the same on both. With an `error` schema it is restored through the
+  schema, as an instance of its class. Without one, a primitive or an array of
+  plain data comes back as it is, and an error object or a plain object is
+  restored structurally: an object with the same `_tag`, `name`, `message`,
+  and data fields, whose prototype is not restored, so it has no methods and
+  `instanceof` is false. `Effect.catchTag` still matches it by its `_tag`.
+  The pass that saw the failure gets the restored value too, not the original.
+- **A defect comes back as `StepFailed`**, with the step id, the attempt
+  count, and the defect's name and message. A defect is an `Effect.die`, a
+  thrown exception, or an attempt that ran past its `timeout` (named
+  `TimeoutError`).
+- **`AbortRun` fails the run at once, with no retries.** Fail a step's effect
+  with `Runmill.abort(message)` when retrying cannot help. Caught, the step
+  fails with `AbortRun` on every later pass too.
+
+```ts
+class CardDeclined extends Data.TaggedError("CardDeclined")<{ readonly last4: string }> {}
+declare const charge: (orderId: string) => Effect.Effect<string, CardDeclined>;
+
+export const checkout = Runmill.task({
+  id: "checkout",
+  run: Effect.fn("checkout")(function* (payload: { orderId: string }) {
+    return yield* Runmill.step("charge", charge(payload.orderId), { retry: { maxAttempts: 2 } }).pipe(
+      Effect.catchTag("CardDeclined", (e) => Effect.succeed(`declined: ${e.last4}`)),
+      Effect.catchTag("StepFailed", (e) => Effect.succeed(`gave up after ${e.attempts} attempts: ${e.error.message}`))
+    );
+  }),
+});
+```
+
+An exhausted step's failure left uncaught fails the run without a body retry,
+as an uncaught `StepError` does in core code: replay would hand back the same
+stored failure. The one exception is a restored failure that is a primitive (a
+string, a number), which fails the body as a typed failure and is retried under
+the task's budget.
+
+Inside a step's effect, `step`, the waits, `triggerAndWait`, and
+`batch.triggerAndWait` die at once: a step runs to completion before anything
+else in the body. `task.trigger`, logging, and metadata work there, and a
+trigger made inside a step is recorded against the step, so every attempt gets
+the same child run. The effect runs in a `Scope` of its own, closed when the
+attempt ends.
+
+## Provide services and register
+
+`createRunmill` takes task handles. `Runmill.provide` turns Effect tasks into
+them, with the services their bodies need:
+
+```ts
+// src/jobs/services.ts
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Runmill from "runmill/effect";
+import { MailRejected, Mailer, Order, Orders } from "./receipts";
+
+export const OrdersLive = Layer.effect(Orders)(
+  Effect.gen(function* () {
+    const { env } = yield* Runmill.Bindings;
+    const db = (env as { DB: D1Database }).DB;
+    return {
+      get: (id: string) =>
+        Effect.promise(() => db.prepare("select id, email from orders where id = ?").bind(id).first<{ id: string; email: string }>()).pipe(
+          Effect.flatMap((row) => (row ? Effect.succeed(new Order(row)) : Effect.die(new Error(`no order ${id}`))))
+        ),
+    };
+  })
+);
+
+export const MailerLive = Layer.succeed(Mailer, {
+  send: (order: Order) =>
+    Effect.tryPromise({
+      try: () => fetch("https://mail.example.com/send", { method: "POST", body: JSON.stringify({ to: order.email }) }),
+      catch: (err) => new MailRejected({ reason: String(err) }),
+    }).pipe(Effect.asVoid),
+});
+```
+
+```ts
+// src/worker.ts
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { withRunmill } from "runmill";
+import { layerBindings, provide } from "runmill/effect";
+import { createRunmill, createRunmillHandler } from "runmill/worker";
+import { sendReceipt } from "./jobs/receipts";
+import { MailerLive, OrdersLive } from "./jobs/services";
+
+export const Runmill = createRunmill({
+  tasks: provide([sendReceipt], Layer.mergeAll(OrdersLive, MailerLive)),
+});
+```
+
+The Worker entry exports the class as `Runmill`, so this file imports
+`runmill/effect`'s functions by name rather than as a `Runmill` namespace.
+
+`provide(tasks, services?)` checks at compile time that the services cover
+what every body needs, and names the missing ones when they do not. Where the
+services come from decides how long they live:
+
+- **A `Layer` is built once per pass.** Each pass builds it at the start, in
+  the pass's scope, and releases it when the pass ends, whether the body
+  finished or the run parked. A run that sleeps once builds it twice. The
+  layer may read `Bindings`, which on a Worker holds the Worker's `env`, so a
+  layer can open what it needs from a binding, as `OrdersLive` does.
+- **A `ManagedRuntime` is built once and shared** by every pass in the
+  isolate, until you dispose of it. On Workers, keep request-bound I/O out of
+  it: a connection or stream opened while one request (or pass) runs cannot be
+  used from another, so a database client or socket the runtime opens on its
+  first pass fails on the next. Build those in a `Layer`, per pass.
+- **Nothing**, when no body needs a service: `provide([task])`.
+
+Core task handles in the list pass through unchanged, so one `provide` call can
+hold both kinds. A task whose bare handle (`sendReceipt.handle`) is registered
+without `provide` cannot run its body: its runs fail with an `EngineError`
+that says to pass it through `Runmill.provide`.
+
+## Trigger a run
+
+`task.trigger(payload, options?)` returns a `Run`. Outside a task body it
+needs `Bindings`, which say how to reach the engine.
+
+### From a Worker route
+
+`layerBindings(env, ctx)` gives `Bindings` from the Worker's `env` and, so a
+trigger that is not awaited still completes, its `ExecutionContext`:
+
+```ts
+// src/worker.ts, continued
+const runmillApi = createRunmillHandler();
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
+    return withRunmill(env, ctx, async () => {
+      const handled = await runmillApi(req, env);
+      if (handled) return handled;
+
+      const url = new URL(req.url);
+      if (req.method === "POST" && url.pathname === "/receipts") {
+        const { orderId } = await req.json<{ orderId: string }>();
+        return Effect.runPromise(
+          sendReceipt.trigger({ orderId }).pipe(
+            Effect.map((run) => Response.json({ runId: run.runId })),
+            Effect.catchTag("PayloadInvalid", (e) => Effect.succeed(Response.json({ error: e.message }, { status: 400 }))),
+            Effect.provide(layerBindings(env, ctx))
+          )
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+  },
+};
+```
+
+A trigger fails with one of these tagged errors, all in the `TriggerError`
+union:
+
+| Error | When |
+| --- | --- |
+| `TaskDisabled` | The task's `enabled` refused the trigger in this environment. |
+| `PayloadInvalid` | The payload does not match the `payload` schema, or, without a schema, holds a value a run cannot store as itself. |
+| `PayloadTooLarge` | The payload is larger than the deployment can store. |
+| `QueueUnknown` | `queue` names a queue the deployment does not configure. |
+| `IdempotencyKeyReserved` | `idempotencyKey` starts with `child:`, `sched:`, or `task:`. |
+| `RunmillError` | Anything else: a missing binding, an engine refusal, a network error. |
+
+The options are the core [`TriggerOptions`](/docs/reference/sdk/runmill#triggeroptions)
+without `env`, with `delay` and `publicTokenExpiresIn` also accepting an Effect
+`Duration`. The `Run` has `runId`, `taskId`, `deduplicated`, `state` (the
+snapshot), `publicToken()`, and `result()`, which polls until the run settles
+and decodes the output with the task's `success` schema. See
+[`Run`](/docs/reference/sdk/effect#run).
+
+### From an app over HTTP
+
+An app that is not the engine Worker reaches the engine over HTTP.
+`layerApp` gives `Bindings` from the engine's URL and API key:
+
+```ts
+import * as Effect from "effect/Effect";
+import * as Runmill from "runmill/effect";
+import { sendReceipt } from "./jobs/receipts";
+
+const RunmillLive = Runmill.layerApp({
+  url: process.env.RUNMILL_URL!,
+  apiKey: process.env.RUNMILL_API_KEY,
+});
+
+export const startReceipt = (orderId: string) =>
+  sendReceipt.trigger({ orderId }).pipe(
+    Effect.map((run) => run.runId),
+    Effect.provide(RunmillLive)
+  );
+```
+
+`vars` adds other variables the core reads, such as `RUNMILL_APP` or
+`RUNMILL_FETCH`. Over HTTP, `QueueUnknown` and `PayloadTooLarge` arrive as
+`RunmillError` (see [Known gaps](#known-gaps)).
+
+### From inside a task
+
+Inside a body, Runmill provides `Bindings` from the run's own bindings, and
+the trigger is recorded, so a replay gets the run the first pass started:
+
+```ts
+export const placeOrder = Runmill.task({
+  id: "place-order",
+  payload: Schema.Struct({ orderId: Schema.String }),
+  run: Effect.fn("place-order")(function* (payload) {
+    yield* Runmill.step("charge", chargeCard(payload.orderId));
+    const run = yield* sendReceipt.trigger({ orderId: payload.orderId });
+    return run.runId;
+  }),
+});
+```
+
+A trigger's typed failure left uncaught fails the body, and the body is retried
+under the task's budget. See [Child runs](/docs/concepts/child-runs) for how a
+recorded trigger finds its child.
+
+## Wait for child runs
+
+`task.triggerAndWait(payload)` starts the task as a child of the current run,
+parks until the child settles, and gives back its output decoded with the
+child's `success` schema. A failed or canceled child fails with
+`ChildRunFailed`:
+
+```ts
+export const fulfilOrder = Runmill.task({
+  id: "fulfil-order",
+  payload: Schema.Struct({ orderId: Schema.String }),
+  run: Effect.fn("fulfil-order")(function* (payload) {
+    const receipt = yield* sendReceipt.triggerAndWait({ orderId: payload.orderId }).pipe(
+      Effect.catchTag("ChildRunFailed", (e) =>
+        Effect.logWarning("receipt failed", e.error.message).pipe(Effect.as(undefined))
+      )
+    );
+    return receipt instanceof Receipt ? receipt.orderId : "no receipt";
+  }),
+});
+```
+
+`Runmill.batch.triggerAndWait` starts many children as one batch and parks
+until all of them settle. Bind each payload with `task.with(payload)`. A failed
+member is an `{ ok: false }` outcome, not a failure of the parent:
+
+```ts
+export const sendReceipts = Runmill.task({
+  id: "send-receipts",
+  payload: Schema.Struct({ orderIds: Schema.Array(Schema.String) }),
+  run: Effect.fn("send-receipts")(function* (payload) {
+    const result = yield* Runmill.batch.triggerAndWait(payload.orderIds.map((orderId) => sendReceipt.with({ orderId })));
+    const page = yield* result.outcomes();
+    const failed = page.outcomes.filter((o) => !o.ok).map((o) => o.ordinal);
+    return { total: result.total, succeeded: result.succeeded, failed };
+  }),
+});
+```
+
+`Runmill.batch.trigger` starts a batch without waiting, from a body (recorded,
+like `trigger`) or from outside one (with `Bindings`). See
+[Child runs](/docs/concepts/child-runs) for how batches behave.
+
+## Waits
+
+```ts
+const Decision = Schema.Struct({ approved: Schema.Boolean, by: Schema.String });
+
+export const approveRefund = Runmill.task({
+  id: "approve-refund",
+  payload: Schema.Struct({ orderId: Schema.String }),
+  run: Effect.fn("approve-refund")(function* (payload) {
+    const token = yield* Runmill.createToken({ id: `refund-${payload.orderId}`, timeout: "3 days" });
+    yield* Runmill.metadata.set("approveUrl", token.url);
+    const decision = yield* Runmill.waitForToken({ id: token.id, timeout: "3 days", success: Decision }).pipe(
+      Effect.catchTag("WaitTimeout", () => Effect.succeed({ approved: false, by: "nobody" }))
+    );
+    if (!decision.approved) return "rejected";
+    yield* Runmill.step("refund", Effect.log("refunding", payload.orderId));
+    yield* Runmill.sleepUntil(new Date("2027-01-01T09:00:00Z"));
+    return `approved by ${decision.by}`;
+  }),
+});
+```
+
+- `Runmill.sleep(duration, { id? })` parks the run for a duration: a Runmill
+  string such as `"2 days"`, or an Effect `Duration`. `Runmill.sleepUntil(at,
+  { id? })` parks it until a `Date` or a `DateTime`. The run releases its queue
+  slot, the pass ends, and the next pass replays to here and goes on. The `id`
+  is for waits in concurrent branches (see
+  [Waits in concurrent branches](#waits-in-concurrent-branches-need-an-id)).
+- `Runmill.waitForToken({ id?, timeout?, success? })` parks until the token is
+  completed and gives back the completion, decoded with `success` when given.
+  A timeout fails with `WaitTimeout`; left uncaught, it fails the run without a
+  body retry. A `WaitToken` from `createToken` is a valid argument.
+- `Runmill.createToken({ id?, timeout?, expiresIn? })` makes a waitpoint token
+  with a completion URL, as the core
+  [`wait.createToken`](/docs/concepts/steps-and-waits#completion-urls-with-waitcreatetoken)
+  does. In a body it is the run's; outside one it needs `Bindings`, and a
+  trigger payload can carry it to the run that waits on it. Without an `id`,
+  call it from the body, not from inside a step.
+- `Runmill.completeToken(tokenId, payload, { schema? })` completes a token from
+  outside a run and needs `Bindings`. With `schema`, it sends the payload in
+  its JSON form, which is what a wait that decodes with the same schema
+  expects. It succeeds with `true` when the completion was accepted and `false`
+  when it was refused, as [`wait.complete`](/docs/concepts/steps-and-waits#completions-that-arrive-before-the-wait)
+  does.
+
+```ts
+export const approve = (orderId: string) =>
+  Runmill.completeToken(`refund-${orderId}`, { approved: true, by: "dana" }, { schema: Decision });
+```
+
+A completion sent to the HTTP route `POST /api/waitpoints/:id/complete` is
+already JSON, so it should be the JSON form of the wait's `success` schema.
+
+## Schedules
+
+```ts
+export const nightlyReport = Runmill.schedule({
+  id: "nightly-report",
+  cron: "0 3 * * *",
+  timezone: "UTC",
+  run: ({ scheduledAt }) => Runmill.step("build", buildReport(scheduledAt)),
+});
+```
+
+`Runmill.schedule` takes the core [schedule](/docs/concepts/schedules) options
+(`cron` or `every`, `timezone`, `queue`, `retry`, `enabled`) and an optional
+`success` schema. The body gets the tick, `{ scheduledAt: Date }`. Pass the
+schedule through `provide` like any task.
+
+## The run: CurrentRun, logs, metadata, streams
+
+```ts
+export const importOrders = Runmill.task({
+  id: "import-orders",
+  run: Effect.fn("import-orders")(function* (payload: { url: string }) {
+    const { run, environment } = yield* Runmill.CurrentRun;
+    yield* Effect.logInfo("importing", payload.url).pipe(Effect.annotateLogs({ attempt: run.attempt, env: environment.name }));
+    yield* Runmill.metadata.set("stage", "fetching");
+    const count = yield* Runmill.stream("progress", Stream.make("fetched", "parsed", "stored"));
+    yield* Runmill.metadata.set("stage", "done");
+    return count;
+  }),
+});
+```
+
+- `CurrentRun` is what the body sees of its run: `run` (id, task, queue,
+  attempt, tags, keys), `environment`, `schedule` on a scheduled run, `env`,
+  and `signal`, which aborts when the run is canceled. Every operation that
+  only makes sense in a body (`step`, the waits, `triggerAndWait`, `metadata`)
+  requires `CurrentRun`, so calling one outside a body is a type error.
+- Effect log lines go to the run's log, with the fiber's annotations and log
+  spans as data. Lines below the default level, such as `Effect.logDebug`, are
+  not written.
+- `Runmill.metadata.set`, `append`, `get`, and `current` work as the core
+  [`metadata`](/docs/reference/sdk/runmill#metadata) does. As in core code,
+  writes are not memoized: a body that appends on each of two passes appends
+  twice.
+- `Runmill.stream(name, source)` persists a stream on the run from an Effect
+  `Stream`, an `AsyncIterable`, or a `ReadableStream`, and succeeds with the
+  chunk count. The source is consumed again on every pass that reaches it. A
+  typed failure of the stream comes back in the error channel.
+
+A cancel interrupts the body fiber and a running step's fiber.
+
+## Serve tasks from an app
+
+An app serves Effect tasks the way it serves core ones (see
+[Run tasks in your app](/docs/guides/apps)), with the handles `provide`
+returns:
+
+```ts
+// app/api/runmill/route.ts
+import { serve } from "runmill/next";
+import { provide } from "runmill/effect";
+import { sendReceipt } from "@/jobs/receipts";
+import { AppLive } from "@/jobs/services";
+
+export const { GET, POST, PUT } = serve({
+  tasks: provide([sendReceipt], AppLive),
+});
+```
+
+`serve` picks the task handles out of what it is given. A module namespace of
+Effect tasks holds none, so give it the array from `provide`. On an app, a
+layer that reads `Bindings` gets the app's variables in place of a Worker's
+`env`.
+
+## Serve the dashboard and API from an Effect HTTP app
+
+{/* TODO(mount) */}
+`runmill/effect` has no helper for this in this release; route requests to the
+handler from `createRunmillHandler` yourself.
+
+The route passes the request to the handler as a Web `Request` and returns the
+handler's `Response` as it is:
+
+```ts
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
+import * as Runmill from "runmill/effect";
+import { createRunmillHandler } from "runmill/worker";
+
+const runmillApi = createRunmillHandler();
+
+const forwardToRunmill = (request: HttpServerRequest.HttpServerRequest) =>
+  Effect.gen(function* () {
+    const { env } = yield* Runmill.Bindings;
+    const webRequest = yield* HttpServerRequest.toWeb(request);
+    const response = yield* Effect.promise(() => runmillApi(webRequest, env));
+    return HttpServerResponse.raw(response ?? new Response("not found", { status: 404 }));
+  });
+
+export const RunmillRoutes = HttpRouter.addAll([
+  HttpRouter.route("*", "/admin/runmill", forwardToRunmill),
+  HttpRouter.route("*", "/admin/runmill/*", forwardToRunmill),
+]);
+
+const app = HttpRouter.toWebHandler(RunmillRoutes.pipe(Layer.provide(HttpServer.layerServices)), {
+  disableLogger: true,
+});
+
+export default {
+  fetch: (req: Request, env: unknown, ctx: ExecutionContext) =>
+    app.handler(req, Context.make(Runmill.Bindings, { env, waitUntil: (p) => ctx.waitUntil(p) })),
+};
+```
+
+Keep these routes outside middleware that appends headers to the response.
+Realtime subscriptions are WebSocket upgrades, and an upgrade response must
+reach the runtime untouched. Effect hands back a response made with
+`HttpServerResponse.raw(response)` as the original object only while nothing
+has added a header to it; once something has, it copies the response, and the
+copy does not carry the upgrade. `HttpServerRequest.toWeb` gives back the
+original `Request` when the server was given one, as a Worker's is.
+
+## The typed client
+
+`createClient<typeof jobs>` from `runmill/client` sees Effect tasks in the
+module, by their ids, payloads, and outputs, without importing anything from
+`effect`:
+
+```ts
+import { createClient } from "runmill/client";
+import type * as jobs from "./jobs/receipts";
+
+const client = createClient<typeof jobs>({
+  url: "https://my-app.example.com/admin/runmill",
+  apiKey: process.env.RUNMILL_API_KEY!,
+});
+
+await client.trigger("send-receipt", { orderId: "o_123" });
+```
+
+The client types an Effect task's payload and output by its schema's
+`Encoded` side, the form the run stores. For a schema of plain JSON values
+that is the same as the `Type`. For some schemas the `Encoded` side is not
+the JSON form that goes over the wire: `Schema.DateTimeUtc` is encoded as a
+`DateTime.Utc`, which the client's types accept, while the run expects an ISO
+string, and `Schema.Option` likewise. For such a payload, encode it with the
+schema's JSON codec and send that:
+
+```ts
+export const RemindPayload = Schema.Struct({
+  orderId: Schema.String,
+  at: Schema.DateTimeUtc,
+  coupon: Schema.Option(Schema.String),
+});
+
+const wire = Schema.encodeSync(Schema.toCodecJson(RemindPayload))({
+  orderId: "o_123",
+  at: DateTime.makeUnsafe("2027-01-01T09:00:00Z"),
+  coupon: Option.some("TEN"),
+});
+// wire is { orderId: "o_123", at: "2027-01-01T09:00:00.000Z", coupon: { _tag: "Some", value: "TEN" } }
+await client.trigger("remind-customer", wire as never);
+```
+
+The same holds for the HTTP API and `runmill trigger --payload`: they take the
+JSON form.
+
+## Test
+
+`runmill/test` runs Effect tasks like any others. Set up Vitest as
+[Testing](/docs/guides/testing) describes, with a Worker whose
+`createRunmill` registers the handles from `provide`. Trigger with the Effect
+API and `layerBindings(engine.bindings)`, and wrap the run's core handle in a
+`TestRun` to inspect it:
+
+```ts
+import * as Effect from "effect/Effect";
+import { describe, expect, it } from "vitest";
+import * as Runmill from "runmill/effect";
+import { createTestEngine, TestRun } from "runmill/test";
+import { sendReceipt } from "../src/jobs/receipts";
+
+describe("send-receipt", () => {
+  it("sends a day after the order loads", async () => {
+    const engine = await createTestEngine();
+    const started = await Effect.runPromise(
+      sendReceipt.trigger({ orderId: "o_1" }).pipe(Effect.provide(Runmill.layerBindings(engine.bindings)))
+    );
+    const run = new TestRun(started.handle);
+
+    await engine.settle();
+    await run.refresh();
+    expect(run.step("load-order").status).toBe("completed");
+    expect(run.status).toBe("waiting"); // parked on Runmill.sleep("1 day")
+
+    await engine.advance("1 day");
+    await engine.settle();
+    const receipt = await Effect.runPromise(started.result());
+    expect(receipt.orderId).toBe("o_1");
+  });
+});
+```
+
+A `TestRun` made this way is not refreshed by `settle()`; call `refresh()`.
+`engine.trigger(sendReceipt.handle, payload)` also starts a run, and returns a
+`TestRun` that `settle()` refreshes, but takes the payload in its JSON form,
+as the HTTP API does. Either way, `run.step(id).output` and `run.result()` on
+the `TestRun` are the stored JSON form; `started.result()` decodes with the
+`success` schema. `engine.completeWaitpoint` takes the JSON form of the wait's
+`success` schema too.
+
+## The model
+
+Replay is where an Effect program and a durable run disagree, and where the
+mistakes are expensive. Each rule below says what to do, why, and what you see
+when it is broken.
+
+### The body runs again on every pass
+
+Each pass runs the body from the top, in a fiber of its own and a `Scope` of
+its own. Code between steps runs again on every pass; only step results are
+stored.
+
+**Finalizers and scopes are per pass, not per run.** When a pass ends because
+the run parked (a wait, a step retry scheduled for later), the body fiber is
+interrupted and the pass scope closes. A resource acquired before a wait is
+released when the run parks and acquired again on the next pass.
+`Effect.onInterrupt` around a wait fires every time the run parks on it. A
+layer given to `provide` is built and released on every pass for the same
+reason.
+
+**Engine calls do not belong in finalizers.** A step or a wait in
+`Effect.acquireRelease`'s release, `Effect.ensuring`, or `Effect.onInterrupt`
+runs on a pass whose body ends by itself. On a pass that ends because the run
+parked, it never reaches the engine: it is interrupted at once and the
+finalizer goes on, so the cleanup step is silently skipped on that pass. An
+engine call left running in an uninterruptible region ends the same way when
+the pass ends, so the pass scope always closes.
+
+### Steps run one at a time
+
+The engine runs one step at a time. Steps in `Effect.all` with `concurrency`,
+or `Effect.forEach` with `concurrency`, run one after another, in the order
+they were called. A wait or `triggerAndWait` waits for a running step. The
+concurrency in your code still decides the order of work around the steps; it
+does not make steps overlap.
+
+**Ids must be unique across branches that can run side by side.** The engine
+tells two steps with the same id apart only by the order they reach it, and
+concurrent branches can reach it in another order on the next pass, swapping
+their stored results. Put the item's key in the id:
+
+```ts
+yield* Effect.forEach(payload.userIds, (id) => Runmill.step(`notify-${id}`, notify(id)), { concurrency: 5 });
+```
+
+A second call with the same id made while the first is running or waiting its
+turn fails the run with an `EngineError` that says so and shows how to name
+it. That detection is best-effort: it sees only calls that overlap in time.
+Two branches that use one id without overlapping on this pass get no error,
+and may swap on the next. So unique ids are the rule even when no error
+appears. A loop that runs one id one call at a time, without concurrency, is
+fine: the calls keep their order.
+
+### Waits in concurrent branches need an id
+
+A wait without an id is known by its position among the body's waits.
+Concurrent branches can reach their waits in another order on the next pass
+and take each other's wake times or completions: a branch's 2-hour sleep can
+take the other branch's elapsed 1-hour one and wake at once. Give every wait
+in a concurrent branch an id, unique in the run body:
+
+```ts
+yield* Effect.all(
+  [
+    Runmill.sleep("7 days", { id: "escalate-wait" }).pipe(Effect.andThen(Runmill.step("escalate", escalate))),
+    Runmill.sleep("2 hours", { id: "remind-wait" }).pipe(Effect.andThen(Runmill.step("remind", remind))),
+  ],
+  { concurrency: "unbounded" }
+);
+```
+
+`waitForToken` takes `{ id }` the same way. A wait without an id that is
+entered while another call of the pass is pending fails the run with an
+`EngineError` that shows how to name it. That may happen only on the pass that
+wakes the run, days later: when one branch's wait parks the run before another
+branch reaches its own wait, nothing can refuse the second one yet. The pass
+that parks writes a warning to the run log in that case, saying what the
+waking pass will do.
+
+**Concurrent waits run one after another.** The first parks the run; the next
+pass gets past it and parks on the next. The total is the sum of their
+durations, not the longest. A branch can therefore continue later than its
+own sleep says: in the example above, the 7-day sleep starts only after the
+2-hour one is over. Named waits do keep their own entries, so each branch wakes
+on its own sleep, never on the other's.
+
+### Do not race or time out a step or a wait
+
+`Effect.timeout` or `Effect.race` around `step` or a wait cannot be honored: a
+replay would take a different path from the pass that recorded it. The engine
+keeps the operation's result and hands it back on the next pass.
+
+- Around a step, the timeout fires on this pass, the step's result is stored
+  anyway, and the run log carries a warning that names the step.
+- Around a wait on a Worker, the wait parks the run at once, the timeout never
+  fires, and nothing is logged.
+- Around a wait on an app host, a wait can stay resident for a few seconds
+  before it parks (see below), so a shorter `Effect.timeout` does fire there,
+  and takes a path the next pass will not.
+
+Put the timeout inside the step, with its `timeout` option, which applies to
+each attempt. Give a token wait its own `timeout` option.
+
+```ts
+// Not this: Runmill.step("call", slowCall).pipe(Effect.timeout("10 seconds"))
+const result = yield* Runmill.step("call", slowCall, { timeout: "10 seconds" });
+```
+
+### Values are stored as JSON or SuperJSON
+
+With a schema (`success` on a step or task, `payload`, `success` on a token
+wait, `error` on a step), Runmill stores values through
+`Schema.toCodecJson`, which keeps `Option`, `DateTime`, `Chunk`, branded
+values, and `Schema.Class` instances as themselves.
+
+Without one, values go through SuperJSON as they are, which keeps plain data,
+`Date`, `Map`, `Set`, `RegExp`, `URL`, typed arrays, `bigint`, and
+`undefined`. SuperJSON stores a class instance's fields and reads back a plain
+object, so Runmill refuses a value that holds one: an `Option`, a `DateTime`,
+a `Chunk`, a `Data` class, a `Schema.Class` instance, or any other class.
+
+- A step result like that fails the run with an `EngineError` that names the
+  step, the constructor, and where in the value it was, and asks for a
+  `success` schema. No retry fixes it, so the run fails at once.
+- A typed failure like that, without an `error` schema, fails the run at the
+  step's first failed attempt, asking for the `error` option.
+- A payload like that, without a `payload` schema, fails the trigger with
+  `PayloadInvalid`.
+- A task output like that fails the run, asking for a `success` schema.
+
+The fix in every case is the schema:
+
+```ts
+const coupon = yield* Runmill.step("find-coupon", findCoupon(orderId), {
+  success: Schema.Option(Schema.String),
+});
+```
+
+A step's typed failure is stored with the step's error, up to 16,384
+characters of SuperJSON. A larger one is not kept: the step comes back as
+`StepFailed`, and the run log carries a warning.
+
+### Every failure of a step is retried
+
+A typed failure is a failed attempt like a defect is, and the step retries it
+under its budget. `retry: { maxAttempts: 1 }` is how to not retry a step.
+There is no way to mark one typed failure as not retryable while retrying
+others; `Runmill.abort` fails the whole run.
+
+A restored failure that is a primitive, left uncaught, is retried under the
+task's budget (see [Steps](#steps)). Catch it, or fail with an object.
+
+### On an app host, a wait can stay resident
+
+On a Worker, a wait parks the run at once. An app host (tasks served over HTTP
+with `runmill/serve`, `runmill/next`, `runmill/node`, or a connected runner)
+keeps a wait in the pass for a few seconds, five by default (see
+[Resident waits](/docs/guides/apps#resident-waits)), before the pass ends. A
+step in a concurrent branch beside the wait waits for it, and runs once after
+it. Code that times out or races a wait behaves differently there than on a
+Worker, which is one more reason not to.
+
+## Known gaps
+
+These are known and not yet fixed:
+
+- **Over HTTP, `QueueUnknown` and `PayloadTooLarge` arrive as
+  `RunmillError`.** With `layerApp`, the engine's refusal comes back as a
+  generic error. Match on `RunmillError` and its message there.
+- **An uncaught `ChildRunFailed` uses the body's retry budget.** It is a typed
+  failure of the body, so the body is retried under the task's `retry`
+  rather than the run failing at once, as it does for an exhausted step. Catch
+  it where a failed child should not cost body attempts.
+- **Async finalizers are not awaited after the outcome is returned on an app
+  host.** When a pass ends on an app, its outcome goes back to the engine
+  without waiting for the pass scope's asynchronous finalizers to finish.
+- **One typed failure cannot be marked non-retryable.** Every failure of a
+  step is retried under its budget. Use `retry: { maxAttempts: 1 }`, or
+  `Runmill.abort` to fail the run.
+- **Deploy the engine Worker before apps that use `runmill/effect`.** The step
+  failure detail is stored by the engine. An engine deployed before this
+  release drops it, and every exhausted step then comes back as `StepFailed`
+  rather than its typed failure.
+
+## Coming from the core API
+
+| Core | `runmill/effect` |
+| --- | --- |
+| `step.do(id, fn)` | `Runmill.step(id, effect)` |
+| `step.do(id, { retry }, fn)` | `Runmill.step(id, effect, { retry })` |
+| `wait.for(duration)`, `wait.until(date)` | `Runmill.sleep(duration)`, `Runmill.sleepUntil(date)` |
+| `wait.forToken({ id, timeout })` | `Runmill.waitForToken({ id, timeout, success })` |
+| `wait.createToken(opts)`, `wait.complete(id, payload)` | `Runmill.createToken(opts)`, `Runmill.completeToken(id, payload)` |
+| `task.triggerAndWait(payload)` returning `{ ok: false, error }` | `task.triggerAndWait(payload)` failing with `ChildRunFailed` |
+| `throw new AbortRunError(message)` | `Runmill.abort(message)` |
+| `catch (err) { if (err instanceof StepError) ... }` | `Effect.catchTag` on the step's typed failure, or `"StepFailed"` for a defect |
+| `WaitpointTimeoutError` | `WaitTimeout` |
+| `ctx.run`, `ctx.environment`, `ctx.signal` | `yield* Runmill.CurrentRun` |
+| `logger.info(...)` | `Effect.logInfo(...)` |
+
+See the [`runmill/effect` reference](/docs/reference/sdk/effect) for every
+export.
