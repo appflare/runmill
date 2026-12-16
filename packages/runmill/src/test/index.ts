@@ -9,6 +9,9 @@ import type { RunId } from "@runmill/engine";
  * `"test"` unless `envName` overrides it.
  */
 import superjson from "superjson";
+// The Worker's exports, so a test that imports only a task file still finds
+// an exported Runmill class without having imported runmill/worker.
+import "../worker-exports";
 import {
   DEFAULT_INDEX_BUCKET_MS,
   parseDuration,
@@ -36,7 +39,7 @@ import {
   type TaskHandle,
   type TriggerOptions,
 } from "../task";
-import { runmillNamespace, type EnvInfo } from "../env";
+import { missingNamespaceMessage, runmillNamespace, type EnvInfo } from "../env";
 import { queueNameOf, queueShardsOf, type QueueInput } from "../queue";
 
 interface ClockStub {
@@ -574,7 +577,7 @@ export async function createTestEngine(opts: TestEngineOptions = {}): Promise<Te
   const ns = opts.binding !== undefined ? (vars[binding] as DurableObjectNamespace | undefined) : runmillNamespace(vars);
   if (!ns) {
     throw new Error(
-      `createTestEngine: no DO namespace binding "${binding}" and no exported Runmill class found. ` +
+      `createTestEngine: ${opts.binding !== undefined ? `no DO namespace binding "${binding}"` : missingNamespaceMessage()}. ` +
         `Run under the Workers Vitest integration, or pass it explicitly via { env: { ${binding} } }`
     );
   }
