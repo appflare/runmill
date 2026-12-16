@@ -21,7 +21,7 @@ import {
 } from "../../src/worker";
 import { createServeHandler } from "../../src/serve/index";
 import type { AlertChannel, AlertDelivery } from "../../src/alerts";
-import { effectTasks } from "./effect";
+import { effectAppTasks, effectTasks } from "./effect";
 
 export const receipts: string[] = [];
 
@@ -1053,7 +1053,7 @@ export const inProcessEngineFetch = async (url: string, init?: RequestInit): Pro
 };
 
 export const appHandler = createServeHandler({
-  tasks: { appEcho, appParent, appApproval, appFanout, appWide, appTrigRetry, appTokenThenTrigger },
+  tasks: [appEcho, appParent, appApproval, appFanout, appWide, appTrigRetry, appTokenThenTrigger, ...effectAppTasks],
   url: ENGINE_URL,
   apiKey: "rm_test_key",
   app: "bots",

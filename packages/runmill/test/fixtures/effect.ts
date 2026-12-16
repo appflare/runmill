@@ -739,6 +739,48 @@ export const fxSameIdLate = Runmill.task({
   }),
 });
 
+// Served by the test app (`appHandler`), not by the Worker.
+
+/**
+ * A typed step failure, then a body failure that retries the run: the
+ * second attempt restores the failure from the error the engine stored.
+ */
+export const fxAppCharge = Runmill.task({
+  id: "fx-app-charge",
+  retry: { maxAttempts: 2, minDelay: "10ms" },
+  run: Effect.fn("fx-app-charge")(function* (payload: { key: string }) {
+    const exit = yield* Effect.exit(
+      Runmill.step("charge", Effect.fail(new CardDeclinedS({ last4: "4242" })), {
+        retry: { maxAttempts: 1 },
+        error: CardDeclinedS,
+      })
+    );
+    const failure = Exit.isFailure(exit) ? Option.getOrUndefined(Cause.findErrorOption(exit.cause)) : undefined;
+    yield* record(payload.key, { instance: failure instanceof CardDeclinedS, last4: (failure as CardDeclinedS).last4 });
+    if (fx.of(payload.key).length === 1) return yield* new Oops({ reason: "first attempt" });
+    return "done";
+  }),
+});
+
+/** A token wait beside a step, in one pass that stays on the app while it waits. */
+export const fxAppApproval = Runmill.task({
+  id: "fx-app-approval",
+  run: Effect.fn("fx-app-approval")(function* (payload: { key: string }) {
+    yield* record(payload.key, "pass");
+    const [asked, decision] = yield* Effect.all(
+      [
+        Runmill.step("ask", Effect.succeed("asked")),
+        Runmill.waitForToken({ id: payload.key, timeout: "1 minute", success: Decision }),
+      ],
+      { concurrency: "unbounded" }
+    );
+    return `${asked}, ${decision.approved ? "approved" : "rejected"} by ${decision.by}`;
+  }),
+});
+
+/** The Effect fixtures the test app serves. */
+export const effectAppTasks = Runmill.provide([fxAppCharge, fxAppApproval]);
+
 /** Every Effect fixture, as the handles the Worker registers. */
 export const effectTasks = [
   ...Runmill.provide(
