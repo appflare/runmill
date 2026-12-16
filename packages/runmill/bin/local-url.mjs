@@ -33,7 +33,7 @@ function readText(file) {
 }
 
 /** Source text without `//` line comments and block comments, for a pattern to read. */
-function withoutJsComments(text) {
+export function withoutJsComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/.*$/gm, "$1");
 }
 

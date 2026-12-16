@@ -19,7 +19,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
-import { localPort, MOUNT, projectDevServer, usesVitePlugin, wranglerFiles } from "./local-url.mjs";
+import { localPort, MOUNT, projectDevServer, usesVitePlugin, withoutJsComments, wranglerFiles } from "./local-url.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -382,7 +382,8 @@ function initCfConfig() {
         `config above and leaves ${CF_CONFIG} to you.`
     );
   }
-  const text = readFileSync(CF_CONFIG, "utf8");
+  // Read with comments removed, so a commented-out line counts for nothing.
+  const text = withoutJsComments(readFileSync(CF_CONFIG, "utf8"));
   if (/["'`]runmill\/cf["'`]/.test(text)) {
     console.log(`${CF_CONFIG} already uses runmill/cf.`);
     if (!/["'`]nodejs_compat["'`]/.test(text)) {

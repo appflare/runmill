@@ -214,6 +214,20 @@ export default defineConfig({ worker: { name: "shop-api", compatibilityDate: "20
       expect(again).not.toContain("Name the local environment");
     });
 
+    it("reads nothing from commented-out lines of the config", () => {
+      const using =
+        `import { runmill } from "runmill/cf";\n` +
+        `// compatibilityDate: "2026-12-08",\n` +
+        `/* compatibilityFlags: ["nodejs_compat"], */\n` +
+        `const d = { compatibilityDate: "2025-08-01" };\n` +
+        `// runmill({ environment: "development" });\n`;
+      const dir = project({ "package.json": cfPackage(VITE), "cloudflare.config.ts": using });
+      const out = run(dir, "init");
+      expect(out).toContain("(it reads 2025-08-01)");
+      expect(out).toContain(`compatibilityFlags: ["nodejs_compat"],`);
+      expect(out).toContain("Name the local environment");
+    });
+
     it("points an engine-only Worker's apps at the cf dev port", () => {
       const dir = project({ "package.json": cfPackage(VITE), "cloudflare.config.ts": CF_CONFIG });
       const out = run(dir, "init", "--engine");
