@@ -7,7 +7,9 @@
  * (`attr.url`): the URL is that of the Worker whose state binds the Runmill
  * class, the most recently written when there are several (one per stage).
  * Before `alchemy dev` has run there is no state, and the URL is Alchemy's
- * default port, 1337.
+ * default port, 1337. The stack file is looked for upward from a workspace
+ * package too, and a recorded URL that is not on this machine is ignored,
+ * since the CLI sends the API key to it.
  *
  * `cf dev` picks its dev server by what package.json lists: the Cloudflare
  * Vite plugin runs Vite (port 5173), and otherwise Wrangler runs it (port
@@ -23,7 +25,7 @@
  * undefined; another dev server is another such function.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const MOUNT = "/admin/runmill";
 const VITE_PORT = 5173;
@@ -87,9 +89,24 @@ function wranglerPort() {
   return undefined;
 }
 
-/** The Alchemy stack file in the working directory, if there is one. */
+/**
+ * The Alchemy stack file of the project: in the working directory, or, from
+ * a workspace package with no dev server config of its own (no Wrangler
+ * config and no cloudflare.config.ts), in the nearest directory above,
+ * stopping at the repository root (a `.git` directory). Its path is relative
+ * to the working directory, as `alchemy.run.ts` or `../../alchemy.run.ts`.
+ */
 export function alchemyStack() {
-  return ALCHEMY_STACKS.find((f) => existsSync(f));
+  let dir = ".";
+  for (;;) {
+    const found = ALCHEMY_STACKS.find((f) => existsSync(join(dir, f)));
+    if (found !== undefined) return join(dir, found);
+    if (dir === "." && (wranglerFiles().length > 0 || existsSync("cloudflare.config.ts"))) return undefined;
+    if (existsSync(join(dir, ".git"))) return undefined;
+    const up = join(dir, "..");
+    if (resolve(up) === resolve(dir)) return undefined;
+    dir = up;
+  }
 }
 
 /** Files directly inside `dir`, or none when it cannot be read. */
@@ -104,47 +121,73 @@ function entries(dir) {
 /** Whether a state row is a Worker `alchemy dev` runs that binds the Runmill class. */
 function hostsRunmill(row) {
   if (row?.resourceType !== "Cloudflare.Worker" || row.providerMode !== "local") return false;
-  if (typeof row.attr?.url !== "string") return false;
-  return (row.bindings ?? []).some((b) =>
-    (b?.data?.bindings ?? []).some((d) => d?.type === "durable_object_namespace" && d.className === "Runmill" && !d.scriptName)
+  if (typeof row.attr?.url !== "string" || !Array.isArray(row.bindings)) return false;
+  return row.bindings.some((b) =>
+    (Array.isArray(b?.data?.bindings) ? b.data.bindings : []).some(
+      (d) => d?.type === "durable_object_namespace" && d.className === "Runmill" && !d.scriptName
+    )
   );
 }
 
-/** The URL `alchemy dev` last recorded for the Worker that hosts Runmill, and the file it is in. */
-function alchemyState() {
+/** Whether `url` is on this machine. The CLI sends the API key to it. */
+function isLoopbackUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The URL `alchemy dev` last recorded under `root` for the Worker that hosts
+ * Runmill, and the file it is in. `skipped` is a row passed over because its
+ * URL is not on this machine (a dev Worker pointed at an external URL, or an
+ * edited state file): the CLI would send it the API key.
+ */
+function alchemyState(root) {
   let found;
-  for (const stack of entries(join(".alchemy", "state"))) {
+  let skipped;
+  for (const stack of entries(join(root, ".alchemy", "state"))) {
     for (const stage of entries(stack)) {
       for (const file of entries(stage)) {
         if (!file.endsWith(".json")) continue;
         let row;
+        let written;
         try {
           row = JSON.parse(readFileSync(file, "utf8"));
+          written = statSync(file).mtimeMs;
         } catch {
           continue;
         }
         if (!hostsRunmill(row)) continue;
-        const written = statSync(file).mtimeMs;
+        if (!isLoopbackUrl(row.attr.url)) {
+          skipped = file;
+          continue;
+        }
         if (found === undefined || written > found.written) found = { url: row.attr.url, file, written };
       }
     }
   }
-  return found;
+  return { found, skipped };
 }
 
 /** The dev server `alchemy dev` runs for a project with an `alchemy.run.ts`. */
 function alchemyDevServer(stack) {
-  const state = alchemyState();
-  if (state !== undefined) {
+  const { found, skipped } = alchemyState(dirname(stack));
+  if (found !== undefined) {
     return {
-      url: `${state.url.replace(/\/+$/, "")}${MOUNT}`,
-      reason: `the URL alchemy dev recorded in ${state.file}`,
+      url: `${found.url.replace(/\/+$/, "")}${MOUNT}`,
+      reason: `the URL alchemy dev recorded in ${found.file}`,
       command: "alchemy dev",
     };
   }
+  const why = skipped
+    ? `${skipped} records a URL that is not on this machine, which the CLI does not send a key to`
+    : "no .alchemy state records a Worker that binds the Runmill class yet";
   return {
     url: `http://localhost:${ALCHEMY_PORT}${MOUNT}`,
-    reason: `${stack} is here, so alchemy dev serves on ${ALCHEMY_PORT} (no .alchemy state records a Worker that binds the Runmill class yet)`,
+    reason: `${stack} is here, so alchemy dev serves on ${ALCHEMY_PORT} (${why})`,
     command: "alchemy dev",
   };
 }

@@ -153,12 +153,15 @@ describe("the URL the CLI calls with none set", () => {
 });
 
 /** A state row as `alchemy dev` writes one for a Worker on `port`, binding the Runmill class unless `className` says otherwise. */
-function alchemyRow(port: number, opts: { className?: string; scriptName?: string } = {}) {
+function alchemyRow(
+  port: number,
+  opts: { className?: string; scriptName?: string; providerMode?: string | null; url?: string } = {}
+) {
   const binding = { type: "durable_object_namespace", name: "RUNMILL", className: opts.className ?? "Runmill", scriptName: opts.scriptName };
   return JSON.stringify({
     resourceType: "Cloudflare.Worker",
-    providerMode: "local",
-    attr: { url: `http://localhost:${port}` },
+    providerMode: opts.providerMode === null ? undefined : (opts.providerMode ?? "local"),
+    attr: { url: opts.url ?? `http://localhost:${port}` },
     bindings: [{ sid: "Runmill", data: { bindings: [binding] } }],
   });
 }
@@ -185,6 +188,60 @@ describe("an Alchemy project", () => {
     expect(code).toBe(0);
     expect(stdout).toContain(" api ");
     expect(other.hits).toEqual([]);
+  });
+
+  it("ignores a deployed Worker's row and an unstamped one, which Alchemy treats as deployed", async () => {
+    const port = await closedPort();
+    const live = runmillServer("live");
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    writeState(dir, "App/dev_me/Api.json", alchemyRow(port), 60);
+    writeState(dir, "App/prod/Api.json", alchemyRow(live.port, { providerMode: "live" }));
+    writeState(dir, "App/old/Api.json", alchemyRow(live.port, { providerMode: null }));
+    const { stderr } = await cli(dir, ["runs"]);
+    expect(stderr).toContain(`could not reach http://localhost:${port}/admin/runmill`);
+    expect(live.hits).toEqual([]);
+  });
+
+  it("sends no key to a recorded URL that is not on this machine, and says why", async () => {
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    writeState(dir, "App/dev_me/Api.json", alchemyRow(0, { url: "https://jobs.example.com" }));
+    const { stderr } = await cli(dir, ["runs"], { RUNMILL_API_KEY: "k" });
+    expect(stderr).not.toContain("jobs.example.com/admin");
+    expect(stderr).toContain("records a URL that is not on this machine");
+  });
+
+  it("finds alchemy.run.ts and its state above a workspace package", async () => {
+    const api = runmillServer("api");
+    const dir = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    mkdirSync(join(dir, ".git"));
+    writeState(dir, "App/dev_me/Api.json", alchemyRow(api.port));
+    const pkg = join(dir, "apps/api");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "api" }));
+    expect((await cli(pkg, ["runs"])).stdout).toContain(" api ");
+
+    // A package with a Wrangler config of its own keeps it.
+    const own = runmillServer("own");
+    const wranglerPkg = join(dir, "apps/jobs");
+    mkdirSync(wranglerPkg, { recursive: true });
+    writeFileSync(join(wranglerPkg, "package.json"), JSON.stringify({ name: "jobs" }));
+    writeFileSync(join(wranglerPkg, "wrangler.jsonc"), wranglerConfig(own.port));
+    expect((await cli(wranglerPkg, ["runs"])).stdout).toContain(" own ");
+    expect(api.hits.length).toBe(1);
+  });
+
+  it("stops looking at the repository root", async () => {
+    const outer = project({ files: { "alchemy.run.ts": "export default {};\n" } });
+    const repo = join(outer, "repo");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "repo" }));
+    const port = await closedPort();
+    writeFileSync(join(repo, "wrangler.json"), wranglerConfig(port));
+    const pkg = join(repo, "pkg");
+    mkdirSync(pkg);
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "pkg" }));
+    const { stderr } = await cli(pkg, ["runs"]);
+    expect(stderr).not.toContain("alchemy");
   });
 
   it("calls the stage alchemy dev ran last", async () => {

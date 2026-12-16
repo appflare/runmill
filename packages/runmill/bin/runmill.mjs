@@ -18,7 +18,7 @@
  * ESM so `npx runmill` works without a TypeScript loader.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import process from "node:process";
 import {
   alchemyStack,
@@ -466,7 +466,8 @@ function initAlchemy(stack, engineOnly) {
     engineOnly ? "" : `\n  import { provide } from "runmill/effect";\n  import { helloRunmill } from "${from}/example.ts";`;
   const dashboard = projectDevServer().url;
   console.log(`
-${stack} is here: Runmill runs in one of the stack's Workers. Pick the lines for its shape.
+Alchemy project: ${stack === basename(stack) ? "this directory" : dirname(stack)} (${basename(stack)}). Runmill runs in one of
+the stack's Workers. Pick the lines for its shape.
 
 An Effect-native Worker (a class extending Cloudflare.Worker), which hosts the engine
 as an Effect Durable Object:
@@ -535,7 +536,7 @@ function initCommand(rest = []) {
   const module = `./${join(dir, "runmill").replace(/^src\//, "")}`;
   if (engineOnly) {
     console.log(`
-Wire your Worker entry:
+Wire your Worker entry (${cf ? "worker.entrypoint in " + CF_CONFIG : "main in the Wrangler config"}):
 
   import { withRunmill } from "runmill";
   import { runmillHandler } from "${module}";
@@ -546,17 +547,23 @@ Wire your Worker entry:
       return withRunmill(env, ctx, async () => (await runmillHandler(req, env)) ?? new Response("ok"));
     },
   };
+${cf ? "" : `
+Open its API locally without a key by naming the environment:
 
-Then, in the app that holds your tasks:
+  echo "RUNMILL_ENV=dev" >> .dev.vars
+`}
+Then serve the tasks from the app that holds them (npm install runmill@next there):
 
-  npm install runmill@next
-  # app/api/runmill/route.ts
+  // a Next.js route, app/api/runmill/route.ts
   import { serve } from "runmill/next";
-  import * as jobs from "@/jobs";
   export const { GET, POST, PUT } = serve({ tasks: jobs });
 
+  // any Node.js or Bun process: connects out to the engine, no route needed
+  import { connect } from "runmill/node";
+  connect({ tasks: jobs, app: "my-app" });
+
 Set RUNMILL_URL to this Worker's mount (${dashboard}
-during ${devCommand}) and RUNMILL_API_KEY to the secret you give the Worker.
+during ${devCommand}) in the app, and RUNMILL_API_KEY to the Worker's key once it has one.
 `);
     return;
   }

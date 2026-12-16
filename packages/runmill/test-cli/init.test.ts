@@ -260,6 +260,14 @@ export default defineConfig({ worker: { name: "shop-api", compatibilityDate: "20
       expect(out).toContain("RunmillApiKey");
     });
 
+    it("takes the Alchemy project above a workspace package, scaffolds in the package, and says so", () => {
+      const dir = project({ "alchemy.run.ts": "export default {};\n", ".git/HEAD": "", "apps/api/package.json": "{}", "apps/api/src/.keep": "" });
+      const out = run(join(dir, "apps/api"), "init");
+      expect(out).toContain("Alchemy project: ../.. (alchemy.run.ts)");
+      expect(existsSync(join(dir, "apps/api/src/jobs/example.ts"))).toBe(true);
+      expect(existsSync(join(dir, "apps/api/wrangler.jsonc"))).toBe(false);
+    });
+
     it("leaves the task to the app with --engine", () => {
       const dir = project({ "alchemy.run.ts": "export default {};\n" });
       const out = run(dir, "init", "--engine");
