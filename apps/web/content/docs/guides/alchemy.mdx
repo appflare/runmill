@@ -28,9 +28,11 @@ npm install runmill@next
 npx runmill init
 ```
 
-With an `alchemy.run.ts` in the project, `runmill init` creates a starter
-Effect task (`src/jobs/example.ts`) and prints the lines below for both
-shapes; it creates no Wrangler file. The Worker needs the `nodejs_compat`
+Run `runmill init` where `alchemy.run.ts` is. It creates a starter Effect
+task (`src/jobs/example.ts`, or `jobs/example.ts` without a `src`
+directory) and prints the lines below for both shapes; it creates no
+Wrangler file. In a monorepo whose Worker lives in a package of its own
+(`apps/api`), move the task into that package. The Worker needs the `nodejs_compat`
 flag, and a compatibility date your Alchemy release's local runtime accepts
 (2026-11-01 or earlier for 2.0.0-beta.87).
 
@@ -149,15 +151,23 @@ npx runmill runs
 Some projects run their app in-process for local work, under Bun or Node.js
 with an in-memory database, and never start workerd. The engine cannot run
 there: it is a Durable Object. Run it beside the app as a Worker that holds
-no tasks (an engine-only Worker, as `runmill init --engine` sets up, under
-`wrangler dev` or `alchemy dev`), and let the app's process serve the tasks
-as a runner, so they use the same in-memory services as the app's routes:
+no tasks, and let the app's process serve the tasks as a runner, so they use
+the same in-memory services as the app's routes.
+
+1. **The engine Worker.** In a new directory with a `package.json`, run
+   `npx runmill init --engine` and write the entry it prints to `worker.ts`.
+   Give it a port the app does not use, in `wrangler.jsonc`
+   (`"dev": { "port": 8790 }`, which the CLI then finds), and open its API
+   locally with `RUNMILL_ENV=dev` in `.dev.vars`: an environment left
+   unnamed is `production`, which refuses every call without a key. Start it
+   with `npx wrangler dev`.
+2. **The runner,** started by the app's local script:
 
 ```ts
 import * as Runmill from "runmill/effect";
 import { connect } from "runmill/node";
 
-process.env.RUNMILL_URL ??= "http://localhost:8788/admin/runmill";
+process.env.RUNMILL_URL ??= "http://localhost:8790/admin/runmill";
 connect({ tasks: Runmill.provide([sendReceipt], LocalLive), app: "local" });
 
 // In a route: trigger through the engine Worker.
@@ -167,4 +177,7 @@ yield* sendReceipt.trigger(payload).pipe(
 ```
 
 The runner connects out to the engine, so the app needs no route for it.
-See [Apps](/docs/guides/apps) for serving tasks over HTTP instead.
+The dashboard is the engine Worker's (`http://localhost:8790/admin/runmill`).
+Run the CLI in the engine's directory, or set `RUNMILL_URL`: in the
+project's root it would look for `alchemy dev`. See
+[Apps](/docs/guides/apps) for serving tasks over HTTP instead.
