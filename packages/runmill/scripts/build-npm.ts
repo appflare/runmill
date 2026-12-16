@@ -49,8 +49,16 @@ await build({
   dts: { tsc: { eager: true } },
   deps: {
     alwaysBundle: [/^@runmill\/engine/],
-    // Effect is an optional peer: `runmill/effect` imports it, nothing else.
-    neverBundle: [/^cloudflare:/, /^node:/, /^effect(\/|$)/, ...Object.keys(engine.dependencies)],
+    // Effect and Alchemy are optional peers: `runmill/effect` imports
+    // Effect, `runmill/alchemy` imports both, and nothing else imports either.
+    neverBundle: [
+      /^cloudflare:/,
+      /^node:/,
+      /^effect(\/|$)/,
+      /^alchemy(\/|$)/,
+      /^@alchemy\.run\//,
+      ...Object.keys(engine.dependencies),
+    ],
   },
   outExtensions: () => ({ js: ".js", dts: ".d.ts" }),
 });

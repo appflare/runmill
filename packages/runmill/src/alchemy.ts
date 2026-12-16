@@ -1,0 +1,281 @@
+/**
+ * Runmill in a project deployed with Alchemy v2 (`alchemy` and
+ * `@alchemy.run/cloudflare`, 2.0.0-beta.87 or later; the 0.x API is not
+ * supported).
+ *
+ * **An async Worker** (`main` and `env`) exports the class itself, as under
+ * Wrangler, and takes its bindings from {@link env}:
+ *
+ *   // alchemy.run.ts
+ *   const worker = yield* Cloudflare.Worker("Jobs", {
+ *     main: "./src/worker.ts",
+ *     compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+ *     env: { ...(yield* RunmillAlchemy.env()) },
+ *   });
+ *
+ *   // src/worker.ts
+ *   export const Runmill = createRunmill({ tasks });   // from runmill/worker
+ *
+ * **An Effect-native Worker** cannot export a class of its own: Alchemy
+ * generates its entry, which exports only the default handler. {@link engine}
+ * hosts Runmill there as an Effect Durable Object that builds the engine
+ * around the object's own state and forwards every call to it:
+ *
+ *   // src/runmill.ts
+ *   export const runmill = RunmillAlchemy.engine({ tasks: Runmill.provide([sendReceipt], AppLive) });
+ *
+ *   // src/worker.ts
+ *   export default class Api extends Cloudflare.Worker<Api>()(
+ *     "Api",
+ *     Effect.gen(function* () {
+ *       return {
+ *         main: import.meta.url,
+ *         compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+ *         env: { ...(yield* runmill.env()) },
+ *       };
+ *     }),
+ *     Effect.gen(function* () {
+ *       yield* runmill.durableObject;
+ *       const http = yield* HttpRouter.toHttpEffect(routes);
+ *       return { fetch: http.pipe(runmill.mount) };
+ *     }),
+ *   ) {}
+ *
+ * **Local and deployed.** Runmill opens its API without a key in any
+ * environment not named `production`, and locks it in `production` until
+ * `RUNMILL_API_KEY` is set. Under `alchemy dev` (Alchemy's `ALCHEMY_DEV`),
+ * the bindings name the environment `development` and bind no API key, so
+ * the local dashboard and the CLI need nothing. Under `alchemy deploy` they
+ * leave the environment unnamed, which is `production`, and bind an API key
+ * Alchemy generates once and keeps in the stack's state (`RunmillApiKey`),
+ * so a deploy is locked with no manual step. A stage is a Worker of its own
+ * with its own Durable Objects, so each deployed stage is a `production` of
+ * its own, with its own key.
+ *
+ * This module loads in Bun at plan time, where `cloudflare:workers` does not
+ * exist: it imports the engine (`runmill/worker`) only when a request or a
+ * Durable Object needs it, inside the Worker.
+ */
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as Alchemy from "alchemy";
+import { WorkerEnvironment } from "alchemy/Workers/WorkerEnvironment";
+import * as Effect from "effect/Effect";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerRequestTag from "effect/http/HttpServerRequest";
+import type * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Layer from "effect/Layer";
+import type * as Redacted from "effect/Redacted";
+import { fromWebResponse, mount as mountHandler, type RunmillHttpHandler } from "./effect/http";
+import { Bindings } from "./effect/services";
+import type { RunmillConfig } from "./runmill";
+
+/** A secret as a Worker's `env` takes one: a `Redacted`, or an Alchemy `Output` of one. */
+export type Secret = Redacted.Redacted<string> | Alchemy.Output<Redacted.Redacted<string>>;
+
+export interface EnvOptions {
+  /**
+   * `RUNMILL_ENV`, the name Runmill keeps this Worker's runs under. By
+   * default `development` under `alchemy dev` and unset (so `production`)
+   * on a deploy.
+   */
+  environment?: string;
+  /**
+   * `RUNMILL_API_KEY`. By default a key Alchemy generates once and keeps in
+   * the stack's state, bound on a deploy only. A key given here is bound
+   * under `alchemy dev` too, which then locks the local API to it (the CLI
+   * reads `RUNMILL_API_KEY` from the environment or a `.env` file).
+   */
+  apiKey?: Secret;
+  /**
+   * `RUNMILL_SIGNING_KEY`, for public tokens and callback signatures.
+   * `true` generates one and keeps it in state. Without it they are signed
+   * with the API key.
+   */
+  signingKey?: true | Secret;
+  /**
+   * An R2 bucket for large payloads, bound as `RUNMILL_BUCKET`. Pass
+   * `payloads: { spillTo: "RUNMILL_BUCKET" }` to `createRunmill` (or to
+   * {@link engine}) to use it.
+   */
+  bucket?: Cloudflare.R2.Bucket;
+}
+
+/** What Runmill reads from a Worker's `env`, apart from its Durable Object binding. */
+export interface RunmillVariables {
+  CF_VERSION_METADATA: Cloudflare.VersionMetadataBinding;
+  RUNMILL_ENV?: string;
+  RUNMILL_API_KEY?: Secret;
+  RUNMILL_SIGNING_KEY?: Secret;
+  RUNMILL_BUCKET?: Cloudflare.R2.Bucket;
+}
+
+/** The Durable Object binding of an async Worker: the class its module exports as `Runmill`. */
+export interface RunmillEnv extends RunmillVariables {
+  RUNMILL: Cloudflare.DurableObjectLike;
+}
+
+const variables = (options: EnvOptions = {}) =>
+  Effect.gen(function* () {
+    const dev = yield* Alchemy.ALCHEMY_DEV;
+    const vars: RunmillVariables = { CF_VERSION_METADATA: Cloudflare.Workers.VersionMetadata() };
+    const environment = options.environment ?? (dev ? "development" : undefined);
+    if (environment !== undefined) vars.RUNMILL_ENV = environment;
+    const apiKey = options.apiKey ?? (dev ? undefined : yield* Alchemy.makeRandom("RunmillApiKey"));
+    if (apiKey !== undefined) vars.RUNMILL_API_KEY = apiKey;
+    if (options.signingKey !== undefined) {
+      vars.RUNMILL_SIGNING_KEY =
+        options.signingKey === true ? yield* Alchemy.makeRandom("RunmillSigningKey") : options.signingKey;
+    }
+    if (options.bucket !== undefined) vars.RUNMILL_BUCKET = options.bucket;
+    return vars;
+  });
+
+/**
+ * The `env` entries of an async Worker that exports the Runmill class from
+ * its `main` module (`export const Runmill = createRunmill(...)`): the
+ * `RUNMILL` Durable Object binding (SQLite storage, which Alchemy creates
+ * the class with), `CF_VERSION_METADATA`, and the variables
+ * {@link EnvOptions} describes.
+ */
+export const env = (options?: EnvOptions) =>
+  Effect.map(
+    variables(options),
+    (vars): RunmillEnv => ({ RUNMILL: Cloudflare.DurableObject("RUNMILL", { className: "Runmill" }), ...vars })
+  );
+
+/** `createRunmill`'s settings, except the binding and class name, which {@link engine} decides. */
+export type EngineConfig = Omit<RunmillConfig, "binding" | "className">;
+
+/** What {@link engine} returns. */
+export interface RunmillEngine {
+  /**
+   * The Runmill Durable Object, bound as `RUNMILL` and exported as
+   * `Runmill`. Yield it in the Worker's construction effect.
+   */
+  readonly durableObject: Effect.Effect<Cloudflare.DurableObject<unknown>, never, Cloudflare.Worker>;
+  /**
+   * The Worker's `env` entries: {@link env}'s, without the Durable Object
+   * binding, which yielding {@link durableObject} adds.
+   */
+  readonly env: (options?: EnvOptions) => ReturnType<typeof variables>;
+  /**
+   * `Bindings` from the Worker's environment, for `task.trigger(...)` and
+   * the token calls in the Worker's own handlers. At runtime it also loads
+   * the engine's settings into the isolate, as `createRunmill` does at the
+   * top of a plain Worker module.
+   */
+  readonly bindings: Layer.Layer<Bindings, never, WorkerEnvironment>;
+  /**
+   * Answer Runmill's mount, `/admin/runmill` (the dashboard and the API),
+   * then hand every other request to `app`, giving it {@link bindings} (so
+   * its handlers can trigger tasks). Wrap the whole app
+   * (`http.pipe(runmill.mount)`), so its middleware never sees Runmill's
+   * requests: Runmill checks its own API key.
+   */
+  readonly mount: <E, R>(
+    app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
+  ) => Effect.Effect<
+    HttpServerResponse.HttpServerResponse,
+    E,
+    Exclude<R, Bindings> | HttpServerRequest.HttpServerRequest | WorkerEnvironment
+  >;
+}
+
+/** Lifecycle handlers, which the bridge calls by name: the rest of the prototype is RPC. */
+const HANDLERS = new Set(["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"]);
+
+/** The engine class's RPC methods, which the shape must list: the bridge dispatches by name. */
+/** @internal exported for the bridge test */
+export function rpcMethods(Engine: { prototype: object }): string[] {
+  return Object.getOwnPropertyNames(Engine.prototype).filter(
+    (name) => !HANDLERS.has(name) && typeof Object.getOwnPropertyDescriptor(Engine.prototype, name)?.value === "function"
+  );
+}
+
+/**
+ * A call into the engine. A rejection (or a throw) is a defect, which the
+ * bridge rethrows as itself: the engine's own errors reach the caller as
+ * they would from a plain Durable Object, and a throwing alarm handler
+ * fails the alarm, which the platform retries. A typed failure would come
+ * back to the caller as an envelope object instead of an error.
+ */
+const call = (f: () => unknown) => Effect.promise(async () => f());
+
+/** A socket Alchemy hands a Durable Object handler: the native socket is `ws`. */
+interface AlchemySocket {
+  readonly ws: WebSocket;
+}
+
+type EngineInstance = Record<string, (...args: unknown[]) => unknown>;
+
+/** @internal exported for the bridge test: the Effect shape that forwards to a built engine. */
+export function shapeOf(engine: EngineInstance, methods: readonly string[]): Record<string, unknown> {
+  const shape: Record<string, unknown> = {
+    fetch: Effect.gen(function* () {
+      const request = yield* HttpServerRequestTag.HttpServerRequest;
+      const web = yield* Effect.orDie(HttpServerRequestTag.toWeb(request));
+      return fromWebResponse((yield* call(() => engine.fetch!(web))) as Response);
+    }),
+    alarm: (info: unknown) => call(() => engine.alarm!(info)),
+    webSocketMessage: (socket: AlchemySocket, message: unknown) => call(() => engine.webSocketMessage!(socket.ws, message)),
+    webSocketClose: (socket: AlchemySocket, code: number, reason: string, wasClean: boolean) =>
+      call(() => engine.webSocketClose!(socket.ws, code, reason, wasClean)),
+    webSocketError: (socket: AlchemySocket, error: unknown) => call(() => engine.webSocketError!(socket.ws, error)),
+  };
+  for (const name of methods) shape[name] = (...args: unknown[]) => call(() => engine[name]!(...args));
+  return shape;
+}
+
+interface Loaded {
+  readonly Engine: new (state: unknown, env: unknown) => EngineInstance;
+  readonly methods: readonly string[];
+  readonly handler: RunmillHttpHandler;
+}
+
+/**
+ * Host Runmill in an Effect-native Worker. `config` is what `createRunmill`
+ * takes, `tasks` first: Effect tasks passed through `Runmill.provide`, and
+ * core task handles. The engine is built once per isolate, when the first
+ * request or Durable Object needs it.
+ */
+export function engine(config: EngineConfig): RunmillEngine {
+  let loading: Promise<Loaded> | undefined;
+  const load = (): Promise<Loaded> =>
+    (loading ??= import("./worker").then(({ createRunmill, createRunmillHandler }) => {
+      const Engine = createRunmill(config) as unknown as Loaded["Engine"];
+      return { Engine, methods: rpcMethods(Engine), handler: createRunmillHandler() };
+    }));
+
+  const durableObject = Cloudflare.DurableObject(
+    "RUNMILL",
+    { className: "Runmill" },
+    Effect.gen(function* () {
+      const state = yield* Cloudflare.DurableObjectState;
+      return Effect.gen(function* () {
+        const workerEnv = yield* WorkerEnvironment;
+        const { Engine, methods } = yield* Effect.promise(load);
+        return shapeOf(new Engine(state.raw, workerEnv), methods);
+      });
+    })
+  );
+
+  const bindings = Layer.effect(
+    Bindings,
+    Effect.gen(function* () {
+      const workerEnv = yield* WorkerEnvironment;
+      // Alchemy's bundler folds the flag to `true` in the Worker. At plan
+      // time (Bun) it is unset: there is no engine to load, and nothing triggers.
+      if (globalThis.__ALCHEMY_RUNTIME__) yield* Effect.promise(load);
+      return { env: workerEnv };
+    })
+  );
+
+  const handler: RunmillHttpHandler = (request, workerEnv) => load().then((l) => l.handler(request, workerEnv));
+
+  return {
+    durableObject,
+    env: variables,
+    bindings,
+    mount: (app) => Effect.provide(mountHandler(handler)(app), bindings),
+  };
+}

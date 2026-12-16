@@ -10,3 +10,4 @@ apps/web/out/
 .dev.vars.*
 .env
 .env.*
+.alchemy/
