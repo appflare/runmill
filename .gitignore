@@ -7,5 +7,6 @@ dist/
 .next/
 apps/web/out/
 .dev.vars
+.dev.vars.*
 .env
 .env.*

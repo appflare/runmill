@@ -1,18 +1,17 @@
 /**
- * With no URL configured, the CLI looks for the project's dev server on the
- * ports `cf dev` (Vite, 5173) and `wrangler dev` (8787) use. These cases put
- * small servers on free ports and point the project's config at them through
- * `server.port` in vite.config.ts and `dev.port` in wrangler.jsonc, so the
- * real defaults, which another dev server on this machine may hold, are never
- * asked. One server listens on `[::1]` only, as Vite does.
+ * Which URL and key the CLI calls. With no URL set, it calls the one dev
+ * server the project's files imply: Vite (5173) when package.json lists the
+ * Cloudflare Vite plugin, Wrangler (8787) otherwise, with the port from
+ * vite.config's server.port or Wrangler's dev.port in place of the default.
+ * The cases put small servers on free ports and point those settings at
+ * them, so the real defaults, which another dev server on this machine may
+ * hold, are never called. One server listens on `[::1]` only, as Vite does.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-// @ts-expect-error the CLI ships plain ESM without type declarations
-import { isRunmillAnswer } from "../bin/local-url.mjs";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
 const servers: ReturnType<typeof Bun.serve>[] = [];
@@ -20,7 +19,7 @@ afterEach(() => {
   for (const s of servers.splice(0)) s.stop(true);
 });
 
-/** A stand-in for Runmill's handler that names itself in the runs it lists. */
+/** A stand-in for Runmill's handler whose one run is named after the server. */
 function runmillServer(label: string, opts: { hostname?: string; key?: string } = {}) {
   const hits: string[] = [];
   const server = Bun.serve({
@@ -32,27 +31,14 @@ function runmillServer(label: string, opts: { hostname?: string; key?: string } 
       if (opts.key !== undefined && req.headers.get("authorization") !== `Bearer ${opts.key}`) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
-      if (url.pathname === "/admin/runmill/api/environment") {
-        return Response.json({ name: "development", isProduction: false, storageFormat: 1 });
-      }
-      if (url.pathname === "/admin/runmill/api/runs") {
-        const at = Date.parse("2026-12-01T10:00:00.000Z");
-        return Response.json({
-          runs: [{ runId: `run_${label}`, taskId: label, status: "completed", createdAt: at, listedAt: at, updatedAt: at }],
-        });
-      }
-      return Response.json({ error: "not found" }, { status: 404 });
+      const at = Date.parse("2026-12-01T10:00:00.000Z");
+      return Response.json({
+        runs: [{ runId: `run_${label}`, taskId: label, status: "completed", createdAt: at, listedAt: at, updatedAt: at }],
+      });
     },
   });
   servers.push(server);
   return { port: server.port, hits };
-}
-
-/** A dev server hosting something else: HTML on every path. */
-function otherServer() {
-  const server = Bun.serve({ port: 0, hostname: "localhost", fetch: () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } }) });
-  servers.push(server);
-  return server.port;
 }
 
 /** A port nothing listens on. */
@@ -65,25 +51,22 @@ async function closedPort(): Promise<number> {
   });
 }
 
-function project(opts: { vite?: number; wrangler?: number; vitePlugin?: boolean; files?: Record<string, string> }) {
+function project(opts: { vitePlugin?: boolean; files?: Record<string, string> }) {
   const dir = mkdtempSync(join(tmpdir(), "runmill-local-"));
   const devDependencies = opts.vitePlugin ? { "@cloudflare/vite-plugin": "^2.0.0", cf: "^1.1.0" } : {};
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "scratch", devDependencies }));
-  if (opts.vite !== undefined) {
-    writeFileSync(join(dir, "vite.config.ts"), `export default { plugins: [], server: { port: ${opts.vite} } };\n`);
-  }
-  if (opts.wrangler !== undefined) {
-    writeFileSync(join(dir, "wrangler.jsonc"), JSON.stringify({ name: "w", dev: { port: opts.wrangler } }));
-  }
   for (const [file, content] of Object.entries(opts.files ?? {})) writeFileSync(join(dir, file), content);
   return dir;
 }
 
-async function cli(cwd: string, ...args: string[]) {
-  const env = { ...process.env };
-  delete env.RUNMILL_URL;
-  delete env.RUNMILL_API_KEY;
-  const child = Bun.spawn(["node", BIN, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+const viteConfig = (port: number) => `export default { plugins: [], server: { port: ${port} } };\n`;
+const wranglerConfig = (port: number) => JSON.stringify({ name: "w", dev: { port } });
+
+async function cli(cwd: string, args: string[], env: Record<string, string> = {}) {
+  const childEnv: Record<string, string | undefined> = { ...process.env, ...env };
+  if (!("RUNMILL_URL" in env)) delete childEnv.RUNMILL_URL;
+  if (!("RUNMILL_API_KEY" in env)) delete childEnv.RUNMILL_API_KEY;
+  const child = Bun.spawn(["node", BIN, ...args], { cwd, env: childEnv, stdout: "pipe", stderr: "pipe" });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,
     new Response(child.stdout).text(),
@@ -92,72 +75,120 @@ async function cli(cwd: string, ...args: string[]) {
   return { code, stdout, stderr };
 }
 
-describe("finding a local dev server", () => {
-  it("uses the Wrangler port in a project without the Vite plugin", async () => {
-    const wrangler = runmillServer("wrangler");
-    const dir = project({ vite: await closedPort(), wrangler: wrangler.port });
-    const { code, stdout } = await cli(dir, "runs");
-    expect(code).toBe(0);
-    expect(stdout).toContain(" wrangler ");
-  });
-
-  it("prefers the Vite port, on [::1] only, when the project uses the Vite plugin", async () => {
+describe("the URL the CLI calls with none set", () => {
+  it("is Vite's, on [::1], when package.json lists the Vite plugin, and nothing else is called", async () => {
     const vite = runmillServer("vite", { hostname: "::1" });
     const wrangler = runmillServer("wrangler");
-    const dir = project({ vite: vite.port, wrangler: wrangler.port, vitePlugin: true });
-    expect((await cli(dir, "runs")).stdout).toContain(" vite ");
-
-    // The same two servers, without the plugin: Wrangler's port comes first.
-    const plain = project({ vite: vite.port, wrangler: wrangler.port });
-    expect((await cli(plain, "runs")).stdout).toContain(" wrangler ");
-  });
-
-  it("passes over a server that is not Runmill", async () => {
-    const wrangler = runmillServer("wrangler");
-    const dir = project({ vite: otherServer(), wrangler: wrangler.port, vitePlugin: true });
-    expect((await cli(dir, "runs")).stdout).toContain(" wrangler ");
-  });
-
-  it("sends the key from .dev.vars while looking", async () => {
-    const wrangler = runmillServer("keyed", { key: "local-key" });
-    const dir = project({ vite: await closedPort(), wrangler: wrangler.port, files: { ".dev.vars": "RUNMILL_API_KEY=local-key\n" } });
-    const { code, stdout } = await cli(dir, "runs");
+    const dir = project({
+      vitePlugin: true,
+      files: { "vite.config.ts": viteConfig(vite.port), "wrangler.jsonc": wranglerConfig(wrangler.port) },
+    });
+    const { code, stdout } = await cli(dir, ["runs"]);
     expect(code).toBe(0);
-    expect(stdout).toContain(" keyed ");
+    expect(stdout).toContain(" vite ");
+    expect(wrangler.hits).toEqual([]);
   });
 
-  it("names cf dev, wrangler dev and every URL it tried when nothing answers", async () => {
-    const [vite, wrangler] = [await closedPort(), await closedPort()];
-    const dir = project({ vite, wrangler, vitePlugin: true });
+  it("is Wrangler's without the Vite plugin", async () => {
+    const vite = runmillServer("vite");
+    const wrangler = runmillServer("wrangler");
+    const dir = project({
+      files: { "vite.config.ts": viteConfig(vite.port), "wrangler.jsonc": wranglerConfig(wrangler.port) },
+    });
+    expect((await cli(dir, ["runs"])).stdout).toContain(" wrangler ");
+    expect(vite.hits).toEqual([]);
+  });
+
+  it("ignores a port in a commented-out line", async () => {
+    const real = runmillServer("real");
+    const dir = project({
+      vitePlugin: true,
+      files: {
+        "vite.config.ts": `export default {\n  // server: { port: 1111 },\n  /* server: { port: 2222 } */\n  server: { port: ${real.port} },\n};\n`,
+      },
+    });
+    expect((await cli(dir, ["runs"])).stdout).toContain(" real ");
+
+    const jsonc = project({
+      files: { "wrangler.jsonc": `{\n  // "dev": { "port": 1111 },\n  "dev": { "port": ${real.port} }\n}\n` },
+    });
+    expect((await cli(jsonc, ["runs"])).stdout).toContain(" real ");
+  });
+
+  it("names the URL, the file that implied it, both dev servers and RUNMILL_URL when the call fails", async () => {
+    const port = await closedPort();
+    const dir = project({ files: { "wrangler.jsonc": wranglerConfig(port) } });
     const started = Date.now();
-    const { code, stderr } = await cli(dir, "runs");
+    const { code, stderr } = await cli(dir, ["runs"]);
     expect(code).toBe(1);
-    expect(stderr).toContain(
-      `no Runmill dev server answered at http://localhost:${vite}/admin/runmill or http://localhost:${wrangler}/admin/runmill`
-    );
+    expect(stderr).toContain(`could not reach http://localhost:${port}/admin/runmill`);
+    expect(stderr).toContain("the port in wrangler.jsonc (dev.port)");
     expect(stderr).toContain("cf dev");
     expect(stderr).toContain("wrangler dev");
-    expect(Date.now() - started).toBeLessThan(5_000);
-  });
+    expect(stderr).toContain("RUNMILL_URL");
+    expect(Date.now() - started).toBeLessThan(3_000);
 
-  it("does not look when .env.local sets RUNMILL_URL", async () => {
-    const configured = runmillServer("configured");
-    const probed = runmillServer("probed");
+    const plain = project({ vitePlugin: true });
+    expect((await cli(plain, ["runs"], { RUNMILL_URL: `http://localhost:${port}/admin/runmill` })).stderr).toContain(
+      "(RUNMILL_URL in the environment)"
+    );
+  });
+});
+
+describe("what takes precedence", () => {
+  it("--url, then RUNMILL_URL in the environment, then the files, then the project's dev server", async () => {
+    const flag = runmillServer("flag");
+    const envVar = runmillServer("envvar");
+    const file = runmillServer("file");
+    const derived = runmillServer("derived");
+    const url = (s: { port: number }) => `http://localhost:${s.port}/admin/runmill`;
     const dir = project({
-      wrangler: probed.port,
-      files: { ".env.local": `RUNMILL_URL=http://localhost:${configured.port}/admin/runmill\n` },
+      files: { ".env.local": `RUNMILL_URL=${url(file)}\n`, "wrangler.jsonc": wranglerConfig(derived.port) },
     });
-    expect((await cli(dir, "runs")).stdout).toContain(" configured ");
-    expect(probed.hits).toEqual([]);
+    expect((await cli(dir, ["runs", "--url", url(flag)], { RUNMILL_URL: url(envVar) })).stdout).toContain(" flag ");
+    expect((await cli(dir, ["runs"], { RUNMILL_URL: url(envVar) })).stdout).toContain(" envvar ");
+    expect((await cli(dir, ["runs"])).stdout).toContain(" file ");
+    expect(derived.hits).toEqual([]);
   });
 
-  it("counts only answers Runmill's handler gives as Runmill", () => {
-    expect(isRunmillAnswer(200, { name: "development", isProduction: false, storageFormat: 1 })).toBe(true);
-    expect(isRunmillAnswer(401, { error: "unauthorized" })).toBe(true);
-    expect(isRunmillAnswer(403, { error: "RUNMILL_API_KEY is not set. The API is locked in production." })).toBe(true);
-    expect(isRunmillAnswer(500, { error: 'missing DO binding "RUNMILL"' })).toBe(true);
-    expect(isRunmillAnswer(200, { name: "x" })).toBe(false);
-    expect(isRunmillAnswer(404, { error: "not found" })).toBe(false);
-    expect(isRunmillAnswer(200, undefined)).toBe(false);
+  it("reads .dev.vars over every .env file, and .env.local over .env", async () => {
+    const server = runmillServer("keyed", { key: "dev-vars-key" });
+    const dir = project({
+      files: {
+        "wrangler.jsonc": wranglerConfig(server.port),
+        ".dev.vars": "RUNMILL_API_KEY=dev-vars-key\n",
+        ".env.local": "RUNMILL_API_KEY=env-local-key\n",
+        ".env": "RUNMILL_API_KEY=env-key\n",
+      },
+    });
+    expect((await cli(dir, ["runs"])).stdout).toContain(" keyed ");
+
+    const envOnly = runmillServer("envlocal", { key: "env-local-key" });
+    const noDevVars = project({
+      files: {
+        "wrangler.jsonc": wranglerConfig(envOnly.port),
+        ".env.local": "RUNMILL_API_KEY=env-local-key\n",
+        ".env": "RUNMILL_API_KEY=env-key\n",
+      },
+    });
+    expect((await cli(noDevVars, ["runs"])).stdout).toContain(" envlocal ");
+  });
+
+  it("reads .dev.vars.development in place of .dev.vars", async () => {
+    const server = runmillServer("devmode", { key: "mode-key" });
+    const dir = project({
+      files: {
+        "wrangler.jsonc": wranglerConfig(server.port),
+        ".dev.vars.development": "RUNMILL_API_KEY=mode-key\n",
+        ".dev.vars": "RUNMILL_API_KEY=plain-key\n",
+      },
+    });
+    expect((await cli(dir, ["runs"])).stdout).toContain(" devmode ");
+  });
+
+  it("takes --key over the files", async () => {
+    const server = runmillServer("flagkey", { key: "flag-key" });
+    const dir = project({ files: { "wrangler.jsonc": wranglerConfig(server.port), ".dev.vars": "RUNMILL_API_KEY=other\n" } });
+    expect((await cli(dir, ["runs", "--key", "flag-key"])).stdout).toContain(" flagkey ");
   });
 });

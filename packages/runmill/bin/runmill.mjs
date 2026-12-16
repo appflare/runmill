@@ -19,7 +19,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
-import { findLocalServer, localCandidates, localPort, MOUNT, wranglerFiles } from "./local-url.mjs";
+import { localPort, MOUNT, projectDevServer, usesVitePlugin, wranglerFiles } from "./local-url.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -53,44 +53,51 @@ function parseFlags(rest) {
 // Environment and connection settings
 
 /**
- * Variables from the files a local dev server reads, first file first. The
- * Cloudflare Vite plugin (under `cf dev` in development mode) reads
- * `.env.development.local` over `.env.development` over `.env.local` over
- * `.env`, and `.dev.vars.development` in place of `.dev.vars`; Wrangler reads
- * `.dev.vars`.
+ * The files a local dev server reads variables from, in the order the
+ * Worker sees them win: `.dev.vars` (or `.dev.vars.development`, which `cf
+ * dev` reads in its place in development mode) over every `.env` file, then
+ * `.env.development.local`, `.env.development`, `.env.local` and `.env`.
+ * Wrangler reads the `.env` files only when there is no `.dev.vars`; the
+ * Cloudflare Vite plugin reads both groups and lets `.dev.vars` win.
  */
+const dotenvFiles = () => [
+  existsSync(".dev.vars.development") ? ".dev.vars.development" : ".dev.vars",
+  ".env.development.local",
+  ".env.development",
+  ".env.local",
+  ".env",
+];
+
+/** Each variable with the file it came from, the first file to set it winning. */
 function readDotEnv() {
   const vars = {};
-  const devVars = existsSync(".dev.vars.development") ? ".dev.vars.development" : ".dev.vars";
-  for (const file of [".env.development.local", ".env.development", ".env.local", ".env", devVars]) {
+  for (const file of dotenvFiles()) {
     if (!existsSync(file)) continue;
     for (const line of readFileSync(file, "utf8").split("\n")) {
       const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
-      if (m) vars[m[1]] ??= m[2].replace(/^["']|["']$/g, "");
+      if (m) vars[m[1]] ??= { value: m[2].replace(/^["']|["']$/g, ""), file };
     }
   }
   return vars;
 }
 
 /**
- * The URL and key to call. With no URL configured, the CLI looks for the
- * project's own dev server on the local ports `cf dev` and `wrangler dev`
- * use (see local-url.mjs).
+ * The URL and key to call, and where the URL came from: `--url`, then
+ * RUNMILL_URL in the environment, then in a dev server's variable files,
+ * then the URL the project's own dev server serves at (see local-url.mjs).
  */
-async function connection(flags) {
+function connection(flags) {
   const dotenv = readDotEnv();
-  const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY;
-  const configured = flags.url ?? process.env.RUNMILL_URL ?? dotenv.RUNMILL_URL;
-  if (configured !== undefined) return { url: String(configured).replace(/\/+$/, ""), key };
-  const candidates = localCandidates();
-  const url = await findLocalServer(candidates, key);
-  if (url === undefined) {
-    fail(
-      `no Runmill dev server answered at ${candidates.join(" or ")}. ` +
-        `Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.`
-    );
-  }
-  return { url, key };
+  const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY?.value;
+  const [url, reason] =
+    flags.url !== undefined
+      ? [flags.url, "--url"]
+      : process.env.RUNMILL_URL !== undefined
+        ? [process.env.RUNMILL_URL, "RUNMILL_URL in the environment"]
+        : dotenv.RUNMILL_URL !== undefined
+          ? [dotenv.RUNMILL_URL.value, `RUNMILL_URL in ${dotenv.RUNMILL_URL.file}`]
+          : (({ url, reason }) => [url, `no URL is set, and ${reason}`])(projectDevServer());
+  return { url: String(url).replace(/\/+$/, ""), key, reason };
 }
 
 async function api(conn, path, init) {
@@ -101,7 +108,8 @@ async function api(conn, path, init) {
     res = await fetch(`${conn.url}${path}`, { ...init, headers });
   } catch (err) {
     fail(
-      `could not reach ${conn.url}. Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
+      `could not reach ${conn.url} (${conn.reason}).\n` +
+        `Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
     );
   }
   const body = await res.json().catch(() => ({}));
@@ -477,7 +485,7 @@ async function triggerCommand(rest) {
       fail(`--payload is not valid JSON: ${flags.payload}`);
     }
   }
-  const conn = await connection(flags);
+  const conn = connection(flags);
   const body = await api(conn, `/api/tasks/${encodeURIComponent(taskId)}/trigger`, {
     method: "POST",
     body: JSON.stringify({
@@ -494,7 +502,7 @@ async function triggerCommand(rest) {
 
 async function runsCommand(rest) {
   const { flags } = parseFlags(rest);
-  const conn = await connection(flags);
+  const conn = connection(flags);
   let qs;
   try {
     qs = runsQuery(flags);
@@ -522,7 +530,7 @@ async function traceCommand(rest) {
   const { flags, positional } = parseFlags(rest);
   const runId = positional[0];
   if (!runId) fail(`usage: runmill trace <run-id> [--logs 100] [--url <url>] [--key <key>]`);
-  const conn = await connection(flags);
+  const conn = connection(flags);
   const qs = flags.logs !== undefined ? `?logs=${encodeURIComponent(flags.logs)}` : "";
   const { trace } = await api(conn, `/api/runs/${encodeURIComponent(runId)}/trace${qs}`);
   console.log(formatTrace(trace));
@@ -531,7 +539,7 @@ async function traceCommand(rest) {
 async function queuesCommand(rest) {
   const { flags, positional } = parseFlags(rest);
   const action = positional[0];
-  const conn = await connection(flags);
+  const conn = connection(flags);
 
   if (action === "pause" || action === "resume") {
     const name = positional[1];
@@ -565,7 +573,7 @@ async function cancelCommand(rest) {
   const { flags, positional } = parseFlags(rest);
   const runId = positional[0];
   if (!runId) fail(`usage: runmill cancel <run-id> [--url <url>] [--key <key>]`);
-  const conn = await connection(flags);
+  const conn = connection(flags);
   const body = await api(conn, `/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
   console.log(body.canceled ? `canceled ${runId}` : `${runId} already finished`);
 }
@@ -588,7 +596,7 @@ async function replayCommand(rest) {
     }
     body = JSON.stringify({ payload });
   }
-  const conn = await connection(flags);
+  const conn = connection(flags);
   const result = await api(conn, `/api/runs/${encodeURIComponent(runId)}/replay`, {
     method: "POST",
     body,
@@ -618,7 +626,7 @@ async function preflightCommand(rest) {
   if (flags.task !== undefined && tasks.length === 0) {
     fail("usage: runmill preflight [--task <id>]... [--json] [--fail-on-runs]");
   }
-  const conn = await connection(flags);
+  const conn = connection(flags);
   const pages = [];
   let cursor;
   do {
@@ -684,12 +692,12 @@ Usage:
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
 RUNMILL_API_KEY from the process environment, then from the files a local dev
-server reads: .env.development.local, .env.development, .env.local, .env, and
-.dev.vars.development or .dev.vars. With no URL set, the CLI looks for a local
-dev server at /admin/runmill on port 5173 (cf dev with the Cloudflare Vite
-plugin, or vite) and 8787 (wrangler dev, or cf dev on Wrangler's bundler),
-trying first the one the project uses, and a port set in vite.config server.port
-or Wrangler's dev.port in place of the default.
+server reads: .dev.vars (or .dev.vars.development), .env.development.local,
+.env.development, .env.local and .env, the first that sets one winning. With
+no URL set, the CLI calls the dev server the project's files imply, at
+/admin/runmill: port 5173 when package.json lists @cloudflare/vite-plugin
+(cf dev runs Vite), else 8787 (wrangler dev, or cf dev on Wrangler's bundler),
+or the port in vite.config's server.port or Wrangler's dev.port.
 `;
 
 switch (command) {
