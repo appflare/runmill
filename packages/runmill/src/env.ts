@@ -3,6 +3,7 @@
  * `WORKERS_CI_BRANCH`, which Cloudflare Workers Builds provides. The fallback
  * is `"production"`.
  */
+import { findRunmillNamespace, missingNamespaceMessage as engineMissingNamespaceMessage } from "@runmill/engine";
 import { sdkConfig } from "./config";
 import { ambientContext } from "./context";
 
@@ -38,32 +39,25 @@ export function registerWorkerExports(
 
 /**
  * The Runmill Durable Object namespace: `env[binding]` when the Worker binds
- * it, which is every Wrangler setup, otherwise the class this Worker exports
- * under `className`, as `ctx.exports` holds it. A `cf` project declares the
- * class in `worker.exports` and needs no binding; a named binding to its own
- * Worker would reach the deployed namespace even from a Preview.
+ * it, which is every Wrangler setup, otherwise the namespace this Worker
+ * exports under `className`, as `ctx.exports` holds it. See
+ * `findRunmillNamespace` in the engine, which the class itself uses.
  */
 export function runmillNamespace(vars: Record<string, unknown> | undefined): DurableObjectNamespace | undefined {
   const { binding, className } = sdkConfig();
-  const bound = vars?.[binding];
-  if (bound) return bound as DurableObjectNamespace;
-  let own: unknown;
+  let exports: Record<string, unknown> | undefined;
   try {
-    own = workerExports?.()?.[className];
+    exports = workerExports?.();
   } catch {
-    own = undefined;
+    exports = undefined;
   }
-  return (own ?? undefined) as DurableObjectNamespace | undefined;
+  return findRunmillNamespace(vars, exports, { binding, className });
 }
 
 /** What to say when {@link runmillNamespace} finds nothing. */
 export function missingNamespaceMessage(): string {
   const { binding, className } = sdkConfig();
-  return (
-    `missing DO namespace: env has no "${binding}" binding and the Worker exports no "${className}" ` +
-    `class through ctx.exports. Bind the class as ${binding}, or export it as ${className} from the ` +
-    `Worker's entry with a compatibility date of 2025-11-17 or later (or the enable_ctx_exports flag)`
-  );
+  return engineMissingNamespaceMessage({ binding, className });
 }
 
 /**

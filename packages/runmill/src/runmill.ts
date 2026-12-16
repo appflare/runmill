@@ -46,8 +46,11 @@ export interface RunmillConfig {
   binding?: string;
   /**
    * The name the Worker's entry module exports this class under. Defaults to
-   * `"Runmill"`. Read only when `env` has no `binding`; `ctx.exports` needs a
-   * compatibility date of 2025-11-17 or later.
+   * `"Runmill"` when `binding` is not given either. With `binding` alone
+   * there is no fallback, since `Runmill` may be another class: a second
+   * Runmill in a `cf` Worker passes its own `className`. Read only when `env`
+   * has no `binding`; `ctx.exports` needs a compatibility date of 2025-11-17
+   * or later.
    */
   className?: string;
   /**
@@ -147,7 +150,9 @@ export interface RunmillConfig {
  */
 export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClass<Env> {
   const binding = config.binding ?? "RUNMILL";
-  const className = config.className ?? "Runmill";
+  // A binding named without a class gets no fallback to ctx.exports: the
+  // default export may be another Runmill class in the same Worker.
+  const className = config.className ?? (config.binding === undefined ? "Runmill" : undefined);
   // Validate before anything registers, so a rejected config leaves no
   // partially registered deployment behind.
   const payloads =

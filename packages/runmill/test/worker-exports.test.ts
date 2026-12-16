@@ -9,14 +9,18 @@
 import { env } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
 import { runs } from "../src/index";
+import { createRunmill } from "../src/runmill";
+import { configureSdk, sdkConfig } from "../src/config";
 import { registerWorkerExports, runmillNamespace } from "../src/env";
 import { sendReceipt } from "./fixtures/worker";
 
 const pool = env as unknown as Record<string, unknown>;
 const restore = registerWorkerExports(undefined);
 registerWorkerExports(restore);
+const saved = sdkConfig();
 afterEach(() => {
   registerWorkerExports(restore);
+  configureSdk(saved);
 });
 
 describe("finding the Runmill namespace", () => {
@@ -42,7 +46,27 @@ describe("finding the Runmill namespace", () => {
     registerWorkerExports(() => ({}));
     expect(runmillNamespace(unbound)).toBeUndefined();
     await expect(runs.list({ env: unbound })).rejects.toThrow(
-      /no "RUNMILL" binding and the Worker exports no "Runmill" class through ctx\.exports.*2025-11-17/
+      /no "RUNMILL" binding and ctx\.exports has no "Runmill" namespace\. Under cf, declare the class in cloudflare\.config\.ts's worker\.exports through runmill\/cf.*2025-11-17.*under Wrangler, bind the class as RUNMILL/
     );
+  });
+
+  it("does not take an exported class without storage for a namespace", async () => {
+    // What ctx.exports holds for a class exported from the entry but not
+    // declared with storage: a DurableObjectClass, truthy, with no idFromName.
+    const { RUNMILL: _bound, ...unbound } = pool;
+    class Runmill {}
+    registerWorkerExports(() => ({ Runmill }));
+    expect(runmillNamespace(unbound)).toBeUndefined();
+    await expect(runs.list({ env: unbound })).rejects.toThrow(/missing DO namespace.*Under cf, declare the class/);
+  });
+
+  it("does not fall back to the default export for a binding named without a class", async () => {
+    const { RUNMILL, ...unbound } = pool;
+    registerWorkerExports(() => ({ Runmill: RUNMILL }));
+    // A second Runmill class with its own binding and no className.
+    createRunmill({ tasks: [], binding: "OTHER" });
+    expect(sdkConfig().className).toBeUndefined();
+    expect(runmillNamespace(unbound)).toBeUndefined();
+    await expect(runs.list({ env: unbound })).rejects.toThrow(/no "OTHER" binding\. Under cf, pass className/);
   });
 });
