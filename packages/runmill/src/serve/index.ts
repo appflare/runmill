@@ -28,7 +28,7 @@ import type { TaskHandle } from "../task";
 import { passLinks, residentBudget } from "./host";
 import { buildManifest, collectTasks } from "./manifest";
 
-export const SDK_VERSION = "runmill@0.0.0";
+export const SDK_VERSION = "runmill@0.1.0-alpha.0";
 
 export interface ServeOptions<Env = Record<string, unknown>> {
   /** Task handles, as an array or a module namespace such as `import * as jobs`. */

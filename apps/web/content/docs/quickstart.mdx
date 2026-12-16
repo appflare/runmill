@@ -6,7 +6,7 @@ description: Install Runmill, configure your Worker, and trigger a durable task.
 ## Install
 
 ```bash
-npm install runmill
+npm install runmill@next
 ```
 
 ## Initialize
@@ -37,7 +37,8 @@ The version metadata binding lets each run record which deployed version of
 your Worker it ran on. See [Deploying](/docs/guides/deploy#deploying-under-running-runs).
 
 The CLI edits `wrangler.jsonc` or `wrangler.json` in place and creates
-`wrangler.jsonc` if neither file exists. If the existing JSON config contains
+`wrangler.jsonc` if neither file exists, with `main` set to `src/worker.ts`
+(`worker.ts` in a project with no `src` directory). If the existing JSON config contains
 comments, the CLI leaves it alone and writes the merged result to
 `wrangler.runmill.jsonc`. Review that file and apply its changes to your
 config. For `wrangler.toml`, the CLI prints the TOML entries for you to add.
@@ -128,8 +129,12 @@ npx wrangler types
 ## Run it
 
 ```bash
+echo "RUNMILL_ENV=dev" >> .dev.vars
 npx wrangler dev
 ```
+
+The first line names your local environment. Without it the environment is
+`"production"`, where the API stays locked until you set an admin key.
 
 Open the dashboard at [http://localhost:8787/admin/runmill](http://localhost:8787/admin/runmill).
 The local Worker runs tasks, steps, waits, and WebSocket subscriptions. You can

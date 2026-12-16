@@ -14,7 +14,7 @@ Runmill is a preview. Its APIs may change before 1.0.
 ## Install
 
 ```sh
-npm install runmill
+npm install runmill@next
 npx runmill init
 ```
 

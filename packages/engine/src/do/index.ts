@@ -4,5 +4,5 @@
  * package index stays free of it so task code, the replay executor, and the
  * app-side pass runner load in Node.js and the edge runtimes alike.
  */
-export { defineRunmill } from "./runmill";
+export { defineRunmill, type RunmillClass } from "./runmill";
 export { DO_MIGRATIONS } from "./schema";

@@ -1,4 +1,4 @@
-import { defineRunmill } from "@runmill/engine/do";
+import { defineRunmill, type RunmillClass } from "@runmill/engine/do";
 import {
   EngineError,
   parseDuration,
@@ -29,6 +29,8 @@ import { resolvePayloadSettings, type PayloadSettings } from "./payloads";
 import { registerTasks } from "./registry";
 import { ScheduleHandle, registerSchedules } from "./schedule";
 import type { TaskHandle } from "./task";
+
+export type { RunmillClass };
 
 export interface RunmillConfig {
   /**
@@ -133,7 +135,7 @@ export interface RunmillConfig {
  *
  *   export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv] });
  */
-export function createRunmill<Env = unknown>(config: RunmillConfig) {
+export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClass<Env> {
   const binding = config.binding ?? "RUNMILL";
   // Validate before anything registers, so a rejected config leaves no
   // partially registered deployment behind.
