@@ -61,6 +61,9 @@ export {
 export {
   serializeError,
   deserializeError,
+  withErrorDetail,
+  errorDetailOf,
+  MAX_ERROR_DETAIL,
   type SerializedError,
 } from "./serialize";
 export { retryDOCall, isOverloadedDOError, isRetryableDOError } from "./retry-call";
