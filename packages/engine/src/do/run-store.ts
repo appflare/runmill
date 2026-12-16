@@ -883,7 +883,7 @@ export class RunMemoStore implements MemoStore {
       row.status === e.status &&
       row.attempts === e.attempts &&
       (row.result === undefined ? undefined : fromUtf8(row.result)) === e.result &&
-      JSON.stringify(row.error) === JSON.stringify(withoutDetail(e.error)) &&
+      JSON.stringify(row.error) === JSON.stringify(e.error) &&
       row.resumeAt === e.resumeAt &&
       (row.aborted === true) === !!e.aborted &&
       (span === undefined || JSON.stringify(row.span) === JSON.stringify(span))
