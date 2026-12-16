@@ -17,23 +17,33 @@ export const PassStateKey: unique symbol = Symbol.for("runmill/effect/PassState"
 /**
  * Engine calls of one pass, one at a time. The engine runs one step at a
  * time and drops the result of a step that was running when a wait parked,
- * so a step holds the lock until its result has reached the fiber that
- * called it, and a wait holds it only while the engine takes the call.
- * Waiters are served first come, first served. Plain JavaScript rather than
+ * so every call holds the lock until its result has reached the fiber that
+ * called it: a step, and a wait too, which an app host can keep resident
+ * for a few seconds instead of parking it at once.
+ * Waiters are served first come, first served, except that a wait lets
+ * any other call waiting for its turn go first. Plain JavaScript rather than
  * an Effect `Semaphore`: a step whose caller is interrupted keeps the engine
  * busy until its callback settles, so the release belongs to the engine's
  * promise, not to a fiber.
  */
 export class PassLock {
   #held = false;
+  #open = false;
   readonly #queue: LockTicket[] = [];
 
-  /** `onContended` runs each time a call has to wait its turn. */
-  constructor(private readonly onContended?: () => void) {}
+  /**
+   * Grant every turn, waiting or to come: for a pass that is over, whose
+   * engine call may never settle (a parked wait, a step retried later), so
+   * each waiter goes on and finds the pass over.
+   */
+  open(): void {
+    this.#open = true;
+    for (let next = this.#queue.shift(); next; next = this.#queue.shift()) next.grant?.();
+  }
 
-  /** A ticket for one turn at the lock. */
-  ticket(): LockTicket {
-    return { granted: false, released: false, grant: undefined };
+  /** A ticket for one turn at the lock; `wait` for a wait (see `release`). */
+  ticket(wait = false): LockTicket {
+    return { wait, granted: false, released: false, grant: undefined };
   }
 
   /**
@@ -43,13 +53,12 @@ export class PassLock {
    */
   acquire(ticket: LockTicket): Effect.Effect<void> {
     return Effect.callback<void>((resume) => {
-      if (!this.#held) {
+      if (!this.#held || this.#open) {
         this.#held = true;
         ticket.granted = true;
         resume(Effect.void);
         return;
       }
-      this.onContended?.();
       ticket.grant = () => {
         ticket.granted = true;
         resume(Effect.void);
@@ -66,7 +75,12 @@ export class PassLock {
   release(ticket: LockTicket): void {
     if (!ticket.granted || ticket.released) return;
     ticket.released = true;
-    const next = this.#queue.shift();
+    if (this.#open) return;
+    // A wait that parks ends the pass for every branch: let the calls
+    // queued beside it run first, so a branch whose wait is over goes on
+    // to its next step before another branch parks the run.
+    const at = this.#queue.findIndex((t) => !t.wait);
+    const next = this.#queue.splice(at >= 0 ? at : 0, 1)[0];
     if (next) next.grant?.();
     else this.#held = false;
   }
@@ -74,6 +88,7 @@ export class PassLock {
 
 /** One turn at a `PassLock`. */
 export interface LockTicket {
+  readonly wait: boolean;
   granted: boolean;
   released: boolean;
   grant: (() => void) | undefined;
@@ -102,6 +117,14 @@ export interface PassState {
    * a second call under the same id dies (see `engineCall`).
    */
   readonly inFlight: Set<string>;
+  /**
+   * Engine calls of this pass whose result has not yet reached their
+   * caller. Shared by reference with every step's state. A call entered
+   * while one is pending is concurrent code (see `engineCall`).
+   */
+  readonly calls: { pending: number };
+  /** Marks the pass concurrent for the executor (see `markConcurrentOf`). */
+  readonly markConcurrent: () => void;
 }
 
 /** What a task body sees of its run. */

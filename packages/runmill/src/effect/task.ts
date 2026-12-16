@@ -196,7 +196,6 @@ export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
                 ...([encoded, { idempotencyKey: opts.idempotencyKey }] as PayloadArgs<unknown, [opts?: TriggerAndWaitOptions]>)
               )
             ) as Promise<ChildOutcome<unknown>>,
-          "settle"
         ).pipe(
           Effect.catch(failTrigger),
           Effect.flatMap((outcome): Effect.Effect<A, ChildRunFailed> =>
@@ -462,7 +461,7 @@ export const batch = {
             ).pipe(Effect.catch(failTrigger));
           }
           return Effect.flatMap(outsideStep(current.value[PassStateKey], "Runmill.batch.trigger"), (state) =>
-            engineCall(state, "batch.trigger", () => withTaskContext(state.ctx, () => coreBatch.trigger(members)), "settle").pipe(
+            engineCall(state, "batch.trigger", () => withTaskContext(state.ctx, () => coreBatch.trigger(members))).pipe(
               Effect.catch(failTrigger)
             )
           );
@@ -480,7 +479,7 @@ export const batch = {
   ): Effect.Effect<BatchResult<OutputOfBound<Items>>, TriggerError, CurrentRun> =>
     Effect.flatMap(bodyState("Runmill.batch.triggerAndWait"), (state) =>
       Effect.flatMap(coreMembers(items), (members) =>
-        engineCall(state, "batch.triggerAndWait", () => withTaskContext(state.ctx, () => coreBatch.triggerAndWait(members)), "settle").pipe(
+        engineCall(state, "batch.triggerAndWait", () => withTaskContext(state.ctx, () => coreBatch.triggerAndWait(members))).pipe(
           Effect.catch(failTrigger),
           Effect.map(
             (result): BatchResult<OutputOfBound<Items>> => ({

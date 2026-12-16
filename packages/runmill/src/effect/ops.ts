@@ -94,9 +94,7 @@ type FailureRecord =
   /** A primitive or an array of plain data, as it is. */
   | { kind: "value"; value: unknown }
   /** An object restored by its `_tag`, name, message and fields. */
-  | { kind: "structural"; tag?: string; name: string; message: string; fields: Record<string, unknown> }
-  /** Too large to keep: restored as `StepFailed`. */
-  | { kind: "oversize"; name: string; message: string };
+  | { kind: "structural"; tag?: string; name: string; message: string; fields: Record<string, unknown> };
 
 /** Thrown into an attempt that ran past its `timeout`. */
 class StepTimeoutError extends Error {
@@ -154,7 +152,7 @@ export const step = <A, E = never, R = never, SA = A, SE = E>(
           throw err;
         }
       };
-      return engineCall(state, `Runmill.step("${id}")`, run, "settle", `step:${id}`).pipe(
+      return engineCall(state, `Runmill.step("${id}")`, run, { sameId: `step:${id}` }).pipe(
         Effect.catch((err) => Effect.die(err)),
         Effect.flatMap((outcome): Effect.Effect<A, E | StepFailed> => {
           switch (outcome.type) {
@@ -246,17 +244,19 @@ function attemptCallback(
 
 const isObject = (v: unknown): v is object => v !== null && (typeof v === "object" || typeof v === "function");
 
-/** `err` carrying `record` for the engine to store, or a note that it was too large. */
+/**
+ * `err` carrying `record` for the engine to store, or `err` alone when the
+ * record is over the engine's limit: an exhausted step then fails with
+ * `StepFailed`, as one with no record does.
+ */
 function carrying(state: PassState, id: string, err: Error, record: FailureRecord): Error {
-  let detail = superjson.stringify(record);
-  if (detail.length > MAX_ERROR_DETAIL) {
-    state.body.logger.warn(
-      `step "${id}" failed with a value of ${detail.length} characters stored, over the ${MAX_ERROR_DETAIL} ` +
-        `a step's error keeps: if the step is exhausted it fails with StepFailed instead of the value`
-    );
-    detail = superjson.stringify({ kind: "oversize", name: err.name, message: err.message } satisfies FailureRecord);
-  }
-  return withErrorDetail(err, detail);
+  const detail = superjson.stringify(record);
+  if (detail.length <= MAX_ERROR_DETAIL) return withErrorDetail(err, detail);
+  state.body.logger.warn(
+    `step "${id}" failed with a value of ${detail.length} characters stored, over the ${MAX_ERROR_DETAIL} ` +
+      `a step's error keeps: if the step is exhausted it fails with StepFailed instead of the value`
+  );
+  return err;
 }
 
 /** The record an exhausted step's stored error carries, if any. */
@@ -338,7 +338,7 @@ function failureRecord(
 
 /**
  * The failure a record restores: the typed failure, or `StepFailed` for a
- * defect, an oversize record, or a stored error with no record (a step that
+ * defect, a record too large to keep, or a stored error with no record (a step that
  * failed before records were kept, or with a value its schema no longer
  * decodes).
  */
@@ -368,24 +368,64 @@ function restoreFailure(
   return new StepFailed({ stepId: id, attempts: stepError.attempts, error: errorInfoOf(stepError.cause) });
 }
 
+/** Options of `sleep` and `sleepUntil`. */
+export interface SleepOptions {
+  /**
+   * Names the sleep in place of its position among the body's sleeps. A
+   * sleep in a branch that runs beside others needs one, unique in the run
+   * body: branches can reach their sleeps in another order on the next pass
+   * and would take each other's wake times. A sleep without an id entered
+   * while another call of the pass is pending dies saying so.
+   */
+  readonly id?: string | undefined;
+}
+
 /**
  * Park the run for `duration`: an Effect `Duration.Input` or a Runmill
  * duration string (`"2 days"`). The run releases its queue slot and the
  * pass ends; the next pass replays to here and goes on.
  */
-export const sleep = (duration: DurationLike): Effect.Effect<void, never, CurrentRun> =>
+export const sleep = (duration: DurationLike, options: SleepOptions = {}): Effect.Effect<void, never, CurrentRun> =>
   Effect.flatMap(bodyState("Runmill.sleep"), (state) =>
     Effect.flatMap(
       Effect.try({ try: () => toMillis(duration), catch: (e) => e }).pipe(Effect.orDie),
-      (ms) => engineCall(state, "sleep", () => state.body.wait.for(ms), "call").pipe(Effect.orDie, Effect.asVoid)
+      (ms) =>
+        engineCall(
+          state,
+          `Runmill.sleep${options.id === undefined ? "" : ` "${options.id}"`}`,
+          () => state.body.wait.for(ms, { id: options.id }),
+          waitIdentity("sleep", "Runmill.sleep", options.id, `Runmill.sleep("7 days", { id: "remind-customer" })`)
+        ).pipe(Effect.orDie, Effect.asVoid)
     )
   );
 
-/** Park the run until `at`. */
-export const sleepUntil = (at: Date | DateTime.DateTime): Effect.Effect<void, never, CurrentRun> =>
+/** Park the run until `at`. See `sleep` for `id`. */
+export const sleepUntil = (at: Date | DateTime.DateTime, options: SleepOptions = {}): Effect.Effect<void, never, CurrentRun> =>
   Effect.flatMap(bodyState("Runmill.sleepUntil"), (state) =>
-    engineCall(state, "sleepUntil", () => state.body.wait.until(toDate(at)), "call").pipe(Effect.orDie, Effect.asVoid)
+    engineCall(
+      state,
+      `Runmill.sleepUntil${options.id === undefined ? "" : ` "${options.id}"`}`,
+      () => state.body.wait.until(toDate(at), { id: options.id }),
+      waitIdentity("sleep", "Runmill.sleepUntil", options.id, `Runmill.sleepUntil(deadline, { id: "renewal-deadline" })`)
+    ).pipe(Effect.orDie, Effect.asVoid)
   );
+
+/**
+ * How `engineCall` guards a wait: one with an id may not run beside another
+ * with the same id; one without dies when entered beside any other call.
+ */
+function waitIdentity(kind: "sleep" | "token", what: string, id: string | undefined, example: string) {
+  if (id !== undefined) return { wait: true, sameId: `${kind}:${id}` };
+  return {
+    wait: true,
+    orderOnly:
+      `${what} without an id was called while another call of this pass is pending: it runs in a ` +
+      `concurrent branch. A wait without an id is known only by its position among the body's waits, ` +
+      `and concurrent branches can reach their waits in another order on the next pass, taking each ` +
+      `other's wake times or completions. Give every wait in a concurrent branch an id, unique in the ` +
+      `run body: ${example}.`,
+  };
+}
 
 /** Options of `waitForToken`. A `WaitToken` from `createToken` is one. */
 export interface WaitForTokenOptions<A = unknown> {
@@ -413,9 +453,9 @@ export const waitForToken = <A = unknown>(
     const timeout = options.timeout === undefined ? undefined : toMillis(options.timeout);
     return engineCall(
       state,
-      `waitForToken${options.id ? ` "${options.id}"` : ""}`,
+      `Runmill.waitForToken${options.id ? ` "${options.id}"` : ""}`,
       () => state.body.wait.forToken({ id: options.id, timeout }),
-      "call"
+      waitIdentity("token", "Runmill.waitForToken", options.id, `Runmill.waitForToken({ id: "approval-42" })`)
     ).pipe(
       Effect.catch((err) => {
         if (!(err instanceof WaitpointTimeoutError)) return Effect.die(err);
@@ -466,7 +506,7 @@ export const createToken = (
         }
         // Its generated id is stored in a step under one id for every such
         // call, told apart by order: one at a time, like a step.
-        return engineCall(state, "Runmill.createToken (without an id)", call, "settle", "$createToken").pipe(
+        return engineCall(state, "Runmill.createToken (without an id)", call, { sameId: "$createToken" }).pipe(
           Effect.mapError(runmillError)
         );
       }

@@ -4,6 +4,7 @@
  * pass and per attempt, interruption by user code and by a cancel, and
  * children waited on.
  */
+import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import { runs } from "../src/index";
 import { createTestEngine } from "../src/test";
@@ -15,8 +16,12 @@ import {
   fxHandoff,
   fxParent,
   fxRace,
+  fxBranchSleeps,
+  fxLockAtPassEnd,
   fxSameId,
+  fxSameIdLate,
   fxScope,
+  fxSeqChild,
   fxSequential,
   fxSlowLayer,
   fxUninterruptible,
@@ -257,5 +262,95 @@ describe("runmill/effect concurrency", () => {
     expect(await run.result()).toBe("done");
     const snap = await run.refresh();
     expect(snap!.drift ?? []).toEqual([]);
+  });
+
+  for (const mode of ["trigger", "trigger-and-wait"] as const) {
+    it(`keeps one child for a sequential body whose ${mode} payload changes every pass`, async () => {
+      const engine = await createTestEngine();
+      const key = fresh();
+      const run = await engine.trigger(fxSeqChild.handle, { key, mode });
+      await engine.settle();
+      for (let i = 0; i < 3; i++) {
+        await engine.advance("1 minute");
+        await engine.settle();
+      }
+      expect(await run.result()).toBe("done");
+      const passes = fx.of(`${key}:passes`).length;
+      expect(passes).toBeGreaterThanOrEqual(3);
+      const seen = fx.of(key);
+      // A pass that parks on the child records nothing.
+      expect(seen.length).toBeGreaterThanOrEqual(passes - 1);
+      // Every pass got the first pass's child: matched by its order.
+      expect(new Set(seen).size).toBe(1);
+      const trace = await runs.trace(run.runId as never, { env: engine.bindings });
+      expect(trace!.children).toHaveLength(1);
+      const snap = await run.refresh();
+      expect(snap!.drift ?? []).toEqual([]);
+      // Nothing was recorded as concurrent: every step and wait keeps its
+      // order (a trigger's entry is unordered by design and carries its
+      // order in its result).
+      const unordered = snap!.steps.filter((e) => e.seq >= 2 ** 30 && !e.id.startsWith("$trigger:"));
+      expect(unordered.map((e) => e.id)).toEqual([]);
+      if (mode === "trigger") {
+        const entry = snap!.steps.find((e) => e.id === "$trigger:fx-leaf")!;
+        expect(typeof (superjson.parse(entry.result!) as { order?: unknown }).order).toBe("number");
+      }
+    });
+  }
+
+  it("wakes each concurrent branch at its own time when its sleeps are named", async () => {
+    const engine = await createTestEngine();
+    const key = fresh();
+    const run = await engine.trigger(fxBranchSleeps.handle, { key, named: true });
+    await engine.settle();
+    await engine.advance("2 hours");
+    await engine.settle();
+    expect(fx.of(key)).toEqual(["remind"]);
+    await engine.advance("4 hours");
+    await engine.settle();
+    // Not at +4h, as the escalation did when the sleeps swapped.
+    expect(fx.of(key)).toEqual(["remind"]);
+    await engine.advance("7 days");
+    await engine.settle();
+    expect(await run.result()).toBe("done");
+    expect(fx.of(key)).toEqual(["remind", "escalate"]);
+  });
+
+  it("dies on a sleep without an id in a concurrent branch, showing how to name it", async () => {
+    const engine = await createTestEngine();
+    const run = await engine.trigger(fxBranchSleeps.handle, { key: fresh(), named: false });
+    await engine.settle();
+    const snap = await run.refresh();
+    expect(snap!.status).toBe("failed");
+    expect(snap!.error?.name).toBe("EngineError");
+    expect(snap!.error?.message).toContain("Runmill.sleep without an id was called while another call");
+    expect(snap!.error?.message).toContain('Runmill.sleep("7 days", { id: "remind-customer" })');
+  });
+
+  for (const mode of ["retry", "trigger-and-wait"] as const) {
+    it(`closes the pass scope when the pass ends with the lock held (${mode})`, async () => {
+      const engine = await createTestEngine();
+      const key = fresh();
+      const released = fx.builds.layerReleased;
+      const run = await engine.trigger(fxLockAtPassEnd.handle, { key, mode });
+      // settle runs through the retry backoff (or the child) to the end.
+      await engine.settle();
+      expect(await run.result()).toBe("done");
+      // The first pass ended with the lock held: its finalizers still ran,
+      // the step in one never reached the engine and b never ran. The
+      // second pass ran everything.
+      expect(fx.of(key)).toEqual(["outer finalizer", "b ran", "cleanup ran", "outer finalizer"]);
+      // Once per pass, a pass parked on the child included.
+      expect(fx.builds.layerReleased - released).toBeGreaterThanOrEqual(2);
+    });
+  }
+
+  it("lets one id run in two branches that do not overlap in time, undetected", async () => {
+    // The guard sees only calls that overlap: this one passes on this pass,
+    // and the two could swap on a replay. Ids must be unique across branches.
+    const engine = await createTestEngine();
+    const run = await engine.trigger(fxSameIdLate.handle, { key: fresh() });
+    await engine.settle();
+    expect(await run.result()).toEqual(["A", "B"]);
   });
 });

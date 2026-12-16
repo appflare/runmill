@@ -60,17 +60,24 @@ export const endedOrCanceled = (state: PassState): boolean =>
  * `promise` as an Effect for an engine call of the pass, which ends itself
  * once the pass is over or the run is canceled: interrupted, even inside an
  * uninterruptible region, where a fiber interrupt would wait for a promise
- * that never settles (a parked wait). `after` runs when the promise
- * settles, once the fiber waiting on it has been resumed with the result:
- * the caller has seen how the call ended before anything else gets its turn.
+ * that never settles (a parked wait). `deliver` runs just before the caller
+ * is resumed, however the call ends. `after` runs when the promise settles,
+ * once the caller has been resumed with the result: the caller has seen how
+ * the call ended before anything else gets its turn.
  */
-const engineResult = <A>(state: PassState, promise: Promise<A>, after: (() => void) | undefined): Effect.Effect<A, unknown> =>
+const engineResult = <A>(
+  state: PassState,
+  promise: Promise<A>,
+  deliver: () => void,
+  after: () => void
+): Effect.Effect<A, unknown> =>
   Effect.callback<A, unknown>((resume) => {
     let resumed = false;
     const finish = (effect: Effect.Effect<A, unknown>) => {
       if (resumed) return;
       resumed = true;
       unsubscribe();
+      deliver();
       resume(effect);
     };
     // In a microtask of its own, like a fiber interrupt (see
@@ -89,12 +96,18 @@ const engineResult = <A>(state: PassState, promise: Promise<A>, after: (() => vo
     };
     promise.then(
       (value) => {
-        finish(Effect.succeed(value));
-        after?.();
+        try {
+          finish(Effect.succeed(value));
+        } finally {
+          after();
+        }
       },
       (err) => {
-        finish(Effect.fail(err));
-        after?.();
+        try {
+          finish(Effect.fail(err));
+        } finally {
+          after();
+        }
       }
     );
     if (endedOrCanceled(state)) {
@@ -109,18 +122,41 @@ const engineResult = <A>(state: PassState, promise: Promise<A>, after: (() => vo
     });
   });
 
+/** Options of `engineCall`. */
+export interface EngineCallOptions {
+  /**
+   * For a call the engine tells apart from others under its id only by the
+   * order they reach it (a step, a named wait): a second such call while
+   * one is running or waiting its turn dies, since on a replay the two
+   * could take each other's stored results.
+   */
+  readonly sameId?: string | undefined;
+  /**
+   * For a call the engine knows only by its position (a wait without an
+   * id): entered while another call of the pass is pending, it dies with
+   * this message, since concurrent branches can reach it in another order
+   * on the next pass.
+   */
+  readonly orderOnly?: string | undefined;
+  /**
+   * A wait: it takes its turn only when no other call is waiting for one
+   * (see `PassLock`), since a wait that parks ends the pass for every
+   * branch.
+   */
+  readonly wait?: boolean | undefined;
+}
+
 /**
  * Make one engine call of a pass in turn with the others (see `PassLock`).
- * `call` must reach the engine synchronously. `hold` says how long the lock
- * is held: `"call"` until the call returns its promise (a wait: the engine
- * parks synchronously inside the call), `"settle"` until that promise has
- * settled and its result reached the caller (a step, or a call that runs
- * one: `triggerAndWait`, a batch, a token made without an id).
+ * `call` must reach the engine synchronously. The lock is held until the
+ * call's promise has settled and its result reached the caller; a call
+ * whose promise never settles (a parked wait, a step retried later) holds
+ * it until the pass ends, when the lock opens (see `runBody`).
  *
- * `sameId`, for a call the engine tells apart from others under its id only
- * by the order they reach it (a step): a second such call while one is
- * running or waiting its turn dies, since on a replay the two could take
- * each other's stored results.
+ * A call entered while another call of the pass has not yet handed its
+ * result to its caller is concurrent code: the pass is marked concurrent
+ * for the executor, which otherwise sees the queued calls one at a time
+ * and judges their order. A strictly sequential body never overlaps itself.
  *
  * Once the pass is over or the run is canceled, the call ends itself as
  * interrupted, inside an uninterruptible region too, and a call made after
@@ -135,21 +171,34 @@ export const engineCall = <A>(
   state: PassState,
   what: string,
   call: () => Promise<A>,
-  hold: "call" | "settle",
-  sameId?: string
+  options: EngineCallOptions = {}
 ): Effect.Effect<A, unknown> =>
   Effect.suspend(() => {
+    // A call another branch's park or a cancel overtook: the pass is over,
+    // and the engine would only skip the call with a warning.
+    if (endedOrCanceled(state)) return Effect.interrupt;
+    const { sameId, orderOnly } = options;
+    if (state.calls.pending > 0) {
+      if (orderOnly !== undefined) return Effect.die(new EngineError(orderOnly));
+      state.markConcurrent();
+    }
     if (sameId !== undefined) {
       if (state.inFlight.has(sameId)) return Effect.die(new EngineError(sameIdMessage(what)));
       state.inFlight.add(sameId);
     }
-    const ticket = state.lock.ticket();
+    state.calls.pending += 1;
+    let delivered = false;
+    const deliver = () => {
+      if (delivered) return;
+      delivered = true;
+      state.calls.pending -= 1;
+      if (sameId !== undefined) state.inFlight.delete(sameId);
+    };
+    const ticket = state.lock.ticket(options.wait === true);
     const release = () => state.lock.release(ticket);
     let called = false;
     return Effect.uninterruptibleMask((restore) =>
       Effect.flatMap(restore(state.lock.acquire(ticket)), () => {
-        // A call another branch's park or a cancel overtook: the pass is
-        // over, and the engine would only skip the call with a warning.
         if (endedOrCanceled(state)) return Effect.interrupt;
         called = true;
         let promise: Promise<A>;
@@ -158,8 +207,7 @@ export const engineCall = <A>(
         } catch (err) {
           promise = Promise.reject(err);
         }
-        if (hold === "call") release();
-        return restore(engineResult(state, promise, hold === "settle" ? release : undefined)).pipe(
+        return restore(engineResult(state, promise, deliver, release)).pipe(
           Effect.onInterrupt(() =>
             Effect.sync(() => {
               if (endedOrCanceled(state)) return;
@@ -167,7 +215,8 @@ export const engineCall = <A>(
                 `${what} was interrupted by the task body while the pass went on (Effect.timeout, ` +
                   `Effect.race, or a failing sibling). A replay cannot take that path: the engine keeps ` +
                   `the operation's result and hands it back on the next pass. Put a timeout inside the ` +
-                  `step (its \`timeout\` option applies Effect.timeout to each attempt) instead.`
+                  `step (its \`timeout\` option applies Effect.timeout to each attempt), and give a ` +
+                  `wait its own \`timeout\` option, instead.`
               );
             })
           )
@@ -176,10 +225,10 @@ export const engineCall = <A>(
     ).pipe(
       Effect.onExit(() =>
         Effect.sync(() => {
+          deliver();
           // A call that never reached the engine hands its turn on here; one
           // that did, when the engine is done with it (`engineResult`).
           if (!called) release();
-          if (sameId !== undefined) state.inFlight.delete(sameId);
         })
       )
     );
@@ -190,7 +239,7 @@ const sameIdMessage = (what: string): string =>
   `pass. The engine tells calls with the same id apart only by the order they reach it, which in ` +
   `concurrent code can change from one pass to the next, so on a replay each could get the other's ` +
   `stored result. Put what tells them apart in the id, such as the key of the item a branch works ` +
-  "on: Runmill.step(`notify-${user.id}`, ...).";
+  "on: Runmill.step(`notify-${user.id}`, ...) or Runmill.sleep(\"7 days\", { id: `remind-${user.id}` }).";
 
 /**
  * The pass state of the body a call is made in, dying at once inside a
@@ -222,23 +271,35 @@ export function interruptOnPassOver(
   passEnd: AbortSignal | undefined,
   cancel: AbortSignal | undefined
 ): () => void {
-  const interrupt = () =>
+  return onPassOver(passEnd, cancel, () => fiber.interruptUnsafe());
+}
+
+/**
+ * Run `f` once the pass ends or the run is canceled, in a microtask of its
+ * own and never throwing out of the abort event; at once (in a microtask)
+ * when that already happened. Returns the unsubscribe.
+ */
+function onPassOver(passEnd: AbortSignal | undefined, cancel: AbortSignal | undefined, f: () => void): () => void {
+  let done = false;
+  const run = () =>
     queueMicrotask(() => {
+      if (done) return;
+      done = true;
       try {
-        fiber.interruptUnsafe();
+        f();
       } catch {
-        // Nothing left to interrupt.
+        // Nothing left to act on.
       }
     });
   if (passEnd?.aborted || cancel?.aborted) {
-    interrupt();
+    run();
     return () => {};
   }
-  passEnd?.addEventListener("abort", interrupt, { once: true });
-  cancel?.addEventListener("abort", interrupt, { once: true });
+  passEnd?.addEventListener("abort", run, { once: true });
+  cancel?.addEventListener("abort", run, { once: true });
   return () => {
-    passEnd?.removeEventListener("abort", interrupt);
-    cancel?.removeEventListener("abort", interrupt);
+    passEnd?.removeEventListener("abort", run);
+    cancel?.removeEventListener("abort", run);
   };
 }
 
@@ -296,20 +357,33 @@ export function runBody(def: BodyDef, source: ServiceSource) {
     const cancel = ctx.signal;
     let state: PassState | undefined;
     const bindings = { env: ctx.env };
+    const markConcurrent = markConcurrentOf(ctx);
+    const lock = new PassLock();
+    // When the pass is over, a call holding the lock may never settle (a
+    // parked wait, a step retried later): open it, so every waiter goes on,
+    // finds the pass over and ends, and the pass scope can close.
+    onPassOver(passEnd, cancel, () => lock.open());
     const program = Effect.scoped(
       Effect.gen(function* () {
         const scope = yield* Effect.scope;
-        const markConcurrent = markConcurrentOf(ctx);
-        // Calls queued behind one another are concurrent code the engine
-        // never sees side by side: say so, or it judges their order.
-        const lock = new PassLock(() => {
-          try {
-            markConcurrent?.();
-          } catch {
-            // A pass that is over has nothing left to judge.
-          }
-        });
-        state = { ctx, body: ctx, lock, passEnd, cancel, inStep: undefined, scope, inFlight: new Set() };
+        state = {
+          ctx,
+          body: ctx,
+          lock,
+          passEnd,
+          cancel,
+          inStep: undefined,
+          scope,
+          inFlight: new Set(),
+          calls: { pending: 0 },
+          markConcurrent: () => {
+            try {
+              markConcurrent?.();
+            } catch {
+              // A pass that is over has nothing left to judge.
+            }
+          },
+        };
         const services = yield* asEngineWork(ctx, Effect.provideService(source(scope), Bindings, bindings));
         let input = payload;
         if (def.payload !== undefined) {
