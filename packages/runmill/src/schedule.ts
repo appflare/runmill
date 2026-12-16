@@ -9,8 +9,7 @@ import {
   type TaskContext,
 } from "@runmill/engine";
 import { ambientContext } from "./context";
-import { resolveEnvInfo, type EnvInfo } from "./env";
-import { sdkConfig } from "./config";
+import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { TaskHandle } from "./task";
 import { queueNameOf } from "./queue";
 
@@ -84,9 +83,8 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
     // Tests may present "test" to predicates while isolating Durable Object
     // names under a unique environment prefix.
     const envInfo = infoOverride ?? resolveEnvInfo(vars);
-    const binding = sdkConfig().binding;
-    const ns = vars[binding] as DurableObjectNamespace | undefined;
-    if (!ns) throw new Error(`missing DO namespace binding "${binding}"`);
+    const ns = runmillNamespace(vars);
+    if (!ns) throw new Error(missingNamespaceMessage());
     const doEnv = resolveEnvInfo(vars).name; // Durable Object names always use the binding environment.
     // A broken stub stays broken, so each retry must get a fresh one.
     return retryDOCall(() => {

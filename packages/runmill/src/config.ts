@@ -9,6 +9,13 @@ export interface AlertChannelInfo {
 export interface SdkConfig {
   /** Durable Object namespace binding name in the Wrangler config. */
   binding: string;
+  /**
+   * The name the Worker exports the Runmill class under, read from the
+   * Worker's own exports when `env` has no `binding`. Undefined when
+   * `createRunmill` was given a binding without a class name: then there is
+   * no fallback.
+   */
+  className: string | undefined;
   /** Alert channel names and types shown in the dashboard. Contains no secrets. */
   alertChannels: AlertChannelInfo[];
   /** Handler mount path used when building waitpoint URLs. */
@@ -46,6 +53,7 @@ export const SCHEDULE_MIN_INTERVAL_FLOOR_MS = 1_000;
 
 let config: SdkConfig = {
   binding: "RUNMILL",
+  className: "Runmill",
   alertChannels: [],
   basePath: "/admin/runmill",
   queues: [],

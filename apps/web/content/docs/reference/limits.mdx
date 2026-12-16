@@ -318,7 +318,8 @@ Every Durable Object call a request makes is a subrequest. Cloudflare's
 [Workers limits](https://developers.cloudflare.com/workers/platform/limits/#subrequests)
 allow 1,000 subrequests to Cloudflare services per invocation on the Workers
 Free plan, and 10,000 by default on the Paid plan, which `limits.subrequests`
-in your Wrangler configuration can raise to 10 million or lower. Runmill plans
+in your Wrangler config, or `worker.limits.subrequests` in a
+`cloudflare.config.ts`, can raise to 10 million or lower. Runmill plans
 for the 1,000, because it is the lowest that applies to Durable Object calls on
 either plan; if you lower `limits.subrequests` below it, wide listings fail
 first. A retry made by Runmill's own retry wrapper is a new call and counts

@@ -1,0 +1,54 @@
+/**
+ * `runmill/cf`, the config fragments for a `cloudflare.config.ts`. The
+ * expected values come from `cf`'s own builders, so a `cf` release that
+ * changes what a builder returns fails here. `cf` evaluates the config in
+ * Node.js, so one case also loads the helper there, with nothing of the
+ * Workers runtime around it.
+ */
+import { describe, expect, it } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { join } from "node:path";
+import { bindings, exports } from "cf/config";
+import { runmill } from "../src/cf";
+
+describe("runmill/cf", () => {
+  it("returns what cf's builders return for the class and the variables Runmill reads", () => {
+    expect(runmill()).toEqual({
+      exports: { Runmill: exports.durableObject({ storage: "sqlite" }) },
+      env: {
+        CF_VERSION_METADATA: bindings.versionMetadata(),
+        RUNMILL_API_KEY: bindings.secret(),
+      },
+    });
+  });
+
+  it("declares RUNMILL_SIGNING_KEY only with signingKey, since cf requires every declared secret", () => {
+    expect(runmill({ signingKey: true }).env).toMatchObject({ RUNMILL_SIGNING_KEY: bindings.secret() });
+    expect(Object.keys(runmill({ signingKey: false }).env)).not.toContain("RUNMILL_SIGNING_KEY");
+  });
+
+  it("declares no binding to the class: Runmill reaches it through ctx.exports", () => {
+    expect(Object.keys(runmill().env)).not.toContain("RUNMILL");
+  });
+
+  it("sets RUNMILL_ENV only when environment is given", () => {
+    expect(runmill({ environment: "development" }).env).toMatchObject({
+      RUNMILL_ENV: bindings.text("development"),
+    });
+    expect(Object.keys(runmill({ environment: undefined }).env)).not.toContain("RUNMILL_ENV");
+  });
+
+  it("loads in plain Node.js", () => {
+    const source = join(import.meta.dir, "../src/cf.ts");
+    const out = execFileSync(
+      "node",
+      [
+        "--input-type=module",
+        "-e",
+        `const { runmill } = await import(${JSON.stringify(source)}); console.log(JSON.stringify(runmill().exports));`,
+      ],
+      { encoding: "utf8" }
+    );
+    expect(JSON.parse(out)).toEqual({ Runmill: { type: "durable-object", storage: "sqlite" } });
+  });
+});

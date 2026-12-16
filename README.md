@@ -11,18 +11,23 @@ with Chromium in it, a Node.js server of your own.
 
 ## Quickstart
 
-Install the package and initialize a Worker project:
+Install the package and initialize a Worker project, run by the `cf` CLI or by
+Wrangler:
 
 ```bash
 npm install runmill@next
 npx runmill init
 ```
 
-The initializer adds the `RUNMILL` Durable Object binding, its SQLite
-migration, and the `nodejs_compat` compatibility flag to your Wrangler config.
-It also creates a starter task and the Runmill entry module. If a JSONC config
-contains comments, the command writes its proposed config to
-`wrangler.runmill.jsonc` so it does not overwrite those comments.
+In a `cf` project, the initializer prints the lines `cloudflare.config.ts`
+needs: `runmill/cf` declares the Runmill Durable Object class and the variables
+Runmill reads, and Runmill reaches the class through `ctx.exports`, which needs
+a compatibility date of 2025-11-17 or later. In a Wrangler project, it adds the
+`RUNMILL` Durable Object binding, its SQLite migration, and the
+`nodejs_compat` compatibility flag to your Wrangler config; if a JSONC config
+contains comments, it writes its proposed config to `wrangler.runmill.jsonc`
+so it does not overwrite those comments. Either way it creates a starter task
+and the Runmill entry module.
 
 The generated task looks like this:
 
@@ -47,11 +52,15 @@ Export the generated `Runmill` class from your Worker entry with
 local development:
 
 ```bash
-npx wrangler dev
+npx cf dev       # cf with the Cloudflare Vite plugin
+npx wrangler dev # Wrangler
 ```
 
 The dashboard is available at
-[`http://localhost:8787/admin/runmill`](http://localhost:8787/admin/runmill).
+[`http://localhost:5173/admin/runmill`](http://localhost:5173/admin/runmill)
+under `cf dev` with the Vite plugin, and at
+[`http://localhost:8787/admin/runmill`](http://localhost:8787/admin/runmill)
+under `wrangler dev` or `cf dev --mode development` on Wrangler's bundler.
 Read the [quickstart](https://runmill.dev/docs/quickstart) for the Worker entry
 code and deployment setup.
 
@@ -106,14 +115,17 @@ The full guides and API reference are at
 
 ## Production setup
 
-Set `RUNMILL_API_KEY` as a Wrangler secret before deploying. The API rejects
+Give the Worker a `RUNMILL_API_KEY` secret: with `cf`, pass it on the first
+deploy (`cf deploy --secrets-file`); with Wrangler, `wrangler secret put
+RUNMILL_API_KEY`. See [Deploying](https://runmill.dev/docs/guides/deploy). The API rejects
 production requests when neither an API key nor a signing key is configured.
 The embedded dashboard does not add its own login page, so protect its route
 with your Worker middleware or Cloudflare Access.
 
 Set `RUNMILL_PUBLIC_URL` when waitpoint URLs must be absolute. Use
 `RUNMILL_ENV` to give preview or development deployments a separate Runmill
-environment.
+environment; under `cf`, set it with `runmill/cf`'s `environment` option, since
+`cf` passes the Worker only the variables its config declares.
 
 ## Repository
 
@@ -123,7 +135,9 @@ environment.
 | `packages/engine` | Replay engine and Durable Object implementation |
 | `packages/dashboard` | Dashboard application source |
 | `apps/web` | Documentation site |
-| `examples/basic` | Runnable Worker with tasks, a schedule, alerts, streams, and a waitpoint |
+| `examples/basic` | Runnable Worker with tasks, a schedule, alerts, streams, and a waitpoint, run with Wrangler |
+| `examples/cf` | A Worker configured with `cloudflare.config.ts` and run with `cf dev` on the Vite plugin |
+| `examples/cf-wrangler` | The same Worker without the Vite plugin, run with `cf dev --mode development` on Wrangler's bundler |
 
 ```bash
 bun install

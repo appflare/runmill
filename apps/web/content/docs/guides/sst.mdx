@@ -1,0 +1,92 @@
+---
+title: SST
+description: Deploy a Runmill Worker with SST's Cloudflare components.
+---
+
+This guide is written from SST's documentation and source (SST 4.15 and
+later). We have not run it: no part of it has been verified by a deploy or by
+`sst dev`.
+
+Runmill needs four things from the Worker: the `Runmill` Durable Object class
+with SQLite storage, the `nodejs_compat` flag, the `RUNMILL_API_KEY` secret as
+a plain Worker secret, and, optionally, the version metadata binding
+`CF_VERSION_METADATA`. SST provides the first two directly. The last two need a
+small `transform`.
+
+## SST version
+
+SST 4.15 added `sst.cloudflare.DurableObject` and the Worker's `migrations`
+argument. Earlier versions have no first-class Durable Object support. The
+workaround there, adding the binding and migration through
+`transform.worker`, is fragile around migrations, so upgrade SST before adding
+Runmill.
+
+## Configuration
+
+```ts
+// sst.config.ts
+export default $config({
+  app() {
+    return { name: "my-app", home: "cloudflare" };
+  },
+  async run() {
+    const apiKey = new sst.Secret("RunmillApiKey");
+
+    // The component's name is the binding's name, so Runmill finds it as env.RUNMILL.
+    const runmill = new sst.cloudflare.DurableObject("RUNMILL", { className: "Runmill" });
+
+    new sst.cloudflare.Worker("Jobs", {
+      handler: "src/worker.ts",
+      url: true,
+      link: [runmill],
+      migrations: [{ tag: "runmill-v1", newSqliteClasses: ["Runmill"] }],
+      compatibility: { date: "2026-12-08", flags: ["nodejs_compat"] },
+      environment: $app.stage === "production" ? {} : { RUNMILL_ENV: $app.stage },
+      transform: {
+        worker: (args) => {
+          args.bindings = $resolve([args.bindings, apiKey.value]).apply(([bindings, key]) => [
+            ...(bindings ?? []),
+            { type: "secret_text", name: "RUNMILL_API_KEY", text: key },
+            { type: "version_metadata", name: "CF_VERSION_METADATA" },
+          ]);
+        },
+      },
+    });
+  },
+});
+```
+
+- **The class.** Linking a `DurableObject` adds a Durable Object namespace
+  binding named after the component. Naming it `RUNMILL` matches Runmill's
+  default `binding`. Under another name, pass that name as `binding` to
+  `createRunmill`.
+- **The migration.** SST follows Wrangler's `migrations` list: keep the full
+  history in it, and add a migration only to create, rename, delete, or
+  transfer a class.
+- **Secrets.** A linked `sst.Secret` reaches the Worker as an SST resource,
+  not as a plain `env.RUNMILL_API_KEY`, which is what Runmill reads. The
+  `transform` adds it as a `secret_text` binding. Set its value with
+  `sst secret set RunmillApiKey <value>`. Add `RUNMILL_SIGNING_KEY`, and any
+  secret an alert channel reads, the same way.
+- **Version metadata.** SST has no component for it, so the `transform` adds a
+  `version_metadata` binding. Without it, runs record no code version; see
+  [Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs).
+- **The environment.** `environment` sets plain Worker variables. The example
+  names every stage but production after the stage.
+
+The Worker entry is the same as in the [quickstart](/docs/quickstart#wire-your-worker-entry):
+export `Runmill` from `createRunmill`, mount `createRunmillHandler`, and wrap
+`fetch` in `withRunmill`.
+
+## Local development
+
+`sst dev` deploys the Worker to your Cloudflare account and runs no local
+workerd, so there is no offline local loop: runs use real Durable Objects in
+the account, under the stage's environment name. A framework's own dev server,
+such as Astro's, has no Durable Objects, so Runmill cannot run inside it.
+
+Point the CLI at the stage's Worker:
+
+```bash
+npx runmill runs --url https://<the Worker's URL>/admin/runmill --key <key>
+```

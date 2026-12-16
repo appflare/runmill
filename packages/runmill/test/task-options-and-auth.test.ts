@@ -257,6 +257,13 @@ describe("production authentication", () => {
     expect(res?.status).toBe(403);
     const body = (await res!.json()) as { error: string };
     expect(body.error).toContain("RUNMILL_API_KEY");
+    // Each way to fix it: a secret under either CLI, or a named local
+    // environment, including the mode Wrangler's bundler leaves unset.
+    expect(body.error).toContain("wrangler secret put RUNMILL_API_KEY");
+    expect(body.error).toContain("cf workers secrets update RUNMILL_API_KEY --worker <name>");
+    expect(body.error).toContain("RUNMILL_ENV: in .dev.vars under Wrangler");
+    expect(body.error).toContain("runmill/cf's `environment` option");
+    expect(body.error).toContain("cf dev --mode development");
   });
 
   it("non-production without a key stays open (dev mode)", async () => {

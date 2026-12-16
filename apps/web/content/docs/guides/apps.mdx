@@ -33,8 +33,9 @@ export default {
 };
 ```
 
-`npx runmill init --engine` writes this shape. Set `RUNMILL_API_KEY` as a
-Wrangler secret and note the mount URL, for example
+`npx runmill init --engine` writes this shape. Give the Worker a
+`RUNMILL_API_KEY` secret (see [Secrets](/docs/guides/deploy#secrets) for the
+`cf` and Wrangler commands) and note the mount URL, for example
 `https://jobs.example.workers.dev/admin/runmill`. The dashboard lives there.
 
 Tasks the Worker registers and tasks apps serve share one environment, one set
@@ -243,16 +244,20 @@ export const login = task({
 
 ## Local development
 
-Run the engine with `wrangler dev` and point the app at it:
+Run the engine with `cf dev` or `wrangler dev` and point the app at it:
 
-```bash
-RUNMILL_URL=http://localhost:8787/admin/runmill next dev
+```bash tab="cf"
+RUNMILL_URL=http://localhost:5173/admin/runmill next dev  # cf dev with the Vite plugin
+```
+
+```bash tab="Wrangler"
+RUNMILL_URL=http://localhost:8787/admin/runmill next dev  # also cf dev on Wrangler's bundler
 ```
 
 Without `RUNMILL_API_KEY` the local engine runs in open mode and the app needs
 no key either. Trigger a task from the app, or `curl -X PUT
-http://localhost:3000/api/runmill`, and the dashboard at
-`http://localhost:8787/admin/runmill` shows the run with every step, log, and
+http://localhost:3000/api/runmill`, and the dashboard at the same mount shows
+the run with every step, log, and
 span as the app produces them. Chromium in a container app runs on your machine.
 
 ## What the dashboard shows

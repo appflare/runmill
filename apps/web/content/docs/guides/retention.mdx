@@ -85,9 +85,17 @@ existed:
 - It no longer appears in `runs.list` or tag lists.
 
 If you configured `archiveTo`, the JSON summary remains in R2 after Runmill
-deletes the run. Add the binding to your Wrangler configuration:
+deletes the run. Add the binding to your config:
 
-```jsonc
+```ts tab="cf"
+// cloudflare.config.ts, inside worker
+env: {
+  ...jobs.env,
+  R2_ARCHIVE: bindings.r2({ name: "my-runmill-archive" }), // bindings from cf/config
+},
+```
+
+```jsonc tab="Wrangler"
 {
   "r2_buckets": [{ "binding": "R2_ARCHIVE", "bucket_name": "my-runmill-archive" }]
 }

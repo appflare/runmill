@@ -65,7 +65,7 @@ import {
 } from "./apps";
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
-import { resolveEnvInfo } from "./env";
+import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
@@ -341,8 +341,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
     const vars = env as Record<string, unknown>;
     const envInfo = resolveEnvInfo(vars);
-    const ns = vars[sdkConfig().binding] as DurableObjectNamespace | undefined;
-    if (!ns) return json({ error: `missing DO binding "${sdkConfig().binding}"` }, 500);
+    const ns = runmillNamespace(vars);
+    if (!ns) return json({ error: missingNamespaceMessage() }, 500);
 
     // The API key grants access to every route. Public JWTs grant one scope.
     // WebSocket clients may pass a scoped JWT in the query string because
@@ -379,7 +379,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         {
           error:
             "RUNMILL_API_KEY is not set. The API is locked in production. " +
-            "Set it with `wrangler secret put RUNMILL_API_KEY`.",
+            "Set it with `wrangler secret put RUNMILL_API_KEY` or " +
+            "`cf workers secrets update RUNMILL_API_KEY --worker <name>`. " +
+            "For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, " +
+            "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. " +
+            "A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config " +
+            "no mode: start it with `cf dev --mode development`.",
         },
         403
       );

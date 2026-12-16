@@ -4,6 +4,8 @@
  * `runmill/worker` in the Worker that hosts the engine, and from `runmill` in
  * any other runtime, such as a Next.js app that defines and triggers tasks.
  */
+import "./worker-exports";
+
 export * from "./index";
 export { createRunmill, type RunmillClass, type RunmillConfig } from "./runmill";
 export { createRunmillHandler, type HandlerOptions } from "./handler";

@@ -2,7 +2,8 @@
 /**
  * Dependency-free CLI for Node.js 18 and newer.
  *
- *   npx runmill init       configures Wrangler and creates a starter task
+ *   npx runmill init       configures Wrangler, or prints the cloudflare.config.ts
+ *                          lines for cf, and creates a starter task
  *   npx runmill init --engine   configures an engine-only Worker; tasks live in your app
  *   npx runmill trigger    starts a task through the HTTP API
  *   npx runmill runs       lists runs through the HTTP API
@@ -18,6 +19,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
+import { localPort, MOUNT, projectDevServer, usesVitePlugin, withoutJsComments, wranglerFiles } from "./local-url.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -50,28 +52,52 @@ function parseFlags(rest) {
 
 // Environment and connection settings
 
+/**
+ * The files a local dev server reads variables from, in the order the
+ * Worker sees them win: `.dev.vars` (or `.dev.vars.development`, which `cf
+ * dev` reads in its place in development mode) over every `.env` file, then
+ * `.env.development.local`, `.env.development`, `.env.local` and `.env`.
+ * Wrangler reads the `.env` files only when there is no `.dev.vars`; the
+ * Cloudflare Vite plugin reads both groups and lets `.dev.vars` win.
+ */
+const dotenvFiles = () => [
+  existsSync(".dev.vars.development") ? ".dev.vars.development" : ".dev.vars",
+  ".env.development.local",
+  ".env.development",
+  ".env.local",
+  ".env",
+];
+
+/** Each variable with the file it came from, the first file to set it winning. */
 function readDotEnv() {
   const vars = {};
-  for (const file of [".env", ".dev.vars"]) {
+  for (const file of dotenvFiles()) {
     if (!existsSync(file)) continue;
     for (const line of readFileSync(file, "utf8").split("\n")) {
       const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
-      if (m) vars[m[1]] ??= m[2].replace(/^["']|["']$/g, "");
+      if (m) vars[m[1]] ??= { value: m[2].replace(/^["']|["']$/g, ""), file };
     }
   }
   return vars;
 }
 
+/**
+ * The URL and key to call, and where the URL came from: `--url`, then
+ * RUNMILL_URL in the environment, then in a dev server's variable files,
+ * then the URL the project's own dev server serves at (see local-url.mjs).
+ */
 function connection(flags) {
   const dotenv = readDotEnv();
-  const url = (
-    flags.url ??
-    process.env.RUNMILL_URL ??
-    dotenv.RUNMILL_URL ??
-    "http://localhost:8787/admin/runmill"
-  ).replace(/\/+$/, "");
-  const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY;
-  return { url, key };
+  const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY?.value;
+  const [url, reason] =
+    flags.url !== undefined
+      ? [flags.url, "--url"]
+      : process.env.RUNMILL_URL !== undefined
+        ? [process.env.RUNMILL_URL, "RUNMILL_URL in the environment"]
+        : dotenv.RUNMILL_URL !== undefined
+          ? [dotenv.RUNMILL_URL.value, `RUNMILL_URL in ${dotenv.RUNMILL_URL.file}`]
+          : (({ url, reason }) => [url, `no URL is set, and ${reason}`])(projectDevServer());
+  return { url: String(url).replace(/\/+$/, ""), key, reason };
 }
 
 async function api(conn, path, init) {
@@ -82,10 +108,21 @@ async function api(conn, path, init) {
     res = await fetch(`${conn.url}${path}`, { ...init, headers });
   } catch (err) {
     fail(
-      `could not reach ${conn.url}. Start the Worker with wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
+      `could not reach ${conn.url} (${conn.reason}).\n` +
+        `Start the Worker with cf dev or wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
     );
   }
-  const body = await res.json().catch(() => ({}));
+  // Runmill's API answers every request with a JSON object. Anything else
+  // is another server on that address, such as a different dev server on
+  // the port the project implied.
+  const body = await res.json().catch(() => undefined);
+  if (body === null || typeof body !== "object") {
+    fail(
+      `${conn.url} answered, but not as Runmill (${conn.reason}): ${res.status} ` +
+        `${res.headers.get("content-type") ?? "with no content type"} for ${path}.\n` +
+        `Check that this is the Worker's Runmill mount, or set --url or RUNMILL_URL.`
+    );
+  }
   if (!res.ok) {
     fail(`${res.status} from ${conn.url}${path}: ${body.error ?? JSON.stringify(body)}`);
   }
@@ -112,11 +149,8 @@ function hasComments(text) {
   return /(^|[^:"])\/\/|\/\*/.test(text);
 }
 
-/**
- * The fields Wrangler requires before it will run a Worker, for a project that
- * has no config yet. `main` names the entry file the quickstart has you write.
- */
-function newWranglerConfig() {
+/** A Worker name made from the package name: lowercase letters, digits and dashes. */
+function packageWorkerName() {
   const { name } = JSON.parse(readFileSync("package.json", "utf8"));
   const workerName = String(name ?? "")
     .replace(/^@[^/]*\//, "")
@@ -124,8 +158,16 @@ function newWranglerConfig() {
     .replace(/[^a-z0-9-]+/g, "-")
     .slice(0, 54)
     .replace(/^-+|-+$/g, "");
+  return workerName || "runmill-worker";
+}
+
+/**
+ * The fields Wrangler requires before it will run a Worker, for a project that
+ * has no config yet. `main` names the entry file the quickstart has you write.
+ */
+function newWranglerConfig() {
   return {
-    name: workerName || "runmill-worker",
+    name: packageWorkerName(),
     main: existsSync("src") ? "src/worker.ts" : "worker.ts",
     compatibility_date: new Date().toISOString().slice(0, 10),
   };
@@ -281,20 +323,121 @@ function scaffold(engineOnly) {
   return dir;
 }
 
+// cf projects
+
+const CF_CONFIG = "cloudflare.config.ts";
+// The first compatibility date with ctx.exports on by default, through which
+// Runmill reaches its class in a cf project.
+const CTX_EXPORTS_DATE = "2025-11-17";
+
+/**
+ * The command that starts this cf project's dev server in development mode.
+ * The Vite plugin defaults to that mode; on Wrangler's bundler the mode is
+ * undefined unless it is passed, and the config's `environment` line keys on
+ * it.
+ */
+function cfDevCommand() {
+  return usesVitePlugin() ? "cf dev" : "cf dev --mode development";
+}
+
+// cf refuses a deploy while a declared secret has no value, and a Worker
+// that does not exist yet cannot have one set in advance (read from cf's
+// deploy code), so the first deploy brings its secrets in a file.
+const CF_FIRST_DEPLOY =
+  `cf refuses to deploy while a declared secret has no value. For the first deploy, put the secrets\n` +
+  `in a file kept out of git and pass it along:\n\n` +
+  `  echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json\n` +
+  `  npx cf deploy --secrets-file .secrets.json\n\n` +
+  `Add "RUNMILL_SIGNING_KEY" to the file if the config passes signingKey: true. Once the Worker\n` +
+  `exists, npx cf workers secrets update <name> --worker <your Worker's name> changes one.`;
+
+const CF_SNIPPET = `  import { defineConfig } from "cf/config";
+  import { runmill } from "runmill/cf";
+
+  export default defineConfig(({ mode }) => {
+    // cf exposes only declared variables, also under cf dev, so the local
+    // environment is named here: RUNMILL_ENV in .dev.vars is not read.
+    // Unnamed, it is "production", locked until RUNMILL_API_KEY is set.
+    const jobs = runmill({ environment: mode === "development" ? "development" : undefined });
+    return {
+      worker: {
+        compatibilityFlags: ["nodejs_compat"],
+        exports: { ...jobs.exports },
+        env: { ...jobs.env },
+        // name, entrypoint, compatibilityDate and your other settings stay as they are
+      },
+    };
+  });`;
+
+/**
+ * Print what cloudflare.config.ts needs. It is TypeScript the project owns,
+ * so init never edits it.
+ */
+function initCfConfig() {
+  const wrangler = wranglerFiles();
+  if (wrangler.length > 0) {
+    console.log(
+      `\n${CF_CONFIG} and ${wrangler.join(", ")} are both here. cf dev and cf deploy read ${CF_CONFIG} only;\n` +
+        `wrangler dev and wrangler deploy read ${wrangler.join(" or ")} only. init updated the Wrangler\n` +
+        `config above and leaves ${CF_CONFIG} to you.`
+    );
+  }
+  // Read with comments removed, so a commented-out line counts for nothing.
+  const text = withoutJsComments(readFileSync(CF_CONFIG, "utf8"));
+  if (/["'`]runmill\/cf["'`]/.test(text)) {
+    console.log(`${CF_CONFIG} already uses runmill/cf.`);
+    if (!/["'`]nodejs_compat["'`]/.test(text)) {
+      console.log(`Add the flag Runmill needs to its worker:\n\n  compatibilityFlags: ["nodejs_compat"],\n`);
+    }
+    if (!/\benvironment\s*:/.test(text)) {
+      console.log(
+        `Name the local environment, or it is "production" and the API stays locked without a key:\n\n` +
+          `  runmill({ environment: mode === "development" ? "development" : undefined })\n`
+      );
+    }
+  } else {
+    console.log(`Add Runmill to ${CF_CONFIG}:\n`);
+    console.log(CF_SNIPPET);
+    console.log(
+      `\njobs.exports declares the Runmill class with SQLite storage; Runmill reaches it through\n` +
+        `ctx.exports, so env binds nothing to it. jobs.env declares CF_VERSION_METADATA, the\n` +
+        `RUNMILL_API_KEY secret, and RUNMILL_ENV. runmill({ signingKey: true }) also declares\n` +
+        `RUNMILL_SIGNING_KEY; without it, tokens are signed with the API key.`
+    );
+  }
+  const date = /\bcompatibilityDate\s*:\s*["'`](\d{4}-\d{2}-\d{2})["'`]/.exec(text)?.[1];
+  const flagged = /["'`]enable_ctx_exports["'`]/.test(text);
+  if (!flagged && (date === undefined || date < CTX_EXPORTS_DATE)) {
+    console.log(
+      `\nRunmill needs ctx.exports: set compatibilityDate to ${CTX_EXPORTS_DATE} or later` +
+        `${date ? ` (it reads ${date})` : " (init could not read it)"}, or add "enable_ctx_exports" to compatibilityFlags.`
+    );
+  }
+}
+
 function initCommand(rest = []) {
   if (!existsSync("package.json")) {
     fail("no package.json found. Run this command at your project root");
   }
   const engineOnly = rest.includes("--engine");
-  initWranglerConfig();
+  const cf = existsSync(CF_CONFIG);
+  const wrangler = wranglerFiles().length > 0;
+  // A Wrangler file is kept up to date whenever there is one, as after cf
+  // migrate; only a project cf alone runs gets none created.
+  if (wrangler || !cf) initWranglerConfig();
+  if (cf) initCfConfig();
   const dir = scaffold(engineOnly);
+  const port = cf ? localPort() : 8787;
+  const dashboard = `http://localhost:${port}${MOUNT}`;
+  const devCommand = cf ? cfDevCommand() : "wrangler dev";
+  const module = `./${join(dir, "runmill").replace(/^src\//, "")}`;
   if (engineOnly) {
     console.log(`
 Wire your Worker entry:
 
   import { withRunmill } from "runmill";
-  import { runmillHandler } from "./${join(dir, "runmill").replace(/^src\//, "")}";
-  export { Runmill } from "./${join(dir, "runmill").replace(/^src\//, "")}";
+  import { runmillHandler } from "${module}";
+  export { Runmill } from "${module}";
 
   export default {
     async fetch(req, env, ctx) {
@@ -310,17 +453,23 @@ Then, in the app that holds your tasks:
   import * as jobs from "@/jobs";
   export const { GET, POST, PUT } = serve({ tasks: jobs });
 
-Set RUNMILL_URL to this Worker's mount (http://localhost:8787/admin/runmill
-during wrangler dev) and RUNMILL_API_KEY to the secret you give the Worker.
+Set RUNMILL_URL to this Worker's mount (${dashboard}
+during ${devCommand}) and RUNMILL_API_KEY to the secret you give the Worker.
 `);
     return;
   }
+  const steps = cf
+    ? `  npx cf workers types     # adds Runmill's variables to Env in .cloudflare/types
+  npx ${devCommand.padEnd(22)} # dashboard at ${dashboard}`
+    : `  npx wrangler types        # adds RUNMILL: DurableObjectNamespace to Env
+  echo "RUNMILL_ENV=dev" >> .dev.vars   # opens the API locally, without a key
+  npx wrangler dev          # dashboard at ${dashboard}`;
   console.log(`
 Wire your Worker entry:
 
   import { withRunmill } from "runmill";
-  import { runmillHandler } from "./${join(dir, "runmill").replace(/^src\//, "")}";
-  export { Runmill } from "./${join(dir, "runmill").replace(/^src\//, "")}";
+  import { runmillHandler } from "${module}";
+  export { Runmill } from "${module}";
 
   export default {
     async fetch(req, env, ctx) {
@@ -333,11 +482,9 @@ Wire your Worker entry:
   };
 
 Then:
-  npx wrangler types        # adds RUNMILL: DurableObjectNamespace to Env
-  echo "RUNMILL_ENV=dev" >> .dev.vars   # opens the API locally, without a key
-  npx wrangler dev          # dashboard at http://localhost:8787/admin/runmill
+${steps}
   npx runmill trigger hello-runmill --payload '{"name":"world"}'
-`);
+${cf ? `\n${CF_FIRST_DEPLOY}\n` : ""}`);
 }
 
 // Trigger and run commands
@@ -539,7 +686,8 @@ async function preflightCommand(rest) {
 const HELP = `runmill runs background jobs, schedules, and durable workflows on Cloudflare Workers
 
 Usage:
-  runmill init [--engine]                   update Wrangler config and create a starter task,
+  runmill init [--engine]                   update the Wrangler config, print the lines a
+                                            cloudflare.config.ts needs, and create a starter task,
                                             or an engine-only Worker whose tasks live in an app
   runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
                             [--queue q] [--concurrency-key k]
@@ -559,8 +707,13 @@ Usage:
                                             --fail-on-runs exits 2 when any are found
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
-RUNMILL_API_KEY from the process environment, .env, or .dev.vars. The default
-URL is http://localhost:8787/admin/runmill.
+RUNMILL_API_KEY from the process environment, then from the files a local dev
+server reads: .dev.vars (or .dev.vars.development), .env.development.local,
+.env.development, .env.local and .env, the first that sets one winning. With
+no URL set, the CLI calls the dev server the project's files imply, at
+/admin/runmill: port 5173 when package.json lists @cloudflare/vite-plugin
+(cf dev runs Vite), else 8787 (wrangler dev, or cf dev on Wrangler's bundler),
+or the port in vite.config's server.port or Wrangler's dev.port.
 `;
 
 switch (command) {
