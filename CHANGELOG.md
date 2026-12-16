@@ -3,6 +3,40 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### The cf CLI
+
+- **`runmill/cf` declares Runmill in a `cloudflare.config.ts`.**
+  `runmill({ worker: "my-app" })` returns an `exports` and an `env`
+  fragment to spread into `defineConfig`: the `Runmill` Durable Object class
+  with SQLite storage, the `RUNMILL` binding to it (which names this Worker,
+  as `cf` requires), `CF_VERSION_METADATA`, and the `RUNMILL_API_KEY` secret.
+  `binding`, `className` and `versionBinding` rename them, `payloads` adds
+  an R2 bucket, and `environment` sets `RUNMILL_ENV`. `cf` exposes only the
+  variables a config declares, also under `cf dev`, so a `RUNMILL_ENV` line
+  in `.dev.vars` alone does not reach the Worker. The module loads in plain
+  Node.js and imports nothing from `cf`. `compatibilityFlags` stays the
+  project's own: add `"nodejs_compat"` to it.
+- **`runmill init` in a `cf` project prints the config lines and writes no
+  Wrangler file.** With a `cloudflare.config.ts`, it prints the `runmill/cf`
+  lines (or only `nodejs_compat`, once the config imports `runmill/cf`),
+  scaffolds the same starter files, and prints `cf workers types`, `cf dev`
+  and the dashboard URL on the port that project uses. Beside a Wrangler
+  file, it says which file `cf` and Wrangler each read, and edits neither.
+  A project that lists `cf` but has no config gets the same lines and a
+  pointer to `cf init`.
+- **The CLI finds a local dev server under `cf dev` as well as
+  `wrangler dev`.** With no `--url` or `RUNMILL_URL`, it asks
+  `localhost:5173` and `localhost:8787` at once, the one the project uses
+  first (5173 when the Cloudflare Vite plugin is a dependency, or the port
+  in `vite.config`'s `server.port` or Wrangler's `dev.port`), and uses the
+  first that answers as Runmill. When none does, the error names `cf dev`,
+  `wrangler dev` and the URLs it tried. It reads `RUNMILL_URL` and
+  `RUNMILL_API_KEY` from `.env.development.local`, `.env.development` and
+  `.env.local` too, before `.env`, and from `.dev.vars.development` in place
+  of `.dev.vars`.
+
 ## 0.1.0-alpha.0
 
 The first release, a preview published under the `next` tag. There is no
