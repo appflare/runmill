@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
+import { AlchemyContext } from "alchemy/AlchemyContext";
 import { make } from "alchemy/Stack";
 import { makeDurableObjectBridge } from "alchemy/Workers/Workerd/DurableObjectBridge";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -19,15 +20,22 @@ import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as RunmillAlchemy from "../src/alchemy";
 
-/** Plan `program` as a stack would, under `alchemy dev` when `dev`. */
-async function plan<A>(program: Effect.Effect<A, never, any>, dev: boolean) {
+/**
+ * Plan `program` as a stack would. `dev` is what `alchemy dev` sets
+ * (`AlchemyContext.dev`); `ALCHEMY_DEV` is the variable, which a shell or an
+ * env file can set on a deploy too.
+ */
+async function plan<A>(program: Effect.Effect<A, any, any>, opts: { dev: boolean; ALCHEMY_DEV?: string }) {
   const stack = make({ name: "Test", providers: Alchemy.RandomProvider(), state: Alchemy.inMemoryState() } as any)(
     program
   );
   const compiled = await Effect.runPromise(
     (stack as Effect.Effect<any, never, any>).pipe(
       Effect.provideService(Alchemy.Stage, "test"),
-      Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ ALCHEMY_DEV: String(dev) }))),
+      Effect.provideService(AlchemyContext, { dotAlchemy: ".alchemy", dev: opts.dev, adopt: false }),
+      Effect.provide(
+        ConfigProvider.layer(ConfigProvider.fromUnknown({ ALCHEMY_DEV: opts.ALCHEMY_DEV ?? String(opts.dev) }))
+      ),
       Effect.scoped
     ) as Effect.Effect<any>
   );
@@ -35,37 +43,62 @@ async function plan<A>(program: Effect.Effect<A, never, any>, dev: boolean) {
 }
 
 describe("env()", () => {
-  it("under alchemy dev, names the environment development and binds no key", async () => {
-    const { env, resources } = await plan(RunmillAlchemy.env(), true);
-    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_ENV"]);
+  it("under alchemy dev, names the environment development, binds no key, and opens it on loopback only", async () => {
+    const { env, resources } = await plan(RunmillAlchemy.env(), { dev: true });
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_ENV", "RUNMILL_OPEN"]);
     expect(env.RUNMILL_ENV).toBe("development");
+    expect(env.RUNMILL_OPEN).toBe("loopback");
     expect(env.RUNMILL).toEqual(Cloudflare.DurableObject("RUNMILL", { className: "Runmill" }) as unknown);
     expect((env.CF_VERSION_METADATA as { kind: string }).kind).toBe(Cloudflare.Workers.VersionMetadata().kind);
     expect(resources).toEqual([]);
   });
 
   it("on a deploy, leaves the environment production and binds a key it generates", async () => {
-    const { env, resources } = await plan(RunmillAlchemy.env(), false);
+    const { env, resources } = await plan(RunmillAlchemy.env(), { dev: false });
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
+    expect(resources).toEqual(["RunmillApiKey"]);
+  });
+
+  it("on a deploy with ALCHEMY_DEV=true in the environment, still binds a key", async () => {
+    const { env, resources } = await plan(RunmillAlchemy.env(), { dev: false, ALCHEMY_DEV: "true" });
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
+    expect(resources).toEqual(["RunmillApiKey"]);
+  });
+
+  it("under alchemy dev inside remote(), where the Worker runs live, binds a key", async () => {
+    const { env, resources } = await plan(RunmillAlchemy.env().pipe(Alchemy.remote()), { dev: true });
     expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
     expect(resources).toEqual(["RunmillApiKey"]);
   });
 
   it("binds a key it is given under alchemy dev too, and a signing key and bucket when asked", async () => {
     const apiKey = Redacted.make("local-key");
-    const { env, resources } = await plan(
-      RunmillAlchemy.env({ apiKey, signingKey: true, environment: "staging" }),
-      true
-    );
+    const { env, resources } = await plan(RunmillAlchemy.env({ apiKey, signingKey: true, environment: "staging" }), {
+      dev: true,
+    });
     expect(env.RUNMILL_API_KEY).toBe(apiKey);
+    expect(env.RUNMILL_OPEN).toBeUndefined();
     expect(env.RUNMILL_ENV).toBe("staging");
     expect(Object.keys(env)).toContain("RUNMILL_SIGNING_KEY");
     expect(resources).toEqual(["RunmillSigningKey"]);
   });
 
+  it("keeps a generated key on a deploy that names its environment", async () => {
+    const { env } = await plan(RunmillAlchemy.env({ environment: "staging" }), { dev: false });
+    expect(env.RUNMILL_ENV).toBe("staging");
+    expect(Object.keys(env)).toContain("RUNMILL_API_KEY");
+  });
+
+  it("refuses an empty apiKey", async () => {
+    await expect(plan(RunmillAlchemy.env({ apiKey: Redacted.make("") }), { dev: false })).rejects.toThrow(
+      /apiKey is empty/
+    );
+  });
+
   it("leaves the Durable Object binding to the engine in an Effect-native Worker", async () => {
     const runmill = RunmillAlchemy.engine({ tasks: [] });
-    const { env } = await plan(runmill.env(), true);
-    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL_ENV"]);
+    const { env } = await plan(runmill.env(), { dev: true });
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL_ENV", "RUNMILL_OPEN"]);
   });
 });
 

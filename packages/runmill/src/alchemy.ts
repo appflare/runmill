@@ -43,9 +43,11 @@
  *
  * **Local and deployed.** Runmill opens its API without a key in any
  * environment not named `production`, and locks it in `production` until
- * `RUNMILL_API_KEY` is set. Under `alchemy dev` (Alchemy's `ALCHEMY_DEV`),
- * the bindings name the environment `development` and bind no API key, so
- * the local dashboard and the CLI need nothing. Under `alchemy deploy` they
+ * `RUNMILL_API_KEY` is set. When Alchemy runs the Worker locally
+ * (`alchemy dev`, outside any `remote()`), the bindings name the environment
+ * `development`, bind no API key, and set `RUNMILL_OPEN=loopback`, so the
+ * dashboard and the CLI on localhost need nothing and the same Worker
+ * reached on any other host is locked. Under `alchemy deploy` they
  * leave the environment unnamed, which is `production`, and bind an API key
  * Alchemy generates once and keeps in the stack's state (`RunmillApiKey`),
  * so a deploy is locked with no manual step. A stage is a Worker of its own
@@ -64,7 +66,7 @@ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerRequestTag from "effect/http/HttpServerRequest";
 import type * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import type * as Redacted from "effect/Redacted";
+import * as Redacted from "effect/Redacted";
 import { fromWebResponse, mount as mountHandler, type RunmillHttpHandler } from "./effect/http";
 import { Bindings } from "./effect/services";
 import type { RunmillConfig } from "./runmill";
@@ -105,6 +107,8 @@ export interface RunmillVariables {
   CF_VERSION_METADATA: Cloudflare.VersionMetadataBinding;
   RUNMILL_ENV?: string;
   RUNMILL_API_KEY?: Secret;
+  /** `"loopback"` when no key is bound: the keyless API answers localhost only. */
+  RUNMILL_OPEN?: "loopback";
   RUNMILL_SIGNING_KEY?: Secret;
   RUNMILL_BUCKET?: Cloudflare.R2.Bucket;
 }
@@ -116,12 +120,25 @@ export interface RunmillEnv extends RunmillVariables {
 
 const variables = (options: EnvOptions = {}) =>
   Effect.gen(function* () {
-    const dev = yield* Alchemy.ALCHEMY_DEV;
+    // Local when Alchemy will run the Worker locally: `alchemy dev`, and no
+    // `remote()` around the stack or the scope this is called in. Not the
+    // ALCHEMY_DEV variable, which can reach a deploy through a shell or .env.
+    const dev = (yield* Alchemy.ProviderMode.defaultProviderMode) === "local";
+    if (options.apiKey !== undefined && Redacted.isRedacted(options.apiKey) && Redacted.value(options.apiKey) === "") {
+      return yield* Effect.die(new Error("runmill/alchemy: apiKey is empty. Leave it out to have Alchemy generate one."));
+    }
     const vars: RunmillVariables = { CF_VERSION_METADATA: Cloudflare.Workers.VersionMetadata() };
     const environment = options.environment ?? (dev ? "development" : undefined);
     if (environment !== undefined) vars.RUNMILL_ENV = environment;
     const apiKey = options.apiKey ?? (dev ? undefined : yield* Alchemy.makeRandom("RunmillApiKey"));
-    if (apiKey !== undefined) vars.RUNMILL_API_KEY = apiKey;
+    if (apiKey !== undefined) {
+      vars.RUNMILL_API_KEY = apiKey;
+    } else {
+      // A keyless Worker answers localhost only: if it runs live after all
+      // (`.pipe(Alchemy.remote())` on the Worker itself, which this cannot
+      // see), its API stays locked.
+      vars.RUNMILL_OPEN = "loopback";
+    }
     if (options.signingKey !== undefined) {
       vars.RUNMILL_SIGNING_KEY =
         options.signingKey === true ? yield* Alchemy.makeRandom("RunmillSigningKey") : options.signingKey;

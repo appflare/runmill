@@ -210,6 +210,15 @@ with the `environment` option of `runmill/cf` under `cf`, or in `.dev.vars`
 under Wrangler. Workers Builds supplies `WORKERS_CI_BRANCH`, so branch
 deployments use separate names when `RUNMILL_ENV` is absent.
 
+Without `RUNMILL_API_KEY`, a non-production environment is open: every API
+route answers without a credential. Production is locked until the key is
+set. `RUNMILL_OPEN=loopback` narrows open mode to requests whose host is this
+machine (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`); any other host
+gets a 403 that says how to add a key. On Cloudflare a request's host is the
+hostname it was routed by, so a Worker deployed with it is locked.
+`runmill/alchemy` sets it on the keyless Worker it builds for `alchemy dev`;
+unset, open mode applies to every host.
+
 Two things gate behavior per environment:
 
 - Task and schedule `enabled` predicates receive `{ name, isProduction, vars }`.

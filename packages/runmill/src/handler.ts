@@ -65,7 +65,7 @@ import {
 } from "./apps";
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
-import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
+import { keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
@@ -355,9 +355,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const bearer = authHeader?.startsWith("Bearer ")
       ? authHeader.slice("Bearer ".length)
       : undefined;
-    // Keyless non-production environments use open mode. Production remains
-    // locked when no API key is configured.
-    const openMode = apiKey === undefined && !envInfo.isProduction;
+    // Keyless non-production environments use open mode (on loopback only
+    // under RUNMILL_OPEN=loopback). Production remains locked when no API
+    // key is configured.
+    const keyless = apiKey === undefined ? keylessAccess(vars, envInfo, url) : "locked";
+    const openMode = keyless === "open";
     const isAdmin = openMode || (apiKey !== undefined && bearer === apiKey);
     const jwtSecret = signingSecret(vars);
     const presentedJwt = bearer ?? url.searchParams.get("token") ?? undefined;
@@ -385,6 +387,18 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. " +
             "A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config " +
             "no mode: start it with `cf dev --mode development`.",
+        },
+        403
+      );
+    }
+
+    if (keyless === "loopback-only" && jwtSecret === undefined && rest.startsWith("/api")) {
+      return json(
+        {
+          error:
+            `The "${envInfo.name}" environment has no RUNMILL_API_KEY and is open on localhost only ` +
+            `(RUNMILL_OPEN=loopback), and this request came to ${url.hostname}. ` +
+            "Give the Worker a key: under Alchemy, the `apiKey` option of runmill/alchemy's env().",
         },
         403
       );

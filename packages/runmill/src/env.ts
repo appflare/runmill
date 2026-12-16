@@ -22,6 +22,36 @@ export function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars)
 }
 
 /**
+ * What a request without a credential gets when no `RUNMILL_API_KEY` is
+ * set: `"open"` (every route) in a non-production environment, `"locked"`
+ * in production, and `"loopback-only"` when `RUNMILL_OPEN` is `"loopback"`
+ * and the request's host is not this machine. `runmill/alchemy` sets
+ * `RUNMILL_OPEN=loopback` on the keyless Worker it builds for `alchemy dev`,
+ * so the same Worker deployed by mistake does not serve an open API. With
+ * `RUNMILL_OPEN` unset, the rule is the plain one.
+ */
+export function keylessAccess(
+  vars: Record<string, unknown>,
+  envInfo: EnvInfo<unknown>,
+  url: URL
+): "open" | "locked" | "loopback-only" {
+  if (envInfo.isProduction) return "locked";
+  if (vars.RUNMILL_OPEN === "loopback" && !isLoopbackHost(url.hostname)) return "loopback-only";
+  return "open";
+}
+
+/** `localhost`, a `*.localhost` name, `127.0.0.0/8`, or `[::1]`, as `URL.hostname` spells them. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "[::1]" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+  );
+}
+
+/**
  * How to read the Worker's own exports (`exports` of `cloudflare:workers`).
  * `runmill/worker` registers it; `runmill` itself loads outside the Workers
  * runtime and never imports a `cloudflare:` module.

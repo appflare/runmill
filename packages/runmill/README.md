@@ -103,7 +103,8 @@ and transform every payload before the run starts.
 Set `RUNMILL_API_KEY` for deployed Workers. Under `cf`, the first deploy
 passes it with `cf deploy --secrets-file`. Production API routes return 403
 when neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is configured.
-Non-production environments without an API key run in open mode.
+Non-production environments without an API key run in open mode;
+`RUNMILL_OPEN=loopback` limits that to requests to `localhost`.
 
 Use `publicToken` or `RunHandle.publicToken()` to give a browser access to one
 run, tag, task trigger, or waitpoint. Public tokens use
