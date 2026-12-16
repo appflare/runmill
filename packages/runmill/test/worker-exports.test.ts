@@ -46,7 +46,7 @@ describe("finding the Runmill namespace", () => {
     registerWorkerExports(() => ({}));
     expect(runmillNamespace(unbound)).toBeUndefined();
     await expect(runs.list({ env: unbound })).rejects.toThrow(
-      /no "RUNMILL" binding and ctx\.exports has no "Runmill" namespace\. Under cf, declare the class in cloudflare\.config\.ts's worker\.exports through runmill\/cf.*2025-11-17.*under Wrangler, bind the class as RUNMILL/
+      /no "RUNMILL" binding and ctx\.exports has no "Runmill" namespace\. Under cf, declare the class in cloudflare\.config\.ts's worker\.exports through runmill\/cf.*2025-11-17.*under Wrangler, bind the class as RUNMILL.*Under Alchemy, yield\* runmill\.durableObject/
     );
   });
 

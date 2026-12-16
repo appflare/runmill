@@ -264,6 +264,7 @@ describe("production authentication", () => {
     expect(body.error).toContain("RUNMILL_ENV: in .dev.vars under Wrangler");
     expect(body.error).toContain("runmill/cf's `environment` option");
     expect(body.error).toContain("cf dev --mode development");
+    expect(body.error).toContain("runmill/alchemy's env()");
   });
 
   it("non-production without a key stays open (dev mode)", async () => {

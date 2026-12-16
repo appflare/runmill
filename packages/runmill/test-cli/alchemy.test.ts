@@ -19,6 +19,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as RunmillAlchemy from "../src/alchemy";
+import { rpcMethods, shapeOf } from "../src/alchemy-bridge";
 
 /**
  * Plan `program` as a stack would. `dev` is what `alchemy dev` sets
@@ -117,9 +118,16 @@ class Engine {
   async alarm() {
     throw new Error("alarm pass failed");
   }
-  async webSocketMessage() {}
-  async webSocketClose() {}
-  async webSocketError() {}
+  readonly socketCalls: unknown[][] = [];
+  async webSocketMessage(ws: unknown, message: unknown) {
+    this.socketCalls.push(["message", ws, message]);
+  }
+  async webSocketClose(ws: unknown, code: number, reason: string, wasClean: boolean) {
+    this.socketCalls.push(["close", ws, code, reason, wasClean]);
+  }
+  async webSocketError(ws: unknown, error: unknown) {
+    this.socketCalls.push(["error", ws, error]);
+  }
   async trigger(task: string, payload: unknown) {
     return { runId: "run_1", task, payload };
   }
@@ -156,10 +164,10 @@ function bridged(shape: Record<string, unknown>) {
 
 describe("the engine's Durable Object, through Alchemy's bridge", () => {
   const engine = new Engine({}, {});
-  const object = bridged(RunmillAlchemy.shapeOf(engine as never, RunmillAlchemy.rpcMethods(Engine)));
+  const object = bridged(shapeOf(engine as never, rpcMethods(Engine)));
 
   it("lists the engine's RPC methods and none of its handlers", () => {
-    expect(RunmillAlchemy.rpcMethods(Engine).sort()).toEqual(["refuse", "trigger"]);
+    expect(rpcMethods(Engine).sort()).toEqual(["refuse", "trigger"]);
   });
 
   it("returns an RPC method's value as the engine returned it", async () => {
@@ -186,6 +194,20 @@ describe("the engine's Durable Object, through Alchemy's bridge", () => {
     );
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe("alarm pass failed");
+  });
+
+  it("hands the engine the native socket for each WebSocket event, not Alchemy's wrapper", async () => {
+    const ws = { send() {}, close() {}, accept() {}, serializeAttachment() {}, deserializeAttachment() {} };
+    const failure = new Error("socket broke");
+    await object.webSocketMessage!(ws, "hello");
+    await object.webSocketClose!(ws, 1000, "bye", true);
+    await object.webSocketError!(ws, failure);
+    expect(engine.socketCalls).toEqual([
+      ["message", ws, "hello"],
+      ["close", ws, 1000, "bye", true],
+      ["error", ws, failure],
+    ]);
+    for (const call of engine.socketCalls) expect(call[1]).toBe(ws);
   });
 
   it("answers fetch with the engine's response", async () => {

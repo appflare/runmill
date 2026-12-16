@@ -24,7 +24,7 @@
  * way of running the Worker.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -55,7 +55,25 @@ interface DevServerSpec {
   restart?: boolean;
 }
 
-/** `alchemy dev` on an example: the URL it prints, and its state removed for a fresh start. */
+/** The stage the Alchemy examples run under, apart from any a contributor deployed. */
+const STAGE = "e2e";
+
+/**
+ * Remove one stage's state, bundles and local data from an `.alchemy`
+ * directory, and nothing else: another stage's state may be the only record
+ * of resources a contributor deployed, and of their key.
+ */
+function removeStage(dotAlchemy: string, stage: string) {
+  const ofStage = (name: string) => name.toLowerCase().includes(`-${stage}-`);
+  const remove = (path: string) => rmSync(path, { recursive: true, force: true });
+  const list = (dir: string) => (existsSync(dir) ? readdirSync(dir) : []);
+  for (const stack of list(join(dotAlchemy, "state"))) remove(join(dotAlchemy, "state", stack, stage));
+  for (const dir of ["bundles", "local", "local/cache"]) {
+    for (const name of list(join(dotAlchemy, dir))) if (ofStage(name)) remove(join(dotAlchemy, dir, name));
+  }
+}
+
+/** `alchemy dev` on an example: the URL it prints, and its stage's state removed for a fresh start. */
 function alchemyDev(name: string, example: string, worker: string): DevServerSpec {
   const cwd = join(REPO, "examples", example);
   return {
@@ -66,8 +84,8 @@ function alchemyDev(name: string, example: string, worker: string): DevServerSpe
     // port when it is taken, and says which. Its state is the project's
     // .alchemy directory, with no flag to move it.
     command(_port, _state, fresh) {
-      if (fresh) rmSync(join(cwd, ".alchemy"), { recursive: true, force: true });
-      return [bin("alchemy"), "dev", "--stage", "e2e"];
+      if (fresh) removeStage(join(cwd, ".alchemy"), STAGE);
+      return [bin("alchemy"), "dev", "--stage", STAGE];
     },
     printedMount: (output) => {
       const url = new RegExp(`\\[${worker}\\] ready at (http://localhost:\\d+)`).exec(output)?.[1];

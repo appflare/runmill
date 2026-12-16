@@ -386,7 +386,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             "For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, " +
             "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. " +
             "A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config " +
-            "no mode: start it with `cf dev --mode development`.",
+            "no mode: start it with `cf dev --mode development`. " +
+            "Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the " +
+            "Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy.",
         },
         403
       );

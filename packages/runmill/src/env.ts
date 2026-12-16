@@ -87,7 +87,11 @@ export function runmillNamespace(vars: Record<string, unknown> | undefined): Dur
 /** What to say when {@link runmillNamespace} finds nothing. */
 export function missingNamespaceMessage(): string {
   const { binding, className } = sdkConfig();
-  return engineMissingNamespaceMessage({ binding, className });
+  return (
+    engineMissingNamespaceMessage({ binding, className }) +
+    " Under Alchemy, yield* runmill.durableObject in an Effect-native Worker's construction, " +
+    "or spread RunmillAlchemy.env() into an async Worker's env."
+  );
 }
 
 /**
