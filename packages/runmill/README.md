@@ -8,7 +8,8 @@ Runmill is a preview. Its APIs may change before 1.0.
 ## Requirements
 
 - A Cloudflare Workers project with Durable Objects, configured by a
-  `cloudflare.config.ts` (the `cf` CLI) or a Wrangler config
+  `cloudflare.config.ts` (the `cf` CLI), a Wrangler config, or an Alchemy v2
+  stack (`alchemy.run.ts`)
 - The `nodejs_compat` compatibility flag
 - Node.js 18 or newer when running the CLI
 
@@ -28,6 +29,9 @@ Wrangler config. It also creates a starter task
 under `src/jobs`, or `jobs` when the project has no `src` directory. The
 command leaves existing files alone. If `wrangler.jsonc` contains comments,
 it writes the proposed config to `wrangler.runmill.jsonc` for you to review.
+In an Alchemy project (an `alchemy.run.ts`), it prints the `runmill/alchemy`
+lines for an Effect-native or an async Worker instead; see the
+[Alchemy guide](https://runmill.dev/docs/guides/alchemy).
 
 ## Define a task
 
@@ -117,6 +121,7 @@ declare, including a `RUNMILL_ENV` line in `.dev.vars`.
 | `runmill` | Tasks, schedules, queues, handlers, tokens, and run queries |
 | `runmill/worker` | `createRunmill` and `createRunmillHandler`, which need the Workers runtime |
 | `runmill/cf` | Runmill's `exports` and `env` entries for a `cloudflare.config.ts` |
+| `runmill/alchemy` | Runmill's bindings for an Alchemy v2 Worker, and the Effect Durable Object that hosts it in an Effect-native one |
 | `runmill/alerts` | Slack, Discord, webhook, and email alert channels |
 | `runmill/client` | Typed HTTP client and realtime subscriptions |
 | `runmill/react` | React hooks for run and tag subscriptions |

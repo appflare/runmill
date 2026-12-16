@@ -1,0 +1,170 @@
+---
+title: Alchemy
+description: Run Runmill in a Worker deployed with Alchemy v2, Effect-native or async.
+---
+
+`runmill/alchemy` sets Runmill up in a project whose infrastructure is an
+[Alchemy](https://alchemy.run) v2 stack (`alchemy` and
+`@alchemy.run/cloudflare` 2.0.0-beta.87 or later; Alchemy 0.x is not
+supported). It works for both kinds of Alchemy Worker:
+
+- **An Effect-native Worker**, a class extending `Cloudflare.Worker<Self>()`,
+  whose entry Alchemy generates. The module cannot export a class of its own,
+  so Runmill runs as an Effect Durable Object that builds the engine around
+  the object's state and forwards every call to it.
+- **An async Worker**, `Cloudflare.Worker("Name", { main, env })`, whose `main`
+  module exports the Runmill class as under Wrangler.
+
+`alchemy dev` runs either locally with no Cloudflare account, and the
+repository's end-to-end tests run both under it
+([`examples/alchemy`](https://github.com/runmill/runmill/tree/main/examples/alchemy),
+[`examples/alchemy-async`](https://github.com/runmill/runmill/tree/main/examples/alchemy-async)).
+`alchemy deploy` has not been verified.
+
+## Install
+
+```bash
+npm install runmill@next
+npx runmill init
+```
+
+With an `alchemy.run.ts` in the project, `runmill init` creates a starter
+Effect task (`src/jobs/example.ts`) and prints the lines below for both
+shapes; it creates no Wrangler file. The Worker needs the `nodejs_compat`
+flag, and a compatibility date your Alchemy release's local runtime accepts
+(2026-11-01 or earlier for 2.0.0-beta.87).
+
+## An Effect-native Worker
+
+Write tasks with `runmill/effect` and give them their
+services with `Runmill.provide`:
+
+```ts
+// src/jobs/runmill.ts
+import * as RunmillAlchemy from "runmill/alchemy";
+import * as Runmill from "runmill/effect";
+import { AppLive } from "../services.ts";
+import { sendReceipt } from "./receipts.ts";
+
+export const runmill = RunmillAlchemy.engine({
+  tasks: Runmill.provide([sendReceipt], AppLive),
+});
+```
+
+`engine` takes what `createRunmill` takes, except the binding and class
+name. Then, in the Worker:
+
+```ts
+// src/worker.ts
+export default class Api extends Cloudflare.Worker<Api>()(
+  "Api",
+  Effect.gen(function* () {
+    return {
+      main: import.meta.url,
+      compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+      env: { ...(yield* runmill.env()), ...yourOwnEnv },
+    };
+  }),
+  Effect.gen(function* () {
+    yield* runmill.durableObject;
+    const http = yield* HttpRouter.toHttpEffect(routes);
+    return { fetch: http.pipe(runmill.mount) };
+  }),
+) {}
+```
+
+- **`runmill.env()`** gives the Worker `CF_VERSION_METADATA` and Runmill's
+  variables (see [Local and deployed](#local-and-deployed)).
+- **`yield* runmill.durableObject`** binds the Runmill Durable Object as
+  `RUNMILL`, with SQLite storage, and exports it as `Runmill`.
+- **`runmill.mount`** answers `/admin/runmill` (the dashboard and the HTTP
+  API) and hands every other request to the app. Wrap the whole app with
+  it, outside your middleware: Runmill checks its own API key, so session
+  middleware, origin checks on writes and request logs should not see its
+  requests. The app's handlers get `Bindings` from it, so a route can call
+  `sendReceipt.trigger(payload)` directly.
+- **Outside a request**, provide `runmill.bindings` (a `Layer` of `Bindings`
+  that needs Alchemy's `WorkerEnvironment`) to whatever triggers tasks.
+
+The engine is imported inside the Worker only, on the first request or
+Durable Object that needs it, so `alchemy.run.ts` can import the Worker class
+in Bun at plan time.
+
+## An async Worker
+
+```ts
+// alchemy.run.ts
+import * as RunmillAlchemy from "runmill/alchemy";
+
+const jobs = yield* Cloudflare.Worker("Jobs", {
+  main: "./src/worker.ts",
+  compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+  env: { ...(yield* RunmillAlchemy.env()) },
+});
+```
+
+`RunmillAlchemy.env()` adds the `RUNMILL` Durable Object binding as well. The
+`main` module is the one in the [quickstart](/docs/quickstart#wire-your-worker-entry):
+export `Runmill` from `createRunmill`, mount `createRunmillHandler`, and wrap
+`fetch` in `withRunmill`.
+
+## Local and deployed
+
+Runmill opens its API without a key in any environment not named
+`production` and locks it in `production` until `RUNMILL_API_KEY` is set.
+
+- **Under `alchemy dev`** the bindings name the environment `development`
+  and bind no key, so the local dashboard and the CLI need nothing.
+- **Under `alchemy deploy`** the environment is unnamed, so `production`, and
+  `RUNMILL_API_KEY` is a key Alchemy generates once and keeps in the stack's
+  state as `RunmillApiKey`: a deploy is locked with no manual step. Each
+  stage is a Worker of its own with its own Durable Objects, so each
+  deployed stage is a `production` with its own key. Read it from the state
+  to call the API from outside.
+
+`env()` (both forms) takes options:
+
+| Option | Binds |
+| --- | --- |
+| `environment` | `RUNMILL_ENV`, in place of the default above |
+| `apiKey` | `RUNMILL_API_KEY`, a `Redacted` or an Alchemy `Output` of one; bound under `alchemy dev` too, which then locks the local API |
+| `signingKey` | `RUNMILL_SIGNING_KEY`, for public tokens; `true` generates one and keeps it in state |
+| `bucket` | an R2 bucket as `RUNMILL_BUCKET`; pass `payloads: { spillTo: "RUNMILL_BUCKET" }` to `engine` or `createRunmill` |
+
+## The CLI
+
+With an `alchemy.run.ts` and no `--url` or `RUNMILL_URL`, the CLI calls the
+URL `alchemy dev` recorded in `.alchemy/state` for the Worker that binds the
+Runmill class (Alchemy takes the next free port when 1337 is busy), or
+`http://localhost:1337/admin/runmill` before anything is recorded.
+
+```bash
+npx alchemy dev
+npx runmill trigger send-receipt --payload '{"orderId":"o-1"}'
+npx runmill runs
+```
+
+## A local loop without workerd
+
+Some projects run their app in-process for local work, under Bun or Node.js
+with an in-memory database, and never start workerd. The engine cannot run
+there: it is a Durable Object. Run it beside the app as a Worker that holds
+no tasks (an engine-only Worker, as `runmill init --engine` sets up, under
+`wrangler dev` or `alchemy dev`), and let the app's process serve the tasks
+as a runner, so they use the same in-memory services as the app's routes:
+
+```ts
+import * as Runmill from "runmill/effect";
+import { connect } from "runmill/node";
+
+process.env.RUNMILL_URL ??= "http://localhost:8788/admin/runmill";
+connect({ tasks: Runmill.provide([sendReceipt], LocalLive), app: "local" });
+
+// In a route: trigger through the engine Worker.
+yield* sendReceipt.trigger(payload).pipe(
+  Effect.provide(Runmill.layerApp({ url: process.env.RUNMILL_URL })),
+);
+```
+
+The runner connects out to the engine, so the app needs no route for it.
+See [Apps](/docs/guides/apps) for serving tasks over HTTP instead.
