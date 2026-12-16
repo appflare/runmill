@@ -2731,6 +2731,13 @@ const SCHEDULE_SWEEP_PARALLEL = 10;
 const SCHEDULE_KICK_TIMEOUT_MS = 15_000;
 
 /**
+ * The class `defineRunmill` returns. The Durable Object's RPC methods are
+ * internal, so callers outside the engine see a plain `DurableObject`, and
+ * the published declarations need not name any engine type.
+ */
+export type RunmillClass<Env = unknown> = new (ctx: DurableObjectState, env: Env) => DurableObject<Env>;
+
+/**
  * Create the Durable Object class that runs the task registry. Every engine
  * object shares one namespace, and its environment-prefixed name selects its
  * role. Two important forms are:
@@ -2741,7 +2748,10 @@ const SCHEDULE_KICK_TIMEOUT_MS = 15_000;
  * Waiting runs release their concurrency slot and acquire a new slot before
  * resuming. Queues dispatch due runs in ascending score order.
  */
-export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: RunmillOptions = {}) {
+export function defineRunmill<Env = unknown>(
+  registry: TaskRegistry,
+  opts: RunmillOptions = {}
+): RunmillClass<Env> {
   const bindingName = opts.binding ?? "RUNMILL";
   validateIndexConfig(opts.index);
   const retention = {

@@ -5,6 +5,6 @@
  * any other runtime, such as a Next.js app that defines and triggers tasks.
  */
 export * from "./index";
-export { createRunmill, type RunmillConfig } from "./runmill";
+export { createRunmill, type RunmillClass, type RunmillConfig } from "./runmill";
 export { createRunmillHandler, type HandlerOptions } from "./handler";
 export { registerApp, listApps, removeApp, refreshApp, listRunners } from "./apps";
