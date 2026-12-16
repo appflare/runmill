@@ -372,8 +372,19 @@ export function checkQueueConfig(queue: string, config: QueueConfig | undefined)
 }
 
 export interface RunmillOptions {
-  /** Durable Object namespace binding. Defaults to `RUNMILL`. */
+  /**
+   * Durable Object namespace binding. Defaults to `RUNMILL`. When `env` has
+   * no such binding, the engine reaches its own class through `ctx.exports`
+   * under `className` instead.
+   */
   binding?: string;
+  /**
+   * The name the Worker's entry module exports this class under, which is
+   * its key in `ctx.exports`. Defaults to `Runmill`. Read only when `env` has
+   * no `binding`, as in a `cf` project that declares the class in
+   * `worker.exports` and binds nothing.
+   */
+  className?: string;
   queues?: Record<string, QueueConfig>;
   defaultConcurrency?: number;
   index?: IndexConfig;
@@ -2753,6 +2764,7 @@ export function defineRunmill<Env = unknown>(
   opts: RunmillOptions = {}
 ): RunmillClass<Env> {
   const bindingName = opts.binding ?? "RUNMILL";
+  const className = opts.className ?? "Runmill";
   validateIndexConfig(opts.index);
   const retention = {
     completedMs: parseDuration(opts.retention?.completedRuns ?? "14d"),
@@ -3548,10 +3560,22 @@ export function defineRunmill<Env = unknown>(
       return Date.now() + this.#clockOffset;
     }
 
+    /**
+     * The engine's own namespace: the `env` binding when there is one, which
+     * is every Wrangler setup, else this Worker's own class on `ctx.exports`.
+     * A `cf` project needs no binding to its own class, and a named one would
+     * reach the deployed Worker's namespace even from a Preview.
+     */
     #namespace(): DurableObjectNamespace {
-      const ns = (this.env as Record<string, unknown>)[bindingName];
-      if (!ns) throw new EngineError(`missing DO namespace binding "${bindingName}"`);
-      return ns as DurableObjectNamespace;
+      const bound = (this.env as Record<string, unknown>)[bindingName];
+      if (bound) return bound as DurableObjectNamespace;
+      const own = (this.ctx as { exports?: Record<string, unknown> }).exports?.[className];
+      if (own) return own as DurableObjectNamespace;
+      throw new EngineError(
+        `missing DO namespace: env has no "${bindingName}" binding and ctx.exports has no ` +
+          `"${className}". Bind the class as ${bindingName}, or export it as ${className} from the ` +
+          `Worker's entry with a compatibility date of 2025-11-17 or later (or the enable_ctx_exports flag)`
+      );
     }
 
     /**
