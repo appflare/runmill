@@ -1,6 +1,6 @@
 {
   "name": "runmill",
-  "version": "0.0.0",
+  "version": "0.1.0-alpha.0",
   "description": "Background jobs, schedules, and durable workflows for Cloudflare Workers.",
   "license": "MIT",
   "homepage": "https://runmill.dev",
@@ -24,6 +24,7 @@
   "scripts": {
     "test": "vitest run && bun test test-cli",
     "test:chaos": "vitest run --config vitest.chaos.config.ts",
+    "build:npm": "bun scripts/build-npm.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -43,6 +44,7 @@
     "@cloudflare/workers-types": "^4.20250904.0",
     "@types/react": "^19.0.0",
     "react": "^19.0.0",
+    "tsdown": "^0.23.10",
     "typescript": "^5.6.0",
     "vitest": "~3.2.0",
     "zod": "^4.4.3"

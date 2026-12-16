@@ -3,10 +3,11 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
-## Unreleased
+## 0.1.0-alpha.0
 
-The first release. There is no earlier one to upgrade from, so what follows
-describes what this release does rather than what it changes.
+The first release, a preview published under the `next` tag. There is no
+earlier one to upgrade from, so what follows describes what this release does
+rather than what it changes.
 
 ### Storage
 
