@@ -21,7 +21,7 @@ export default function HomePage() {
   return (
     <main className="flex flex-col items-center justify-center flex-1 px-6 py-16 text-center">
       <p className="text-sm font-mono text-fd-muted-foreground mb-4">
-        npm install runmill
+        npm install runmill@next
       </p>
       <h1 className="text-4xl font-bold tracking-tight mb-4 max-w-2xl">
         Background jobs and durable workflows in your Cloudflare account

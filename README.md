@@ -14,7 +14,7 @@ with Chromium in it, a Node.js server of your own.
 Install the package and initialize a Worker project:
 
 ```bash
-npm install runmill
+npm install runmill@next
 npx runmill init
 ```
 
