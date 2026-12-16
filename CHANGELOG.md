@@ -71,46 +71,65 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 - **`runmill/alchemy` sets Runmill up in a project deployed with Alchemy
   v2** (`alchemy` and `@alchemy.run/cloudflare` 2.0.0-beta.87 or later,
-  optional peers; Alchemy 0.x is not supported). For an async Worker
-  (`main` and `env`), `env()` returns the entries to spread into its `env`:
-  the `RUNMILL` Durable Object binding (SQLite storage), `CF_VERSION_METADATA`,
-  `RUNMILL_ENV`, `RUNMILL_API_KEY`, and on request `RUNMILL_SIGNING_KEY`
-  (`signingKey: true` generates one) and a payload bucket as
-  `RUNMILL_BUCKET`. Under `alchemy dev` the environment is named
-  `development` and no key is bound, so the local API is open; under
-  `alchemy deploy` it is unnamed (`production`) and the key is one Alchemy
-  generates once and keeps in the stack's state as `RunmillApiKey`.
-  `apiKey` takes your own, which is then bound under `alchemy dev` too. The
-  module loads in Bun at plan time and imports the engine only inside the
-  Worker.
+  optional peers; tested with beta.87 and beta.88; Alchemy 0.x is not
+  supported). For an async Worker (`main` and `env`), `env()` returns the
+  entries to spread into its `env`: the `RUNMILL` Durable Object binding
+  (SQLite storage), `CF_VERSION_METADATA`, `RUNMILL_ENV`, `RUNMILL_API_KEY`,
+  and on request `RUNMILL_SIGNING_KEY` (`signingKey: true` generates one) and
+  a payload bucket as `RUNMILL_BUCKET`. When Alchemy runs the Worker locally
+  (`alchemy dev`, outside any `remote()`), the environment is named
+  `development`, no key is bound, and `RUNMILL_OPEN=loopback` keeps the
+  keyless API to requests to `localhost`, so a dev Worker that runs live
+  anyway is locked. Otherwise (`alchemy deploy`) it is unnamed
+  (`production`) and the key is one Alchemy generates once and keeps in the
+  stack's state as `RunmillApiKey`. Local or not is what Alchemy decides,
+  not the `ALCHEMY_DEV` variable, which can reach a deploy from a shell or
+  an env file. `apiKey` takes your own key (an empty one is refused), which
+  is then bound under `alchemy dev` too. The module loads in Bun at plan
+  time and imports the engine only inside the Worker.
 - **`engine(config)` hosts Runmill in an Effect-native Worker**
   (`Cloudflare.Worker<Self>()(...)`), whose generated entry cannot export a
   class of its own. It returns `durableObject`, an Effect Durable Object that
   builds the real engine around the object's state and forwards every call,
   alarm and WebSocket event to it, to yield in the Worker's construction;
   `env()`, the variables without the binding; `bindings`, a `Bindings` layer
-  from the Worker's environment; and `mount`, which answers `/admin/runmill`
-  in front of the app's `HttpEffect` and gives the app `Bindings`. Errors from
-  the engine cross Alchemy's bridge as themselves, and a throwing alarm fails
-  the alarm so the platform retries it.
+  from the Worker's environment and, inside a request, its `waitUntil`; and
+  `mount`, which answers `/admin/runmill` in front of the app's `HttpEffect`
+  and gives the app `Bindings`. Errors from the engine cross Alchemy's
+  bridge as themselves, and a throwing alarm fails the alarm so the platform
+  retries it.
+- **`RUNMILL_OPEN=loopback`**, a new optional variable any Worker can set:
+  with no `RUNMILL_API_KEY` in a non-production environment, open mode then
+  applies only to requests whose host is `localhost`, `*.localhost`,
+  `127.0.0.0/8` or `[::1]`, and any other host gets a 403 that names the
+  fix. Unset, nothing changes.
 - **`mount(handler)` in `runmill/effect`** serves a Runmill handler in front
   of any Effect `HttpEffect`, outside the app's middleware, keeping a `101`
   WebSocket upgrade intact.
-- **The CLI finds `alchemy dev`.** With an `alchemy.run.ts` and no URL set,
-  it calls the URL `alchemy dev` recorded in `.alchemy` state for the Worker
-  that binds the Runmill class (the newest stage), else
-  `localhost:1337`, and names `alchemy dev` when nothing answers. `runmill
-  init` there scaffolds an Effect task and prints the lines for both Worker
-  shapes rather than creating a `wrangler.jsonc`.
+- **The CLI finds `alchemy dev`.** With an `alchemy.run.ts` in the working
+  directory, or above it up to the repository root when the package has no
+  dev server config of its own, and no URL set, it calls the URL `alchemy
+  dev` recorded in `.alchemy` state for the Worker that binds the Runmill
+  class (the newest stage), else `localhost:1337`, and names `alchemy dev`
+  when nothing answers. It takes only a URL on this machine from that
+  state, since it sends the API key there. `runmill init` there scaffolds an
+  Effect task, says which directory it took as the Alchemy project, and
+  prints the lines for both Worker shapes rather than creating a
+  `wrangler.jsonc`. `init --engine` now shows `connect` from `runmill/node`
+  beside the Next.js route.
+- **The missing-namespace error and the locked-production 403** name the
+  Alchemy fix beside the Wrangler and `cf` ones.
 - **Examples** `examples/alchemy` (Effect-native, Effect tasks with a
   retried step, a sleep, a token wait and a child run) and
-  `examples/alchemy-async` run end to end under `alchemy dev` in `test:e2e`,
-  including the dashboard, the live-update WebSocket, the CLI with no URL,
-  and a sleeping run that wakes after the dev server restarts. Verified with
-  alchemy 2.0.0-beta.87 and effect 4.1.5, whose local runtime accepts
+  `examples/alchemy-async` run end to end under `alchemy dev` in `test:e2e`
+  with alchemy 2.0.0-beta.87 (and, outside the repository, beta.88),
+  including the dashboard, the live-update WebSocket, a task served by a
+  connected runner, the CLI with no URL, and a sleeping run that wakes after
+  the dev server restarts. The local runtime of beta.87 accepts
   compatibility dates up to 2026-11-01. Not verified: `alchemy deploy` (no
-  test touches a Cloudflare account), so the generated API key on a real
-  deploy and the deployed Effect Durable Object are untested.
+  test touches a Cloudflare account), so the generated key on a real deploy,
+  reading it back with `alchemy state read`, and the deployed Effect Durable
+  Object are untested.
 
 ## 0.1.0-alpha.0
 

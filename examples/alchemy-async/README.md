@@ -38,6 +38,10 @@ bun runmill trace <run-id>
 
 ## Deploy
 
-`alchemy deploy` makes the Worker `production` and binds an API key Alchemy
-generates and keeps in state (`RunmillApiKey`); `RunmillAlchemy.env({ apiKey })`
-takes your own. Not deployed as part of Runmill's tests.
+Not run as part of Runmill's tests. `alchemy deploy --stage prod` makes the
+Worker `production` and binds an API key Alchemy generates and keeps in the
+stage's state: `npx alchemy state read RunmillAsyncExample/prod/RunmillApiKey`
+shows it (the `__redacted__` value under `attr.text`).
+`RunmillAlchemy.env({ apiKey })` takes your own. Use another stage for
+`alchemy dev`: on a deployed stage it replaces the live Worker, runs and all.
+See the [Alchemy guide](https://runmill.dev/docs/guides/alchemy#deploy).

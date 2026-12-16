@@ -8,8 +8,8 @@ import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { runmill } from "./runmill.ts";
-import { approveOrder } from "./tasks.ts";
+import { runmill } from "./jobs/runmill.ts";
+import { approveOrder } from "./jobs/tasks.ts";
 
 /** An app route that triggers a task: `runmill.mount` gives it `Bindings`. */
 const Routes = Layer.mergeAll(

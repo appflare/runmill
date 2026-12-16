@@ -40,10 +40,13 @@ What it configures depends on the files it finds:
 | `cloudflare.config.ts` only | Prints the `runmill/cf` lines to add to it, and creates no Wrangler file. See [cf config](#1-cf-config). |
 | A Wrangler config only, or no config at all | Updates or creates the Wrangler config. See [Wrangler config](#2-wrangler-config). |
 | Both | Updates the Wrangler config as before, prints the `cf` lines too, and says which tool reads which file: `cf dev` and `cf deploy` read `cloudflare.config.ts` only, `wrangler dev` and `wrangler deploy` read the Wrangler file only. |
+| `alchemy.run.ts`, here or in a directory above (up to the repository root) when this package has no Wrangler config or `cloudflare.config.ts` of its own | Says which directory it took as the Alchemy project, creates `example.ts` as an Effect task (`runmill/effect`) under the starter directory, and prints the `runmill/alchemy` lines for an Effect-native Worker and for an async one. Creates no Wrangler file. See the [Alchemy guide](/docs/guides/alchemy). |
 
 It then creates the [starter files](#3-starter-files) and prints the next
 steps. `--engine` writes an engine-only Worker whose tasks live in an
-[app](/docs/guides/apps) instead.
+[app](/docs/guides/apps) instead, and prints how a Next.js route
+(`runmill/next`) or any Node.js or Bun process (`connect` from
+`runmill/node`) serves them.
 
 ### 1. cf config
 
@@ -471,6 +474,7 @@ With no URL set, the CLI calls one URL, derived from the project's files, at
 | Project | Port |
 |---|---|
 | `package.json` lists `@cloudflare/vite-plugin` (`cf dev` runs Vite) | `5173`, or `server.port` from `vite.config.ts`, `.mts`, `.js`, or `.mjs` |
+| `alchemy.run.ts` here or above, as for `init` (`alchemy dev`) | The URL `alchemy dev` recorded in `.alchemy/state` for the Worker that binds the Runmill class, the most recent stage first, if that URL is on this machine; otherwise `1337` |
 | Anything else (`wrangler dev`, or `cf dev` on Wrangler's bundler) | `8787`, or `dev.port` from `wrangler.jsonc`, `wrangler.json`, or `wrangler.toml` |
 
 Commented-out lines are skipped when the CLI reads a port. The host is always
