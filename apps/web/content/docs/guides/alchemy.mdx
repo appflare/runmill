@@ -20,7 +20,8 @@ Worker:
 repository's end-to-end tests run both under it
 ([`examples/alchemy`](https://github.com/runmill/runmill/tree/main/examples/alchemy),
 [`examples/alchemy-async`](https://github.com/runmill/runmill/tree/main/examples/alchemy-async)).
-Nothing on this page has been verified against a deployed Worker.
+We also deployed both to Cloudflare with `alchemy deploy`, on Alchemy
+2.0.0-beta.87 with local state, and ran tasks on them; see [Deploy](#deploy).
 
 ## Install
 
@@ -184,15 +185,19 @@ stage is `dev_<your user name>`.
 
 ## Deploy
 
-This section is written from Alchemy's source and its local state; it has
-not been run against a deployed Worker.
-
 `alchemy deploy --stage prod` binds what [Local and deployed](#local-and-deployed)
 lists: no `RUNMILL_ENV` (so `production`), and `RUNMILL_API_KEY`, generated
 on the first deploy of the stage as a resource named `RunmillApiKey` at the
 stack's root, the same in both Worker shapes. Later deploys of that stage
 keep it. Each stage is a Worker of its own with its own Durable Objects, so
 each deployed stage is a `production` with its own key.
+
+We ran this for both Worker shapes: the first deploy generated the key, a
+second deploy kept it, the Worker refused every call without it, and tasks,
+alarms, token waits, and the live-update WebSocket worked with it.
+`alchemy destroy --stage <stage>` removed the Worker and its Durable Objects.
+A new Worker can answer `404` or `500` from Cloudflare for up to a minute
+while its address spreads.
 
 Read the key from the stage's state, where it is stored in the clear:
 

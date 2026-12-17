@@ -282,9 +282,8 @@ declared secret as required and refuses to deploy while one has no value, and
 a Worker that does not exist yet cannot have a secret set in advance, so the
 first `cf deploy` passes the secrets in a file. Keep that file out of git. Once
 the Worker exists, `npx cf workers secrets update RUNMILL_API_KEY --worker my-app`
-changes the key. The `cf` deploy commands come from `cf`'s documentation and
-source; we have not yet verified them against a deployed Worker. See
-[Deploying](/docs/guides/deploy) for the rest.
+changes the key: it asks for the kind of secret (`secret_text`) and the value.
+See [Deploying](/docs/guides/deploy) for the rest.
 
 Outside production, an unset key enables open development mode. Give local
 and preview environments a non-production name (`environment` in

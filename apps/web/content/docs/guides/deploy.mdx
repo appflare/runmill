@@ -14,11 +14,16 @@ npx cf deploy
 npx wrangler deploy
 ```
 
-The `cf` commands on this page for deploying, secrets, versions, Previews,
-buckets, and logs come from `cf`'s documentation and source; we have not yet
-verified them against a deployed Worker. Local development under `cf dev` runs
-end to end in Runmill's own tests. For every `cf` command and its Wrangler
-counterpart, see [Command equivalents](#command-equivalents).
+We ran the `cf` commands on this page for deploying, secrets, Previews, and
+versions against Cloudflare with `cf` 1.1.0, on both the Vite plugin and
+Wrangler's bundler. Splitting traffic between two versions, provisioning a
+bucket, and `cf observability tail` come from `cf`'s documentation and source
+and were not run. For every `cf` command and its Wrangler counterpart, see
+[Command equivalents](#command-equivalents).
+
+A Worker's first deploy can answer `404` or `500` from Cloudflare for up to a
+minute while its `workers.dev` address spreads; the CLI then says the URL
+answered, but not as Runmill. Wait and try again.
 
 ## Configuration
 
@@ -125,7 +130,18 @@ set in advance, so its first deploy passes the values with `--secrets-file`, a
 JSON object of names to values (a `.env` format file also works). Put every
 declared secret in it, including `RUNMILL_SIGNING_KEY` when the config passes
 `signingKey: true`, and keep the file out of git. `runmill init` prints these
-steps for a `cf` project.
+steps for a `cf` project. Later deploys need no file: the Worker keeps its
+secrets.
+
+In a terminal, `cf workers secrets update` asks for the kind of secret (choose
+`secret_text`) and then for the value. In a script, pass both:
+
+```bash
+npx cf workers secrets update RUNMILL_API_KEY --worker my-app --type secret_text --text "$RUNMILL_API_KEY"
+```
+
+Give `--text` whenever you give `--type`. Without it the command reports
+success and leaves the Worker with a key that nothing you hold matches.
 
 Without `RUNMILL_API_KEY`, the API is open only outside production. In
 production, admin routes return `403`. If `RUNMILL_SIGNING_KEY` is set, routes
@@ -149,9 +165,18 @@ Preview. That is why `runmill/cf` binds nothing and Runmill falls back to
 `ctx.exports`: a Preview gets its own Runmill namespace and never sees the
 deployed Worker's runs, queues, or schedules.
 
+A Preview does not get the deployed Worker's secrets, and `cf` deploys one
+without them. Pass its own:
+
+```bash
+npx cf previews deploy --preview-name my-branch --secrets-file .secrets.preview.json
+```
+
 Within a Preview, the environment name resolves as anywhere else (see
-[Environments](#environments)), and the API stays locked in an environment
-named `"production"` while the Worker has no `RUNMILL_API_KEY`.
+[Environments](#environments)). Deployed without a secrets file, a Preview in
+an environment named `"production"` has no `RUNMILL_API_KEY`, so its API
+answers `403`. The deployed Worker's key does not open a Preview that has a
+key of its own.
 
 ## Gradual deployments
 
@@ -176,8 +201,8 @@ gradual deployment is described in
 
 ## Command equivalents
 
-The `cf` column comes from `cf`'s documentation and source, not from a deploy
-we ran.
+The `cf` commands for the bucket, the traffic split between two versions, and
+the logs come from `cf`'s documentation and source. We ran the others.
 
 | Task | Wrangler | cf |
 | --- | --- | --- |
@@ -188,7 +213,7 @@ we ran.
 | Generate `Env` types | `wrangler types` | `cf workers types` (writes `.cloudflare/types/index.d.ts`) |
 | Deploy | `wrangler deploy` | `cf deploy` |
 | Deploy a named environment | `wrangler deploy --env staging` | `cf deploy --mode staging` |
-| Set a secret on an existing Worker | `wrangler secret put NAME` | `cf workers secrets update NAME --worker my-app` |
+| Set a secret on an existing Worker | `wrangler secret put NAME` | `cf workers secrets update NAME --worker my-app` (in a script, add `--type secret_text --text <value>`) |
 | Secrets on the first deploy | `wrangler deploy`, then `wrangler secret put NAME` | `cf deploy --secrets-file .secrets.json` |
 | Upload a version without deploying | `wrangler versions upload` | `cf workers versions create` |
 | Split traffic between versions | `wrangler versions deploy` | `cf workers deployments create --worker my-app --strategy percentage --versions '[...]'` |

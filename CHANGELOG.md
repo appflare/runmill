@@ -31,7 +31,11 @@ dashboard would notice. Internal fixes that change no answer are left out.
   a Worker that does not exist yet cannot have one set in advance, so the
   first deploy passes them with `cf deploy --secrets-file`; `init` says so. It binds nothing to
   the class, so a Preview gets its own Durable Object namespace rather than
-  the deployed Worker's. `cf` exposes only the variables a config declares,
+  the deployed Worker's. A Preview does not get the Worker's secrets either:
+  it takes its own with `cf previews deploy --secrets-file`, and without them
+  its API answers 403. The deploy, the first-deploy secrets file, the secret
+  update, a Preview and a tagged version were run once by hand against
+  Cloudflare with `cf` 1.1.0, on both bundlers. `cf` exposes only the variables a config declares,
   also under `cf dev`, so a `RUNMILL_ENV` line in `.dev.vars` does not reach
   the Worker: name the local environment with `environment`. A payload
   bucket is a `bindings.r2()` line of the project's own. The module loads in
@@ -194,10 +198,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
   including the dashboard, the live-update WebSocket, a task served by a
   connected runner, the CLI with no URL, and a sleeping run that wakes after
   the dev server restarts. The local runtime of beta.87 accepts
-  compatibility dates up to 2026-11-01. Not verified: `alchemy deploy` (no
-  test touches a Cloudflare account), so the generated key on a real deploy,
-  reading it back with `alchemy state read`, and the deployed Effect Durable
-  Object are untested.
+  compatibility dates up to 2026-11-01. Both were also deployed once by hand
+  with `alchemy deploy` on beta.87 and local state: the key is generated on
+  the first deploy and kept on the next, `alchemy state read` prints it, the
+  Worker refuses calls without it, and tasks, alarms, token waits and the
+  WebSocket work on the deployed Effect Durable Object. No test in the
+  repository touches a Cloudflare account.
 
 ## 0.1.0-alpha.0
 

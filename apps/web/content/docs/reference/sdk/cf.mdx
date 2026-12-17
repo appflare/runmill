@@ -125,5 +125,6 @@ npx cf deploy --secrets-file .secrets.json
 ```
 
 Once the Worker exists, `npx cf workers secrets update RUNMILL_API_KEY --worker my-app`
-changes a secret. These deploy commands come from `cf`'s documentation and
-source; we have not yet verified them against a deployed Worker.
+changes a secret: it asks for the kind (`secret_text`) and the value. A
+Preview takes its own secrets, with `cf previews deploy --secrets-file`. See
+[Secrets](/docs/guides/deploy#secrets) for the form to use in a script.
