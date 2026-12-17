@@ -82,10 +82,11 @@ export const nightlyEmail = schedule({
 ```
 
 The environment name resolves from `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`,
-then defaults to `"production"`. A plain `wrangler dev` process without
-`RUNMILL_ENV` therefore has `isProduction: true`. Set
-`RUNMILL_ENV=development` in `.dev.vars` to make local dev count as
-non-production.
+then defaults to `"production"`. A local `cf dev` or `wrangler dev` process
+with no name set therefore has `isProduction: true`. To make local dev count
+as non-production, pass `environment` to `runmill/cf` under `cf` (see the
+[quickstart](/docs/quickstart#run-it)), or set `RUNMILL_ENV=development` in
+`.dev.vars` under Wrangler.
 
 `enabled` controls only the recurrence. A disabled schedule remains manually
 triggerable through the dashboard or its task handle.

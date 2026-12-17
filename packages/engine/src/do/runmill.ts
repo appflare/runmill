@@ -86,7 +86,7 @@ import {
   type RunTrace,
   type SpanRow,
 } from "./trace";
-import { boundError, serializeError, type SerializedError } from "../serialize";
+import { boundError, serializeError, withoutDetail, type SerializedError } from "../serialize";
 import {
   BATCH_TASK_SAMPLE,
   DEFAULT_CONCURRENCY,
@@ -238,6 +238,7 @@ import {
   type RunnerMessage,
 } from "../protocol";
 import { shardIndexFor } from "../hash";
+import { findRunmillNamespace, missingNamespaceMessage } from "../namespace";
 import {
   SCHEDULE_DIR_GONE_MS,
   SCHEDULE_LIST_LIMIT_MAX,
@@ -372,8 +373,21 @@ export function checkQueueConfig(queue: string, config: QueueConfig | undefined)
 }
 
 export interface RunmillOptions {
-  /** Durable Object namespace binding. Defaults to `RUNMILL`. */
+  /**
+   * Durable Object namespace binding. Defaults to `RUNMILL`. When `env` has
+   * no such binding, the engine reaches its own class through `ctx.exports`
+   * under `className` instead.
+   */
   binding?: string;
+  /**
+   * The name the Worker's entry module exports this class under, which is
+   * its key in `ctx.exports`. Defaults to `Runmill` when `binding` is not
+   * given either; a `binding` given alone gets no fallback, since the
+   * default export may be another Runmill class. Read only when `env` has
+   * no `binding`, as in a `cf` project that declares the class in
+   * `worker.exports` and binds nothing.
+   */
+  className?: string;
   queues?: Record<string, QueueConfig>;
   defaultConcurrency?: number;
   index?: IndexConfig;
@@ -2753,6 +2767,10 @@ export function defineRunmill<Env = unknown>(
   opts: RunmillOptions = {}
 ): RunmillClass<Env> {
   const bindingName = opts.binding ?? "RUNMILL";
+  // A binding named without a class gets no fallback: the default export
+  // may be another Runmill class in the same Worker.
+  const className = opts.className ?? (opts.binding === undefined ? "Runmill" : undefined);
+  const namespaceSource = { binding: bindingName, className };
   validateIndexConfig(opts.index);
   const retention = {
     completedMs: parseDuration(opts.retention?.completedRuns ?? "14d"),
@@ -3548,10 +3566,20 @@ export function defineRunmill<Env = unknown>(
       return Date.now() + this.#clockOffset;
     }
 
+    /**
+     * The engine's own namespace: the `env` binding when there is one, which
+     * is every Wrangler setup, else this Worker's own class on `ctx.exports`.
+     * A `cf` project needs no binding to its own class, and a named one would
+     * reach the deployed Worker's namespace even from a Preview.
+     */
     #namespace(): DurableObjectNamespace {
-      const ns = (this.env as Record<string, unknown>)[bindingName];
-      if (!ns) throw new EngineError(`missing DO namespace binding "${bindingName}"`);
-      return ns as DurableObjectNamespace;
+      const ns = findRunmillNamespace(
+        this.env as Record<string, unknown>,
+        (this.ctx as { exports?: Record<string, unknown> }).exports,
+        namespaceSource
+      );
+      if (ns) return ns;
+      throw new EngineError(missingNamespaceMessage(namespaceSource));
     }
 
     /**
@@ -4756,6 +4784,9 @@ export function defineRunmill<Env = unknown>(
       const steps = this.#memo().all();
       for (const step of steps) {
         if (step.result !== undefined) step.result = await this.#resolve(step.result, unreadable);
+        // A step error's detail is the SDK's, read back from the memo when it
+        // replays; readers get the name, message and stack.
+        if (step.error !== undefined) step.error = withoutDetail(step.error);
       }
       const task = registry[run.taskId];
       return {
@@ -8571,7 +8602,7 @@ export function defineRunmill<Env = unknown>(
             const outcome =
               frame.outcome.type === "failed" ||
               (frame.outcome.type === "suspended" && frame.outcome.error !== undefined)
-                ? { ...frame.outcome, error: boundError(frame.outcome.error!) }
+                ? { ...frame.outcome, error: withoutDetail(boundError(frame.outcome.error!)) }
                 : frame.outcome;
             return this.#settlePass(run, attempt, outcome, pass);
           });

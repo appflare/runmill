@@ -3,15 +3,49 @@ title: Testing
 description: Test Runmill tasks with virtual time, injected step failures, and waitpoint completion.
 ---
 
-`runmill/test` runs the engine under Vitest and
-`@cloudflare/vitest-pool-workers`. Task code and Durable Object code execute as
-they do in a Worker. The test engine replaces the clock and can inject step
+`runmill/test` runs the engine under Vitest and Cloudflare's Vitest
+integration, `@cloudflare/vitest-plugin` or `@cloudflare/vitest-pool-workers`.
+Task code and Durable Object code execute as they do in a Worker. The test engine replaces the clock and can inject step
 failures.
 
 ## Setup
 
-Install Vitest with the Workers pool. Configure the pool to use a Worker entry
-that exports your `createRunmill` class.
+### cf: @cloudflare/vitest-plugin
+
+A project with a `cloudflare.config.ts` uses `@cloudflare/vitest-plugin`, which
+reads the Worker from that file:
+
+```bash
+npm i -D vitest @cloudflare/vitest-plugin
+```
+
+```ts
+// vitest.config.ts
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [cloudflareTest({ config: true })],
+});
+```
+
+Add `"@cloudflare/vitest-plugin/types"` to `compilerOptions.types` in
+`tsconfig.json`. Nothing binds the Runmill class: `createTestEngine` finds it
+through the Worker's exports, which `runmill/test` reads itself. A test can
+therefore import only the module that defines its task, without the Worker
+entry or `runmill/worker`. Keep task modules importing from `runmill`, not
+`runmill/worker`, so a test can load them alone.
+[`examples/cf`](https://github.com/runmill/runmill/tree/main/examples/cf) has
+a working test with this setup. It has one test file; we have not checked
+whether several files under the plugin need the serial, shared-storage
+settings the Workers pool does below.
+
+### Wrangler: @cloudflare/vitest-pool-workers
+
+Cloudflare has deprecated `@cloudflare/vitest-pool-workers` in favour of
+`@cloudflare/vitest-plugin`, and `runmill/test` supports both. Install Vitest
+with the Workers pool. Configure the pool to use a Worker entry that exports
+your `createRunmill` class.
 
 ```bash
 npm i -D vitest @cloudflare/vitest-pool-workers
@@ -48,7 +82,7 @@ export default defineWorkersConfig({
 });
 ```
 
-`singleWorker: true` and `isolatedStorage: false` are required. Each
+Under the pool, `singleWorker: true` and `isolatedStorage: false` are required. Each
 `createTestEngine()` uses a unique storage prefix, so tests do not share
 Runmill state even though the Workers pool shares storage.
 

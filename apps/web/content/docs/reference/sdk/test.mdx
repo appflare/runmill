@@ -1,11 +1,12 @@
 ---
 title: runmill/test
-description: Run tasks under @cloudflare/vitest-pool-workers with virtual time, step failure injection, and waitpoint completion.
+description: Run tasks under @cloudflare/vitest-plugin or @cloudflare/vitest-pool-workers with virtual time, step failure injection, and waitpoint completion.
 ---
 
-`runmill/test` runs task and Durable Object code under
-`@cloudflare/vitest-pool-workers`. The test engine controls time and can inject
-step failures.
+`runmill/test` runs task and Durable Object code under Cloudflare's Vitest
+integration: `@cloudflare/vitest-plugin` for a project with a
+`cloudflare.config.ts`, or `@cloudflare/vitest-pool-workers`. The test engine
+controls time and can inject step failures.
 
 ```ts
 import { describe, expect, it } from "vitest";
@@ -26,9 +27,38 @@ it("runs a drip", async () => {
 });
 ```
 
-## Required Vitest configuration
+## Vitest configuration
 
-Tests must run under `@cloudflare/vitest-pool-workers`. Its main Worker module
+### @cloudflare/vitest-plugin
+
+With a `cloudflare.config.ts`, the plugin reads the Worker from it
+(`config: true`), including the `Runmill` class `runmill/cf` declares:
+
+```ts
+// vitest.config.ts
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
+import { defineConfig } from "vitest/config";
+
+export default defineConfig({
+  plugins: [cloudflareTest({ config: true })],
+});
+```
+
+Nothing binds the class, and `createTestEngine` finds it through the Worker's
+exports. `runmill/test` reads those exports itself, so a test file that
+imports only a task module, not the Worker entry or `runmill/worker`, still
+finds the class. Add `"@cloudflare/vitest-plugin/types"` to `types` in
+`tsconfig.json` for the `cloudflare:test` types.
+[`examples/cf`](https://github.com/runmill/runmill/tree/main/examples/cf) runs
+one test file with this config. We have not checked whether the pool settings
+below (serial files, no isolated storage) matter under the plugin with several
+test files; if tests interrupt each other, they are the first thing to look at.
+
+### @cloudflare/vitest-pool-workers
+
+Cloudflare has deprecated `@cloudflare/vitest-pool-workers` in favour of
+`@cloudflare/vitest-plugin`; it still works with `runmill/test`. Tests under
+it must run with this pool configuration. Its main Worker module
 must call `createRunmill` so tasks are registered and the Durable Object class
 is exported.
 
@@ -63,7 +93,7 @@ export default defineWorkersConfig({
 });
 ```
 
-These three settings are required:
+Under the pool, these three settings are required:
 
 - **`isolatedStorage: false`.** The Workers pool normally stacks and restores
   storage for each test. It cannot restore past a run parked on a promise that
@@ -89,10 +119,13 @@ enabled only in production therefore rejects `engine.trigger` with
 function createTestEngine(opts?: TestEngineOptions): Promise<TestEngine>
 ```
 
-Creates an isolated engine. Under the Workers pool, it starts with the bindings
-from `cloudflare:test` and overlays `opts.env`. Outside the pool, pass the
-Durable Object namespace through `opts.env`. The function throws if it cannot
-find that binding.
+Creates an isolated engine. Under the Vitest plugin or the Workers pool, it
+starts with the bindings from `cloudflare:test` and overlays `opts.env`. It
+finds the Durable Object namespace the way the SDK does: the binding first,
+then the class the Worker exports (`ctx.exports`), unless `opts.binding` names
+a binding, which is then the only place it looks. Outside the Workers runtime,
+pass the namespace through `opts.env`. The function throws if it finds no
+namespace.
 
 ### TestEngineOptions
 
@@ -100,7 +133,7 @@ find that binding.
 | --- | --- | --- | --- |
 | `env` | `Record<string, unknown>` | `{}` | Extra bindings for `ctx.env`. These override pool bindings with the same name. |
 | `envName` | `string` | `"test"` | Name `enabled` predicates see. |
-| `binding` | `string` | SDK setting, usually `"RUNMILL"` | Durable Object namespace binding name. |
+| `binding` | `string` | SDK setting, usually `"RUNMILL"` | Durable Object namespace binding name. When given, the engine looks only there, with no fallback to the Worker's exports. |
 
 ## TestEngine
 

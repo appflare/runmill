@@ -7,7 +7,9 @@ Runmill is a preview. Its APIs may change before 1.0.
 
 ## Requirements
 
-- A Cloudflare Workers project with Durable Objects
+- A Cloudflare Workers project with Durable Objects, configured by a
+  `cloudflare.config.ts` (the `cf` CLI), a Wrangler config, or an Alchemy v2
+  stack (`alchemy.run.ts`)
 - The `nodejs_compat` compatibility flag
 - Node.js 18 or newer when running the CLI
 
@@ -18,11 +20,18 @@ npm install runmill@next
 npx runmill init
 ```
 
-`runmill init` adds the `RUNMILL` Durable Object binding, a SQLite migration,
-and `nodejs_compat` to a JSON Wrangler config. It also creates a starter task
+In a project with a `cloudflare.config.ts` (the `cf` CLI), `runmill init`
+prints the lines to add: `runmill/cf` declares the Runmill class and the
+variables Runmill reads, and the config needs `nodejs_compat` and a
+compatibility date of 2025-11-17 or later. Otherwise it adds the `RUNMILL`
+Durable Object binding, a SQLite migration, and `nodejs_compat` to a JSON
+Wrangler config. It also creates a starter task
 under `src/jobs`, or `jobs` when the project has no `src` directory. The
 command leaves existing files alone. If `wrangler.jsonc` contains comments,
 it writes the proposed config to `wrangler.runmill.jsonc` for you to review.
+In an Alchemy project (an `alchemy.run.ts`), it prints the `runmill/alchemy`
+lines for an Effect-native or an async Worker instead; see the
+[Alchemy guide](https://runmill.dev/docs/guides/alchemy).
 
 ## Define a task
 
@@ -91,26 +100,34 @@ and transform every payload before the run starts.
 
 ## Authentication and environments
 
-Set `RUNMILL_API_KEY` for deployed Workers. Production API routes return 403
+Set `RUNMILL_API_KEY` for deployed Workers. Under `cf`, the first deploy
+passes it with `cf deploy --secrets-file`. Production API routes return 403
 when neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is configured.
-Non-production environments without an API key run in open mode.
+Non-production environments without an API key run in open mode;
+`RUNMILL_OPEN=loopback` limits that to requests to `localhost`.
 
 Use `publicToken` or `RunHandle.publicToken()` to give a browser access to one
 run, tag, task trigger, or waitpoint. Public tokens use
 `RUNMILL_SIGNING_KEY`, falling back to `RUNMILL_API_KEY`.
 
 Runmill selects the environment name from `RUNMILL_ENV`, then
-`WORKERS_CI_BRANCH`, then `"production"`.
+`WORKERS_CI_BRANCH`, then `"production"`. Under `cf`, set `RUNMILL_ENV` with
+`runmill/cf`'s `environment` option: `cf` drops variables its config does not
+declare, including a `RUNMILL_ENV` line in `.dev.vars`.
 
 ## Package entry points
 
 | Import | Purpose |
 | --- | --- |
 | `runmill` | Tasks, schedules, queues, handlers, tokens, and run queries |
+| `runmill/worker` | `createRunmill` and `createRunmillHandler`, which need the Workers runtime |
+| `runmill/cf` | Runmill's `exports` and `env` entries for a `cloudflare.config.ts` |
+| `runmill/alchemy` | Runmill's bindings for an Alchemy v2 Worker, and the Effect Durable Object that hosts it in an Effect-native one |
 | `runmill/alerts` | Slack, Discord, webhook, and email alert channels |
 | `runmill/client` | Typed HTTP client and realtime subscriptions |
 | `runmill/react` | React hooks for run and tag subscriptions |
 | `runmill/test` | Test engine with virtual time and failure injection |
+| `runmill/effect` | Tasks, steps, waits, and triggers as Effect v4 programs (needs `effect` `>=4.1 <5`) |
 
 [Documentation](https://runmill.dev)
 

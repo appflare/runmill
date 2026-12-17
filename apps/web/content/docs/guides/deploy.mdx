@@ -6,9 +6,84 @@ description: Configure bindings, secrets, environments, schedules, and the stora
 Runmill deploys with your Worker. The package contains the engine, dashboard,
 HTTP API, and WebSocket handlers.
 
-```bash
-wrangler deploy
+```bash tab="cf"
+npx cf deploy
 ```
+
+```bash tab="Wrangler"
+npx wrangler deploy
+```
+
+We ran the `cf` commands on this page for deploying, secrets, Previews, and
+versions against Cloudflare with `cf` 1.1.0, on both the Vite plugin and
+Wrangler's bundler. Splitting traffic between two versions, provisioning a
+bucket, and `cf observability tail` come from `cf`'s documentation and source
+and were not run. For every `cf` command and its Wrangler counterpart, see
+[Command equivalents](#command-equivalents).
+
+A Worker's first deploy can answer `404` or `500` from Cloudflare for up to a
+minute while its `workers.dev` address spreads; the CLI then says the URL
+answered, but not as Runmill. Wait and try again.
+
+## Configuration
+
+### cf
+
+A `cf` project declares Runmill in `cloudflare.config.ts` with
+[`runmill/cf`](/docs/reference/sdk/cf):
+
+```ts
+// cloudflare.config.ts
+import { defineConfig } from "cf/config";
+import { runmill } from "runmill/cf";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+export default defineConfig(({ mode }) => {
+  const jobs = runmill({ environment: mode === "development" ? "development" : undefined });
+  return {
+    worker: {
+      name: "my-app",
+      compatibilityDate: "2026-12-08", // ctx.exports needs 2025-11-17 or later
+      compatibilityFlags: ["nodejs_compat"],
+      entrypoint,
+      exports: { ...jobs.exports },
+      env: { ...jobs.env },
+    },
+  };
+});
+```
+
+`jobs.exports` declares the `Runmill` class with SQLite storage, so there is no
+migration to write. `jobs.env` declares `CF_VERSION_METADATA`, the
+`RUNMILL_API_KEY` secret, `RUNMILL_SIGNING_KEY` with `signingKey: true`, and
+`RUNMILL_ENV` when `environment` is given. In production the `environment`
+expression above is `undefined`, so the deployed Worker's environment is
+`"production"`.
+
+Nothing in `env` binds the class. Runmill reads `env.RUNMILL` first and
+otherwise reaches the class through `ctx.exports.Runmill`, which needs a
+compatibility date of 2025-11-17 or later, or the `enable_ctx_exports` flag.
+See [Previews](#previews) for why nothing is bound.
+
+`cf` passes the Worker only the variables its config declares, in production
+and under `cf dev`. Declare every other variable Runmill or your alert
+channels read in the same `env` object:
+
+```ts
+env: {
+  ...jobs.env,
+  RUNMILL_PUBLIC_URL: bindings.text("https://my-app.example.com"),
+  SLACK_ALERTS_URL: bindings.secret(),
+  RUNMILL_ARCHIVE: bindings.r2({ name: "my-runmill-archive" }),
+  ALERT_EMAIL: bindings.sendEmail({ allowedSenderAddresses: ["alerts@example.com"] }),
+},
+```
+
+`bindings` comes from `cf/config`. A bucket named in `bindings.r2()` can be
+created with `cf r2 buckets create --name my-runmill-archive`, or left for
+`cf deploy` to provision.
+
+### Wrangler
 
 The Wrangler configuration requires one Durable Object binding and its SQLite
 migration. The version metadata binding is optional; see
@@ -26,26 +101,125 @@ migration. The version metadata binding is optional; see
 }
 ```
 
+If retention uses `archiveTo`, or payloads use `spillTo`, add the matching
+`r2_buckets` binding. If alerting uses `email(...)`, add the `send_email`
+binding.
+
 ## Secrets
 
-```bash
+```bash tab="cf"
+# First deploy: the Worker does not exist yet, so the secrets come along.
+echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json
+npx cf deploy --secrets-file .secrets.json
+
+# Afterwards, on the existing Worker:
+npx cf workers secrets update RUNMILL_API_KEY --worker my-app
+npx cf workers secrets update RUNMILL_SIGNING_KEY --worker my-app  # with signingKey: true
+npx cf workers secrets update SLACK_ALERTS_URL --worker my-app     # declared with bindings.secret()
+```
+
+```bash tab="Wrangler"
 wrangler secret put RUNMILL_API_KEY      # protects the admin API
 wrangler secret put RUNMILL_SIGNING_KEY  # optional signing key for public tokens
 wrangler secret put SLACK_ALERTS_URL     # any secrets your alert channels reference
 ```
 
+`cf` treats every secret the config declares as required: it refuses a deploy
+while one has no value. A Worker that does not exist yet cannot have a secret
+set in advance, so its first deploy passes the values with `--secrets-file`, a
+JSON object of names to values (a `.env` format file also works). Put every
+declared secret in it, including `RUNMILL_SIGNING_KEY` when the config passes
+`signingKey: true`, and keep the file out of git. `runmill init` prints these
+steps for a `cf` project. Later deploys need no file: the Worker keeps its
+secrets.
+
+In a terminal, `cf workers secrets update` asks for the kind of secret (choose
+`secret_text`) and then for the value. In a script, pass both:
+
+```bash
+npx cf workers secrets update RUNMILL_API_KEY --worker my-app --type secret_text --text "$RUNMILL_API_KEY"
+```
+
+Give `--text` whenever you give `--type`. Without it the command reports
+success and leaves the Worker with a key that nothing you hold matches.
+
 Without `RUNMILL_API_KEY`, the API is open only outside production. In
 production, admin routes return `403`. If `RUNMILL_SIGNING_KEY` is set, routes
 that accept scoped public tokens still work and admin routes return `401`.
 Use a separate signing key when you want to rotate public-token credentials
-without changing the admin key.
+without changing the admin key. Without one, Runmill signs tokens with the API
+key.
 
 Set the optional `RUNMILL_PUBLIC_URL` variable to your Worker's public origin
 when you use `wait.createToken`. Runmill then returns absolute completion URLs.
-Without it, the returned URL is relative to the handler mount.
+Without it, the returned URL is relative to the handler mount. Under `cf`,
+declare it in `env` as shown above.
 
-If retention uses `archiveTo`, add the matching `r2_buckets` binding. If
-alerting uses `email(...)`, add the `send_email` binding.
+## Previews
+
+A `cf` Preview runs a version of the Worker apart from the deployed one. A
+Durable Object binding the config names with `bindings.durableObject()` points
+at the deployed Worker's namespace even from a Preview, so a Preview's runs
+would land in production's storage. `ctx.exports.Runmill` stays inside the
+Preview. That is why `runmill/cf` binds nothing and Runmill falls back to
+`ctx.exports`: a Preview gets its own Runmill namespace and never sees the
+deployed Worker's runs, queues, or schedules.
+
+A Preview does not get the deployed Worker's secrets, and `cf` deploys one
+without them. Pass its own:
+
+```bash
+npx cf previews deploy --preview-name my-branch --secrets-file .secrets.preview.json
+```
+
+Within a Preview, the environment name resolves as anywhere else (see
+[Environments](#environments)). Deployed without a secrets file, a Preview in
+an environment named `"production"` has no `RUNMILL_API_KEY`, so its API
+answers `403`. The deployed Worker's key does not open a Preview that has a
+key of its own.
+
+## Gradual deployments
+
+A gradual deployment uploads a version without sending traffic to it, then
+splits traffic between versions by percentage.
+
+```bash tab="cf"
+npx cf workers versions create --tag v42
+npx cf workers deployments create --worker my-app --strategy percentage \
+  --versions '[{"version_id":"<new>","percentage":10},{"version_id":"<old>","percentage":90}]'
+```
+
+```bash tab="Wrangler"
+npx wrangler versions upload --tag v42
+npx wrangler versions deploy
+```
+
+The tag is what the dashboard, `runmill runs`, and `runmill preflight` show for
+the version. How a queue's Durable Object moves between versions during a
+gradual deployment is described in
+[How pending-version runs recover](#how-pending-version-runs-recover).
+
+## Command equivalents
+
+The `cf` commands for the bucket, the traffic split between two versions, and
+the logs come from `cf`'s documentation and source. We ran the others.
+
+| Task | Wrangler | cf |
+| --- | --- | --- |
+| Configuration file | `wrangler.jsonc`, `wrangler.json`, `wrangler.toml` | `cloudflare.config.ts` |
+| Declare the Runmill class | `durable_objects` binding and a `migrations` entry | `exports: { ...jobs.exports }` from `runmill/cf`, no migration |
+| Local development | `wrangler dev` (port 8787) | `cf dev` (port 5173 with the Vite plugin, 8787 without; `cf dev --mode development` on Wrangler's bundler) |
+| Name the local environment | `RUNMILL_ENV=development` in `.dev.vars` | `runmill({ environment })` in the config |
+| Generate `Env` types | `wrangler types` | `cf workers types` (writes `.cloudflare/types/index.d.ts`) |
+| Deploy | `wrangler deploy` | `cf deploy` |
+| Deploy a named environment | `wrangler deploy --env staging` | `cf deploy --mode staging` |
+| Set a secret on an existing Worker | `wrangler secret put NAME` | `cf workers secrets update NAME --worker my-app` (in a script, add `--type secret_text --text <value>`) |
+| Secrets on the first deploy | `wrangler deploy`, then `wrangler secret put NAME` | `cf deploy --secrets-file .secrets.json` |
+| Upload a version without deploying | `wrangler versions upload` | `cf workers versions create` |
+| Split traffic between versions | `wrangler versions deploy` | `cf workers deployments create --worker my-app --strategy percentage --versions '[...]'` |
+| Create an R2 bucket | `wrangler r2 bucket create my-bucket` | `cf r2 buckets create --name my-bucket`, or let `cf deploy` provision it |
+| Stream logs | `wrangler tail` | `cf observability tail --worker my-app` |
+| Tests | `@cloudflare/vitest-pool-workers` | `@cloudflare/vitest-plugin` with `cloudflareTest({ config: true })`; see [Testing](/docs/guides/testing) |
 
 ## Environments
 
@@ -56,9 +230,23 @@ resolves the name in this order:
 RUNMILL_ENV  ??  WORKERS_CI_BRANCH  ??  "production"
 ```
 
-Set `RUNMILL_ENV` when you need a specific name, such as `"development"` in
-`.dev.vars`. Workers Builds supplies `WORKERS_CI_BRANCH`, so branch deployments
-use separate names when `RUNMILL_ENV` is absent.
+Set `RUNMILL_ENV` when you need a specific name, such as `"development"`:
+with the `environment` option of `runmill/cf` under `cf`, or in `.dev.vars`
+under Wrangler. Workers Builds supplies `WORKERS_CI_BRANCH`, so branch
+deployments use separate names when `RUNMILL_ENV` is absent.
+
+Without `RUNMILL_API_KEY`, a non-production environment is open: every API
+route answers without a credential. Production is locked until the key is
+set. `RUNMILL_OPEN=loopback` narrows open mode to requests whose host is this
+machine (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`); any other host
+gets a 403 that says how to add a key. On Cloudflare a request's host is the
+hostname it was routed by, so a Worker deployed with it is locked. It does
+not protect a dev server you expose yourself: a client on your network, or a
+tunnel that rewrites the Host header to `localhost`, is answered as local.
+Set a key before exposing one. Any value of `RUNMILL_OPEN` restricts this
+way, so a misspelt one does not open the API.
+`runmill/alchemy` sets it on the keyless Worker it builds for `alchemy dev`;
+unset, open mode applies to every host.
 
 Two things gate behavior per environment:
 
@@ -144,7 +332,8 @@ and keeps going on the new path.
 
 To tell which code a run ran on, each run records the deployed version of each
 pass. Add the Worker's version metadata binding under the name
-`CF_VERSION_METADATA`:
+`CF_VERSION_METADATA`. Under `cf`, `runmill/cf` declares it in `jobs.env`
+(`bindings.versionMetadata()`). Under Wrangler:
 
 ```jsonc
 {
@@ -152,7 +341,7 @@ pass. Add the Worker's version metadata binding under the name
 }
 ```
 
-`npx runmill init` adds this binding. A Worker can have only one version
+`npx runmill init` adds this binding to a Wrangler config. A Worker can have only one version
 metadata binding, so if your config already binds it under another name,
 `init` leaves it alone and tells you. Point Runmill at that name with
 `versionBinding`:
@@ -167,8 +356,8 @@ export const Runmill = createRunmill({
 With the binding in place, the run snapshot carries `version.started` (the
 first pass), `version.latest` (the most recent pass), and `version.history`
 (each pass where the version changed). The version is the Worker version id
-from `wrangler deploy` or `wrangler versions upload`, with its tag when you set
-one (`--tag`). Trace spans carry the version id of their pass as `meta.codeVersion`,
+from `cf deploy`, `cf workers versions create`, `wrangler deploy`, or
+`wrangler versions upload`, with its tag when you set one (`--tag`). Trace spans carry the version id of their pass as `meta.codeVersion`,
 and the runs list shows the latest version (its tag when it has one) and can
 filter by it. A run keeps at most 50 version changes; past that, the oldest
 ones after the first collapse into one stretch that reads as unknown, so a
@@ -265,7 +454,11 @@ The other case is a task the deploy is about to add; a script that passes
 such ids can treat 3 as a pass. A task you removed whose runs are still
 draining has runs, so it is checked as usual:
 
-```bash
+```bash tab="cf"
+npx runmill preflight --task send-receipt --fail-on-runs && npx cf deploy
+```
+
+```bash tab="Wrangler"
 npx runmill preflight --task send-receipt --fail-on-runs && npx wrangler deploy
 ```
 
@@ -309,7 +502,7 @@ Three things put it there:
 
 - **A deploy, once the queue runs the new code.** A queue's Durable Object
   picks up new code when a fresh instance starts: after a plain
-  `wrangler deploy` that is its next event, and under a gradual deployment it
+  `cf deploy` or `wrangler deploy` that is its next event, and under a gradual deployment it
   is when the object is moved to the new version. The first time a fresh
   instance dispatches anything, it runs the shard's check (below) at once. A
   queue with no traffic gets no event, so on a quiet queue this can come
@@ -434,6 +627,12 @@ not started are still queued.
 
 ## Local development
 
-`wrangler dev` runs the engine and dashboard locally. Set `RUNMILL_ENV` in
-`.dev.vars`, for example to `"development"`, so local state uses a
-non-production environment name.
+`cf dev` and `wrangler dev` run the engine and dashboard locally. Give local
+state a non-production environment name: under `cf`, with
+`runmill({ environment: mode === "development" ? "development" : undefined })`
+(on Wrangler's bundler, start it with `cf dev --mode development`, since it
+passes the config no mode otherwise); under Wrangler, with
+`RUNMILL_ENV=development` in `.dev.vars`. A `RUNMILL_ENV` line in `.dev.vars`
+does not reach a `cf` Worker, because `cf` drops variables its config does not
+declare. Declared secrets such as `RUNMILL_API_KEY` are still read from
+`.dev.vars` under `cf dev`; `cf dev` warns while one is missing.

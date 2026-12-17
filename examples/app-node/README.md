@@ -2,7 +2,9 @@
 
 The Worker in `src/` holds the engine, API, and dashboard and registers no
 tasks. The app in `app/` defines the tasks and serves them with `runmill/node`;
-the Worker dispatches every pass to it over HTTP.
+the Worker dispatches every pass to it over HTTP. The Worker here runs under
+Wrangler; under `cf`, configure it as in [`examples/cf`](../cf) and point the
+app at the `cf dev` URL instead.
 
 ```bash
 bun install

@@ -3,6 +3,11 @@ title: Quickstart
 description: Install Runmill, configure your Worker, and trigger a durable task.
 ---
 
+Runmill runs in your own Worker, configured either by the `cf` CLI's
+`cloudflare.config.ts` or by a Wrangler config file. Both are supported, and
+the steps differ only where the config and the commands do. Where a step has
+two versions, the `cf` one comes first.
+
 ## Install
 
 ```bash
@@ -16,11 +21,66 @@ npx runmill init
 ```
 
 Run this at your project root, which must contain a `package.json`. The command
-updates your Wrangler configuration and creates two starter files.
+creates two starter files and either prints the lines your `cloudflare.config.ts`
+needs or updates your Wrangler config. Which it does depends on the files it
+finds: see [`runmill init`](/docs/reference/cli#runmill-init).
+
+### cf: cloudflare.config.ts
+
+`cf` reads only `cloudflare.config.ts`. `runmill init` never edits that file,
+because it is TypeScript your project owns: it prints the lines to add. With
+them in place, the config looks like this:
+
+```ts
+// cloudflare.config.ts
+import { defineConfig } from "cf/config";
+import { runmill } from "runmill/cf";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+export default defineConfig(({ mode }) => {
+  // Names the local environment. Without a name it is "production", where the
+  // API stays locked until RUNMILL_API_KEY is set.
+  const jobs = runmill({ environment: mode === "development" ? "development" : undefined });
+  return {
+    worker: {
+      name: "my-app",
+      // ctx.exports needs 2025-11-17 or later.
+      compatibilityDate: "2026-12-08",
+      compatibilityFlags: ["nodejs_compat"],
+      entrypoint,
+      exports: { ...jobs.exports },
+      env: { ...jobs.env },
+    },
+  };
+});
+```
+
+`jobs.exports` declares the `Runmill` Durable Object class with SQLite storage.
+There are no migrations to write. Nothing binds the class in `env`: Runmill
+reaches it through `ctx.exports`, which needs a compatibility date of
+2025-11-17 or later (or the `enable_ctx_exports` compatibility flag).
+`jobs.env` declares the variables Runmill reads: `CF_VERSION_METADATA`, the
+`RUNMILL_API_KEY` secret, and `RUNMILL_ENV` when `environment` is given. Add
+`"nodejs_compat"` to `compatibilityFlags` yourself; Runmill needs it. See
+[`runmill/cf`](/docs/reference/sdk/cf) for the options.
+
+`cf` passes the Worker only the variables its config declares, also under
+`cf dev`. A `RUNMILL_ENV` line in `.dev.vars` therefore does not reach the
+Worker. The `environment` option names the local environment instead.
+
+The example above uses the Cloudflare Vite plugin, which `cf init` sets up
+(`@cloudflare/vite-plugin` in `package.json` and a `vite.config.ts` with
+`cloudflare()` in its plugins). A project without the plugin, as `cf migrate`
+leaves one, is built by Wrangler's bundler. There the entrypoint is a path,
+`entrypoint: "./src/index.ts"`, and the rest of the config is the same. See
+[`examples/cf`](https://github.com/runmill/runmill/tree/main/examples/cf) and
+[`examples/cf-wrangler`](https://github.com/runmill/runmill/tree/main/examples/cf-wrangler)
+for both layouts.
 
 ### Wrangler configuration
 
-The command adds these entries:
+Without a `cloudflare.config.ts`, the command adds these entries to your
+Wrangler config:
 
 ```jsonc
 {
@@ -73,10 +133,10 @@ export const Runmill = createRunmill({
 export const runmillHandler = createRunmillHandler();
 ```
 
-`createRunmill` returns the Durable Object class named by the Wrangler binding.
-Its `tasks` array is the registry for this deployment. Add every task and
-schedule that should run inside the Worker. `createRunmillHandler` handles the
-dashboard, run API, external triggers, and waitpoint completion requests.
+`createRunmill` returns the Runmill Durable Object class. Its `tasks` array is
+the registry for this deployment. Add every task and schedule that should run
+inside the Worker. `createRunmillHandler` handles the dashboard, run API,
+external triggers, and waitpoint completion requests.
 
 `runmill/worker` holds the two APIs that depend on the Workers runtime. Everything
 else, including `task`, `wait`, `logger`, and `trigger`, comes from `runmill`, which
@@ -85,14 +145,19 @@ container instead of the Worker: the Worker becomes the engine, and the app serv
 the tasks. The `tasks` array may then be empty. See
 [Run tasks in your app](/docs/guides/apps).
 
+An app written with Effect v4 defines its tasks with `runmill/effect` instead
+and registers them through `Runmill.provide`. See [Effect](/docs/guides/effect).
+
 ## Wire your Worker entry
 
-Re-export the `Runmill` class, mount the handler, and wrap your fetch handler
-in `withRunmill`. The wrapper supplies `env` to Runmill APIs called during
-the request:
+Export the `Runmill` class from the Worker's entry module, mount the handler,
+and wrap your fetch handler in `withRunmill`. The wrapper supplies `env` to
+Runmill APIs called during the request. The entry is the module your config
+names: `src/index.ts` in a project `cf init` created, `src/worker.ts` in the
+Wrangler config `runmill init` creates.
 
 ```ts
-// src/worker.ts
+// src/index.ts or src/worker.ts
 import { withRunmill } from "runmill";
 import { runmillHandler } from "./jobs/runmill";
 import { helloRunmill } from "./jobs/example";
@@ -117,26 +182,49 @@ export default {
 };
 ```
 
+The export must be named `Runmill`: under `cf`, that name is the class's key in
+`exports` and in `ctx.exports`, and under Wrangler it is the binding's
+`class_name`. To export it under another name, see the `className` option of
+[`createRunmill`](/docs/reference/sdk/runmill#runmillconfig).
+
 The handler returns `undefined` for requests outside its mount path (default
 `/admin/runmill`), so your own routes fall through untouched.
 
-Optionally regenerate your `Env` types so `RUNMILL` shows up:
+Optionally regenerate your `Env` types:
 
-```bash
-npx wrangler types
+```bash tab="cf"
+npx cf workers types   # writes .cloudflare/types/index.d.ts
+```
+
+```bash tab="Wrangler"
+npx wrangler types     # adds RUNMILL: DurableObjectNamespace to Env
 ```
 
 ## Run it
 
-```bash
+```bash tab="cf"
+npx cf dev
+```
+
+```bash tab="Wrangler"
 echo "RUNMILL_ENV=dev" >> .dev.vars
 npx wrangler dev
 ```
 
-The first line names your local environment. Without it the environment is
-`"production"`, where the API stays locked until you set an admin key.
+Under `cf dev`, the Vite plugin runs in development mode, so the config above
+names the environment `development`. On Wrangler's bundler (no Vite plugin),
+`cf dev` passes the config no mode unless asked, so start it with
+`npx cf dev --mode development`. Under Wrangler, the `echo` line names the
+local environment. Without a name the environment is `"production"`, where
+the API stays locked until you set an admin key.
 
-Open the dashboard at [http://localhost:8787/admin/runmill](http://localhost:8787/admin/runmill).
+Open the dashboard:
+
+- `cf dev` with the Vite plugin: [http://localhost:5173/admin/runmill](http://localhost:5173/admin/runmill).
+  Vite listens on `localhost` over IPv6 only, so `127.0.0.1:5173` is refused.
+- `cf dev --mode development` on Wrangler's bundler, and `wrangler dev`:
+  [http://localhost:8787/admin/runmill](http://localhost:8787/admin/runmill).
+
 The local Worker runs tasks, steps, waits, and WebSocket subscriptions. You can
 inspect them in the same dashboard used after deployment.
 
@@ -160,31 +248,44 @@ Or from the CLI, over the HTTP API:
 ```bash
 npx runmill trigger hello-runmill --payload '{"name":"world"}'
 npx runmill runs
+npx runmill trace <run-id>
 ```
 
-The CLI defaults to `http://localhost:8787/admin/runmill`. Use `--url` to point
-it at a deployed Worker, or set `RUNMILL_URL` in the environment, `.env`, or
-`.dev.vars`. Pass `--key` or set `RUNMILL_API_KEY` when the Worker has an API
-key.
+With no URL set, the CLI calls the dev server your project's files imply:
+`http://localhost:5173/admin/runmill` when `package.json` lists
+`@cloudflare/vite-plugin`, otherwise `http://localhost:8787/admin/runmill`. Use
+`--url` to point it at another address or a deployed Worker, or set
+`RUNMILL_URL` in the environment, `.dev.vars`, or a `.env` file. Pass `--key`
+or set `RUNMILL_API_KEY` when the Worker has an API key. See
+[Connection resolution](/docs/reference/cli#connection-resolution).
 
 Watch the run in the dashboard. The `compose` step completes, the run parks on
 its 5-second wait, then wakes and finishes.
 
 ## Deploy
 
-```bash
+```bash tab="cf"
+echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json
+npx cf deploy --secrets-file .secrets.json
+```
+
+```bash tab="Wrangler"
 npx wrangler deploy
+npx wrangler secret put RUNMILL_API_KEY
 ```
 
 The deployed Worker now serves the dashboard and API at `/admin/runmill`.
 Protect the dashboard route with your middleware or Cloudflare Access.
 
-The API rejects production requests until you set an admin key:
+The API rejects production requests until you set an admin key. `cf` treats a
+declared secret as required and refuses to deploy while one has no value, and
+a Worker that does not exist yet cannot have a secret set in advance, so the
+first `cf deploy` passes the secrets in a file. Keep that file out of git. Once
+the Worker exists, `npx cf workers secrets update RUNMILL_API_KEY --worker my-app`
+changes the key: it asks for the kind of secret (`secret_text`) and the value.
+See [Deploying](/docs/guides/deploy) for the rest.
 
-```bash
-npx wrangler secret put RUNMILL_API_KEY
-```
-
-Outside production, an unset key enables open development mode. Set
-`RUNMILL_ENV` to a non-production name in local and preview environments so
-they do not resolve to `"production"` by default.
+Outside production, an unset key enables open development mode. Give local
+and preview environments a non-production name (`environment` in
+`runmill/cf`, `RUNMILL_ENV` under Wrangler) so they do not resolve to
+`"production"` by default.

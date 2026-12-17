@@ -3,6 +3,7 @@
   "pages": [
     "dashboard",
     "apps",
+    "effect",
     "realtime",
     "react",
     "external-client",
@@ -12,6 +13,8 @@
     "large-payloads",
     "deploy",
     "environments",
+    "sst",
+    "alchemy",
     "coming-from-trigger-dev"
   ]
 }

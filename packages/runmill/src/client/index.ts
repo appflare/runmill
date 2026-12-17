@@ -90,11 +90,15 @@ export {
   type TagSubscriptionState,
 } from "./subscriptions";
 
-type Entry<T> = T extends { def: { id: infer Id extends string; run: (payload: infer P, ctx: never) => infer R } }
+type Entry<T> = T extends { readonly "~client": { readonly id: infer Id extends string; readonly payload: infer P; readonly output: infer O } }
   ? string extends Id
-    ? never // Exclude non-literal IDs that would widen the task ID union.
-    : { id: Id; payload: P; output: Awaited<R> }
-  : never;
+    ? never
+    : { id: Id; payload: P; output: O } // A `runmill/effect` task, by its structural marker.
+  : T extends { def: { id: infer Id extends string; run: (payload: infer P, ctx: never) => infer R } }
+    ? string extends Id
+      ? never // Exclude non-literal IDs that would widen the task ID union.
+      : { id: Id; payload: P; output: Awaited<R> }
+    : never;
 type Entries<M> = { [K in keyof M]: Entry<M[K]> }[keyof M];
 /** Literal task IDs exported by the task module. */
 export type TaskIds<M> = Entries<M>["id"];

@@ -171,8 +171,15 @@ email({
 ```
 
 Email uses a Cloudflare Email Service `send_email` binding. Add the binding to
-your Wrangler config and use an allowed sender address for `from`. A missing
-secret or binding marks the delivery as failed.
+your config (`bindings.sendEmail()` in a `cloudflare.config.ts`'s `env`,
+`send_email` in a Wrangler config) and use an allowed sender address for
+`from`. A missing secret or binding marks the delivery as failed.
+
+Under `cf`, a secret a channel reads, such as `SLACK_ALERTS_URL`, reaches the
+Worker only when the config declares it: add `SLACK_ALERTS_URL:
+bindings.secret()` to `env`. The same goes for a variable such as
+`RUNMILL_ALERT_FROM` (`bindings.text("alerts@example.com")`). See
+[Configuration](/docs/guides/deploy#cf).
 
 ## Custom channels
 

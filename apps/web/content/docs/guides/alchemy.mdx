@@ -1,0 +1,300 @@
+---
+title: Alchemy
+description: Run Runmill in a Worker deployed with Alchemy v2, Effect-native or async.
+---
+
+`runmill/alchemy` sets Runmill up in a project whose infrastructure is an
+[Alchemy](https://alchemy.run) v2 stack (`alchemy` and
+`@alchemy.run/cloudflare` 2.0.0-beta.87 or later; Runmill's tests run on
+beta.87, and were run once by hand on beta.88; Alchemy 0.x is not supported). It works for both kinds of Alchemy
+Worker:
+
+- **An Effect-native Worker**, a class extending `Cloudflare.Worker<Self>()`,
+  whose entry Alchemy generates. The module cannot export a class of its own,
+  so Runmill runs as an Effect Durable Object that builds the engine around
+  the object's state and forwards every call to it.
+- **An async Worker**, `Cloudflare.Worker("Name", { main, env })`, whose `main`
+  module exports the Runmill class as under Wrangler.
+
+`alchemy dev` runs either locally with no Cloudflare account, and the
+repository's end-to-end tests run both under it
+([`examples/alchemy`](https://github.com/runmill/runmill/tree/main/examples/alchemy),
+[`examples/alchemy-async`](https://github.com/runmill/runmill/tree/main/examples/alchemy-async)).
+We also deployed both to Cloudflare with `alchemy deploy`, on Alchemy
+2.0.0-beta.87 with local state, and ran tasks on them; see [Deploy](#deploy).
+
+## Install
+
+```bash
+npm install runmill@next
+npx runmill init
+```
+
+Run `runmill init` in the Worker's package. It finds `alchemy.run.ts` there
+or in a directory above (up to the repository root), says which directory it
+took as the Alchemy project, creates a starter Effect task
+(`src/jobs/example.ts`, or `jobs/example.ts` without a `src` directory), and
+prints the lines below for both shapes; it creates no Wrangler file. The
+Worker needs the `nodejs_compat` flag, and a compatibility date your Alchemy
+release's local runtime accepts (2026-11-01 or earlier for 2.0.0-beta.87).
+
+## An Effect-native Worker
+
+Write tasks with `runmill/effect` (see [Effect](/docs/guides/effect)). The
+starter task `init` creates:
+
+```ts
+// src/jobs/example.ts
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import * as Runmill from "runmill/effect";
+
+export const helloRunmill = Runmill.task({
+  id: "hello-runmill",
+  payload: Schema.Struct({ name: Schema.String }),
+  run: Effect.fn("hello-runmill")(function* ({ name }) {
+    const greeting = yield* Runmill.step("compose", Effect.succeed(`Hello, ${name}!`));
+    yield* Runmill.sleep("5 seconds");
+    return { greeting };
+  }),
+});
+```
+
+Give the tasks their services with `Runmill.provide` and build the engine:
+
+```ts
+// src/jobs/runmill.ts
+import * as RunmillAlchemy from "runmill/alchemy";
+import * as Runmill from "runmill/effect";
+import { AppLive } from "../services.ts";
+import { helloRunmill } from "./example.ts";
+
+export const runmill = RunmillAlchemy.engine({
+  tasks: Runmill.provide([helloRunmill], AppLive),
+});
+```
+
+`engine` takes what `createRunmill` takes, except the binding and class
+name. Then, in the Worker:
+
+```ts
+// src/worker.ts
+import { runmill } from "./jobs/runmill.ts";
+
+export default class Api extends Cloudflare.Worker<Api>()(
+  "Api",
+  Effect.gen(function* () {
+    return {
+      main: import.meta.url,
+      compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+      env: { ...(yield* runmill.env()), ...yourOwnEnv },
+    };
+  }),
+  Effect.gen(function* () {
+    yield* runmill.durableObject;
+    const http = yield* HttpRouter.toHttpEffect(routes);
+    return { fetch: http.pipe(runmill.mount) };
+  }),
+) {}
+```
+
+- **`runmill.env()`** gives the Worker `CF_VERSION_METADATA` and Runmill's
+  variables (see [Local and deployed](#local-and-deployed)).
+- **`yield* runmill.durableObject`** binds the Runmill Durable Object as
+  `RUNMILL`, with SQLite storage, and exports it as `Runmill`.
+- **`runmill.mount`** answers `/admin/runmill` (the dashboard and the HTTP
+  API) and hands every other request to the app. Wrap the whole app with
+  it, outside your middleware: Runmill checks its own API key, so session
+  middleware, origin checks on writes and request logs should not see its
+  requests. The app's handlers get `Bindings` from it, with the request's
+  `waitUntil`, so a route can call `helloRunmill.trigger(payload)` directly,
+  and a trigger it does not wait for still completes.
+- **Outside `mount`**, provide `runmill.bindings`, a `Layer` of `Bindings`
+  that needs Alchemy's `WorkerEnvironment`. Built outside a request it has
+  no `waitUntil`, so wait for the trigger there:
+
+```ts
+import * as Effect from "effect/Effect";
+import { runmill } from "./jobs/runmill.ts";
+
+const run = yield* helloRunmill.trigger({ name: "cron" }).pipe(Effect.provide(runmill.bindings));
+```
+
+Alchemy evaluates the Worker's module, and so `src/jobs/runmill.ts` and
+every task module it imports, in Bun or Node.js when it plans the stack. A
+top-level import of `cloudflare:workers` in a task module therefore breaks
+`alchemy dev` and `alchemy deploy`. `runmill/alchemy` and `runmill/effect`
+import the engine only inside the Worker, on the first request or Durable
+Object that needs it.
+
+## An async Worker
+
+```ts
+// alchemy.run.ts
+import * as RunmillAlchemy from "runmill/alchemy";
+
+const jobs = yield* Cloudflare.Worker("Jobs", {
+  main: "./src/worker.ts",
+  compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+  env: { ...(yield* RunmillAlchemy.env()) },
+});
+```
+
+`RunmillAlchemy.env()` adds the `RUNMILL` Durable Object binding as well. The
+`main` module is the one in the [quickstart](/docs/quickstart#wire-your-worker-entry):
+export `Runmill` from `createRunmill`, mount `createRunmillHandler`, and wrap
+`fetch` in `withRunmill`.
+
+## Local and deployed
+
+Runmill opens its API without a key in any environment not named
+`production` and locks it in `production` until `RUNMILL_API_KEY` is set.
+
+- **When Alchemy runs the Worker locally** (`alchemy dev`, and no
+  `Alchemy.remote()` around the stack or the scope that calls `env()`), the
+  bindings name the environment `development`, bind no key, and set
+  `RUNMILL_OPEN=loopback`: the API is open to requests to `localhost` only,
+  so the local dashboard and the CLI need nothing, and the same Worker
+  reached on any other host refuses every call. That also covers
+  `.pipe(Alchemy.remote())` on the Worker itself, which runs it live from
+  `alchemy dev`. It does not cover a dev server you expose yourself (see
+  [Environments](/docs/guides/deploy#environments)): pass `apiKey` before
+  you do.
+- **Otherwise** (`alchemy deploy`, or a Worker inside `remote()`) the
+  environment is unnamed, so `production`, and `RUNMILL_API_KEY` is a key
+  Alchemy generates once and keeps in the stack's state.
+
+`env()` (both forms) takes options:
+
+| Option | Binds |
+| --- | --- |
+| `environment` | `RUNMILL_ENV`, in place of the default above; a deploy still binds a generated key |
+| `apiKey` | `RUNMILL_API_KEY`, a `Redacted` or an Alchemy `Output` of one, in place of the generated key; bound under `alchemy dev` too, which then locks the local API to it |
+| `signingKey` | `RUNMILL_SIGNING_KEY`, for public tokens; `true` generates one and keeps it in state |
+| `bucket` | an R2 bucket as `RUNMILL_BUCKET`; pass `payloads: { spillTo: "RUNMILL_BUCKET" }` to `engine` or `createRunmill` |
+
+### Use a stage of its own for dev
+
+`alchemy dev` on a stage that is deployed turns its live Worker into a local
+one, and Alchemy carries that out as a replacement: the deployed Worker is
+deleted, with its Durable Objects and every run in them. `ALCHEMY_STAGE` in
+`.env` applies to both `alchemy dev` and `alchemy deploy`, so set the stage
+on the command line instead (`alchemy dev --stage dev`, `alchemy deploy
+--stage prod`), and never run dev on a deployed stage. Alchemy's default dev
+stage is `dev_<your user name>`.
+
+## Deploy
+
+`alchemy deploy --stage prod` binds what [Local and deployed](#local-and-deployed)
+lists: no `RUNMILL_ENV` (so `production`), and `RUNMILL_API_KEY`, generated
+on the first deploy of the stage as a resource named `RunmillApiKey` at the
+stack's root, the same in both Worker shapes. Later deploys of that stage
+keep it. Each stage is a Worker of its own with its own Durable Objects, so
+each deployed stage is a `production` with its own key.
+
+We ran this for both Worker shapes: the first deploy generated the key, a
+second deploy kept it, the Worker refused every call without it, and tasks,
+alarms, token waits, and the live-update WebSocket worked with it.
+`alchemy destroy --stage <stage>` removed the Worker and its Durable Objects.
+A new Worker can answer `404` or `500` from Cloudflare for up to a minute
+while its address spreads.
+
+Read the key from the stage's state, where it is stored in the clear:
+
+```bash
+npx alchemy state read <Stack>/<stage>/RunmillApiKey
+```
+
+`<Stack>` is the name `alchemy.run.ts` passes to `Alchemy.Stack`. The key is
+the `__redacted__` value under `attr.text`. With Alchemy's local state
+(`Alchemy.localState()`), that is the file
+`.alchemy/state/<Stack>/<stage>/RunmillApiKey.json`: keep `.alchemy/` out of
+version control. With a remote state store, `alchemy state read` reads the
+configured store.
+
+Give the CLI the mount URL and the key:
+`RUNMILL_URL=https://<your Worker's host>/admin/runmill` and
+`RUNMILL_API_KEY=<key>`, in the environment or a `.env` file, or `--url` and
+`--key`. The dashboard asks for the key after its first refused call.
+
+To use a key of your own, pass it as `apiKey`, for example from an Alchemy
+secret, and give the CLI the same key. A key passed this way is bound under
+`alchemy dev` as well.
+
+## The CLI
+
+With an `alchemy.run.ts` in the working directory or above it, and no
+`--url` or `RUNMILL_URL`, the CLI calls the URL `alchemy dev` recorded in
+`.alchemy/state` for the Worker that binds the Runmill class (Alchemy takes
+the next free port when 1337 is busy), or `http://localhost:1337/admin/runmill`
+before anything is recorded. It takes only a URL on this machine from the
+state, since it sends the API key there.
+
+```bash
+npx alchemy dev --stage dev
+npx runmill trigger hello-runmill --payload '{"name":"world"}'
+npx runmill runs
+```
+
+## The app in-process, the engine in a small Worker beside it
+
+Some projects run their app in-process for local work, under Bun or Node.js
+with an in-memory database, and start no Worker. The engine cannot run in
+that process: it is a Durable Object, which needs workerd. Run it as a small
+Worker of its own that holds no tasks, beside the app, and let the app's
+process serve the tasks as a runner, so they use the same in-memory services
+as the app's routes.
+
+**The engine Worker.** In a new directory:
+
+```bash
+npm init -y
+npm install runmill@next wrangler
+npx runmill init --engine
+```
+
+`init` writes `wrangler.jsonc` and `jobs/runmill.ts` and prints a Worker
+entry: save it as `worker.ts` (the `main` in `wrangler.jsonc`). Of the app
+lines it prints after that, use the `connect` form below. Give the Worker a
+port the app does not use, and name its environment, as `init` says, so its
+API is open locally:
+
+```jsonc
+// wrangler.jsonc, beside what init wrote
+"dev": { "port": 8790 },
+```
+
+```bash
+echo "RUNMILL_ENV=dev" > .dev.vars
+npx wrangler dev
+```
+
+**The app.** Its process serves the tasks with `connect` from
+`runmill/node` and triggers them through the engine with
+`Runmill.layerApp`. It must not use `runmill.mount`, `runmill.bindings` or
+anything from `runmill/worker`, which need the Workers runtime:
+
+```ts
+import * as Effect from "effect/Effect";
+import * as Runmill from "runmill/effect";
+import { connect } from "runmill/node";
+import { helloRunmill } from "./jobs/example.ts";
+
+const url = process.env.RUNMILL_URL ?? "http://localhost:8790/admin/runmill";
+process.env.RUNMILL_URL = url;
+process.env.RUNMILL_ENV = "dev"; // the engine's environment name
+
+connect({ tasks: Runmill.provide([helloRunmill], LocalLive), app: "local" });
+
+// In a route:
+const run = yield* helloRunmill.trigger({ name: "world" }).pipe(
+  Effect.provide(Runmill.layerApp({ url })),
+);
+```
+
+The runner connects out to the engine, so the app needs no route for it.
+The dashboard is the engine Worker's, at `http://localhost:8790/admin/runmill`.
+Run the CLI in the engine's directory, which reads the port from
+`wrangler.jsonc`, or set `RUNMILL_URL`: in the project's root it would look
+for `alchemy dev`. See [Apps](/docs/guides/apps) for serving tasks over HTTP
+instead.

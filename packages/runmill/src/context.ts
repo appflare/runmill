@@ -88,3 +88,13 @@ function withStepScopes(ctx: TaskContext): TaskContext {
 export function currentTaskContext(): TaskContext | undefined {
   return taskAls.getStore();
 }
+
+/**
+ * Call `fn` with `ctx` as the current task context. For an adapter that
+ * carries the context itself rather than in AsyncLocalStorage (`runmill/effect`
+ * keeps it in a service), and calls SDK functions that read the store, such
+ * as `TaskHandle.trigger`. Internal: the package does not export it.
+ */
+export function withTaskContext<T>(ctx: TaskContext, fn: () => T): T {
+  return taskAls.run(ctx, fn);
+}

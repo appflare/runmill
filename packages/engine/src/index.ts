@@ -58,7 +58,15 @@ export {
   childIdemKey,
   reservedKeyPrefix,
 } from "./keys";
-export { serializeError, deserializeError, type SerializedError } from "./serialize";
+export {
+  serializeError,
+  deserializeError,
+  withErrorDetail,
+  errorDetailOf,
+  MAX_ERROR_DETAIL,
+  withoutDetail,
+  type SerializedError,
+} from "./serialize";
 export { retryDOCall, isOverloadedDOError, isRetryableDOError } from "./retry-call";
 export {
   setStepFailureInjector,
@@ -119,6 +127,8 @@ export {
   stepRecordTrigger,
   engineWorkOf,
   engineLinkOf,
+  passEndOf,
+  markConcurrentOf,
   withoutEngineWork,
   type EngineWork,
   batchIdentity,
@@ -202,6 +212,7 @@ export type {
   StepOptions,
   StepContext,
   TokenOptions,
+  SleepOptions,
   StepApi,
   WaitApi,
   TaskContext,
@@ -387,6 +398,7 @@ export {
   type TaskDurationStats,
 } from "./read/metrics-plane";
 export { DO_MIGRATIONS } from "./do/schema";
+export { findRunmillNamespace, missingNamespaceMessage, type NamespaceSource } from "./namespace";
 export { MAX_DRIFT_STEP_IDS, MAX_SPAWN_MISSES, UNORDERED_SEQ } from "./replay/types";
 export {
   appCodeVersion,

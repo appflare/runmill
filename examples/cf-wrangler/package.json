@@ -1,0 +1,21 @@
+{
+  "name": "@runmill/example-cf-wrangler",
+  "version": "0.0.0",
+  "description": "examples/cf's Worker in the layout cf migrate leaves: cloudflare.config.ts, built by Wrangler's bundler rather than Vite.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev --mode development",
+    "typecheck": "cf workers types && tsc --noEmit",
+    "runmill": "bun ../../packages/runmill/bin/runmill.mjs"
+  },
+  "dependencies": {
+    "runmill": "workspace:*"
+  },
+  "devDependencies": {
+    "cf": "^1.1.0",
+    "typescript": "^5.6.0",
+    "wrangler": "^4.174.0"
+  }
+}

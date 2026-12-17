@@ -4,6 +4,10 @@ This Worker demonstrates schema validation, queues, durable steps, waitpoints,
 streams, retries, a schedule, alerts, and the embedded dashboard. The complete
 application is in `src/worker.ts`.
 
+It is configured with `wrangler.jsonc` and run with Wrangler. For a Worker the
+`cf` CLI runs, configured with `cloudflare.config.ts`, see
+[`examples/cf`](../cf) and [`examples/cf-wrangler`](../cf-wrangler).
+
 ## Run it locally
 
 From the repository root:

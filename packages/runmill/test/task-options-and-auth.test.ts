@@ -257,6 +257,14 @@ describe("production authentication", () => {
     expect(res?.status).toBe(403);
     const body = (await res!.json()) as { error: string };
     expect(body.error).toContain("RUNMILL_API_KEY");
+    // Each way to fix it: a secret under either CLI, or a named local
+    // environment, including the mode Wrangler's bundler leaves unset.
+    expect(body.error).toContain("wrangler secret put RUNMILL_API_KEY");
+    expect(body.error).toContain("cf workers secrets update RUNMILL_API_KEY --worker <name>");
+    expect(body.error).toContain("RUNMILL_ENV: in .dev.vars under Wrangler");
+    expect(body.error).toContain("runmill/cf's `environment` option");
+    expect(body.error).toContain("cf dev --mode development");
+    expect(body.error).toContain("runmill/alchemy's env()");
   });
 
   it("non-production without a key stays open (dev mode)", async () => {
@@ -266,6 +274,58 @@ describe("production authentication", () => {
       { RUNMILL: env.RUNMILL, RUNMILL_ENV: "devmode" }
     );
     expect(res?.status).toBe(200);
+  });
+
+  describe("RUNMILL_OPEN=loopback", () => {
+    const vars = () => ({ RUNMILL: env.RUNMILL, RUNMILL_ENV: "development", RUNMILL_OPEN: "loopback" });
+
+    it("stays open on every loopback host", async () => {
+      const handler = createRunmillHandler();
+      for (const host of ["localhost:1337", "127.0.0.1:8787", "127.4.5.6", "[::1]:5173", "app.localhost"]) {
+        const res = await handler(new Request(`http://${host}/admin/runmill/api/tasks`), vars());
+        expect(res?.status, host).toBe(200);
+      }
+    });
+
+    it("restricts on a misspelt value too, rather than opening the API", async () => {
+      const handler = createRunmillHandler();
+      const misspelt = { ...vars(), RUNMILL_OPEN: "Loopback" };
+      const foreign = await handler(new Request("https://jobs.example.com/admin/runmill/api/tasks"), misspelt);
+      expect(foreign?.status).toBe(403);
+      const local = await handler(new Request("http://localhost:1337/admin/runmill/api/tasks"), misspelt);
+      expect(local?.status).toBe(200);
+    });
+
+    it("refuses any other host with a 403 that names the fix, over HTTP and the WebSocket path", async () => {
+      const handler = createRunmillHandler();
+      for (const req of [
+        new Request("https://jobs.example.com/admin/runmill/api/tasks"),
+        new Request("https://localhost.example.com/admin/runmill/api/runs/run_x/stream", {
+          headers: { Upgrade: "websocket" },
+        }),
+        new Request("http://10.0.0.5/admin/runmill/api/tasks", { headers: { Authorization: "Bearer guess" } }),
+      ]) {
+        const res = await handler(req, vars());
+        expect(res?.status, req.url).toBe(403);
+        const body = (await res!.json()) as { error: string };
+        expect(body.error).toContain("open on localhost only");
+        expect(body.error).toContain("`apiKey` option");
+      }
+    });
+
+    it("changes nothing once a key is set, or for a Worker without it", async () => {
+      const handler = createRunmillHandler();
+      const keyed = await handler(
+        new Request("https://jobs.example.com/admin/runmill/api/tasks", { headers: { Authorization: "Bearer k" } }),
+        { ...vars(), RUNMILL_API_KEY: "k" }
+      );
+      expect(keyed?.status).toBe(200);
+      const plain = await handler(new Request("https://jobs.example.com/admin/runmill/api/tasks"), {
+        RUNMILL: env.RUNMILL,
+        RUNMILL_ENV: "development",
+      });
+      expect(plain?.status).toBe(200);
+    });
   });
 
   it("open mode still mints the scoped tokens the dashboard needs", async () => {

@@ -65,7 +65,7 @@ import {
 } from "./apps";
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
-import { resolveEnvInfo } from "./env";
+import { keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
@@ -341,8 +341,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
     const vars = env as Record<string, unknown>;
     const envInfo = resolveEnvInfo(vars);
-    const ns = vars[sdkConfig().binding] as DurableObjectNamespace | undefined;
-    if (!ns) return json({ error: `missing DO binding "${sdkConfig().binding}"` }, 500);
+    const ns = runmillNamespace(vars);
+    if (!ns) return json({ error: missingNamespaceMessage() }, 500);
 
     // The API key grants access to every route. Public JWTs grant one scope.
     // WebSocket clients may pass a scoped JWT in the query string because
@@ -355,9 +355,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const bearer = authHeader?.startsWith("Bearer ")
       ? authHeader.slice("Bearer ".length)
       : undefined;
-    // Keyless non-production environments use open mode. Production remains
-    // locked when no API key is configured.
-    const openMode = apiKey === undefined && !envInfo.isProduction;
+    // Keyless non-production environments use open mode (on loopback only
+    // under RUNMILL_OPEN=loopback). Production remains locked when no API
+    // key is configured.
+    const keyless = apiKey === undefined ? keylessAccess(vars, envInfo, url) : "locked";
+    const openMode = keyless === "open";
     const isAdmin = openMode || (apiKey !== undefined && bearer === apiKey);
     const jwtSecret = signingSecret(vars);
     const presentedJwt = bearer ?? url.searchParams.get("token") ?? undefined;
@@ -379,7 +381,26 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         {
           error:
             "RUNMILL_API_KEY is not set. The API is locked in production. " +
-            "Set it with `wrangler secret put RUNMILL_API_KEY`.",
+            "Set it with `wrangler secret put RUNMILL_API_KEY` or " +
+            "`cf workers secrets update RUNMILL_API_KEY --worker <name>`. " +
+            "For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, " +
+            "or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. " +
+            "A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config " +
+            "no mode: start it with `cf dev --mode development`. " +
+            "Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the " +
+            "Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy.",
+        },
+        403
+      );
+    }
+
+    if (keyless === "loopback-only" && jwtSecret === undefined && rest.startsWith("/api")) {
+      return json(
+        {
+          error:
+            `The "${envInfo.name}" environment has no RUNMILL_API_KEY and is open on localhost only ` +
+            `(RUNMILL_OPEN=loopback), and this request came to ${url.hostname}. ` +
+            "Give the Worker a key: under Alchemy, the `apiKey` option of runmill/alchemy's env().",
         },
         403
       );

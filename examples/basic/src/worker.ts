@@ -122,6 +122,28 @@ export const alwaysFails = task({
     }),
 });
 
+// The same task as examples/cf, which the end-to-end test in
+// packages/runmill/test-e2e drives under both dev servers: it fails its first
+// step attempt, retries a second later, sleeps, then parks on a token whose
+// id comes from the order, completed by
+// POST /admin/runmill/api/waitpoints/approve-<orderId>/complete.
+export const approveOrder = task({
+  id: "approve-order",
+  retry: { maxAttempts: 3, minDelay: "1s", backoff: "fixed" },
+  run: async (payload: { orderId: string }, { step }) => {
+    const reserved = await step.do("reserve-stock", ({ attempt }) => {
+      if (attempt === 1) throw new Error("stock service timed out");
+      return { orderId: payload.orderId, attempts: attempt };
+    });
+    await wait.for("2 seconds");
+    const decision = await wait.forToken<{ approved: boolean }>({
+      id: `approve-${payload.orderId}`,
+      timeout: "1 day",
+    });
+    return { ...reserved, approved: decision.approved };
+  },
+});
+
 export const heartbeat = schedule({
   id: "heartbeat",
   every: "1.5m",
@@ -158,6 +180,7 @@ export const Runmill = createRunmill({
     approveExpense,
     flaky,
     alwaysFails,
+    approveOrder,
     heartbeat,
     mendy,
   ],

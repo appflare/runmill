@@ -3,6 +3,7 @@
  * `WORKERS_CI_BRANCH`, which Cloudflare Workers Builds provides. The fallback
  * is `"production"`.
  */
+import { findRunmillNamespace, missingNamespaceMessage as engineMissingNamespaceMessage } from "@runmill/engine";
 import { sdkConfig } from "./config";
 import { ambientContext } from "./context";
 
@@ -21,6 +22,82 @@ export function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars)
 }
 
 /**
+ * What a request without a credential gets when no `RUNMILL_API_KEY` is
+ * set: `"open"` (every route) in a non-production environment, `"locked"`
+ * in production, and `"loopback-only"` when `RUNMILL_OPEN` is set (to
+ * `"loopback"`; any other value restricts the same way) and the request's
+ * host is not this machine. `runmill/alchemy` sets
+ * `RUNMILL_OPEN=loopback` on the keyless Worker it builds for `alchemy dev`,
+ * so the same Worker deployed by mistake does not serve an open API. With
+ * `RUNMILL_OPEN` unset, the rule is the plain one.
+ */
+export function keylessAccess(
+  vars: Record<string, unknown>,
+  envInfo: EnvInfo<unknown>,
+  url: URL
+): "open" | "locked" | "loopback-only" {
+  if (envInfo.isProduction) return "locked";
+  // Any value restricts, not only "loopback": a misspelt one must not open the API.
+  const restricted = typeof vars.RUNMILL_OPEN === "string" && vars.RUNMILL_OPEN !== "";
+  if (restricted && !isLoopbackHost(url.hostname)) return "loopback-only";
+  return "open";
+}
+
+/** `localhost`, a `*.localhost` name, `127.0.0.0/8`, or `[::1]`, as `URL.hostname` spells them. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "[::1]" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+  );
+}
+
+/**
+ * How to read the Worker's own exports (`exports` of `cloudflare:workers`).
+ * `runmill/worker` registers it; `runmill` itself loads outside the Workers
+ * runtime and never imports a `cloudflare:` module.
+ */
+let workerExports: (() => Record<string, unknown> | undefined) | undefined;
+
+/** Set how the Worker's exports are read, and return the reader it replaced. */
+export function registerWorkerExports(
+  read: (() => Record<string, unknown> | undefined) | undefined
+): (() => Record<string, unknown> | undefined) | undefined {
+  const previous = workerExports;
+  workerExports = read;
+  return previous;
+}
+
+/**
+ * The Runmill Durable Object namespace: `env[binding]` when the Worker binds
+ * it, which is every Wrangler setup, otherwise the namespace this Worker
+ * exports under `className`, as `ctx.exports` holds it. See
+ * `findRunmillNamespace` in the engine, which the class itself uses.
+ */
+export function runmillNamespace(vars: Record<string, unknown> | undefined): DurableObjectNamespace | undefined {
+  const { binding, className } = sdkConfig();
+  let exports: Record<string, unknown> | undefined;
+  try {
+    exports = workerExports?.();
+  } catch {
+    exports = undefined;
+  }
+  return findRunmillNamespace(vars, exports, { binding, className });
+}
+
+/** What to say when {@link runmillNamespace} finds nothing. */
+export function missingNamespaceMessage(): string {
+  const { binding, className } = sdkConfig();
+  return (
+    engineMissingNamespaceMessage({ binding, className }) +
+    " Under Alchemy, yield* runmill.durableObject in an Effect-native Worker's construction, " +
+    "or spread RunmillAlchemy.env() into an async Worker's env."
+  );
+}
+
+/**
  * Environment name and Durable Object namespace for a direct engine call.
  * Bindings come from the argument or from the surrounding `withRunmill`.
  */
@@ -35,8 +112,7 @@ export function resolveTarget(
         "Wrap your handler in withRunmill(env, ctx, ...) or pass { env }."
     );
   }
-  const binding = sdkConfig().binding;
-  const ns = vars[binding] as DurableObjectNamespace | undefined;
-  if (!ns) throw new Error(`missing DO namespace binding "${binding}"`);
+  const ns = runmillNamespace(vars);
+  if (!ns) throw new Error(missingNamespaceMessage());
   return { envName: resolveEnvInfo(vars).name, ns };
 }

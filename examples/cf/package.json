@@ -1,0 +1,26 @@
+{
+  "name": "@runmill/example-cf",
+  "version": "0.0.0",
+  "description": "A Runmill Worker configured with cloudflare.config.ts and run with the cf CLI.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "build": "cf build",
+    "test": "vitest run",
+    "typecheck": "cf workers types && tsc --noEmit",
+    "runmill": "bun ../../packages/runmill/bin/runmill.mjs"
+  },
+  "dependencies": {
+    "runmill": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.0",
+    "@cloudflare/vitest-plugin": "^1.12.0",
+    "cf": "^1.1.0",
+    "typescript": "^5.6.0",
+    "vite": "^8.0.0",
+    "vitest": "^5.0.5"
+  }
+}

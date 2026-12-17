@@ -1,6 +1,6 @@
 import type { TableName } from "./layout";
 import type { MemoEntry, MemoStore, SpanEvent } from "../replay/types";
-import type { SerializedError } from "../serialize";
+import { withoutDetail, type SerializedError } from "../serialize";
 import type { RunId } from "../id";
 import type { RunAttemptRecord, SpanRow } from "./trace";
 import { EngineError } from "../errors";
@@ -513,7 +513,7 @@ export class SpanLog {
         ended_at: ctx.now(),
         status: settledStatus(e.status),
       };
-      if (e.status !== "completed" && e.error !== undefined) span.error = JSON.stringify(e.error);
+      if (e.status !== "completed" && e.error !== undefined) span.error = JSON.stringify(withoutDetail(e.error));
       if (e.status === "pending" && e.resumeAt !== undefined) span.resume_at = e.resumeAt;
       this.#closed.add(k);
       return { span, history: stored !== undefined && stored.execution !== span.execution ? stored : undefined };
@@ -540,7 +540,7 @@ export class SpanLog {
   #close(span: StoredSpan, e: MemoEntry, at: number): StoredSpan {
     span.ended_at = at;
     span.status = settledStatus(e.status);
-    if (e.status === "failed" && e.error !== undefined) span.error = JSON.stringify(e.error);
+    if (e.status === "failed" && e.error !== undefined) span.error = JSON.stringify(withoutDetail(e.error));
     return span;
   }
 
@@ -558,7 +558,7 @@ export class SpanLog {
     if (stored !== undefined && stored.execution === ev.execution) {
       if (stored.ended_at !== undefined || ev.endedAt === undefined) return;
       const closed: StoredSpan = { ...stored, ended_at: ev.endedAt, status: ev.status };
-      if (ev.error !== undefined) closed.error = JSON.stringify(ev.error);
+      if (ev.error !== undefined) closed.error = JSON.stringify(withoutDetail(ev.error));
       if (closed.resume_at === undefined && ev.resumeAt !== undefined) closed.resume_at = ev.resumeAt;
       this.memo.put(ev.key, { ...row!, span: closed });
       this.#closed.add(k);
@@ -581,7 +581,7 @@ export class SpanLog {
          WHERE memo_key = ? AND execution = ? AND ended_at IS NULL`,
         ev.endedAt,
         ev.status,
-        ev.error ? JSON.stringify(ev.error) : null,
+        ev.error ? JSON.stringify(withoutDetail(ev.error)) : null,
         ev.resumeAt ?? null,
         ev.key,
         ev.execution
@@ -638,7 +638,7 @@ export class SpanLog {
       ended_at: ev.endedAt,
       status: ev.status,
     };
-    if (ev.error !== undefined) span.error = JSON.stringify(ev.error);
+    if (ev.error !== undefined) span.error = JSON.stringify(withoutDetail(ev.error));
     const resumeAt = live?.resume_at ?? ev.resumeAt;
     if (resumeAt !== undefined) span.resume_at = resumeAt;
     if (row !== undefined && (stored === undefined || stored.execution < ev.execution)) {
@@ -657,7 +657,7 @@ export class SpanLog {
       startedAt: span.started_at,
       endedAt: span.ended_at,
       status: span.status,
-      error: ev.error,
+      error: withoutDetail(ev.error),
       childRunId: ev.childRunId,
       resumeAt: span.resume_at,
       tokenId: ev.tokenId,
@@ -685,7 +685,7 @@ export class SpanLog {
       s.startedAt,
       s.endedAt ?? null,
       s.status,
-      s.error ? JSON.stringify(s.error) : null,
+      s.error ? JSON.stringify(withoutDetail(s.error)) : null,
       s.childRunId ?? null,
       s.resumeAt ?? null,
       s.tokenId ?? null

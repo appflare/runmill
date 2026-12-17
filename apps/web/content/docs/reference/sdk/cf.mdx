@@ -1,0 +1,130 @@
+---
+title: runmill/cf
+description: Declare the Runmill Durable Object class and the variables Runmill reads in a cf CLI project's cloudflare.config.ts.
+---
+
+This entry point exports `runmill()`, Runmill's part of a
+`cloudflare.config.ts` for projects the `cf` CLI runs. It returns an `exports`
+fragment and an `env` fragment to spread into the matching fields of
+`defineConfig`'s `worker`.
+
+```ts
+// cloudflare.config.ts
+import { defineConfig } from "cf/config";
+import { runmill } from "runmill/cf";
+import * as entrypoint from "./src/index.ts" with { type: "cf-worker" };
+
+export default defineConfig(({ mode }) => {
+  const jobs = runmill({ environment: mode === "development" ? "development" : undefined });
+  return {
+    worker: {
+      name: "my-app",
+      compatibilityDate: "2026-12-08", // ctx.exports needs 2025-11-17 or later
+      compatibilityFlags: ["nodejs_compat"],
+      entrypoint,
+      exports: { ...jobs.exports },
+      env: { ...jobs.env },
+    },
+  };
+});
+```
+
+The Worker's entry module must export the class `createRunmill` returns under
+the name `Runmill`:
+
+```ts
+// src/index.ts
+export const Runmill = createRunmill({ tasks: [sendWelcomeEmail] });
+```
+
+A project with a Wrangler config does not use this module. See
+[Deploying](/docs/guides/deploy#configuration) for both.
+
+## runmill
+
+```ts
+function runmill(options?: RunmillCfOptions): RunmillCf
+```
+
+### RunmillCfOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `environment` | `string` | none | Sets `RUNMILL_ENV`, the name Runmill keeps this deployment's state under. `undefined` leaves the variable out, and the name resolves as [Environments](/docs/guides/environments) describes, to `"production"` when nothing else names it. The usual value is `mode === "development" ? "development" : undefined`, which names local development and leaves production unnamed. |
+| `signingKey` | `boolean` | `false` | Also declares the `RUNMILL_SIGNING_KEY` secret. Without it, Runmill signs public tokens and callbacks with `RUNMILL_API_KEY`. |
+
+### RunmillCf
+
+What `runmill()` returns. Each part goes into the `worker` field of the same
+name.
+
+| Field | Contents |
+| --- | --- |
+| `exports` | `Runmill`: a Durable Object class with SQLite storage, the same value as `exports.durableObject({ storage: "sqlite" })` from `cf/config`. |
+| `env` | `CF_VERSION_METADATA` (`bindings.versionMetadata()`), `RUNMILL_API_KEY` (`bindings.secret()`), `RUNMILL_SIGNING_KEY` (`bindings.secret()`) with `signingKey: true`, and `RUNMILL_ENV` (`bindings.text(environment)`) when `environment` is given. |
+
+The types are literal, so `defineConfig` checks them against the `cf` the
+project has installed. The module writes these objects out rather than
+importing `cf/config`, so it loads in any Node.js process with nothing else
+installed.
+
+## No binding to the class
+
+`env` binds nothing to the `Runmill` class. Runmill looks for its namespace in
+`env.RUNMILL` first and, finding none, uses `ctx.exports.Runmill`, the class
+the Worker's entry exports, declared by `exports`. `ctx.exports` needs a
+compatibility date of 2025-11-17 or later, or the `enable_ctx_exports`
+compatibility flag. A class exported without storage declared for it is not a
+namespace and is passed over.
+
+A binding would be the wrong choice here: a `bindings.durableObject()` that
+names this Worker targets the deployed Worker's namespace even from a Preview,
+while `ctx.exports` stays inside the Preview. See
+[Previews](/docs/guides/deploy#previews).
+
+To export the class under another name, pass the same name to `className` in
+[`createRunmill`](/docs/reference/sdk/runmill#runmillconfig) and use it as the
+key in `exports`:
+
+```ts
+// cloudflare.config.ts
+exports: { Jobs: jobs.exports.Runmill },
+
+// src/index.ts
+export const Jobs = createRunmill({ tasks: [sendWelcomeEmail], className: "Jobs" });
+```
+
+## Declared variables
+
+`cf` passes the Worker only the variables its config declares, in production
+and under `cf dev`. That is why `env` lists `RUNMILL_API_KEY` even though its
+value comes from `.dev.vars` locally and from a secret when deployed, and why a
+`RUNMILL_ENV` line in `.dev.vars` does not reach the Worker: name the local
+environment with `environment`. Declare anything else Runmill reads beside
+these, from `cf/config`'s `bindings`:
+
+```ts
+env: {
+  ...jobs.env,
+  RUNMILL_PUBLIC_URL: bindings.text("https://my-app.example.com"),
+  RUNMILL_BUCKET: bindings.r2({ name: "my-bucket" }), // payloads: { spillTo: "RUNMILL_BUCKET" }
+  SLACK_ALERTS_URL: bindings.secret(),                // slack({ webhookUrl: { secret: "SLACK_ALERTS_URL" } })
+},
+```
+
+## Secrets
+
+`cf` treats a declared secret as required: a deploy is refused while one has
+no value. A Worker that does not exist yet cannot have a secret set in
+advance, so the first deploy brings them in a file, a JSON object of names to
+values kept out of git:
+
+```bash
+echo '{"RUNMILL_API_KEY": "<a long random key>"}' > .secrets.json
+npx cf deploy --secrets-file .secrets.json
+```
+
+Once the Worker exists, `npx cf workers secrets update RUNMILL_API_KEY --worker my-app`
+changes a secret: it asks for the kind (`secret_text`) and the value. A
+Preview takes its own secrets, with `cf previews deploy --secrets-file`. See
+[Secrets](/docs/guides/deploy#secrets) for the form to use in a script.

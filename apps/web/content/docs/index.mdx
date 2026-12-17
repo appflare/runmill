@@ -10,16 +10,18 @@ that can answer an HTTP request: a Next.js route on Vercel, a container with
 Chromium in it, a Node.js server of your own. The engine, dashboard, and
 trace are the same either way.
 
-`runmill init` adds one Durable Object binding to your Wrangler config.
-`wrangler deploy` then deploys the engine, dashboard, HTTP API, and WebSocket
-subscriptions with your Worker.
+Runmill is one Durable Object class in your Worker. With the `cf` CLI,
+`runmill/cf` declares it in `cloudflare.config.ts`; with Wrangler,
+`runmill init` adds its binding and migration to your Wrangler config. Either
+way, `cf deploy` or `wrangler deploy` then deploys the engine, dashboard, HTTP
+API, and WebSocket subscriptions with your Worker.
 
 - Cloudflare bills the Durable Object usage. Runmill does not add per-run fees.
 - Payloads, logs, and results stay in Durable Object storage in your account.
   Runmill keeps completed runs for 14 days and failed runs for 60 days by
   default. It can archive a summary to R2 before deleting a run.
-- Adding a task is a code change followed by `wrangler deploy`. `wrangler dev`
-  runs the engine and dashboard locally.
+- Adding a task is a code change followed by a deploy. `cf dev` or
+  `wrangler dev` runs the engine and dashboard locally.
 
 ## A task
 
@@ -59,6 +61,9 @@ await sendReceipt.trigger({ orderId: "o_123", to: "a@b.c" });
   export, and the Worker dispatches each pass to it over HTTP. Steps, waits,
   logs, and streams land in the same run as they happen. See
   [Run tasks in your app](/docs/guides/apps).
+- **Effect.** `runmill/effect` defines tasks, steps, and waits as Effect v4
+  programs, with services from a `Layer` and tagged errors. See
+  [Effect](/docs/guides/effect).
 - **Schedules.** Define a cron expression or an interval such as
   `every: "15m"`. Schedules support timezones and environment predicates. See
   [Schedules](/docs/concepts/schedules).

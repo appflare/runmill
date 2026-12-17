@@ -1,0 +1,66 @@
+---
+title: runmill/alchemy
+description: Runmill's part of a stack deployed with Alchemy v2, for a Worker with a plain entry module and for an Effect-native Worker.
+---
+
+This entry point sets Runmill up in a project deployed with
+[Alchemy](https://alchemy.run) v2. It needs `alchemy`,
+`@alchemy.run/cloudflare` and `effect` installed; all three are optional
+peers of `runmill`. The [Alchemy guide](/docs/guides/alchemy) walks through
+both Worker shapes, local development and deploys.
+
+```ts
+import * as RunmillAlchemy from "runmill/alchemy";
+```
+
+## env
+
+```ts
+const jobsEnv = yield* RunmillAlchemy.env(options);
+```
+
+The `env` entries of a Worker whose `main` module exports the Runmill class
+(`export const Runmill = createRunmill(...)`): the `RUNMILL` Durable Object
+binding with SQLite storage, `CF_VERSION_METADATA`, and the variables
+`EnvOptions` describes. Yield it in the stack and spread the result into the
+Worker's `env`.
+
+### EnvOptions
+
+| Option | What it sets |
+| --- | --- |
+| `environment` | `RUNMILL_ENV`. By default `development` when Alchemy runs the Worker locally, and unset (so `production`) on a deploy |
+| `apiKey` | `RUNMILL_API_KEY`, a `Redacted` or an Alchemy `Output` of one. By default a key Alchemy generates once and keeps in the stack's state, bound on a deploy only. An empty key is refused |
+| `signingKey` | `RUNMILL_SIGNING_KEY`, for public tokens and callback signatures. `true` generates one and keeps it in state. Without it they are signed with the API key |
+| `bucket` | an R2 bucket bound as `RUNMILL_BUCKET`. Pass `payloads: { spillTo: "RUNMILL_BUCKET" }` to `createRunmill` or `engine` to use it |
+
+When no key is bound, the entries also set `RUNMILL_OPEN=loopback`, so the
+keyless API answers only requests to `localhost`. See
+[Local and deployed](/docs/guides/alchemy#local-and-deployed).
+
+## engine
+
+```ts
+function engine(config: EngineConfig): RunmillEngine
+```
+
+Runmill for an Effect-native Worker, whose generated entry cannot export a
+plain class. `config` is what `createRunmill` takes, without `binding` and
+`className`. The result has four parts:
+
+| Part | What it is |
+| --- | --- |
+| `durableObject` | the Runmill Durable Object, bound as `RUNMILL` and exported as `Runmill`. Yield it in the Worker's construction effect |
+| `env(options?)` | the Worker's `env` entries: what [`env`](#env) returns, without the Durable Object binding, which `durableObject` adds |
+| `mount` | answers `/admin/runmill` and hands every other request to the app it wraps, giving the app `Bindings`. Use it as `http.pipe(runmill.mount)` |
+| `bindings` | a `Layer` of `Bindings` from the Worker's environment, for triggering outside `mount`. Inside a request it carries the request's `waitUntil` |
+
+`durableObject` wraps the engine class in a Durable Object Alchemy can host:
+it forwards the engine's methods, `fetch`, alarms and WebSocket events to an
+engine instance built around the object's own state.
+
+## Versions
+
+Runmill's tests run on `alchemy` and `@alchemy.run/cloudflare`
+2.0.0-beta.87, and were run once by hand on 2.0.0-beta.88. Alchemy 0.x is not
+supported.

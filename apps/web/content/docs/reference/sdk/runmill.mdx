@@ -462,7 +462,9 @@ function createRunmill<Env = unknown>(config: RunmillConfig): /* Durable Object 
 ```
 
 Creates the Durable Object class for the registered tasks and schedules. Export
-the returned class under the name used by the Wrangler binding. The same
+the returned class from the Worker's entry module as `Runmill`: the name in
+`runmill/cf`'s `exports` under `cf`, or the binding's `class_name` under
+Wrangler. The same
 configuration registers queues and alert channels. Duplicate task ids throw
 `EngineError`.
 
@@ -475,7 +477,8 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
-| `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
+| `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. Runmill reads `env[binding]` first, which is how a Wrangler project reaches the class. When `env` has no such binding, it uses `ctx.exports[className]`, which is how a `cf` project configured with [`runmill/cf`](/docs/reference/sdk/cf) reaches it. |
+| `className` | `string` | `"Runmill"` when `binding` is not given either | The name the Worker's entry module exports this class under, which is its key in `ctx.exports`. Read only when `env` has no `binding`. `ctx.exports` needs a compatibility date of 2025-11-17 or later, or the `enable_ctx_exports` flag, and only a class with storage declared for it counts. A `binding` given without `className` gets no fallback, since the `Runmill` export may be another Runmill class in the same Worker: a second Runmill class in a `cf` Worker passes its own `className`. With neither a binding nor an export, calls fail with an error naming the `cf` fix and the Wrangler one. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
 | `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. `maxQueryTargets` is the read budget, the most index objects one listing request reads, 800 by default and at most 5,000: a listing of any window reads at most that many per request, newest bucket first, and returns a `next` cursor for the rest, so a first page of a 30 day listing on a busy deployment costs 8 object calls on the default layout and a sparse filter over 30 days costs four requests of at most 800. `shards` must be at most the budget; see [Limits](/docs/reference/limits). Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
 | `schedules` | `{ minInterval?: DurationInput }` | `{ minInterval: "1m" }` | Shortest `every` that `schedules.create` accepts. Schedules defined in code are not held to it. A value below one second, or one that does not parse, throws `EngineError`. |
@@ -670,8 +673,8 @@ interface LoggerApi {
 ```
 
 Inside a run, Runmill stores log lines with the run and sends them to dashboard
-and WebSocket subscribers. It also writes them to the console for `wrangler
-tail`. Outside a run, `logger` writes only to the console.
+and WebSocket subscribers. It also writes them to the console for
+`cf observability tail` or `wrangler tail`. Outside a run, `logger` writes only to the console.
 
 ### metadata
 
@@ -704,9 +707,14 @@ interface AmbientWait extends WaitApi {
 }
 
 interface WaitApi {
-  for(duration: DurationInput): Promise<void>;
-  until(date: Date): Promise<void>;
+  for(duration: DurationInput, opts?: SleepOptions): Promise<void>;
+  until(date: Date, opts?: SleepOptions): Promise<void>;
   forToken<T = unknown>(opts?: TokenOptions): Promise<T>;
+}
+
+interface SleepOptions {
+  /** Names the sleep in place of its position among the body's sleeps. */
+  id?: string;
 }
 
 interface TokenOptions {
@@ -722,6 +730,12 @@ interface TokenOptions {
   Calling these methods outside a task throws. `forToken` returns the
   completion payload or throws `WaitpointTimeoutError` after its timeout. It
   also accepts the object returned by `wait.createToken`.
+- A sleep without an `id` is known by its position among the body's sleeps.
+  Sleeps in branches that run side by side (`Promise.all`) can be reached in
+  another order on the next pass and take each other's wake times; give each
+  one an `id`, unique in the run body, and it keeps its own. An empty id
+  fails the run with `EngineError`. See
+  [Naming a sleep](/docs/concepts/steps-and-waits#naming-a-sleep).
 - `wait.createToken(opts?)` creates a waitpoint for a frontend or third
   party and returns `{ id, publicAccessToken, url }`. Pass that object to
   `wait.forToken` to park. Inside a task it stores the id across replay passes
@@ -2157,9 +2171,11 @@ function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars): EnvIn
 
 Runmill first reads `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, and finally uses
 `"production"`. Workers Builds supplies `WORKERS_CI_BRANCH` for branch
-deployments. Plain `wrangler dev` also falls back to `"production"`, so set
-`RUNMILL_ENV=development` in `.dev.vars` when local code should receive
-`isProduction: false`.
+deployments. A local dev server with no name set also falls back to
+`"production"`, so name the local environment when local code should receive
+`isProduction: false`: with `runmill/cf`'s `environment` option under `cf`
+(which drops a `RUNMILL_ENV` line in `.dev.vars`, since the config does not
+declare it), or `RUNMILL_ENV=development` in `.dev.vars` under Wrangler.
 
 ### EnvInfo
 
@@ -2590,7 +2606,7 @@ See
 interface CodeVersion {
   /** Worker version id, or the app's deployment id. */
   id: string;
-  /** Version tag from `wrangler deploy --tag`, when one was set. */
+  /** Version tag from `cf deploy --tag` or `wrangler deploy --tag`, when one was set. */
   tag?: string;
   source: "worker" | "app";
   /** App name, for `source: "app"`. */
@@ -2745,6 +2761,7 @@ type StreamSource =
 | `runmill/next` | Next.js App Router | `serve` |
 | `runmill/node` | Node.js | `serve`, `connect` |
 | `runmill/serve` | Anything with the Fetch API | `createServeHandler` |
+| `runmill/effect` | Wherever `runmill` runs, with `effect` `>=4.1 <5` | Effect v4 tasks, steps, waits, and triggers; see [runmill/effect](/docs/reference/sdk/effect) |
 
 ## serve
 

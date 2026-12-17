@@ -3,6 +3,208 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### The cf CLI
+
+- **Runmill finds its Durable Object namespace through `ctx.exports` when
+  `env` binds none.** The engine and the SDK read `env.RUNMILL` first, as
+  before, and otherwise `ctx.exports.Runmill`, the class the Worker's entry
+  exports. `defineRunmill` and `createRunmill` take a `className` option for
+  a class exported under another name. `ctx.exports` needs a compatibility
+  date of 2025-11-17 or later, or the `enable_ctx_exports` flag. Only a
+  namespace counts: a class exported without storage declared for it is
+  passed over. A `binding` given without `className` gets no fallback,
+  since the `Runmill` export may be another Runmill class in the same
+  Worker. With neither a binding nor an export, the error names the `cf`
+  fix (declare the class in `worker.exports` through `runmill/cf`) and then
+  the Wrangler one. A Wrangler project with its `RUNMILL` binding works as
+  before. `runmill/test` reads the Worker's exports itself, so a test that
+  imports only a task module finds the class.
+- **`runmill/cf` declares Runmill in a `cloudflare.config.ts`.**
+  `runmill({ environment, signingKey })` returns an `exports` and an `env`
+  fragment to spread into `defineConfig`: the `Runmill` class with SQLite
+  storage, `CF_VERSION_METADATA`, the `RUNMILL_API_KEY` secret, the
+  `RUNMILL_SIGNING_KEY` secret only with `signingKey: true` (tokens are
+  signed with the API key otherwise), and `RUNMILL_ENV` when `environment`
+  is given. `cf` refuses a deploy while a declared secret has no value, and
+  a Worker that does not exist yet cannot have one set in advance, so the
+  first deploy passes them with `cf deploy --secrets-file`; `init` says so. It binds nothing to
+  the class, so a Preview gets its own Durable Object namespace rather than
+  the deployed Worker's. A Preview does not get the Worker's secrets either:
+  it takes its own with `cf previews deploy --secrets-file`, and without them
+  its API answers 403. The deploy, the first-deploy secrets file, the secret
+  update, a Preview and a tagged version were run once by hand against
+  Cloudflare with `cf` 1.1.0, on both bundlers. `cf` exposes only the variables a config declares,
+  also under `cf dev`, so a `RUNMILL_ENV` line in `.dev.vars` does not reach
+  the Worker: name the local environment with `environment`. A payload
+  bucket is a `bindings.r2()` line of the project's own. The module loads in
+  plain Node.js and imports nothing from `cf`.
+- **`runmill init` in a `cf` project prints the config lines.** With a
+  `cloudflare.config.ts`, it prints the `runmill/cf` lines (or only what an
+  existing `runmill/cf` config lacks: `nodejs_compat`, or the `environment`
+  option), warns when the compatibility date is older than 2025-11-17 or
+  unreadable (commented-out lines count for nothing), scaffolds the same starter files, and prints `cf workers types`,
+  the dev command and the dashboard URL. The dev command is `cf dev` with
+  the Cloudflare Vite plugin and `cf dev --mode development` without it, as
+  `cf migrate` leaves a project, because Wrangler's bundler passes the config
+  no mode unless asked; both run end to end in `test:e2e`, the second with
+  wrangler 4.174.0. Beside a Wrangler file, init updates that file as before,
+  also prints the `cf` lines, and says which tool reads which file.
+- **The 403 of a locked production API names the `cf` command too**
+  (`cf workers secrets update RUNMILL_API_KEY --worker <name>`), and says that
+  a local environment is opened by naming it with `RUNMILL_ENV`, through
+  `runmill/cf`'s `environment` option under `cf`, and that a `cf` project on
+  Wrangler's bundler is started with `cf dev --mode development`.
+- **With no URL set, the CLI calls the one local dev server the project's
+  files imply.** That is `localhost:5173` when `package.json` lists
+  `@cloudflare/vite-plugin` (`cf dev` runs Vite), `localhost:8787` otherwise
+  (`wrangler dev`, or `cf dev` on Wrangler's bundler), or the port in
+  `vite.config`'s `server.port` or Wrangler's `dev.port`; commented-out lines
+  are skipped. When that server does not answer, the error names the URL,
+  the file that implied it, `cf dev`, `wrangler dev` and `RUNMILL_URL`; when
+  something else answers there, as HTML or anything but a JSON object, the
+  error says it answered but not as Runmill, and why that URL was chosen.
+  `--url` and `RUNMILL_URL` still win. The CLI reads `RUNMILL_URL` and
+  `RUNMILL_API_KEY` from `.dev.vars` (or `.dev.vars.development` in its
+  place), `.env.development.local`, `.env.development`, `.env.local` and
+  `.env`, the first file that sets one winning, the order in which the Vite
+  plugin lets them override each other.
+
+### Effect
+
+- **`runmill/effect` defines, runs and triggers tasks as Effect v4
+  programs.** `Runmill.task` and `Runmill.schedule` take an Effect body and
+  optional Effect schemas for the payload and output; `Runmill.step`,
+  `sleep`, `sleepUntil`, `waitForToken`, `createToken`, `completeToken`,
+  `metadata`, `stream`, `batch`, `triggerAndWait` and `abort` are Effects;
+  every refusal is a tagged error (`TaskDisabled`, `PayloadInvalid`,
+  `ChildRunFailed`, `StepFailed`, `WaitTimeout` and the rest).
+  `Runmill.provide(tasks, layer | runtime)` turns the tasks into the handles
+  `createRunmill`, `serve` and the test engine take, and fails to compile
+  when the services do not cover what the bodies need; a layer is built once
+  per pass. `CurrentRun` gives a body its run, and `Bindings`, from
+  `layerBindings(env, ctx)` on a Worker or `layerApp({ url, apiKey })` in an
+  app, says how to reach the engine. `effect` is an optional peer
+  (`>=4.1 <5`) that only this entry point imports. Effect v3 is not
+  supported. See the [Effect guide](apps/web/content/docs/guides/effect.mdx).
+- **A step's typed failure comes back as itself.** When a step exhausts its
+  retries, its typed failure is restored in the error channel on that pass
+  and on every replay: through the step's `error` schema, as it is for a
+  primitive or plain array, or structurally (same `_tag`, name, message and
+  fields) for an error or plain object. A defect comes back as `StepFailed`.
+  Every failure of a step is retried, typed ones included.
+- **Values are stored through `Schema.toCodecJson` with a schema and
+  SuperJSON without one.** A value SuperJSON would not read back as itself,
+  such as an `Option`, a `DateTime` or a class instance, fails with a message
+  that asks for a schema instead of being stored as a plain object.
+- **Engine calls of one pass run one at a time, and ids must be unique
+  across concurrent branches.** Steps in `Effect.all` with concurrency run one
+  after another. A second step with an id that is already running, and a wait
+  without an id entered while another call is pending, fail the run with a
+  message saying how to name it; the check sees only calls that overlap in
+  time. Concurrent waits run one after another, so the total is the sum of
+  their durations.
+- **The typed client sees Effect tasks.** `createClient<typeof jobs>` reads
+  an Effect task's id, payload and output from a structural marker, so a
+  module of Effect tasks no longer makes every `client.trigger` a type error.
+  Payload and output are typed by the schema's `Encoded` side, which for
+  `Schema.DateTimeUtc` or `Schema.Option` is not the JSON form the run
+  expects.
+- **`wait.for` and `wait.until` take `{ id }`.** A named sleep is recorded
+  under its id instead of its position among the body's sleeps, so sleeps in
+  branches that run side by side keep their own wake times. Without an id
+  nothing changes. An empty id fails the run.
+- **The engine gives a run body a signal for the end of its pass.**
+  `passEndOf(ctx)` returns an `AbortSignal` that aborts when the pass is over
+  for the body: a wait parked, a step retry was scheduled, the engine failed
+  the run, or the body settled. A listener must not throw.
+- **An adapter can store a detail with a thrown error.**
+  `withErrorDetail(err, text)` attaches text the engine stores with the
+  error and puts back on it on every replay, up to `MAX_ERROR_DETAIL`
+  (16,384 characters); a longer one is dropped whole. Only the step's stored
+  entry keeps it, for replay and app passes. Spans, traces, run snapshots,
+  the dashboard and the run's own error leave it out.
+- **An adapter can mark a pass concurrent.** `markConcurrentOf(ctx)` sets
+  the executor's own concurrent flag, so an adapter that queues a body's
+  operations and hands them over one at a time does not have reordering
+  reported as drift.
+- **Known gaps.** Over HTTP (`layerApp`), `QueueUnknown` and
+  `PayloadTooLarge` arrive as `RunmillError`. An uncaught `ChildRunFailed`
+  is retried under the body's budget. On an app host, async finalizers are
+  not awaited after the pass's outcome is returned. A single typed failure
+  cannot be marked non-retryable. An engine deployed before this release
+  drops the stored failure detail, so deploy the engine Worker before apps
+  that use `runmill/effect`.
+
+### Alchemy
+
+- **`runmill/alchemy` sets Runmill up in a project deployed with Alchemy
+  v2** (`alchemy` and `@alchemy.run/cloudflare` 2.0.0-beta.87 or later,
+  optional peers; the tests run on beta.87 and were run once by hand on
+  beta.88; Alchemy 0.x is not supported). For an async Worker (`main` and `env`), `env()` returns the
+  entries to spread into its `env`: the `RUNMILL` Durable Object binding
+  (SQLite storage), `CF_VERSION_METADATA`, `RUNMILL_ENV`, `RUNMILL_API_KEY`,
+  and on request `RUNMILL_SIGNING_KEY` (`signingKey: true` generates one) and
+  a payload bucket as `RUNMILL_BUCKET`. When Alchemy runs the Worker locally
+  (`alchemy dev`, outside any `remote()`), the environment is named
+  `development`, no key is bound, and `RUNMILL_OPEN=loopback` keeps the
+  keyless API to requests to `localhost`, so a dev Worker that runs live
+  anyway is locked. Otherwise (`alchemy deploy`) it is unnamed
+  (`production`) and the key is one Alchemy generates once and keeps in the
+  stack's state as `RunmillApiKey`. Local or not is what Alchemy decides,
+  not the `ALCHEMY_DEV` variable, which can reach a deploy from a shell or
+  an env file. `apiKey` takes your own key (an empty one is refused), which
+  is then bound under `alchemy dev` too. The module loads in Bun at plan
+  time and imports the engine only inside the Worker.
+- **`engine(config)` hosts Runmill in an Effect-native Worker**
+  (`Cloudflare.Worker<Self>()(...)`), whose generated entry cannot export a
+  class of its own. It returns `durableObject`, an Effect Durable Object that
+  builds the real engine around the object's state and forwards every call,
+  alarm and WebSocket event to it, to yield in the Worker's construction;
+  `env()`, the variables without the binding; `bindings`, a `Bindings` layer
+  from the Worker's environment and, inside a request, its `waitUntil`; and
+  `mount`, which answers `/admin/runmill` in front of the app's `HttpEffect`
+  and gives the app `Bindings`. Errors from the engine cross Alchemy's
+  bridge as themselves, and a throwing alarm fails the alarm so the platform
+  retries it.
+- **`RUNMILL_OPEN=loopback`**, a new optional variable any Worker can set:
+  with no `RUNMILL_API_KEY` in a non-production environment, open mode then
+  applies only to requests whose host is `localhost`, `*.localhost`,
+  `127.0.0.0/8` or `[::1]`, and any other host gets a 403 that names the
+  fix. Any other value restricts the same way, so a misspelt one does not
+  open the API. Unset, nothing changes. It does not protect a dev server
+  exposed on a network or behind a tunnel that rewrites the Host header.
+- **`mount(handler)` in `runmill/effect`** serves a Runmill handler in front
+  of any Effect `HttpEffect`, outside the app's middleware, keeping a `101`
+  WebSocket upgrade intact.
+- **The CLI finds `alchemy dev`.** With an `alchemy.run.ts` in the working
+  directory, or above it up to the repository root when the package has no
+  dev server config of its own, and no URL set, it calls the URL `alchemy
+  dev` recorded in `.alchemy` state for the Worker that binds the Runmill
+  class (the newest stage), else `localhost:1337`, and names `alchemy dev`
+  when nothing answers. It takes only a URL on this machine from that
+  state, since it sends the API key there. `runmill init` there scaffolds an
+  Effect task, says which directory it took as the Alchemy project, and
+  prints the lines for both Worker shapes rather than creating a
+  `wrangler.jsonc`. `init --engine` now shows `connect` from `runmill/node`
+  beside the Next.js route.
+- **The missing-namespace error and the locked-production 403** name the
+  Alchemy fix beside the Wrangler and `cf` ones.
+- **Examples** `examples/alchemy` (Effect-native, Effect tasks with a
+  retried step, a sleep, a token wait and a child run) and
+  `examples/alchemy-async` run end to end under `alchemy dev` in `test:e2e`
+  with alchemy 2.0.0-beta.87 (and, outside the repository, beta.88),
+  including the dashboard, the live-update WebSocket, a task served by a
+  connected runner, the CLI with no URL, and a sleeping run that wakes after
+  the dev server restarts. The local runtime of beta.87 accepts
+  compatibility dates up to 2026-11-01. Both were also deployed once by hand
+  with `alchemy deploy` on beta.87 and local state: the key is generated on
+  the first deploy and kept on the next, `alchemy state read` prints it, the
+  Worker refuses calls without it, and tasks, alarms, token waits and the
+  WebSocket work on the deployed Effect Durable Object. No test in the
+  repository touches a Cloudflare account.
+
 ## 0.1.0-alpha.0
 
 The first release, a preview published under the `next` tag. There is no

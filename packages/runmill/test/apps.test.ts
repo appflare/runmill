@@ -26,6 +26,7 @@ import {
   type RunTrace,
 } from "@runmill/engine";
 import { appControl, appEcho, appHandler, appParent, digests, receipts, trigSeen } from "./fixtures/worker";
+import { fx } from "./fixtures/effect";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -82,6 +83,8 @@ describe("the serve route", () => {
       "app-token-then-trigger",
       "app-trig-retry",
       "app-wide",
+      "fx-app-approval",
+      "fx-app-charge",
     ]);
     expect(manifest.queues["app-lane"]).toEqual({ concurrency: 3 });
     expect(manifest.hash).toMatch(/^[0-9a-f]{24}$/);
@@ -142,7 +145,7 @@ describe("an app registered with the engine", () => {
       body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
     });
     expect(registered.status).toBe(200);
-    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 7 });
+    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 9 });
 
     // Other files register apps of their own in this environment.
     const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string; hasBypass: boolean }> }).apps;
@@ -375,6 +378,56 @@ describe("an app registered with the engine", () => {
     expect(superjson.parse(done.output!)).toBe("approved");
     expect(appControl.approvalPasses).toBe(1);
     expect(done.session?.pass).toBe(1);
+  });
+
+  it("runs an Effect body on the app: a step behind a resident token wait starts only after it", async () => {
+    await api("/api/apps", { method: "PUT", body: JSON.stringify({ manifest: appHandler.manifest() }) });
+    const key = `fx-app-${crypto.randomUUID().slice(0, 8)}`;
+    const triggered = await api("/api/tasks/fx-app-approval/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { key } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: string };
+    const waiting = await waitRun(
+      runId,
+      (r) => r.status === "waiting" && r.session?.state === "attached",
+      "waiting while attached"
+    );
+    // The step behind the wait has not started: the wait holds the turn
+    // for as long as it stays on the app.
+    expect(waiting.steps.find((s) => s.id === "tell")).toBeUndefined();
+    expect(fx.of(key)).toEqual(["pass"]);
+    const completed = await api(`/api/waitpoints/${key}/complete`, {
+      method: "POST",
+      body: JSON.stringify({ approved: true, by: "reviewer" }),
+    });
+    expect(completed.status).toBe(200);
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe("approved by reviewer, told");
+    // The completion reached the pass that was waiting: no second pass, and
+    // the step ran once, after it.
+    expect(fx.of(key)).toEqual(["pass", "tell started"]);
+    expect(done.session?.pass).toBe(1);
+  });
+
+  it("restores an Effect step's typed failure from the error the engine stored", async () => {
+    await api("/api/apps", { method: "PUT", body: JSON.stringify({ manifest: appHandler.manifest() }) });
+    const key = `fx-app-${crypto.randomUUID().slice(0, 8)}`;
+    const triggered = await api("/api/tasks/fx-app-charge/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { key } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: string };
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe("done");
+    expect(done.runAttempts).toBe(1);
+    // The second attempt replayed the step: its failure came back over the
+    // wire from the engine, detail and all, and was rebuilt as an instance.
+    const restored = { instance: true, last4: "4242" };
+    expect(fx.of(key)).toEqual([restored, restored]);
+    const charge = done.steps.find((s) => s.id === "charge");
+    expect(charge?.status).toBe("failed");
+    expect(JSON.stringify(done.steps)).not.toContain('"detail"');
   });
 
   it("parks a task nothing serves and refuses an unknown one", async () => {
