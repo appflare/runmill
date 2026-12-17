@@ -3,7 +3,7 @@ import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "..
 import { parseDuration, type DurationInput } from "../duration";
 import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
-import { deserializeError, serializeError } from "../serialize";
+import { deserializeError, serializeError, withoutDetail } from "../serialize";
 import { byteLength } from "../storage/spill";
 import { assertTokenId } from "../keys";
 import {
@@ -1952,26 +1952,30 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       const output = await opts.run(payloadValue, ctx);
       return { type: "completed" as const, output: superjson.stringify(output), runAttempts };
     } catch (err) {
+      // The run's own error goes to readers (the run record, its status
+      // updates), so it carries no detail: a detail belongs to the step
+      // whose memo entry keeps it, also when the body rethrows that error.
+      const error = withoutDetail(serializeError(err));
       if (err instanceof AbortRunError) {
-        return { type: "failed" as const, error: serializeError(err), aborted: true, runAttempts };
+        return { type: "failed" as const, error, aborted: true, runAttempts };
       }
       // Retrying these errors would produce the same result. Step and timeout
       // failures are memoized, and EngineError reports invalid engine usage.
       if (err instanceof StepError || err instanceof WaitpointTimeoutError || err instanceof EngineError) {
-        return { type: "failed" as const, error: serializeError(err), aborted: false, runAttempts };
+        return { type: "failed" as const, error, aborted: false, runAttempts };
       }
       // A task body failure outside a step uses the task retry budget. The
       // caller persists runAttempts between passes.
       const attempts = runAttempts + 1;
       if (attempts >= taskRetry.maxAttempts) {
-        return { type: "failed" as const, error: serializeError(err), aborted: false, runAttempts: attempts };
+        return { type: "failed" as const, error, aborted: false, runAttempts: attempts };
       }
       return {
         type: "suspended" as const,
         reason: "run-retry" as const,
         resumeAt: now() + backoffDelay(taskRetry, attempts),
         runAttempts: attempts,
-        error: serializeError(err),
+        error,
       };
     }
   })();

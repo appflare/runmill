@@ -63,6 +63,26 @@ describe("error detail", () => {
     expect(seen).toEqual(["the record", "the record"]);
   });
 
+  it("leaves the detail off the run's own error when the body rethrows the step's", async () => {
+    const h = createHarness(
+      async (_p: null, ctx) => {
+        try {
+          await ctx.step.do("charge", { retry: { maxAttempts: 1 } }, () => {
+            throw withErrorDetail(new Error("declined"), "the record");
+          });
+        } catch (err) {
+          throw err instanceof StepError ? err.cause : err;
+        }
+      },
+      { payload: null, retry: { maxAttempts: 1 } }
+    );
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("failed");
+    if (outcome.type !== "failed") return;
+    expect(outcome.error.message).toBe("declined");
+    expect("detail" in outcome.error).toBe(false);
+  });
+
   it("leaves the detail out of what readers get, without touching the stored error", () => {
     const stored = serializeError(withErrorDetail(new Error("declined"), "the record"));
     const shown = withoutDetail(stored);

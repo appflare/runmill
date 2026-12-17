@@ -61,6 +61,9 @@ await sendReceipt.trigger({ orderId: "o_123", to: "a@b.c" });
   export, and the Worker dispatches each pass to it over HTTP. Steps, waits,
   logs, and streams land in the same run as they happen. See
   [Run tasks in your app](/docs/guides/apps).
+- **Effect.** `runmill/effect` defines tasks, steps, and waits as Effect v4
+  programs, with services from a `Layer` and tagged errors. See
+  [Effect](/docs/guides/effect).
 - **Schedules.** Define a cron expression or an interval such as
   `every: "15m"`. Schedules support timezones and environment predicates. See
   [Schedules](/docs/concepts/schedules).

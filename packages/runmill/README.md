@@ -127,6 +127,7 @@ declare, including a `RUNMILL_ENV` line in `.dev.vars`.
 | `runmill/client` | Typed HTTP client and realtime subscriptions |
 | `runmill/react` | React hooks for run and tag subscriptions |
 | `runmill/test` | Test engine with virtual time and failure injection |
+| `runmill/effect` | Tasks, steps, waits, and triggers as Effect v4 programs (needs `effect` `>=4.1 <5`) |
 
 [Documentation](https://runmill.dev)
 

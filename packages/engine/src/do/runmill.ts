@@ -8602,7 +8602,7 @@ export function defineRunmill<Env = unknown>(
             const outcome =
               frame.outcome.type === "failed" ||
               (frame.outcome.type === "suspended" && frame.outcome.error !== undefined)
-                ? { ...frame.outcome, error: boundError(frame.outcome.error!) }
+                ? { ...frame.outcome, error: withoutDetail(boundError(frame.outcome.error!)) }
                 : frame.outcome;
             return this.#settlePass(run, attempt, outcome, pass);
           });

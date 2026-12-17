@@ -30,7 +30,9 @@ export const fx = {
   of(key: string): unknown[] {
     return this.events.get(key) ?? [];
   },
-  builds: { layer: 0, layerReleased: 0, runtime: 0 },
+  builds: { layer: 0, layerReleased: 0, runtime: 0, flaky: 0 },
+  /** Set by a test: the next build of `FlakyLive` fails. */
+  flakyArmed: false,
 };
 
 const record = (key: string, value: unknown) => Effect.sync(() => fx.push(key, value));
@@ -580,6 +582,28 @@ export const fxSlowLayer = Runmill.task({
   }),
 });
 
+export class Flaky extends Context.Service<Flaky, { readonly ok: true }>()("test/Flaky") {}
+
+/** A layer whose build fails once when a test arms it, as a connection that cannot be opened would. */
+export const FlakyLive = Layer.effect(Flaky)(
+  Effect.suspend(() => {
+    fx.builds.flaky += 1;
+    if (!fx.flakyArmed) return Effect.succeed({ ok: true as const });
+    fx.flakyArmed = false;
+    return Effect.fail(new Oops({ reason: "no connection" }));
+  })
+);
+
+/** A body behind a layer that can fail to build; the task retries its body once. */
+export const fxFlakyLayer = Runmill.task({
+  id: "fx-flaky-layer",
+  retry: { maxAttempts: 2, minDelay: "10ms" },
+  run: Effect.fn("fx-flaky-layer")(function* (_payload: { key: string }) {
+    yield* Flaky;
+    return "done";
+  }),
+});
+
 /** Typed failures that are no objects, or objects of other kinds, with and without a schema. */
 export const fxFailValues = Runmill.task({
   id: "fx-fail-values",
@@ -727,6 +751,15 @@ export const fxLockAtPassEnd = Runmill.task({
   }),
 });
 
+/** Two sleeps without ids side by side: the first parks the run before the second is reached. */
+export const fxBareSleeps = Runmill.task({
+  id: "fx-bare-sleeps",
+  run: Effect.fn("fx-bare-sleeps")(function* (_payload: { key: string }) {
+    yield* Effect.all([Runmill.sleep("7 days"), Runmill.sleep("1 hour")], { concurrency: "unbounded" });
+    return "done";
+  }),
+});
+
 /** One id in two branches that do not overlap in time: no error. */
 export const fxSameIdLate = Runmill.task({
   id: "fx-same-id-late",
@@ -762,19 +795,24 @@ export const fxAppCharge = Runmill.task({
   }),
 });
 
-/** A token wait beside a step, in one pass that stays on the app while it waits. */
+/**
+ * A token wait with a step behind it, in one pass that stays on the app
+ * while it waits. The wait comes first, so the step has to wait its turn:
+ * started while the wait is resident, it would be cut off when the wait
+ * detached and run again on the next pass.
+ */
 export const fxAppApproval = Runmill.task({
   id: "fx-app-approval",
   run: Effect.fn("fx-app-approval")(function* (payload: { key: string }) {
     yield* record(payload.key, "pass");
-    const [asked, decision] = yield* Effect.all(
+    const [decision, told] = yield* Effect.all(
       [
-        Runmill.step("ask", Effect.succeed("asked")),
         Runmill.waitForToken({ id: payload.key, timeout: "1 minute", success: Decision }),
+        Runmill.step("tell", record(payload.key, "tell started").pipe(Effect.as("told"))),
       ],
       { concurrency: "unbounded" }
     );
-    return `${asked}, ${decision.approved ? "approved" : "rejected"} by ${decision.by}`;
+    return `${decision.approved ? "approved" : "rejected"} by ${decision.by}, ${told}`;
   }),
 });
 
@@ -813,10 +851,12 @@ export const effectTasks = [
       fxBranchSleeps,
       fxLockAtPassEnd,
       fxSameIdLate,
+      fxBareSleeps,
     ],
     CounterLive
   ),
   ...Runmill.provide([fxSlowLayer], SlowLive),
+  ...Runmill.provide([fxFlakyLayer], FlakyLive),
   ...Runmill.provide([fxRuntime], sharedRuntime),
   fxUnprovided.handle,
 ];

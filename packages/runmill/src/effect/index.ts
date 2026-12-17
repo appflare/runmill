@@ -2,7 +2,7 @@
  * Runmill for Effect v4 apps: define and trigger tasks as Effects.
  *
  * ```ts
- * import { createRunmill } from "runmill/worker";
+ * // src/jobs/receipts.ts
  * import * as Runmill from "runmill/effect";
  *
  * export const sendReceipt = Runmill.task({
@@ -19,8 +19,13 @@
  *   }),
  * });
  *
- * export const runmill = createRunmill({
- *   tasks: Runmill.provide([sendReceipt], Layer.merge(OrdersLive, MailerLive)),
+ * // src/worker.ts: the entry exports the class as `Runmill`, so it imports
+ * // `provide` by name rather than the `Runmill` namespace.
+ * import { provide } from "runmill/effect";
+ * import { createRunmill } from "runmill/worker";
+ *
+ * export const Runmill = createRunmill({
+ *   tasks: provide([sendReceipt], Layer.merge(OrdersLive, MailerLive)),
  * });
  * ```
  *

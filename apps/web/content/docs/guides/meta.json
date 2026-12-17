@@ -3,6 +3,7 @@
   "pages": [
     "dashboard",
     "apps",
+    "effect",
     "realtime",
     "react",
     "external-client",

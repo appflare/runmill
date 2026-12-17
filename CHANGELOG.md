@@ -67,6 +67,72 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `.env`, the first file that sets one winning, the order in which the Vite
   plugin lets them override each other.
 
+### Effect
+
+- **`runmill/effect` defines, runs and triggers tasks as Effect v4
+  programs.** `Runmill.task` and `Runmill.schedule` take an Effect body and
+  optional Effect schemas for the payload and output; `Runmill.step`,
+  `sleep`, `sleepUntil`, `waitForToken`, `createToken`, `completeToken`,
+  `metadata`, `stream`, `batch`, `triggerAndWait` and `abort` are Effects;
+  every refusal is a tagged error (`TaskDisabled`, `PayloadInvalid`,
+  `ChildRunFailed`, `StepFailed`, `WaitTimeout` and the rest).
+  `Runmill.provide(tasks, layer | runtime)` turns the tasks into the handles
+  `createRunmill`, `serve` and the test engine take, and fails to compile
+  when the services do not cover what the bodies need; a layer is built once
+  per pass. `CurrentRun` gives a body its run, and `Bindings`, from
+  `layerBindings(env, ctx)` on a Worker or `layerApp({ url, apiKey })` in an
+  app, says how to reach the engine. `effect` is an optional peer
+  (`>=4.1 <5`) that only this entry point imports. Effect v3 is not
+  supported. See the [Effect guide](apps/web/content/docs/guides/effect.mdx).
+- **A step's typed failure comes back as itself.** When a step exhausts its
+  retries, its typed failure is restored in the error channel on that pass
+  and on every replay: through the step's `error` schema, as it is for a
+  primitive or plain array, or structurally (same `_tag`, name, message and
+  fields) for an error or plain object. A defect comes back as `StepFailed`.
+  Every failure of a step is retried, typed ones included.
+- **Values are stored through `Schema.toCodecJson` with a schema and
+  SuperJSON without one.** A value SuperJSON would not read back as itself,
+  such as an `Option`, a `DateTime` or a class instance, fails with a message
+  that asks for a schema instead of being stored as a plain object.
+- **Engine calls of one pass run one at a time, and ids must be unique
+  across concurrent branches.** Steps in `Effect.all` with concurrency run one
+  after another. A second step with an id that is already running, and a wait
+  without an id entered while another call is pending, fail the run with a
+  message saying how to name it; the check sees only calls that overlap in
+  time. Concurrent waits run one after another, so the total is the sum of
+  their durations.
+- **The typed client sees Effect tasks.** `createClient<typeof jobs>` reads
+  an Effect task's id, payload and output from a structural marker, so a
+  module of Effect tasks no longer makes every `client.trigger` a type error.
+  Payload and output are typed by the schema's `Encoded` side, which for
+  `Schema.DateTimeUtc` or `Schema.Option` is not the JSON form the run
+  expects.
+- **`wait.for` and `wait.until` take `{ id }`.** A named sleep is recorded
+  under its id instead of its position among the body's sleeps, so sleeps in
+  branches that run side by side keep their own wake times. Without an id
+  nothing changes. An empty id fails the run.
+- **The engine gives a run body a signal for the end of its pass.**
+  `passEndOf(ctx)` returns an `AbortSignal` that aborts when the pass is over
+  for the body: a wait parked, a step retry was scheduled, the engine failed
+  the run, or the body settled. A listener must not throw.
+- **An adapter can store a detail with a thrown error.**
+  `withErrorDetail(err, text)` attaches text the engine stores with the
+  error and puts back on it on every replay, up to `MAX_ERROR_DETAIL`
+  (16,384 characters); a longer one is dropped whole. Only the step's stored
+  entry keeps it, for replay and app passes. Spans, traces, run snapshots,
+  the dashboard and the run's own error leave it out.
+- **An adapter can mark a pass concurrent.** `markConcurrentOf(ctx)` sets
+  the executor's own concurrent flag, so an adapter that queues a body's
+  operations and hands them over one at a time does not have reordering
+  reported as drift.
+- **Known gaps.** Over HTTP (`layerApp`), `QueueUnknown` and
+  `PayloadTooLarge` arrive as `RunmillError`. An uncaught `ChildRunFailed`
+  is retried under the body's budget. On an app host, async finalizers are
+  not awaited after the pass's outcome is returned. A single typed failure
+  cannot be marked non-retryable. An engine deployed before this release
+  drops the stored failure detail, so deploy the engine Worker before apps
+  that use `runmill/effect`.
+
 ### Alchemy
 
 - **`runmill/alchemy` sets Runmill up in a project deployed with Alchemy

@@ -17,6 +17,7 @@ import {
   Decision,
   fx,
   fxDisabled,
+  fxFlakyLayer,
   fxLayer,
   fxLeaf,
   fxLog,
@@ -116,6 +117,18 @@ describe("runmill/effect task", () => {
     expect(fx.of(key)).toEqual([1, 1]);
     expect(fx.builds.layer - builds).toBe(2);
     expect(fx.builds.layerReleased - released).toBe(2);
+  });
+
+  it("retries the body when a provided layer fails to build", async () => {
+    const engine = await createTestEngine();
+    const builds = fx.builds.flaky;
+    fx.flakyArmed = true;
+    const testRun = await engine.trigger(fxFlakyLayer.handle, { key: fresh() });
+    await engine.settle();
+    // The failed build is a failure of the body outside a step: it uses the
+    // task's retry budget, and the next attempt builds the layer again.
+    expect(await testRun.result()).toBe("done");
+    expect(fx.builds.flaky - builds).toBe(2);
   });
 
   it("shares a ManagedRuntime across passes and runs", async () => {
