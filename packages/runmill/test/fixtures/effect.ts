@@ -30,7 +30,9 @@ export const fx = {
   of(key: string): unknown[] {
     return this.events.get(key) ?? [];
   },
-  builds: { layer: 0, layerReleased: 0, runtime: 0 },
+  builds: { layer: 0, layerReleased: 0, runtime: 0, flaky: 0 },
+  /** Set by a test: the next build of `FlakyLive` fails. */
+  flakyArmed: false,
 };
 
 const record = (key: string, value: unknown) => Effect.sync(() => fx.push(key, value));
@@ -580,6 +582,28 @@ export const fxSlowLayer = Runmill.task({
   }),
 });
 
+export class Flaky extends Context.Service<Flaky, { readonly ok: true }>()("test/Flaky") {}
+
+/** A layer whose build fails once when a test arms it, as a connection that cannot be opened would. */
+export const FlakyLive = Layer.effect(Flaky)(
+  Effect.suspend(() => {
+    fx.builds.flaky += 1;
+    if (!fx.flakyArmed) return Effect.succeed({ ok: true as const });
+    fx.flakyArmed = false;
+    return Effect.fail(new Oops({ reason: "no connection" }));
+  })
+);
+
+/** A body behind a layer that can fail to build; the task retries its body once. */
+export const fxFlakyLayer = Runmill.task({
+  id: "fx-flaky-layer",
+  retry: { maxAttempts: 2, minDelay: "10ms" },
+  run: Effect.fn("fx-flaky-layer")(function* (_payload: { key: string }) {
+    yield* Flaky;
+    return "done";
+  }),
+});
+
 /** Typed failures that are no objects, or objects of other kinds, with and without a schema. */
 export const fxFailValues = Runmill.task({
   id: "fx-fail-values",
@@ -832,6 +856,7 @@ export const effectTasks = [
     CounterLive
   ),
   ...Runmill.provide([fxSlowLayer], SlowLive),
+  ...Runmill.provide([fxFlakyLayer], FlakyLive),
   ...Runmill.provide([fxRuntime], sharedRuntime),
   fxUnprovided.handle,
 ];
