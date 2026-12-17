@@ -408,8 +408,8 @@ export const approveRefund = Runmill.task({
 ```
 
 - `Runmill.sleep(duration, { id? })` parks the run for a duration: a Runmill
-  string such as `"2 days"`, or an Effect `Duration`. `Runmill.sleepUntil(at,
-  { id? })` parks it until a `Date` or a `DateTime`. The run releases its queue
+  string such as `"2 days"`, or an Effect `Duration`.
+  `Runmill.sleepUntil(at, { id? })` parks it until a `Date` or a `DateTime`. The run releases its queue
   slot, the pass ends, and the next pass replays to here and goes on. The `id`
   is for waits in concurrent branches (see
   [Waits in concurrent branches](#waits-in-concurrent-branches-need-an-id)).
