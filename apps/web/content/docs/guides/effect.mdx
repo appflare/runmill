@@ -552,7 +552,7 @@ Runmill checks its own API key, so session checks, origin checks on writes
 and request logs should not see its requests. Realtime subscriptions are
 WebSocket upgrades, and an upgrade response must reach the runtime untouched:
 `mount` returns the handler's `Response` as the object it got, and middleware
-that adds a header to it would make Effect copy the response and lose the
+that adds a header to it makes Effect copy the response, which can lose the
 upgrade.
 
 ## The typed client

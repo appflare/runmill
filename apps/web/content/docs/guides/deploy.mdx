@@ -215,7 +215,11 @@ route answers without a credential. Production is locked until the key is
 set. `RUNMILL_OPEN=loopback` narrows open mode to requests whose host is this
 machine (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`); any other host
 gets a 403 that says how to add a key. On Cloudflare a request's host is the
-hostname it was routed by, so a Worker deployed with it is locked.
+hostname it was routed by, so a Worker deployed with it is locked. It does
+not protect a dev server you expose yourself: a client on your network, or a
+tunnel that rewrites the Host header to `localhost`, is answered as local.
+Set a key before exposing one. Any value of `RUNMILL_OPEN` restricts this
+way, so a misspelt one does not open the API.
 `runmill/alchemy` sets it on the keyless Worker it builds for `alchemy dev`;
 unset, open mode applies to every host.
 

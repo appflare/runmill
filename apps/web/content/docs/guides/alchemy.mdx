@@ -5,8 +5,8 @@ description: Run Runmill in a Worker deployed with Alchemy v2, Effect-native or 
 
 `runmill/alchemy` sets Runmill up in a project whose infrastructure is an
 [Alchemy](https://alchemy.run) v2 stack (`alchemy` and
-`@alchemy.run/cloudflare` 2.0.0-beta.87 or later; tested with beta.87 and
-beta.88; Alchemy 0.x is not supported). It works for both kinds of Alchemy
+`@alchemy.run/cloudflare` 2.0.0-beta.87 or later; Runmill's tests run on
+beta.87, and were run once by hand on beta.88; Alchemy 0.x is not supported). It works for both kinds of Alchemy
 Worker:
 
 - **An Effect-native Worker**, a class extending `Cloudflare.Worker<Self>()`,
@@ -156,7 +156,9 @@ Runmill opens its API without a key in any environment not named
   so the local dashboard and the CLI need nothing, and the same Worker
   reached on any other host refuses every call. That also covers
   `.pipe(Alchemy.remote())` on the Worker itself, which runs it live from
-  `alchemy dev`.
+  `alchemy dev`. It does not cover a dev server you expose yourself (see
+  [Environments](/docs/guides/deploy#environments)): pass `apiKey` before
+  you do.
 - **Otherwise** (`alchemy deploy`, or a Worker inside `remote()`) the
   environment is unnamed, so `production`, and `RUNMILL_API_KEY` is a key
   Alchemy generates once and keeps in the stack's state.
@@ -205,9 +207,10 @@ the `__redacted__` value under `attr.text`. With Alchemy's local state
 version control. With a remote state store, `alchemy state read` reads the
 configured store.
 
-Give the key to the CLI as `RUNMILL_API_KEY` (in the environment or a `.env`
-file) with the deployed URL as `RUNMILL_URL`, or with `--key` and `--url`.
-The dashboard asks for it after its first refused call.
+Give the CLI the mount URL and the key:
+`RUNMILL_URL=https://<your Worker's host>/admin/runmill` and
+`RUNMILL_API_KEY=<key>`, in the environment or a `.env` file, or `--url` and
+`--key`. The dashboard asks for the key after its first refused call.
 
 To use a key of your own, pass it as `apiKey`, for example from an Alchemy
 secret, and give the CLI the same key. A key passed this way is bound under

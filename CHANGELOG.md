@@ -137,8 +137,8 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 - **`runmill/alchemy` sets Runmill up in a project deployed with Alchemy
   v2** (`alchemy` and `@alchemy.run/cloudflare` 2.0.0-beta.87 or later,
-  optional peers; tested with beta.87 and beta.88; Alchemy 0.x is not
-  supported). For an async Worker (`main` and `env`), `env()` returns the
+  optional peers; the tests run on beta.87 and were run once by hand on
+  beta.88; Alchemy 0.x is not supported). For an async Worker (`main` and `env`), `env()` returns the
   entries to spread into its `env`: the `RUNMILL` Durable Object binding
   (SQLite storage), `CF_VERSION_METADATA`, `RUNMILL_ENV`, `RUNMILL_API_KEY`,
   and on request `RUNMILL_SIGNING_KEY` (`signingKey: true` generates one) and
@@ -168,7 +168,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
   with no `RUNMILL_API_KEY` in a non-production environment, open mode then
   applies only to requests whose host is `localhost`, `*.localhost`,
   `127.0.0.0/8` or `[::1]`, and any other host gets a 403 that names the
-  fix. Unset, nothing changes.
+  fix. Any other value restricts the same way, so a misspelt one does not
+  open the API. Unset, nothing changes. It does not protect a dev server
+  exposed on a network or behind a tunnel that rewrites the Host header.
 - **`mount(handler)` in `runmill/effect`** serves a Runmill handler in front
   of any Effect `HttpEffect`, outside the app's middleware, keeping a `101`
   WebSocket upgrade intact.

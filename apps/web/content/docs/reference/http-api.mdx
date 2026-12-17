@@ -54,8 +54,14 @@ In production, if neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is set,
 every `/api` request returns status `403` with this body:
 
 ```json
-{ "error": "RUNMILL_API_KEY is not set. The API is locked in production. Set it with `wrangler secret put RUNMILL_API_KEY` or `cf workers secrets update RUNMILL_API_KEY --worker <name>`. For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config no mode: start it with `cf dev --mode development`." }
+{ "error": "RUNMILL_API_KEY is not set. The API is locked in production. Set it with `wrangler secret put RUNMILL_API_KEY` or `cf workers secrets update RUNMILL_API_KEY --worker <name>`. For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config no mode: start it with `cf dev --mode development`. Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy." }
 ```
+
+With `RUNMILL_OPEN` set and no key, a non-production environment answers
+`/api` requests on a loopback host only (`localhost`, `*.localhost`,
+`127.0.0.0/8`, `[::1]`). On any other host they return `403`, with a body that
+names the environment and the host and says to give the Worker a key. See
+[Environments](/docs/guides/deploy#environments).
 
 If `RUNMILL_SIGNING_KEY` is set without `RUNMILL_API_KEY`, routes that accept a
 matching public token still work. Admin-only routes and requests with a
