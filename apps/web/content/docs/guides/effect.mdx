@@ -516,38 +516,21 @@ layer that reads `Bindings` gets the app's variables in place of a Worker's
 
 ## Serve the dashboard and API from an Effect HTTP app
 
-{/* TODO(mount) */}
-`runmill/effect` has no helper for this in this release; route requests to the
-handler from `createRunmillHandler` yourself.
-
-The route passes the request to the handler as a Web `Request` and returns the
-handler's `Response` as it is:
+`mount` from `runmill/effect` answers Runmill's mount path (`/admin/runmill`
+by default) with the handler from `createRunmillHandler`, and hands every
+other request to the app it wraps. It has the shape of an Effect HTTP
+middleware, so a router's web handler takes it as one:
 
 ```ts
 import * as Context from "effect/Context";
-import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServer } from "effect/http";
 import * as Runmill from "runmill/effect";
 import { createRunmillHandler } from "runmill/worker";
+import { AppRoutes } from "./routes";
 
-const runmillApi = createRunmillHandler();
-
-const forwardToRunmill = (request: HttpServerRequest.HttpServerRequest) =>
-  Effect.gen(function* () {
-    const { env } = yield* Runmill.Bindings;
-    const webRequest = yield* HttpServerRequest.toWeb(request);
-    const response = yield* Effect.promise(() => runmillApi(webRequest, env));
-    return HttpServerResponse.raw(response ?? new Response("not found", { status: 404 }));
-  });
-
-export const RunmillRoutes = HttpRouter.addAll([
-  HttpRouter.route("*", "/admin/runmill", forwardToRunmill),
-  HttpRouter.route("*", "/admin/runmill/*", forwardToRunmill),
-]);
-
-const app = HttpRouter.toWebHandler(RunmillRoutes.pipe(Layer.provide(HttpServer.layerServices)), {
-  disableLogger: true,
+const app = HttpRouter.toWebHandler(AppRoutes.pipe(Layer.provide(HttpServer.layerServices)), {
+  middleware: Runmill.mount(createRunmillHandler()),
 });
 
 export default {
@@ -556,13 +539,21 @@ export default {
 };
 ```
 
-Keep these routes outside middleware that appends headers to the response.
-Realtime subscriptions are WebSocket upgrades, and an upgrade response must
-reach the runtime untouched. Effect hands back a response made with
-`HttpServerResponse.raw(response)` as the original object only while nothing
-has added a header to it; once something has, it copies the response, and the
-copy does not carry the upgrade. `HttpServerRequest.toWeb` gives back the
-original `Request` when the server was given one, as a Worker's is.
+With an HTTP effect in hand, pipe it through: `http.pipe(Runmill.mount(createRunmillHandler()))`.
+The [Alchemy guide](/docs/guides/alchemy) does this for an Effect-native
+Worker.
+
+`mount` reads the Worker's `env` from `Bindings`, so provide it per request, as
+above. The same `Bindings` reaches the app's routes, which lets a route call
+`sendReceipt.trigger(payload)` directly.
+
+Wrap the whole app with `mount` and keep it outside your own middleware.
+Runmill checks its own API key, so session checks, origin checks on writes
+and request logs should not see its requests. Realtime subscriptions are
+WebSocket upgrades, and an upgrade response must reach the runtime untouched:
+`mount` returns the handler's `Response` as the object it got, and middleware
+that adds a header to it would make Effect copy the response and lose the
+upgrade.
 
 ## The typed client
 

@@ -544,6 +544,25 @@ as `RUNMILL_URL` and `RUNMILL_API_KEY` would give them. `vars` adds other
 variables the core reads, such as `RUNMILL_APP`, `RUNMILL_APP_URL`,
 `RUNMILL_DEPLOYMENT_ID`, or `RUNMILL_FETCH`.
 
+## HTTP
+
+### mount
+
+```ts
+function mount(
+  handler: (request: Request, env: any) => Promise<Response | undefined>
+): <E, R>(
+  app: Effect.Effect<HttpServerResponse, E, R>
+) => Effect.Effect<HttpServerResponse, E, R | HttpServerRequest | Bindings>
+```
+
+Answers Runmill's mount path with `handler`, the function
+`createRunmillHandler()` returns, and every other request with `app`. The
+handler gets the request as the web `Request` it came in as and the Worker's
+`env` from `Bindings`. Its `Response` goes back as the same object, so a
+WebSocket upgrade keeps its socket. See
+[Serve the dashboard and API from an Effect HTTP app](/docs/guides/effect#serve-the-dashboard-and-api-from-an-effect-http-app).
+
 ## Errors
 
 Each error is a `Data.TaggedError`, so `Effect.catchTag` matches it by its
