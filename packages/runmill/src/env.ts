@@ -24,8 +24,9 @@ export function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars)
 /**
  * What a request without a credential gets when no `RUNMILL_API_KEY` is
  * set: `"open"` (every route) in a non-production environment, `"locked"`
- * in production, and `"loopback-only"` when `RUNMILL_OPEN` is `"loopback"`
- * and the request's host is not this machine. `runmill/alchemy` sets
+ * in production, and `"loopback-only"` when `RUNMILL_OPEN` is set (to
+ * `"loopback"`; any other value restricts the same way) and the request's
+ * host is not this machine. `runmill/alchemy` sets
  * `RUNMILL_OPEN=loopback` on the keyless Worker it builds for `alchemy dev`,
  * so the same Worker deployed by mistake does not serve an open API. With
  * `RUNMILL_OPEN` unset, the rule is the plain one.
@@ -36,7 +37,9 @@ export function keylessAccess(
   url: URL
 ): "open" | "locked" | "loopback-only" {
   if (envInfo.isProduction) return "locked";
-  if (vars.RUNMILL_OPEN === "loopback" && !isLoopbackHost(url.hostname)) return "loopback-only";
+  // Any value restricts, not only "loopback": a misspelt one must not open the API.
+  const restricted = typeof vars.RUNMILL_OPEN === "string" && vars.RUNMILL_OPEN !== "";
+  if (restricted && !isLoopbackHost(url.hostname)) return "loopback-only";
   return "open";
 }
 

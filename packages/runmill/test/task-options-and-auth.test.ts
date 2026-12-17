@@ -287,6 +287,15 @@ describe("production authentication", () => {
       }
     });
 
+    it("restricts on a misspelt value too, rather than opening the API", async () => {
+      const handler = createRunmillHandler();
+      const misspelt = { ...vars(), RUNMILL_OPEN: "Loopback" };
+      const foreign = await handler(new Request("https://jobs.example.com/admin/runmill/api/tasks"), misspelt);
+      expect(foreign?.status).toBe(403);
+      const local = await handler(new Request("http://localhost:1337/admin/runmill/api/tasks"), misspelt);
+      expect(local?.status).toBe(200);
+    });
+
     it("refuses any other host with a 403 that names the fix, over HTTP and the WebSocket path", async () => {
       const handler = createRunmillHandler();
       for (const req of [
