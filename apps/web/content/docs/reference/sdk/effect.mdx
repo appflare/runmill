@@ -44,7 +44,7 @@ type Schema<A> = Schema.Codec<any, any, never, never> & { readonly Type: A };
 ### task
 
 ```ts
-function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = P, AI = A>(
+function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI>
 ```
@@ -84,7 +84,7 @@ What an uncaught failure of the body becomes:
 ### EffectTask
 
 ```ts
-class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
+class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
   readonly id: Id;
   readonly handle: TaskHandle<any, any, Id>;
   trigger(payload: P, opts?: TriggerOptions): Effect.Effect<Run<A>, TriggerError, Bindings>;
@@ -93,7 +93,12 @@ class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
 }
 ```
 
-When `P` is `void`, omit the payload argument.
+When `P` is `void`, omit the payload argument. `PI` and `AI` are the
+`Encoded` sides of the `payload` and `success` schemas, `never` without one.
+They type what [the typed client](/docs/guides/effect#the-typed-client)
+sends and gets back: the value's JSON form, with every value whose JSON form
+only its schema knows (a `DateTime`, an `Option`, a `Date`) typed as any JSON
+value; without a schema, `P` and `A` as they are.
 
 - `trigger(payload, opts?)` starts a run without waiting for it. The payload
   is encoded with the `payload` schema first; a payload the schema refuses, or

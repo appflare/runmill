@@ -44,6 +44,7 @@ import {
 import { runmillError, wrapWaitUntil, type Schema } from "./ops";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
 import { Bindings, CurrentRun, PassStateKey } from "./services";
+import type { ClientForm } from "./wire";
 
 /** What Runmill provides a task body itself: it needs no layer for these. */
 export type Provided = CurrentRun | Bindings | Scope.Scope;
@@ -119,18 +120,22 @@ const toHandle = Symbol.for("runmill/effect/toHandle");
  *
  * `R` is the services the body needs beyond what Runmill provides.
  */
-export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
+export class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
   /** Type only: the services the body requires. */
   declare readonly "~services": R;
   /** Type only: the payload and output types. */
   declare readonly "~types": { readonly payload: P; readonly success: A };
   /**
    * Type only: what the typed HTTP client (`createClient<typeof tasks>`)
-   * sends and gets back, which is what the run stores: a schema's encoded
-   * form, or the value itself without one. A structural marker, so the
-   * client's types need nothing from Effect.
+   * sends and gets back, which is what the run stores: a schema's JSON
+   * form, or the value itself without one (see `ClientForm`). A structural
+   * marker, so the client's types need nothing from Effect.
    */
-  declare readonly "~client": { readonly id: Id; readonly payload: PI; readonly output: AI };
+  declare readonly "~client": {
+    readonly id: Id;
+    readonly payload: ClientForm<P, PI>;
+    readonly output: ClientForm<A, AI>;
+  };
 
   readonly handle: TaskHandle<any, any, Id>;
   readonly body: BodyDef;
@@ -255,7 +260,7 @@ const unprovided = (id: string) => (): never => {
  * });
  * ```
  */
-export function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = P, AI = A>(
+export function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI> {
   const body: BodyDef = { id: def.id, payload: def.payload, success: def.success, run: def.run };

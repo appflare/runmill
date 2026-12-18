@@ -108,9 +108,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **The typed client sees Effect tasks.** `createClient<typeof jobs>` reads
   an Effect task's id, payload and output from a structural marker, so a
   module of Effect tasks no longer makes every `client.trigger` a type error.
-  Payload and output are typed by the schema's `Encoded` side, which for
-  `Schema.DateTimeUtc` or `Schema.Option` is not the JSON form the run
-  expects.
+  Payload and output are typed by the JSON form the run stores: a schema's
+  `Encoded` side, with every value whose JSON form only the schema knows (a
+  `Schema.DateTimeUtc`, `Schema.Option` or `Schema.Date` field, say) typed
+  as a JSON value. Passing the `DateTime` or `Option` itself, which passed
+  the type check and then failed the trigger, is now a type error; the ISO
+  string or `{ _tag: "Some", value }` type-checks. A task without a schema
+  is typed by its `run` parameter as before, since SuperJSON carries its
+  `Date`, `Map` and `Set` values. Effect code that can import the tasks can
+  trigger them with `task.trigger` under `layerApp`, which encodes with the
+  schema itself.
 - **`wait.for` and `wait.until` take `{ id }`.** A named sleep is recorded
   under its id instead of its position among the body's sleeps, so sleeps in
   branches that run side by side keep their own wake times. Without an id
