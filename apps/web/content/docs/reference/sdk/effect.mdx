@@ -63,7 +63,7 @@ runs as soon as it is defined; to run its body, pass it through
 | `payload` | `Schema<P>` | none | Payload schema. Triggers take its `Type`. The run stores the payload's JSON form and the body gets it decoded on every pass. Without one, the payload type is the `run` parameter's type and the payload is stored through SuperJSON. |
 | `success` | `Schema<A>` | none | Output schema. The run stores the output's JSON form; `triggerAndWait`, `Run.result`, and batch outcomes decode it. |
 | `queue` | `QueueInput` | the task id | As in the core [`TaskDef`](/docs/reference/sdk/runmill#taskdef). |
-| `retry` | `RetryOptions<E>` | engine default | Task-level retry settings. A typed failure of the body is retried under it unless `while` or `until` refuses it. |
+| `retry` | `RetryOptions<E>` | engine default | Task-level retry settings. A typed failure of the body is retried under it unless `while` or `until` refuses it, after the delay `delay` gives or the backoff. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | As in the core `TaskDef`. A refused trigger fails with `TaskDisabled`. |
 | `run` | `(payload: P) => Effect.Effect<A, E, R>` | required | The body. It runs from the top on every pass. |
 
@@ -81,7 +81,7 @@ What an uncaught failure of the body becomes:
 | `ChildRunFailed` | The run fails at once, with no body retry: the child's outcome is stored, so every attempt would read the same one. |
 | `AbortRun`, failed or died with | The run fails as aborted, with no retries. |
 | An exhausted step's failure, or `WaitTimeout` | The run fails as the engine fails it for core code (`StepError`, `WaitpointTimeoutError`), with no body retry. A restored step failure that is a primitive is the exception: it is a typed failure. |
-| A defect | Thrown to the engine as it is, and retried under the task's `retry`, as a thrown error in core code is. |
+| A defect | Thrown to the engine as it is, and retried under the task's `retry`, as a thrown error in core code is. A `NonRetryableError` fails the run at once, and a `RetryAfterError` sets the retry's delay, as in core. |
 | An output that cannot be stored | The run fails with an `EngineError` that asks for a `success` schema. |
 
 ### EffectTask
@@ -457,7 +457,7 @@ itself).
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. Its `while` and `until` judge the step's typed failures; the task's never do. |
+| `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. Its `while`, `until` and `delay` judge the step's typed failures; the task's never do. |
 | `timeout` | `DurationLike` | none | Time each attempt may take. A longer attempt is interrupted and counts as a defect named `TimeoutError`. |
 | `success` | `Schema<A>` | none | Schema of the result, stored through `Schema.toCodecJson`. It must cover every value the effect can succeed with; one that does not is a compile error. |
 | `error` | `Schema<E>` | none | Schema of the typed failure, stored when the step is exhausted and restored on every later pass. It must cover every failure the effect can fail with. A failure the schema does not encode is restored without it, with a warning in the run log. |
@@ -745,16 +745,22 @@ interface RetryOptions<E = unknown> {
   maxDelay?: DurationInput;
   while?: (error: E) => boolean;
   until?: (error: E) => boolean;
+  delay?: (error: E) => DurationLike | undefined;
 }
 ```
 
 The budget fields are the core
 [`RetryOptions`](/docs/reference/sdk/runmill#retryoptions). `while` and `until`
 judge a typed failure, as in `Effect.retry`: an attempt is retried while
-`while` returns true and until `until` does. A defect is always retried under
-the budget. Each is asked once per failed attempt, on the pass that saw the
-failure, and must be synchronous; what it decided is stored, so a replay never
-asks again. One that throws counts as a retry, and the run log says so.
+`while` returns true and until `until` does. `delay` gives the delay before
+retrying a typed failure in place of the backoff, and `undefined` keeps the
+backoff; `maxAttempts` still caps the attempts. A defect is retried under the
+budget after the backoff, unless it is core's `NonRetryableError` (not
+retried) or `RetryAfterError` (retried after its delay). Each function is
+asked once per failed attempt, on the pass that saw the failure, and must be
+synchronous; what it decided, including when the next attempt runs, is stored,
+so a replay never asks again. One that throws, or a `delay` that is not a
+valid duration, gets the normal backoff, and the run log says so.
 
 On a step, `E` is the effect's failure type. On a task whose `run` is an
 `Effect.fn`, TypeScript has not inferred the body's failure type where `retry`

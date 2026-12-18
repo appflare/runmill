@@ -13,7 +13,7 @@ import {
   destroyEnvironmentStatus, awaitEnvironmentDestroy,
   publicToken, verifyPublicToken,
   isRunId, isWaitpointId, isBatchId,
-  AbortRunError, EngineError, StepError, WaitpointTimeoutError,
+  AbortRunError, NonRetryableError, RetryAfterError, EngineError, StepError, WaitpointTimeoutError,
   TaskDisabledError, RunFailedError, PayloadValidationError, PayloadTooLargeError,
   EngineQueueUnknownError,
 } from "runmill";
@@ -2384,6 +2384,36 @@ class AbortRunError extends Error {
 Throw this error to fail the run without a step or task-body retry. User code
 may still catch it.
 
+### NonRetryableError
+
+```ts
+class NonRetryableError extends Error {
+  readonly name = "NonRetryableError";
+  constructor(message?: string, options?: { cause?: unknown });
+}
+```
+
+A failure no retry can fix. Thrown inside a step, it fails that step at once,
+as an exhausted step does: the body gets a `StepError` it can catch, and the
+run goes on. Thrown from the task body, it fails the run at once. `retry.onError`
+is not asked about it. See
+[Deciding retries per failure](/docs/concepts/steps-and-waits#deciding-retries-per-failure).
+
+### RetryAfterError
+
+```ts
+class RetryAfterError extends Error {
+  readonly name = "RetryAfterError";
+  readonly delay: DurationInput;
+  constructor(message: string, options: { delay: DurationInput; cause?: unknown });
+}
+```
+
+Retry the step, or the task body, after `delay` instead of the backoff.
+`maxAttempts` still caps the attempts, and `retry.onError` is not asked about
+it. A `delay` that is not a valid duration gets the normal backoff, and the run
+log says so.
+
 ### StepError
 
 ```ts
@@ -2396,7 +2426,7 @@ class StepError extends Error {
 ```
 
 Runmill throws this error into the task body after a step exhausts its retries,
-or after a failure its `retry.shouldRetry` refused. Catch it to run compensation code. If it remains uncaught, the run fails. The
+or at once after a `NonRetryableError` or a failure its `retry.onError` refused. Catch it to run compensation code. If it remains uncaught, the run fails. The
 original error is available as `cause`.
 
 ### WaitpointTimeoutError
@@ -2655,7 +2685,7 @@ return decoded values.
 | `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
 | `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
 | `maxDelay` | `DurationInput` | engine default | Backoff cap. |
-| `shouldRetry` | `(error: unknown) => boolean` | none | Whether a failure gets another attempt. `false` fails a step at once (the body gets its `StepError`) or, for a body failure, the run. Asked once per failed attempt; what it decided is stored, so a replay never asks again. Set on a task, it applies to the body and to every step without its own. See [Failures not worth retrying](/docs/concepts/steps-and-waits#failures-not-worth-retrying). |
+| `onError` | `(error: unknown, info: { attempt: number }) => void \| { retry: false } \| { delay: DurationInput }` | none | Decides one failed attempt: nothing for the backoff, `{ retry: false }` to stop (a step fails at once and the body gets its `StepError`; a body failure fails the run), or `{ delay }` for this retry's delay. `maxAttempts` still caps the attempts, and it is not asked once they are spent or about a thrown `NonRetryableError` or `RetryAfterError`. Decided once, on the pass that saw the failure; the decision is stored, so a replay never asks again. Set on a task, it applies to the body and to every step without its own. One that throws gets the backoff, and the run log says so. See [Deciding retries per failure](/docs/concepts/steps-and-waits#deciding-retries-per-failure). |
 
 ### TaskContext
 

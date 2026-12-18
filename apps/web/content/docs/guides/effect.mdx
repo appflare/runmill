@@ -95,7 +95,7 @@ the core [`task`](/docs/concepts/tasks), and two Effect schemas:
 `Orders` and `Mailer`. Runmill provides `CurrentRun`, `Bindings`, and `Scope`
 itself, so they never need a layer. A typed failure of the body fails the
 attempt, and the engine retries the body under the task's `retry`, unless its
-`while` or `until` refuses it (see
+`while` or `until` refuses it; its `delay` can set when (see
 [Which failures are retried](#which-failures-are-retried)).
 
 ## Steps
@@ -111,7 +111,7 @@ attempt, `({ attempt }) => Effect`.
 
 | Option | Meaning |
 | --- | --- |
-| `retry` | The step's retry budget, over the task's. Every failed attempt counts, a typed failure or a defect. `while` and `until` judge a typed failure: one they refuse is not retried. |
+| `retry` | The step's retry budget, over the task's. Every failed attempt counts, a typed failure or a defect. `while` and `until` judge a typed failure: one they refuse is not retried. `delay` sets when one is retried. |
 | `timeout` | Time each attempt may take. An attempt that runs longer is interrupted and counts as a failed attempt. |
 | `success` | Schema of the result. The step stores it through `Schema.toCodecJson`, so a `Schema.Class` instance, an `Option`, or a `DateTime` comes back as itself. |
 | `error` | Schema of the typed failure, used to store it when the step is exhausted and restore it on every later pass. |
@@ -1032,26 +1032,43 @@ characters of SuperJSON. A larger one is not kept: the step comes back as
 A typed failure is a failed attempt like a defect is, and the step retries it
 under its budget, unless the step's `retry` refuses it. `while` and `until`
 judge typed failures, as in `Effect.retry`: an attempt is retried while
-`while` returns true and until `until` does.
+`while` returns true and until `until` does. `delay` gives the delay before
+retrying one, in place of the backoff; `undefined` keeps the backoff.
 
 ```ts
+class RateLimited extends Data.TaggedError("RateLimited")<{ readonly retryAfter: Duration.Duration }> {}
+declare const charge: (orderId: string) => Effect.Effect<string, CardDeclined | RateLimited>;
+
 const charged = yield* Runmill.step("charge", charge(payload.orderId), {
-  retry: { maxAttempts: 5, while: (e) => e._tag !== "CardDeclined" },
+  retry: {
+    maxAttempts: 5,
+    while: (e) => e._tag !== "CardDeclined",
+    delay: (e) => (e._tag === "RateLimited" ? e.retryAfter : undefined),
+  },
 }).pipe(Effect.catchTag("CardDeclined", () => Effect.succeed("declined")));
 ```
 
-- A typed failure a predicate refuses ends the step at once, and comes back
-  as an exhausted step's does, on that pass and on every replay. Left
+- A typed failure `while` or `until` refuses ends the step at once, and comes
+  back as an exhausted step's does, on that pass and on every replay. Left
   uncaught, it fails the run without a body retry.
-- On a task, `while` and `until` judge the body's own typed failures: one
-  they refuse fails the run at once. They never judge a step's failures; a
-  step has only its own.
-- A defect is always retried under the budget. `Runmill.abort` fails the
-  whole run, and an uncaught `ChildRunFailed` fails it at once.
-- Each predicate is asked once per failed attempt, on the pass that saw the
-  failure. What it decided is stored, so a replay never asks again, and a
-  predicate must be synchronous. One that throws counts as a retry, and the
-  run log says so.
+- On a task, `while`, `until` and `delay` judge the body's own typed failures:
+  one they refuse fails the run at once. They never judge a step's failures;
+  a step has only its own.
+- A defect is retried under the budget, after the backoff. Die with core's
+  error classes to decide at the defect itself:
+  `Effect.die(new NonRetryableError(message))` ends the step at once (it comes
+  back as `StepFailed`) or, from the body, fails the run at once;
+  `Effect.die(new RetryAfterError(message, { delay }))` retries after `delay`.
+  Both come from `runmill`. Failing with them in the error channel makes them
+  typed failures, which only `while`, `until` and `delay` judge.
+- `Runmill.abort` fails the whole run, and an uncaught `ChildRunFailed` fails
+  it at once.
+- `maxAttempts` caps every retry, whatever `delay` gives.
+- Each function is asked once per failed attempt, on the pass that saw the
+  failure. What it decided, including when the next attempt runs, is stored,
+  so a replay never asks again, and each must be synchronous. One that
+  throws, or a `delay` that is not a valid duration, gets the normal backoff,
+  and the run log says so.
 - With `run: Effect.fn(...)`, TypeScript has not inferred the body's failure
   type where the task's `while` is typed, so its parameter is `unknown`:
   annotate it, or test with `instanceof`. A step's predicates are typed from
@@ -1061,7 +1078,8 @@ const charged = yield* Runmill.step("charge", charge(payload.orderId), {
 state its earlier steps left, the inputs they saw and the times they ran, and
 a run keeps none of that between passes: only the attempt count, the last
 failure, and when to try again. The delay for attempt N could not be computed
-the same way on every pass. Use `backoff`, `minDelay`, and `maxDelay`.
+the same way on every pass. Use `backoff`, `minDelay`, and `maxDelay`, and
+`delay` for a delay a failure decides.
 
 A restored failure that is a primitive, left uncaught, is retried under the
 task's budget (see [Steps](#steps)). Catch it, or fail with an object.
@@ -1091,7 +1109,8 @@ These are known and not yet fixed:
 | --- | --- |
 | `step.do(id, fn)` | `Runmill.step(id, effect)` |
 | `step.do(id, { retry }, fn)` | `Runmill.step(id, effect, { retry })` |
-| `retry: { shouldRetry: (err) => ... }` | `retry: { while: (e) => ... }` or `until`, over the typed failure |
+| `retry: { onError: (err) => ... }` | `retry: { while, until, delay }`, over the typed failure |
+| `throw new NonRetryableError(message)`, `throw new RetryAfterError(message, { delay })` | `Effect.die(new NonRetryableError(message))`, `Effect.die(new RetryAfterError(message, { delay }))` |
 | `wait.for(duration)`, `wait.until(date)` | `Runmill.sleep(duration)`, `Runmill.sleepUntil(date)` |
 | `wait.forToken({ id, timeout })` | `Runmill.waitForToken({ id, timeout, success })` |
 | `wait.createToken(opts)`, `wait.complete(id, payload)` | `Runmill.createToken(opts)`, `Runmill.completeToken(id, payload)` |

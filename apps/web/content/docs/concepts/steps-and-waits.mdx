@@ -91,7 +91,7 @@ export const charge = task({
 | `backoff` | `"exponential"` | `"exponential"` doubles the delay each attempt. `"fixed"` always waits `minDelay`. |
 | `minDelay` | `"5s"` | Delay before the first retry. |
 | `maxDelay` | `"10m"` | Cap on the exponential delay. |
-| `shouldRetry` | none | `(error) => boolean`. Return `false` for a failure no retry can fix. See [Failures not worth retrying](#failures-not-worth-retrying). |
+| `onError` | none | `(error, { attempt }) => void \| { retry: false } \| { delay }`. Stops a retry or sets its delay. See [Deciding retries per failure](#deciding-retries-per-failure). |
 
 The exponential delay before retry *n* is `minDelay * 2^(n-1)`, capped at
 `maxDelay`.
@@ -148,11 +148,39 @@ await step.do("validate", () => {
 
 An `AbortRunError` is never retried, at the step or the run level.
 
-### Failures not worth retrying
+### Deciding retries per failure
 
 Some failures are permanent: a declined card, a 404, a payload that fails
-validation. `retry.shouldRetry` says which, for errors you throw and for errors
-from code you don't own:
+validation. Others say when to come back: a rate limit with a reset time.
+Runmill takes that decision in two places.
+
+**Where the error is thrown**, with an error class:
+
+```ts
+import { NonRetryableError, RetryAfterError } from "runmill";
+
+await step.do("fetch-profile", async () => {
+  const res = await fetch(url);
+  if (res.status === 404) throw new NonRetryableError(`no profile at ${url}`);
+  if (res.status === 429) {
+    // Retry-After in seconds, as milliseconds.
+    throw new RetryAfterError("rate limited", { delay: Number(res.headers.get("retry-after") ?? 60) * 1000 });
+  }
+  return res.json();
+});
+```
+
+- `NonRetryableError` fails a step at once, as an exhausted step: the body
+  gets a `StepError` it can catch, and the run goes on. Thrown from the body,
+  it fails the run at once.
+- `RetryAfterError(message, { delay })` retries after `delay` (a duration,
+  such as `"2m"` or milliseconds) instead of the backoff. `maxAttempts` still
+  caps the attempts.
+
+Both take an optional `cause` (`new NonRetryableError(message, { cause })`).
+
+**On the task or the step**, with `retry.onError`, for errors from code you
+don't own:
 
 ```ts
 import Stripe from "stripe";
@@ -160,8 +188,15 @@ import { StepError, task } from "runmill";
 
 export const charge = task({
   id: "charge",
-  // Applies to the body and to every step without a `shouldRetry` of its own.
-  retry: { maxAttempts: 5, shouldRetry: (err) => !(err instanceof Stripe.errors.StripeCardError) },
+  // Applies to the body and to every step without an `onError` of its own.
+  retry: {
+    maxAttempts: 5,
+    onError: (err, { attempt }) => {
+      if (err instanceof Stripe.errors.StripeCardError) return { retry: false };
+      if (err instanceof Stripe.errors.StripeRateLimitError) return { delay: `${attempt * 30}s` };
+      // Nothing: the normal backoff.
+    },
+  },
   run: async (payload: { orderId: string }, { step }) => {
     try {
       return await step.do("charge-card", () => stripe.paymentIntents.confirm(payload.orderId));
@@ -173,20 +208,34 @@ export const charge = task({
 });
 ```
 
-- A step whose failure `shouldRetry` refuses fails at once, as an exhausted
-  step does: the body gets a `StepError` with `attempts` so far, and can catch
-  it. Left uncaught, it fails the run without a body retry.
-- A body failure it refuses fails the run at once.
-- It is asked once per failed attempt, on the pass that saw the failure, with
-  the error as thrown. What it decided is stored with the step, so a replay
-  gets the same `StepError` back and never asks again.
-- It never extends the budget: `maxAttempts` still caps the attempts it
-  allows. It is not asked about failures that never retry (`AbortRunError`,
-  an uncaught `StepError`, `WaitpointTimeoutError`, `EngineError`).
-- One that throws counts as `true`, and the run log says so.
+`onError(error, { attempt })` gets the error as thrown and the number of the
+attempt that failed, starting at 1. It returns:
 
-Unlike `AbortRunError`, it leaves the run going: the body decides what a
-failed step means.
+- nothing, for the normal backoff;
+- `{ retry: false }`, to stop: a step fails at once, as an exhausted step
+  does, and a body failure fails the run at once;
+- `{ delay }`, a duration, to retry after that delay instead of the backoff.
+
+The rules for both:
+
+- **The error class decides first.** A thrown `NonRetryableError` or
+  `RetryAfterError` is never passed to `onError`. Wrap an error in one only
+  when the throw site knows best.
+- **The budget always caps.** Neither extends `maxAttempts`, and `onError` is
+  not asked once the budget is spent.
+- **Decided once.** The decision is made on the pass that saw the failure,
+  with the error as thrown. What it decided, including when the next attempt
+  runs, is stored with the step or the run, so a replay never asks again.
+- A step that stopped this way left uncaught fails the run without a body
+  retry, as an exhausted step does.
+- `onError` is not asked about failures that never retry (`AbortRunError`,
+  an uncaught `StepError`, `WaitpointTimeoutError`, `EngineError`).
+- An `onError` that throws, or a `delay` (from `onError` or a
+  `RetryAfterError`) that is not a valid duration, gets the normal backoff,
+  and the run log says so.
+
+Unlike `AbortRunError`, a stopped step leaves the run going: the body decides
+what a failed step means.
 
 ## Durable sleeps
 

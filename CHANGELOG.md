@@ -73,15 +73,27 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Retries
 
-- **`retry.shouldRetry` marks a failure as not worth retrying.**
-  `shouldRetry: (error) => boolean` on a task or a step's `retry` is asked
-  about each failed attempt. A step failure it refuses fails the step at
-  once, as an exhausted step does: the body gets a catchable `StepError`, and
-  the run goes on. A body failure it refuses fails the run at once. It covers
-  errors from code you don't own, which `AbortRunError` needed wrapping for.
-  What it decided is stored with the step or the run, so a replay never asks
-  again. Set on a task, it applies to the body and to every step without its
-  own. It runs where the pass runs, so an app's manifest leaves it out.
+- **`NonRetryableError` and `RetryAfterError` decide a retry where the error
+  is thrown.** A `NonRetryableError` thrown in a step fails the step at once,
+  as an exhausted step does: the body gets a catchable `StepError`, and the
+  run goes on. Thrown from the body, it fails the run at once.
+  `RetryAfterError(message, { delay })` retries after `delay` instead of the
+  backoff, such as when a rate limit says when it resets. Both keep their
+  message and `cause`, and are exported from `runmill` beside
+  `AbortRunError`.
+- **`retry.onError` decides a retry for errors from code you don't own.**
+  `onError: (error, { attempt }) => void | { retry: false } | { delay }` on a
+  task or a step's `retry` is asked about each failed attempt. Returning
+  nothing keeps the backoff, `{ retry: false }` stops as `NonRetryableError`
+  does, and `{ delay }` sets this retry's delay. Set on a task, it applies to
+  the body and to every step without its own. A thrown `NonRetryableError` or
+  `RetryAfterError` decides by itself, and `onError` is not asked about it.
+  `maxAttempts` caps every retry either asks for. The decision, including
+  when the next attempt runs, is made on the pass that saw the failure and
+  stored with the step or the run, so a replay never asks again. One that
+  throws, or a delay that is not a valid duration, gets the normal backoff,
+  and the run log says so. It runs where the pass runs, so an app's manifest
+  leaves it out.
 
 ### Effect
 
@@ -107,11 +119,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
   fields) for an error or plain object. A defect comes back as `StepFailed`.
   Every failure of a step is retried, typed ones included, unless the step's
   `retry` refuses it.
-- **`retry` takes `while` and `until` over the typed failure.** On a step, a
-  typed failure they refuse ends the step at once, as an exhausted one, and
-  the body can catch it; on a task, a body failure they refuse fails the run
-  at once. A task's predicates never judge a step's failures. Defects are
-  always retried under the budget. An uncaught `ChildRunFailed` now fails the
+- **`retry` takes `while`, `until` and `delay` over the typed failure.** On
+  a step, a typed failure `while` or `until` refuses ends the step at once,
+  as an exhausted one, and the body can catch it; on a task, a body failure
+  they refuse fails the run at once. `delay` gives the delay before retrying
+  one, in place of the backoff. A task's functions never judge a step's
+  failures. Defects are retried under the budget, except that
+  `Effect.die(new NonRetryableError(...))` and
+  `Effect.die(new RetryAfterError(...))` decide as they do in core. An uncaught `ChildRunFailed` now fails the
   run at once instead of using the body's retry budget, since every attempt
   would read the same stored outcome. There is no `schedule` option: a run
   does not keep the state an Effect `Schedule` decides its delays from.
