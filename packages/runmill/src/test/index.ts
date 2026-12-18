@@ -298,6 +298,27 @@ export class TestEngine {
     return testRun;
   }
 
+  /**
+   * A `TestRun` for a run started another way: a `RunHandle` from
+   * `handle.trigger(payload, { env: engine.bindings })`, or the `handle` of
+   * an Effect `Run`. `settle` refreshes it as it does the runs `trigger`
+   * returns. Tracking the same run twice gives two views of it.
+   */
+  async track<O>(handle: RunHandle<O>): Promise<TestRun<O>> {
+    const testRun = new TestRun<O>(handle);
+    this.#tracked.set(handle.runId as RunId, testRun as TestRun<unknown>);
+    await testRun.refresh();
+    return testRun;
+  }
+
+  /**
+   * Forget this engine's injected step failures (`failStep`). Its objects
+   * and their storage stay, as the pool keeps them; nothing else is held.
+   */
+  dispose(): void {
+    failuresByEnv.delete(this.doEnv);
+  }
+
   /** Remember where a trigger put its work, so `settle` can poll it directly. */
   #markUsed(queue: QueueInput | undefined, taskId: string): void {
     const name = queueNameOf(queue, taskId);

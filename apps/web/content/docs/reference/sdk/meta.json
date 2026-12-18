@@ -1,4 +1,4 @@
 {
   "title": "SDK",
-  "pages": ["runmill", "cf", "alchemy", "effect", "alerts", "client", "react", "test"]
+  "pages": ["runmill", "cf", "alchemy", "effect", "effect-test", "alerts", "client", "react", "test"]
 }

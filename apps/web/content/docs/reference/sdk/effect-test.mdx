@@ -1,0 +1,129 @@
+---
+title: runmill/effect/test
+description: The runmill/test engine as an Effect layer, with settle, advance, completeWaitpoint and failStep as Effects and a TestRun that decodes with the task's schema.
+---
+
+`runmill/effect/test` drives the [`runmill/test`](/docs/reference/sdk/test)
+engine from Effect code. It runs under the same Vitest setup. It is an entry
+point of its own, so `runmill/test` does not import `effect`. See
+[Test in the Effect guide](/docs/guides/effect#test) for a walkthrough.
+
+```ts
+import * as RunmillTest from "runmill/effect/test";
+
+it("ships", () =>
+  Effect.gen(function* () {
+    const run = yield* RunmillTest.track(yield* placeOrder.trigger({ orderId: "o_1" }));
+    yield* RunmillTest.settle();
+    yield* RunmillTest.advance("1 hour");
+    yield* RunmillTest.settle();
+    const receipt = yield* run.result();
+  }).pipe(Effect.provide(RunmillTest.layer()), Effect.runPromise));
+```
+
+The engine's virtual clock lives in its Durable Objects. Effect's `TestClock`
+does not move it, and `advance` does not move the `TestClock`. Do not run
+these helpers under a `TestClock`, because `TestRun.result` polls on the
+`Clock` and would never return.
+
+## layer
+
+```ts
+function layer(options?: TestEngineOptions): Layer.Layer<TestEngine | Bindings>
+```
+
+Builds a fresh engine with `createTestEngine(options)` and provides it as
+`TestEngine`, with `Bindings` from its `bindings`, so `task.trigger` and
+`Runmill.completeToken` reach it. When the scope it is built in closes, it
+calls the engine's `dispose()`, which forgets the step failures injected
+with `failStep`.
+
+## TestEngine
+
+```ts
+class TestEngine extends Context.Service<TestEngine, CoreTestEngine>() {}
+```
+
+The core `TestEngine` from `runmill/test`. Yield it for what has no Effect
+helper: `tick`, `reconcileSchedules`, `now`, `bindings`.
+
+## settle
+
+```ts
+function settle(options?: { readonly timeout?: DurationLike }): Effect.Effect<void, never, TestEngine>
+```
+
+`engine.settle()`: runs the work due at the current virtual time, through
+step retry delays, and refreshes every tracked run. `timeout` is real time,
+30 seconds by default. Running past it is a defect.
+
+## advance
+
+```ts
+function advance(duration: DurationLike): Effect.Effect<void, never, TestEngine>
+```
+
+`engine.advance()`: moves the engine's clock forward for sleeps, delayed
+triggers, retry delays and reconciled schedules. Call `settle` afterward.
+
+## completeWaitpoint
+
+```ts
+function completeWaitpoint<A>(
+  tokenId: string,
+  payload: A,
+  options?: { readonly schema?: Schema<A> }
+): Effect.Effect<void, never, TestEngine>
+```
+
+Completes a token wait by its id, before or after a run parks on it. With
+`schema`, the value is encoded as `Runmill.completeToken` encodes it, so
+pass the wait's `success` schema and the decoded value. Without one, pass
+the JSON form. A value the schema cannot encode, or a completion the engine
+refuses, is a defect.
+
+## failStep
+
+```ts
+function failStep(
+  stepId: string,
+  options?: { readonly times?: number; readonly error?: Error }
+): Effect.Effect<void, never, TestEngine>
+```
+
+`engine.failStep()`: fails the first `times` attempts of the step (1 by
+default) before running its effect.
+
+## track
+
+```ts
+function track<A>(run: Run<A>): Effect.Effect<TestRun<A>, never, TestEngine>
+```
+
+Wraps the `Run` a trigger returned in a `TestRun`, which every `settle`
+refreshes (see `engine.track`).
+
+## TestRun
+
+```ts
+class TestRun<A> {
+  readonly run: Run<A>;
+  get runId(): string;
+  get taskId(): string;
+  get status(): RunStatus | "queued";
+  get metadata(): Record<string, unknown>;
+  step(id: string): StepView;
+  get refresh(): Effect.Effect<RunSnapshot | undefined>;
+  result(options?: { readonly timeout?: DurationLike }): Effect.Effect<A, RunFailed | ResultTimeout | RunmillError>;
+}
+```
+
+- **`status`, `metadata`, `step(id)`.** As on the core
+  [`TestRun`](/docs/reference/sdk/test#testrun), at the last refresh.
+  `step(id).output` is the stored JSON form: the step's schema is not known
+  here.
+- **`refresh`.** Reads the run's snapshot now.
+- **`result(options?)`.** `Run.result`: waits for the run to settle, 30
+  seconds by default, and decodes the output with the task's `success`
+  schema; then refreshes.
+- **`run`.** The Effect `Run`, for `state`, `publicToken` and `handle`.

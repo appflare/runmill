@@ -602,47 +602,80 @@ JSON form.
 
 ## Test
 
-`runmill/test` runs Effect tasks like any others. Set up Vitest as
-[Testing](/docs/guides/testing) describes, with a Worker whose
-`createRunmill` registers the handles from `provide`. Trigger with the Effect
-API and `layerBindings(engine.bindings)`, and wrap the run's core handle in a
-`TestRun` to inspect it:
+`runmill/effect/test` runs Effect tasks on the `runmill/test` engine, with
+its controls as Effects. Set up Vitest as [Testing](/docs/guides/testing)
+describes, with a Worker whose `createRunmill` registers the handles from
+`provide`. Then provide `RunmillTest.layer()` to the test body: it builds a
+fresh engine and the `Bindings` that trigger into it, so `task.trigger` needs
+nothing else.
 
 ```ts
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vitest";
-import * as Runmill from "runmill/effect";
-import { createTestEngine, TestRun } from "runmill/test";
-import { sendReceipt } from "../src/jobs/receipts";
+import * as RunmillTest from "runmill/effect/test";
+import { Decision, placeOrder, Receipt } from "../src/jobs/orders";
 
-describe("send-receipt", () => {
-  it("sends a day after the order loads", async () => {
-    const engine = await createTestEngine();
-    const started = await Effect.runPromise(
-      sendReceipt.trigger({ orderId: "o_1" }).pipe(Effect.provide(Runmill.layerBindings(engine.bindings)))
-    );
-    const run = new TestRun(started.handle);
+describe("place-order", () => {
+  it("ships once approved, an hour after the order loads", () =>
+    Effect.gen(function* () {
+      yield* RunmillTest.failStep("load-order"); // the first attempt fails
 
-    await engine.settle();
-    await run.refresh();
-    expect(run.step("load-order").status).toBe("completed");
-    expect(run.status).toBe("waiting"); // parked on Runmill.sleep("1 day")
+      const run = yield* RunmillTest.track(yield* placeOrder.trigger({ orderId: "o_1" }));
+      yield* RunmillTest.settle(); // runs through the step's retry
+      expect(run.step("load-order").attempts).toBe(2);
+      expect(run.status).toBe("waiting"); // parked on Runmill.sleep("1 hour")
 
-    await engine.advance("1 day");
-    await engine.settle();
-    const receipt = await Effect.runPromise(started.result());
-    expect(receipt.orderId).toBe("o_1");
-  });
+      yield* RunmillTest.advance("1 hour");
+      yield* RunmillTest.settle();
+      expect(run.status).toBe("waiting"); // parked on the approval token
+
+      yield* RunmillTest.completeWaitpoint("approve-o_1", { approved: true, by: "dana" }, { schema: Decision });
+      yield* RunmillTest.settle();
+
+      const receipt = yield* run.result(); // decoded with the task's success schema
+      expect(receipt).toBeInstanceOf(Receipt);
+    }).pipe(Effect.provide(RunmillTest.layer()), Effect.runPromise));
 });
 ```
 
-A `TestRun` made this way is not refreshed by `settle()`; call `refresh()`.
-`engine.trigger(sendReceipt.handle, payload)` also starts a run, and returns a
-`TestRun` that `settle()` refreshes, but takes the payload in its JSON form,
-as the HTTP API does. Either way, `run.step(id).output` and `run.result()` on
-the `TestRun` are the stored JSON form; `started.result()` decodes with the
-`success` schema. `engine.completeWaitpoint` takes the JSON form of the wait's
-`success` schema too.
+- **`RunmillTest.layer(options?)`** provides `RunmillTest.TestEngine`, the
+  `runmill/test` engine, and `Bindings`. It takes `createTestEngine`'s
+  options. When its scope closes, the engine forgets the failures `failStep`
+  injected. Its objects stay in the pool's storage, under a prefix no other
+  engine uses.
+- **`RunmillTest.settle(options?)`, `advance(duration)`,
+  `completeWaitpoint(id, value, { schema? })` and `failStep(id, options?)`**
+  are the engine's methods as Effects. Durations take `DurationLike`. With
+  `schema`, `completeWaitpoint` encodes the value as `Runmill.completeToken`
+  does, so pass the wait's `success` schema and the decoded value. Without
+  one, pass the JSON form. A refused completion is a defect.
+- **`RunmillTest.track(run)`** turns the `Run` a trigger returned into a
+  `RunmillTest.TestRun`. Each `settle` refreshes it, and `run.refresh` reads
+  it now. `status`, `metadata` and `step(id)` are as on the core `TestRun`.
+  `step(id).output` is the stored JSON form, since the step's schema is not
+  known there. `result()` waits and decodes with the task's `success` schema,
+  as `Run.result` does.
+
+`yield* RunmillTest.TestEngine` gives the core engine, for what has no Effect
+helper: `tick`, `reconcileSchedules`, `now`.
+
+**Virtual time is the engine's, not Effect's `TestClock`.** The engine keeps
+its clock in its Durable Objects, and a task body runs there, not in the
+test's fiber, so a `TestClock` reaches neither. `advance` moves the engine's
+clock and leaves the test's `Clock` alone. Do not run these helpers under a
+`TestClock`: `Run.result` polls on the `Clock`, and under a `TestClock` that
+nothing adjusts it never returns.
+
+**`@effect/vitest` is untested.** Its releases for Effect 4.1 require
+Vitest 5. `@cloudflare/vitest-pool-workers` supports Vitest up to 4, so it
+cannot run there. `@cloudflare/vitest-plugin` accepts Vitest 5, but we have
+not tried `@effect/vitest` with it. The examples run the Effect with
+`Effect.runPromise`. If you try `it.effect`, note that it provides a
+`TestClock`, so use `it.live` instead, for the reason above.
+
+`engine.trigger(placeOrder.handle, payload)` from `runmill/test` also starts a
+run, but takes the payload in its JSON form, as the HTTP API does, and its
+`run.result()` is the stored JSON form too.
 
 ## The model
 
