@@ -49,6 +49,15 @@ class WatchSubscription extends RunSubscription<unknown> {
 }
 
 /**
+ * Whether reading a run's state failed only because the run has not started:
+ * its object holds no state yet through the binding, or the engine answers
+ * 404 over HTTP.
+ */
+const notStarted = (err: unknown): boolean =>
+  err instanceof Error &&
+  (err.message.includes("not initialized") || err.message.includes("run not started") || err.message.includes("failed (404)"));
+
+/**
  * Open a subscription to the run for as long as the scope lasts, calling
  * `onChange` on every change and `onClosed` if the socket closes on its own.
  * A queued run has no feed until it starts, so this first waits for the run
@@ -63,8 +72,14 @@ const subscribe = (
     const { handle, ctx } = watched;
     const runIn = <T>(fn: () => T): T => (ctx ? withTaskContext(ctx, fn) : fn());
     const bindings = yield* Bindings;
+    // Only "not started yet" is worth waiting out; any other error (a bad
+    // key, an outage) fails the stream. The wait backs off to every 10 s, so
+    // a run delayed by a day costs a few thousand reads, not 345,000.
     yield* Effect.suspend(() => settle(runIn(() => handle.state()))).pipe(
-      Effect.retry(Schedule.spaced("250 millis")),
+      Effect.retry({
+        schedule: Schedule.min([Schedule.exponential("250 millis"), Schedule.spaced("10 seconds")]),
+        while: notStarted,
+      }),
       Effect.mapError(runmillError)
     );
     const target = yield* Effect.suspend(() => feedOf(handle, bindings.env, runIn)).pipe(
