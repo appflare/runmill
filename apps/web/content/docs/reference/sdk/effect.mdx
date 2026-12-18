@@ -288,7 +288,9 @@ What `trigger` succeeds with.
   a trigger made outside a task body. A run triggered inside a body has none,
   and reading it throws; use `publicToken()`.
 - `handle` is the core `RunHandle`, for code that takes one, such as
-  `new TestRun(run.handle)` in `runmill/test`.
+  `engine.track(run.handle)` in `runmill/test`. In a test,
+  [`RunmillTest.track(run)`](/docs/reference/sdk/effect-test#track) wraps the
+  `Run` itself.
 - `result(opts?)` polls until the run settles, every 25 ms for 30 seconds by
   default, and decodes the output with the task's `success` schema. It fails
   with `RunFailed` for a failed or canceled run and `ResultTimeout` when the

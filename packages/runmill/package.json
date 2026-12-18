@@ -22,6 +22,7 @@
     "./react": "./src/react/index.ts",
     "./test": "./src/test/index.ts",
     "./effect": "./src/effect/index.ts",
+    "./effect/test": "./src/effect/test.ts",
     "./alchemy": "./src/alchemy.ts"
   },
   "scripts": {

@@ -129,6 +129,21 @@ dashboard would notice. Internal fixes that change no answer are left out.
   the executor's own concurrent flag, so an adapter that queues a body's
   operations and hands them over one at a time does not have reordering
   reported as drift.
+- **`runmill/effect/test` tests Effect tasks with Effects.**
+  `RunmillTest.layer(options?)` builds a test engine and provides it, with
+  the `Bindings` that trigger into it; closing its scope forgets the step
+  failures it injected. `settle`, `advance`, `completeWaitpoint` (which
+  encodes with a `schema` when given one) and `failStep` are Effects, and
+  `RunmillTest.track(run)` turns a `Run` into a `TestRun` that `settle`
+  refreshes and whose `result()` decodes with the task's `success` schema.
+  The engine's virtual clock is separate from Effect's `TestClock`, and
+  these helpers must not run under one. `@effect/vitest` for Effect 4.1
+  needs Vitest 5, which `@cloudflare/vitest-pool-workers` does not support,
+  so it is not tested. `runmill/test` still does not import `effect`.
+- **`engine.track(handle)` in `runmill/test`.** It returns a `TestRun`, which
+  `settle` refreshes, for a run started without `engine.trigger`. A `TestRun`
+  built with `new TestRun(handle)` is still not refreshed. `engine.dispose()`
+  forgets the step failures the engine injected.
 - **Known gaps.** Over HTTP (`layerApp`), `QueueUnknown` and
   `PayloadTooLarge` arrive as `RunmillError`. An uncaught `ChildRunFailed`
   is retried under the body's budget. On an app host, async finalizers are

@@ -54,8 +54,9 @@ await build({
   dts: { tsc: { eager: true } },
   deps: {
     alwaysBundle: [/^@runmill\/engine/],
-    // Effect and Alchemy are optional peers: `runmill/effect` imports
-    // Effect, `runmill/alchemy` imports both, and nothing else imports either.
+    // Effect and Alchemy are optional peers: `runmill/effect` and
+    // `runmill/effect/test` import Effect, `runmill/alchemy` imports both, and
+    // nothing else imports either.
     neverBundle: [
       /^cloudflare:/,
       /^node:/,
