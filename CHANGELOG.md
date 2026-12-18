@@ -129,8 +129,27 @@ dashboard would notice. Internal fixes that change no answer are left out.
   the executor's own concurrent flag, so an adapter that queues a body's
   operations and hands them over one at a time does not have reordering
   reported as drift.
-- **Known gaps.** Over HTTP (`layerApp`), `QueueUnknown` and
-  `PayloadTooLarge` arrive as `RunmillError`. An uncaught `ChildRunFailed`
+- **The operations an app calls are Effects.** `Runmill.runs`,
+  `schedules`, `waitpoints`, `queues`, `batches`, `bulk` and `metrics` wrap
+  the core namespaces of the same names, and `Runmill.publicToken` and
+  `verifyPublicToken` the core functions. Each reads the environment from
+  `Bindings` and fails with a tagged error: the new `ScheduleNotFound` and
+  `ReplayPayloadUnavailable`, `PayloadInvalid` and `PayloadTooLarge`, or
+  `RunmillError`. A dynamic schedule of an Effect task stores its payload in
+  the schema's JSON form and reads it back decoded. They need the Durable
+  Object binding (`layerBindings` or a task body); under `layerApp` they fail
+  saying so, except `publicToken`, which asks the engine to mint, and
+  `verifyPublicToken`. Environment destroy, `preflight` and the `kick`
+  calls are left to the CLI and the dashboard.
+- **`Run.cancel()` stops a triggered run**, under `layerBindings` and
+  `layerApp` alike, with `false` when it had already settled. The core
+  `RunHandle` has `cancel()` too.
+- **A trigger over HTTP keeps its typed refusal.** The trigger route answers
+  an unknown queue with `code: "queue_unknown"`, and the SDK's HTTP path
+  throws `EngineQueueUnknownError` for it and `PayloadTooLargeError` for a
+  413, so `layerApp` fails with `QueueUnknown` and `PayloadTooLarge` as a
+  Worker does.
+- **Known gaps.** An uncaught `ChildRunFailed`
   is retried under the body's budget. On an app host, async finalizers are
   not awaited after the pass's outcome is returned. A single typed failure
   cannot be marked non-retryable. An engine deployed before this release

@@ -293,8 +293,8 @@ union:
 The options are the core [`TriggerOptions`](/docs/reference/sdk/runmill#triggeroptions)
 without `env`, with `delay` and `publicTokenExpiresIn` also accepting an Effect
 `Duration`. The `Run` has `runId`, `taskId`, `deduplicated`, `state` (the
-snapshot), `publicToken()`, and `result()`, which polls until the run settles
-and decodes the output with the task's `success` schema. See
+snapshot), `publicToken()`, `cancel()`, and `result()`, which polls until
+the run settles and decodes the output with the task's `success` schema. See
 [`Run`](/docs/reference/sdk/effect#run).
 
 ### From an app over HTTP
@@ -320,8 +320,8 @@ export const startReceipt = (orderId: string) =>
 ```
 
 `vars` adds other variables the core reads, such as `RUNMILL_APP` or
-`RUNMILL_FETCH`. Over HTTP, `QueueUnknown` and `PayloadTooLarge` arrive as
-`RunmillError` (see [Known gaps](#known-gaps)).
+`RUNMILL_FETCH`. A refusal fails with the same tagged errors over HTTP as on
+a Worker.
 
 ### From inside a task
 
@@ -455,6 +455,77 @@ export const nightlyReport = Runmill.schedule({
 (`cron` or `every`, `timezone`, `queue`, `retry`, `enabled`) and an optional
 `success` schema. The body gets the tick, `{ scheduledAt: Date }`. Pass the
 schedule through `provide` like any task.
+
+## Runs, schedules and the rest from your code
+
+The core namespaces an app calls from its own code have Effect forms that
+read the environment from `Bindings`, as `trigger` does:
+
+```ts
+import * as Effect from "effect/Effect";
+import * as Runmill from "runmill/effect";
+import { sendReceipt } from "./jobs/receipts";
+
+const cancelStuck = Effect.gen(function* () {
+  const page = yield* Runmill.runs.list({ task: "send-receipt", status: "waiting", since: "24h" });
+  for (const row of page.runs) yield* Runmill.runs.cancel(row.runId);
+  return page.runs.length;
+});
+
+const remindDaily = (userId: string) =>
+  Runmill.schedules.create(sendReceipt, {
+    id: `remind-${userId}`,
+    externalId: userId,
+    cron: "0 9 * * *",
+    payload: { orderId: userId },
+  });
+```
+
+| Namespace | Effects |
+| --- | --- |
+| `Runmill.runs` | `list`, `get`, `trace`, `cancel`, `replay` |
+| `Runmill.schedules` | `create`, `update`, `get`, `pause`, `resume`, `delete`, `list` |
+| `Runmill.waitpoints` | `list`, `get` |
+| `Runmill.queues` | `list`, `pause`, `resume` |
+| `Runmill.batches` | `list`, `get`, `outcomes` |
+| `Runmill.bulk` | `replay`, `cancel`, `get`, `list`, `confirm`, `abort` |
+| `Runmill.metrics` | `runs`, `queues` |
+| | `Runmill.publicToken(scope)`, `Runmill.verifyPublicToken(token)` |
+
+They take the core options without `env` and answer what the core answers.
+A schedule of an Effect task stores its payload in the schema's JSON form
+and reads it back decoded. `runs.replay`'s `payload` is in the form the run
+stores. Failures are tagged: `PayloadInvalid` and `PayloadTooLarge` for a
+payload, `ScheduleNotFound` from `schedules.update`, `ReplayPayloadUnavailable`
+from a replay whose stored payload is gone, and `RunmillError` for anything
+else, a bad argument included.
+
+These reach the engine through its Durable Object binding, so they need
+`layerBindings`, or a task body, where Runmill provides `Bindings`. Under
+`layerApp` they fail with a `RunmillError` saying so; an app reads and
+manages runs over HTTP with the [typed client](#the-typed-client). The
+exceptions are `publicToken`, which under `layerApp` asks the engine to mint
+the token, and `verifyPublicToken`, which checks a token with the signing key
+in `Bindings` (`RUNMILL_SIGNING_KEY`, or else `RUNMILL_API_KEY`).
+
+None of them is recorded in a run. Inside a body, put one in a `step` when
+its answer decides what the body does next.
+
+To stop one run you triggered, call `cancel()` on its `Run`. It answers
+`false` when the run had already settled, works under `layerApp` too, and
+needs the API key there:
+
+```ts
+const triggerThenCancel = (orderId: string) =>
+  Effect.gen(function* () {
+    const run = yield* sendReceipt.trigger({ orderId }, { delay: "1 hour" });
+    return yield* run.cancel();
+  });
+```
+
+Left out, because they belong to the CLI and the dashboard: destroying an
+environment, `preflight`, and nudging a stuck batch or bulk action (`kick`).
+Call the core functions for those.
 
 ## The run: CurrentRun, logs, metadata, streams
 
@@ -813,9 +884,6 @@ Worker, which is one more reason not to.
 
 These are known and not yet fixed:
 
-- **Over HTTP, `QueueUnknown` and `PayloadTooLarge` arrive as
-  `RunmillError`.** With `layerApp`, the engine's refusal comes back as a
-  generic error. Match on `RunmillError` and its message there.
 - **An uncaught `ChildRunFailed` uses the body's retry budget.** It is a typed
   failure of the body, so the body is retried under the task's `retry`
   rather than the run failing at once, as it does for an exhausted step. Catch
@@ -845,6 +913,9 @@ These are known and not yet fixed:
 | `catch (err) { if (err instanceof StepError) ... }` | `Effect.catchTag` on the step's typed failure, or `"StepFailed"` for a defect |
 | `WaitpointTimeoutError` | `WaitTimeout` |
 | `ctx.run`, `ctx.environment`, `ctx.signal` | `yield* Runmill.CurrentRun` |
+| `runs.list(...)`, `schedules.create(...)` and the other namespaces, with `{ env }` | `Runmill.runs.list(...)`, `Runmill.schedules.create(...)`, with `Bindings` |
+| `runs.cancel(handle.runId)` | `run.cancel()` |
+| `publicToken(scope, { env })`, `verifyPublicToken(token, secret)` | `Runmill.publicToken(scope)`, `Runmill.verifyPublicToken(token)` |
 | `logger.info(...)` | `Effect.logInfo(...)` |
 
 See the [`runmill/effect` reference](/docs/reference/sdk/effect) for every

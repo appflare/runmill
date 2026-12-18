@@ -227,6 +227,7 @@ class RunHandle<O = unknown> {
   readonly publicAccessToken: string; // throws inside a task body; use publicToken()
   publicToken(opts?: { expiresIn?: DurationInput }): Promise<string>;
   state(): Promise<RunSnapshot>;
+  cancel(): Promise<boolean>;
   result(opts?: { timeoutMs?: number }): Promise<O>;
 }
 ```
@@ -249,6 +250,9 @@ class RunHandle<O = unknown> {
   `publicTokenExpiresIn`.
 - `state()` returns the current `RunSnapshot`. It throws before the queue
   dispatches the run.
+- `cancel()` stops the run as [`runs.cancel`](#runscancel) does and returns
+  `canceled`: `false` when the run had already settled. From an app it calls
+  `POST /api/runs/:id/cancel`, which takes the API key.
 - `result(opts?)` polls until completion. The default timeout is 30
   seconds. It throws `RunFailedError` if the run fails or is canceled (a
   canceled run reports the error name `RunCanceled`) and `Error` if it does not
