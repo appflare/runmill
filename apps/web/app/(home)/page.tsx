@@ -39,7 +39,7 @@ export default function HomePage() {
           Documentation
         </Link>
         <a
-          href="https://github.com/runmill/runmill"
+          href="https://github.com/appflare/runmill"
           className="px-5 py-2.5 rounded-lg border font-medium text-sm"
         >
           GitHub

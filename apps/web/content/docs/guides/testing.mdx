@@ -35,7 +35,7 @@ through the Worker's exports, which `runmill/test` reads itself. A test can
 therefore import only the module that defines its task, without the Worker
 entry or `runmill/worker`. Keep task modules importing from `runmill`, not
 `runmill/worker`, so a test can load them alone.
-[`examples/cf`](https://github.com/runmill/runmill/tree/main/examples/cf) has
+[`examples/cf`](https://github.com/appflare/runmill/tree/main/examples/cf) has
 a working test with this setup. It has one test file; we have not checked
 whether several files under the plugin need the serial, shared-storage
 settings the Workers pool does below.
