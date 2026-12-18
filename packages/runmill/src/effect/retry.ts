@@ -3,25 +3,29 @@
  * failures are worth another attempt.
  */
 import type { RetryDecision, RetryOptions as CoreRetryOptions } from "@runmill/engine";
+import { toMillis, type DurationLike } from "./codec";
 import { ChildRunFailed } from "./errors";
 import { typedFailureOf } from "./pass";
 
 /**
  * A retry budget (`maxAttempts`, `backoff`, `minDelay`, `maxDelay`, as in
- * core), and which typed failures it retries, in the style of
+ * core), and which typed failures it retries and when, in the style of
  * `Effect.retry`'s options.
  *
- * `while` and `until` judge a typed failure: an attempt that fails with one
- * is retried while `while` returns true and until `until` does. A failure
- * that is not retried ends the step at once, as an exhausted step does (it
- * comes back in the error channel, on that pass and on every replay), or
- * fails the run at once for a failure of the body. A defect is always
- * retried under the budget. Each predicate is asked once per failed
- * attempt, on the pass that saw the failure, and must be synchronous: what
- * it decided is stored, and a replay never asks again.
+ * `while`, `until` and `delay` judge a typed failure: an attempt that fails
+ * with one is retried while `while` returns true and until `until` does,
+ * after the delay `delay` gives, or after the backoff when it gives none. A
+ * failure that is not retried ends the step at once, as an exhausted step
+ * does (it comes back in the error channel, on that pass and on every
+ * replay), or fails the run at once for a failure of the body. A defect is
+ * retried under the budget after the backoff, unless it is a
+ * `NonRetryableError` (not retried) or a `RetryAfterError` (retried after
+ * its delay). Each function is asked once per failed attempt, on the pass
+ * that saw the failure, and must be synchronous: what it decided is stored,
+ * and a replay never asks again.
  *
  * On a task they judge the body's own failures. A step is judged only by its
- * own `while` and `until`, never the task's.
+ * own `while`, `until` and `delay`, never the task's.
  *
  * There is no `schedule`: an Effect `Schedule` decides each delay from the
  * state its earlier steps left, the inputs they saw and when they ran, and a
@@ -33,6 +37,8 @@ export interface RetryOptions<E = unknown> extends Omit<CoreRetryOptions, "onErr
   readonly while?: ((error: E) => boolean) | undefined;
   /** Stop retrying at the first typed failure for which this returns true. */
   readonly until?: ((error: E) => boolean) | undefined;
+  /** The delay before retrying a typed failure, instead of the backoff; undefined keeps the backoff. */
+  readonly delay?: ((error: E) => DurationLike | undefined) | undefined;
 }
 
 /** What `options` decides about `err`, the error a failed attempt threw to the engine. */
@@ -41,13 +47,14 @@ function decide(options: RetryOptions<any> | undefined, err: unknown): RetryDeci
   if (typed === undefined) return undefined;
   if (options?.while !== undefined && !options.while(typed.failure)) return { retry: false };
   if (options?.until !== undefined && options.until(typed.failure)) return { retry: false };
-  return undefined;
+  const delay = options?.delay?.(typed.failure);
+  return delay === undefined ? undefined : { delay: toMillis(delay) };
 }
 
-/** Core options without the Effect predicates. */
+/** Core options without the Effect functions. */
 function budgetOf(options: RetryOptions<any> | undefined): CoreRetryOptions {
   if (options === undefined) return {};
-  const { while: _while, until: _until, ...budget } = options;
+  const { while: _while, until: _until, delay: _delay, ...budget } = options;
   return budget;
 }
 

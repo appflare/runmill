@@ -83,8 +83,8 @@ export interface TaskDef<Id extends string, P, A, E, R, PI = P, AI = A> {
   readonly success?: (Schema<A> & { readonly Encoded: AI }) | undefined;
   readonly queue?: QueueInput | undefined;
   /**
-   * The body's retry budget, which steps inherit. `while` and `until` judge
-   * the body's typed failures (see `RetryOptions`); an uncaught
+   * The body's retry budget, which steps inherit. `while`, `until` and
+   * `delay` judge the body's typed failures (see `RetryOptions`); an uncaught
    * `ChildRunFailed` is never retried.
    */
   readonly retry?: RetryOptions<E> | undefined;

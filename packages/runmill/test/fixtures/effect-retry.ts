@@ -1,11 +1,13 @@
 /**
- * Fixtures for failures that are not retried: `retry.onError` and
- * `NonRetryableError` on a core task, `while` and `until` on Effect steps and tasks, and an uncaught
+ * Fixtures for how failures are retried: `retry.onError` and the error
+ * classes on a core task, `while`, `until` and `delay` on Effect steps and
+ * tasks, the error classes as Effect defects, and an uncaught
  * `ChildRunFailed`. Each records what its passes saw in `fx`.
  */
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Runmill from "../../src/effect/index";
-import { NonRetryableError } from "../../src/index";
+import { NonRetryableError, RetryAfterError } from "../../src/index";
 import { task } from "../../src/worker";
 import { CardDeclined, fx, fxChild, Oops } from "./effect";
 
@@ -40,7 +42,18 @@ export const coreNonRetryable = task({
   },
 });
 
-type Mode = "step-caught" | "step-uncaught" | "step-until" | "step-inherits" | "body" | "body-retried" | "child";
+type Mode =
+  | "step-caught"
+  | "step-uncaught"
+  | "step-until"
+  | "step-inherits"
+  | "step-delay"
+  | "die-non-retryable"
+  | "die-retry-after"
+  | "body"
+  | "body-die"
+  | "body-retried"
+  | "child";
 
 /**
  * `while` and `until` on a step, and on the task, whose `while` refuses an
@@ -63,6 +76,28 @@ export const fxNonRetryable = Runmill.task({
         return yield* new Oops({ reason: "bad input" });
       case "body-retried":
         return yield* Effect.fail(declined);
+      case "body-die":
+        return yield* Effect.die(new NonRetryableError("bad input"));
+      case "step-delay": {
+        // `delay` gives an hour for `Oops`, and the backoff for anything else.
+        const caught = yield* Runmill.step("charge", attempt.pipe(Effect.andThen(Effect.fail(new Oops({ reason: "slow" })))), {
+          retry: { maxAttempts: 2, minDelay: "10ms", delay: (e) => (e._tag === "Oops" ? Duration.hours(1) : undefined) },
+        }).pipe(Effect.catchTag("Oops", (e) => Effect.succeed(e.reason)));
+        yield* Effect.sync(() => fx.push(payload.key, caught));
+        return caught;
+      }
+      case "die-non-retryable":
+      case "die-retry-after": {
+        const defect =
+          payload.mode === "die-non-retryable"
+            ? new NonRetryableError("gone")
+            : new RetryAfterError("rate limited", { delay: "1 hour" });
+        const caught = yield* Runmill.step("charge", attempt.pipe(Effect.andThen(Effect.die(defect))), {
+          retry: { maxAttempts: 2, minDelay: "10ms" },
+        }).pipe(Effect.catchTag("StepFailed", (e) => Effect.succeed({ attempts: e.attempts, error: e.error })));
+        yield* Effect.sync(() => fx.push(payload.key, caught));
+        return caught;
+      }
       case "child":
         yield* fxChild.triggerAndWait({ orderId: `${payload.key}-child`, fail: true });
         return "unreachable";

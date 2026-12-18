@@ -45,8 +45,8 @@ import { defined, span } from "./tracing";
 export interface StepOptions<A = unknown, E = unknown> {
   /**
    * The step's retry budget, over the task's. Every failed attempt counts,
-   * typed or defect. `while` and `until` judge a typed failure: one they do
-   * not retry ends the step at once, as an exhausted step does (see
+   * typed or defect. `while`, `until` and `delay` judge a typed failure: one
+   * they do not retry ends the step at once, as an exhausted step does (see
    * `RetryOptions`).
    */
   readonly retry?: RetryOptions<E> | undefined;
@@ -140,8 +140,9 @@ class StepTimeoutError extends Error {
  *
  * `AbortRun` (`Runmill.abort`) inside the effect fails the run with no
  * retries; the step fails with `AbortRun`, on replay too. A typed failure
- * the step's `retry.while` or `retry.until` refuses ends the step at once,
- * as an exhausted one, and the body can catch it.
+ * the step's `retry.while` or `retry.until` refuses, or a
+ * `NonRetryableError` defect, ends the step at once, as an exhausted one,
+ * and the body can catch it.
  */
 export const step = <A, E = never, R = never, SA = A, SE = E>(
   id: string,
