@@ -174,7 +174,8 @@ Response `200`:
 Errors:
 
 - `400`. The JSON is malformed, the task schema rejects the payload, or the
-  queue is not configured. Schema failures include an `issues` array.
+  queue is not configured. Schema failures include an `issues` array; an
+  unconfigured queue has `"code": "queue_unknown"`.
 - `401`. The request has neither an admin key nor a matching trigger scope.
 - `403`. The task's `enabled` predicate rejects this environment and `force`
   is false.

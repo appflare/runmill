@@ -85,6 +85,17 @@ export class IdempotencyKeyReserved extends Data.TaggedError("IdempotencyKeyRese
   readonly message: string;
 }> {}
 
+/** `schedules.update` named a dynamic schedule that does not exist. */
+export class ScheduleNotFound extends Data.TaggedError("ScheduleNotFound")<{ readonly message: string }> {}
+
+/**
+ * `runs.replay` without a payload could not read the source run's payload
+ * (kept in R2, and gone or unreadable). Replaying with a `payload` still works.
+ */
+export class ReplayPayloadUnavailable extends Data.TaggedError("ReplayPayloadUnavailable")<{
+  readonly message: string;
+}> {}
+
 /** Anything else the core SDK threw: a missing binding, an engine refusal, a network error. */
 export class RunmillError extends Data.TaggedError("RunmillError")<{
   readonly message: string;

@@ -16,6 +16,8 @@ import {
   EffectTask, EffectSchedule, Run,
   AbortRun, StepFailed, WaitTimeout, ChildRunFailed, TaskDisabled, PayloadInvalid,
   PayloadTooLarge, QueueUnknown, IdempotencyKeyReserved, RunmillError, RunFailed, ResultTimeout,
+  runs, schedules, waitpoints, queues, batches, bulk, metrics, publicToken, verifyPublicToken,
+  ScheduleNotFound, ReplayPayloadUnavailable,
 } from "runmill/effect";
 ```
 
@@ -275,6 +277,7 @@ class Run<A> {
   readonly publicAccessToken: string;
   readonly handle: RunHandle<unknown>;
   publicToken(opts?: { readonly expiresIn?: DurationLike }): Effect.Effect<string, RunmillError>;
+  cancel(): Effect.Effect<boolean, RunmillError>;
   result(opts?: { readonly timeout?: DurationLike }): Effect.Effect<A, RunFailed | ResultTimeout | RunmillError>;
 }
 ```
@@ -291,11 +294,91 @@ What `trigger` succeeds with.
   `engine.track(run.handle)` in `runmill/test`. In a test,
   [`RunmillTest.track(run)`](/docs/reference/sdk/effect-test#track) wraps the
   `Run` itself.
+- `cancel()` stops the run before it finishes, as core `runs.cancel` does,
+  and succeeds with `false` when the run had already settled, so repeated
+  calls are safe. Under `layerApp` it goes through the engine's HTTP API and
+  needs the API key. It is not recorded: in a task body, a replay cancels
+  again.
 - `result(opts?)` polls until the run settles, every 25 ms for 30 seconds by
   default, and decodes the output with the task's `success` schema. It fails
   with `RunFailed` for a failed or canceled run and `ResultTimeout` when the
   run has not settled in time. Polling is not durable: in a task body, wait on
   a child with `triggerAndWait`.
+
+## Operations
+
+The core namespaces an app calls from its own code, as Effects that read the
+environment from `Bindings`. Each takes the core options without `env` and
+succeeds with what the core returns; see the
+[`runmill` reference](/docs/reference/sdk/runmill) for the options and
+results.
+
+```ts
+const runs: {
+  list(opts?: RunsListOptions): Effect.Effect<RunsPage, RunmillError, Bindings>;
+  get(runId: RunId): Effect.Effect<RunSnapshot | undefined, RunmillError, Bindings>;
+  trace(runId: RunId, opts?: { logs?: number }): Effect.Effect<RunTrace | undefined, RunmillError, Bindings>;
+  cancel(runId: RunId): Effect.Effect<{ canceled: boolean; pending: boolean }, RunmillError, Bindings>;
+  replay(runId: RunId, opts?: { payload?: unknown }): Effect.Effect<
+    { runId: RunId } | undefined,
+    PayloadInvalid | PayloadTooLarge | ReplayPayloadUnavailable | RunmillError,
+    Bindings
+  >;
+};
+
+const schedules: {
+  create<T extends ScheduleTask>(task: T, opts: ScheduleCreateOptions<PayloadOf<T>>): Effect.Effect<
+    DynamicScheduleDetail<PayloadOf<T>>, PayloadInvalid | PayloadTooLarge | RunmillError, Bindings>;
+  update<T extends ScheduleTask>(task: T, changes: ScheduleChanges<PayloadOf<T>>): Effect.Effect<
+    DynamicScheduleDetail<PayloadOf<T>>, PayloadInvalid | PayloadTooLarge | ScheduleNotFound | RunmillError, Bindings>;
+  get(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<DynamicScheduleDetail | undefined, RunmillError, Bindings>;
+  pause(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<DynamicScheduleDetail | undefined, RunmillError, Bindings>;
+  resume(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<DynamicScheduleDetail | undefined, RunmillError, Bindings>;
+  delete(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<boolean, RunmillError, Bindings>;
+  list(opts?: SchedulesListOptions): Effect.Effect<SchedulesPage, RunmillError, Bindings>;
+};
+
+const waitpoints: { list(opts?: { limit?: number }); get(tokenId: string) };
+const queues: { list(); pause(name: string); resume(name: string) };
+const batches: { list(opts?); get(batchId: BatchId, opts?); outcomes(batchId: BatchId, opts?) };
+const bulk: { replay(target, opts?); cancel(target, opts?); get(bulkId: BulkId, opts?); list(opts?); confirm(bulkId: BulkId); abort(bulkId: BulkId) };
+const metrics: { runs(opts?: { range?: MetricsRange }); queues(opts?: { range?: MetricsRange }) };
+
+function publicToken(scope: PublicScope, opts?: { expiresIn?: DurationLike }): Effect.Effect<string, RunmillError, Bindings>;
+function verifyPublicToken(token: string): Effect.Effect<PublicClaims | undefined, RunmillError, Bindings>;
+
+type ScheduleTask<P = any> = EffectTask<string, P, any, any> | TaskHandle<P, any>;
+```
+
+`waitpoints`, `queues`, `batches`, `bulk` and `metrics` fail with
+`RunmillError` only.
+
+- `schedules.create` and `schedules.update` take `every` as a `DurationLike`.
+  For an Effect task with a `payload` schema, the payload is stored in its
+  JSON form, and every answer carrying a payload decodes it with the schema.
+- `runs.replay`'s `payload` is in the form the run stores: a schema's JSON
+  form, or the value itself without one.
+- `batches.outcomes` gives outputs as stored, not decoded.
+- An argument the core refuses, such as a bad cron or a limit out of range,
+  fails with `RunmillError`.
+- None of these is recorded in a run. Inside a task body, put one in a `step`
+  when its answer decides what the body does next.
+
+Every operation reaches the engine through its Durable Object binding, so it
+needs `layerBindings` or a task body. Under `layerApp` it fails with a
+`RunmillError` saying so: use [`runmill/client`](/docs/reference/sdk/client)
+over HTTP. The exceptions:
+
+- `publicToken` signs the token itself with the binding, and under
+  `layerApp` asks the engine (`POST /api/tokens`), so the token carries the
+  engine's signing key.
+- `verifyPublicToken` checks the signature and expiry with
+  `RUNMILL_SIGNING_KEY`, or else `RUNMILL_API_KEY`, from `Bindings`, and
+  succeeds with `undefined` for a token that does not verify.
+
+Not wrapped, because they belong to the CLI and the dashboard: the
+environment functions (`destroyEnvironment` and its status), `preflight`,
+`batches.kick` and `bulk.kick`.
 
 ## Body operations
 
@@ -590,13 +673,14 @@ type TriggerError = TaskDisabled | PayloadInvalid | PayloadTooLarge | QueueUnkno
 | `PayloadTooLarge` | `message` | The payload is larger than the deployment can store. |
 | `QueueUnknown` | `message` | A trigger named a queue the deployment does not configure. |
 | `IdempotencyKeyReserved` | `message` | An idempotency key used an engine prefix (`child:`, `sched:`, `task:`). |
+| `ScheduleNotFound` | `message` | `schedules.update` named a dynamic schedule that does not exist. |
+| `ReplayPayloadUnavailable` | `message` | `runs.replay` without a payload could not read the source run's stored payload. |
 | `RunmillError` | `message`, `cause?` | Anything else the core SDK threw: a missing binding, an engine refusal, a network error. |
 | `RunFailed` | `runId`, `status`, `error: ErrorInfo` | `Run.result` read a run that failed or was canceled. |
 | `ResultTimeout` | `runId`, `status` | `Run.result` gave up before the run settled. |
 
-Over HTTP (`layerApp`), a queue the engine does not know and a payload that
-is too large currently fail with `RunmillError` rather than `QueueUnknown`
-and `PayloadTooLarge`.
+Trigger refusals fail with the same tags over HTTP (`layerApp`) as on a
+Worker.
 
 Misuse that no caller can recover from, such as a step inside a step, a
 second step with the same id beside the first, or a value that cannot be

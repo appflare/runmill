@@ -553,7 +553,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         if (err instanceof PayloadValidationError) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
-        if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
+        // `code` lets the SDK's HTTP client throw the same typed error.
+        if (err instanceof EngineQueueUnknownError) return json({ error: err.message, code: "queue_unknown" }, 400);
         if (err instanceof ReservedIdempotencyKeyError) return json({ error: err.message }, 400);
         if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
         throw err;
