@@ -11,7 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
-import { EngineError, isTerminalStatus, runDOName, type RunId, type TaskContext } from "@runmill/engine";
+import { EngineError, isRetryableDOError, isTerminalStatus, runDOName, type RunId, type TaskContext } from "@runmill/engine";
 import { resolveAppConfig } from "../app";
 import { RunSubscription, type ConnectFn, type PublicRun, type RunSubscriptionState } from "../client/subscriptions";
 import { withTaskContext } from "../context";
@@ -78,7 +78,8 @@ const subscribe = (
     yield* Effect.suspend(() => settle(runIn(() => handle.state()))).pipe(
       Effect.retry({
         schedule: Schedule.min([Schedule.exponential("250 millis"), Schedule.spaced("10 seconds")]),
-        while: notStarted,
+        // A Durable Object reset (a deploy) during a long wait is waited out too.
+        while: (err) => notStarted(err) || isRetryableDOError(err),
       }),
       Effect.mapError(runmillError)
     );
