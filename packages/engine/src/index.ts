@@ -453,6 +453,7 @@ export {
   type RunnerMessage,
 } from "./protocol";
 export {
+  passHoldOf,
   runPass,
   type PassHost,
   type ResidentWaitHost,
