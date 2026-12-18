@@ -17,12 +17,14 @@ import {
   engineWorkOf,
   markConcurrentOf,
   passEndOf,
+  passHoldOf,
   type LoggerApi,
   type TaskContext,
 } from "@runmill/engine";
 import { AbortRun, errorInfoOf } from "./errors";
 import { decodeJson, encodeJson, unserializablePart, type AnySchema } from "./codec";
 import { Bindings, CurrentRun, currentRunOf, PassLock, PassStateKey, type PassState } from "./services";
+import { defined, span } from "./tracing";
 
 /**
  * The scheduler every fiber of a pass runs on: it dispatches through
@@ -413,7 +415,7 @@ export function runBody(def: BodyDef, source: ServiceSource) {
         const existing = yield* Effect.provideContext(Logger.CurrentLoggers, services);
         const loggers = new Set([...existing].filter((l) => l !== Logger.defaultLogger));
         loggers.add(runLogger(ctx.logger));
-        return yield* Effect.suspend(() => def.run(input)).pipe(
+        return yield* passSpan(ctx, passEnd, cancel, Effect.suspend(() => def.run(input))).pipe(
           Effect.provideService(CurrentRun, currentRunOf(state)),
           Effect.provideService(Bindings, bindings),
           Effect.provideService(Logger.CurrentLoggers, loggers),
@@ -424,6 +426,8 @@ export function runBody(def: BodyDef, source: ServiceSource) {
 
     const fiber = Effect.runFork(program, { scheduler: passScheduler() });
     const unsubscribe = interruptOnPassOver(fiber, passEnd, cancel);
+    // On an app host, the outcome waits for the pass scope to close.
+    passHoldOf(ctx)?.(new Promise<void>((done) => fiber.addObserver(() => done())));
     return new Promise<unknown>((resolve, reject) => {
       fiber.addObserver((exit) => {
         unsubscribe();
@@ -437,6 +441,40 @@ export function runBody(def: BodyDef, source: ServiceSource) {
 }
 
 const NEVER = Symbol("never");
+
+/**
+ * The span of one pass of the body. A pass the run parked or a cancel
+ * stopped ends interrupted, with `runmill.pass.end` saying which.
+ */
+function passSpan<A, E, R>(
+  ctx: TaskContext,
+  passEnd: AbortSignal | undefined,
+  cancel: AbortSignal | undefined,
+  body: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> {
+  return span(
+    `Runmill.pass ${ctx.run.taskId}`,
+    defined({
+      "runmill.run.id": ctx.run.id,
+      "runmill.task.id": ctx.run.taskId,
+      "runmill.run.attempt": ctx.run.attempt,
+      "runmill.queue": ctx.run.queue,
+      "runmill.environment": ctx.environment.name,
+      "runmill.run.root_id": ctx.run.rootId,
+      "runmill.schedule.id": ctx.schedule?.id,
+    }),
+    body,
+    {
+      kind: "consumer",
+      end: (exit) => {
+        if (!Exit.hasInterrupts(exit)) return undefined;
+        if (cancel?.aborted) return { "runmill.pass.end": "canceled" };
+        if (passEnd?.aborted) return { "runmill.pass.end": "suspended" };
+        return undefined;
+      },
+    }
+  );
+}
 
 /**
  * What a body's `Exit` becomes for the engine.

@@ -41,9 +41,10 @@ import {
   triggerErrorOf,
   type TriggerError,
 } from "./errors";
-import { runmillError, wrapWaitUntil, type Schema } from "./ops";
+import { runmillError, waitSpan, wrapWaitUntil, type Schema } from "./ops";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
 import { Bindings, CurrentRun, PassStateKey } from "./services";
+import { span } from "./tracing";
 
 /** What Runmill provides a task body itself: it needs no layer for these. */
 export type Provided = CurrentRun | Bindings | Scope.Scope;
@@ -168,7 +169,15 @@ export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
             );
           return settle(ctx ? withTaskContext(ctx, call) : call()).pipe(
             Effect.catch(failTrigger),
-            Effect.map((handle) => new Run<A>(handle, this.body.success, ctx))
+            Effect.map((handle) => new Run<A>(handle, this.body.success, ctx)),
+            (trigger) =>
+              span(`Runmill.trigger ${this.id}`, { "runmill.trigger.task_id": this.id }, trigger, {
+                kind: "producer",
+                end: (exit) =>
+                  exit._tag === "Success"
+                    ? { "runmill.trigger.run_id": exit.value.runId, "runmill.trigger.deduplicated": exit.value.deduplicated }
+                    : undefined,
+              })
           );
         })
       )
@@ -202,7 +211,9 @@ export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
             outcome.ok
               ? (decodeStored(`the output of a "${this.id}" child`, this.body.success, outcome.output) as Effect.Effect<A>)
               : Effect.fail(new ChildRunFailed({ taskId: this.id, error: outcome.error }))
-          )
+          ),
+          (call) =>
+            waitSpan(state, `Runmill.triggerAndWait ${this.id}`, { "runmill.wait.kind": "child", "runmill.trigger.task_id": this.id }, call)
         )
       )
     );

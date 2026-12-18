@@ -491,6 +491,59 @@ export const importOrders = Runmill.task({
 
 A cancel interrupts the body fiber and a running step's fiber.
 
+## Tracing
+
+Runmill makes Effect spans for the work of a run, through whatever `Tracer` the
+body's services provide. To send them to an OpenTelemetry collector, give
+`provide` a tracer layer with the rest:
+
+```ts
+import { FetchHttpClient } from "effect/http";
+import { OtlpSerialization, OtlpTracer } from "effect/observability";
+
+const TracingLive = OtlpTracer.layer({
+  url: "https://otel.example.com/v1/traces",
+  resource: { serviceName: "jobs" },
+}).pipe(Layer.provide([OtlpSerialization.layerJson, FetchHttpClient.layer]));
+
+export const Runmill = createRunmill({
+  tasks: provide([sendReceipt], Layer.merge(AppLive, TracingLive)),
+});
+```
+
+A layer is built per pass, so its exporter flushes when the pass scope closes.
+On an app host the pass's outcome waits for that, up to 10 seconds (see
+[the model](#the-body-runs-again-on-every-pass)). A `ManagedRuntime` with the
+tracer works too, and keeps one exporter for the isolate. Outside a body, a
+`trigger` is traced by the tracer of the code that calls it.
+
+| Span | Kind | Made for | Attributes |
+| --- | --- | --- | --- |
+| `Runmill.pass <task id>` | consumer | every pass of the body | `runmill.run.id`, `runmill.task.id`, `runmill.run.attempt`, `runmill.queue`, `runmill.environment`, `runmill.run.root_id`, `runmill.schedule.id`, and `runmill.pass.end` (`suspended` or `canceled`) on a pass that ended interrupted |
+| `Runmill.step <id>` | internal | every `step` call, replayed or not | `runmill.step.id`, `runmill.step.replayed` |
+| `Runmill.step.attempt <id>` | internal | every attempt that ran, under its step | `runmill.step.id`, `runmill.step.attempt` |
+| `Runmill.sleep`, `Runmill.sleepUntil`, `Runmill.waitForToken` | internal | every wait | `runmill.wait.kind` (`sleep` or `token`), `runmill.wait.id`, `runmill.wait.duration_ms`, `runmill.wait.until` or `runmill.wait.timeout_ms`, and `runmill.wait.parked` when the wait parked the run |
+| `Runmill.triggerAndWait <task id>` | internal | every `triggerAndWait` | `runmill.wait.kind` (`child`), `runmill.trigger.task_id`, `runmill.wait.parked` |
+| `Runmill.trigger <task id>` | producer | every `trigger`, in a body or not | `runmill.trigger.task_id`, then `runmill.trigger.run_id` and `runmill.trigger.deduplicated` |
+
+**Each pass is its own trace.** The body's own spans, from `Effect.fn` or
+`Effect.withSpan`, sit under the pass span, and a step's effect runs under its
+attempt span. A run is a series of passes, possibly days apart, so its passes
+are not joined into one trace, and a run's spans do not join the trace of the
+code that triggered it: the run does not carry a trace parent. Join them by
+`runmill.run.id`, which the trigger span records as `runmill.trigger.run_id`.
+
+**Replay shows as what ran.** A step whose result comes from storage gets a
+`Runmill.step` span with `runmill.step.replayed: true` and no attempt span
+under it, since nothing ran. A wait that parks the run ends interrupted with
+`runmill.wait.parked: true`, and so does the pass span, with
+`runmill.pass.end: "suspended"`. On the pass that wakes the run, the same wait
+returns at once. Code between steps runs on every pass, and its spans appear
+on every pass, as it does.
+
+Without a tracer of your own, that is with only Effect's built-in one, which
+exports nothing, Runmill makes no spans at all.
+
 ## Serve tasks from an app
 
 An app serves Effect tasks the way it serves core ones (see
@@ -664,6 +717,13 @@ released when the run parks and acquired again on the next pass.
 layer given to `provide` is built and released on every pass for the same
 reason.
 
+On an app host (`runmill/serve`, `runmill/next`, `runmill/node`, a connected
+runner), a pass's outcome goes back to the engine once the pass scope has
+closed, its asynchronous finalizers included, so a serverless host does not
+freeze them and the next pass does not start beside them. A finalizer still
+running after 10 seconds, or close to the invocation's deadline, no longer
+holds the outcome back, and the run log says so.
+
 **Engine calls do not belong in finalizers.** A step or a wait in
 `Effect.acquireRelease`'s release, `Effect.ensuring`, or `Effect.onInterrupt`
 runs on a pass whose body ends by itself. On a pass that ends because the run
@@ -820,9 +880,6 @@ These are known and not yet fixed:
   failure of the body, so the body is retried under the task's `retry`
   rather than the run failing at once, as it does for an exhausted step. Catch
   it where a failed child should not cost body attempts.
-- **Async finalizers are not awaited after the outcome is returned on an app
-  host.** When a pass ends on an app, its outcome goes back to the engine
-  without waiting for the pass scope's asynchronous finalizers to finish.
 - **One typed failure cannot be marked non-retryable.** Every failure of a
   step is retried under its budget. Use `retry: { maxAttempts: 1 }`, or
   `Runmill.abort` to fail the run.

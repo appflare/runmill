@@ -563,6 +563,27 @@ handler gets the request as the web `Request` it came in as and the Worker's
 WebSocket upgrade keeps its socket. See
 [Serve the dashboard and API from an Effect HTTP app](/docs/guides/effect#serve-the-dashboard-and-api-from-an-effect-http-app).
 
+## Tracing
+
+Runmill makes Effect spans through the `Tracer` in the fiber's context: in a
+body, the one the layer or runtime given to `provide` supplies; outside one,
+the caller's. With only Effect's built-in tracer, it makes none.
+
+| Span | Kind | Attributes |
+| --- | --- | --- |
+| `Runmill.pass <task id>` | consumer | `runmill.run.id`, `runmill.task.id`, `runmill.run.attempt`, `runmill.queue`, `runmill.environment`, `runmill.run.root_id`, `runmill.schedule.id`, `runmill.pass.end` (`suspended`, `canceled`) |
+| `Runmill.step <id>` | internal | `runmill.step.id`, `runmill.step.replayed` |
+| `Runmill.step.attempt <id>` | internal | `runmill.step.id`, `runmill.step.attempt` |
+| `Runmill.sleep`, `Runmill.sleepUntil` | internal | `runmill.wait.kind` (`sleep`), `runmill.wait.id`, `runmill.wait.duration_ms` or `runmill.wait.until`, `runmill.wait.parked` |
+| `Runmill.waitForToken` | internal | `runmill.wait.kind` (`token`), `runmill.wait.id`, `runmill.wait.timeout_ms`, `runmill.wait.parked` |
+| `Runmill.triggerAndWait <task id>` | internal | `runmill.wait.kind` (`child`), `runmill.trigger.task_id`, `runmill.wait.parked` |
+| `Runmill.trigger <task id>` | producer | `runmill.trigger.task_id`, `runmill.trigger.run_id`, `runmill.trigger.deduplicated` |
+
+Each pass is a trace of its own, and the body's spans sit under its pass span.
+A step replayed from storage has `runmill.step.replayed: true` and no attempt
+span. A wait that parks the run, and the pass it ends, end interrupted. See
+[Tracing](/docs/guides/effect#tracing).
+
 ## Errors
 
 Each error is a `Data.TaggedError`, so `Effect.catchTag` matches it by its
