@@ -71,6 +71,18 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `.env`, the first file that sets one winning, the order in which the Vite
   plugin lets them override each other.
 
+### Retries
+
+- **`retry.shouldRetry` marks a failure as not worth retrying.**
+  `shouldRetry: (error) => boolean` on a task or a step's `retry` is asked
+  about each failed attempt. A step failure it refuses fails the step at
+  once, as an exhausted step does: the body gets a catchable `StepError`, and
+  the run goes on. A body failure it refuses fails the run at once. It covers
+  errors from code you don't own, which `AbortRunError` needed wrapping for.
+  What it decided is stored with the step or the run, so a replay never asks
+  again. Set on a task, it applies to the body and to every step without its
+  own. It runs where the pass runs, so an app's manifest leaves it out.
+
 ### Effect
 
 - **`runmill/effect` defines, runs and triggers tasks as Effect v4
@@ -93,7 +105,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
   and on every replay: through the step's `error` schema, as it is for a
   primitive or plain array, or structurally (same `_tag`, name, message and
   fields) for an error or plain object. A defect comes back as `StepFailed`.
-  Every failure of a step is retried, typed ones included.
+  Every failure of a step is retried, typed ones included, unless the step's
+  `retry` refuses it.
+- **`retry` takes `while` and `until` over the typed failure.** On a step, a
+  typed failure they refuse ends the step at once, as an exhausted one, and
+  the body can catch it; on a task, a body failure they refuse fails the run
+  at once. A task's predicates never judge a step's failures. Defects are
+  always retried under the budget. An uncaught `ChildRunFailed` now fails the
+  run at once instead of using the body's retry budget, since every attempt
+  would read the same stored outcome. There is no `schedule` option: a run
+  does not keep the state an Effect `Schedule` decides its delays from.
 - **Values are stored through `Schema.toCodecJson` with a schema and
   SuperJSON without one.** A value SuperJSON would not read back as itself,
   such as an `Option`, a `DateTime` or a class instance, fails with a message
@@ -130,12 +151,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   operations and hands them over one at a time does not have reordering
   reported as drift.
 - **Known gaps.** Over HTTP (`layerApp`), `QueueUnknown` and
-  `PayloadTooLarge` arrive as `RunmillError`. An uncaught `ChildRunFailed`
-  is retried under the body's budget. On an app host, async finalizers are
-  not awaited after the pass's outcome is returned. A single typed failure
-  cannot be marked non-retryable. An engine deployed before this release
-  drops the stored failure detail, so deploy the engine Worker before apps
-  that use `runmill/effect`.
+  `PayloadTooLarge` arrive as `RunmillError`. On an app host, async
+  finalizers are not awaited after the pass's outcome is returned. An engine
+  deployed before this release drops the stored failure detail, so deploy
+  the engine Worker before apps that use `runmill/effect`.
 
 ### Alchemy
 

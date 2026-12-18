@@ -448,7 +448,8 @@ const NEVER = Symbol("never");
  *   timeout): that error, which fails the run without a body retry.
  * - `EngineError` defects: as they are.
  * - Any other typed failure: an `Error` named after its `_tag`, which the
- *   engine retries under the task's budget. Other defects: as they are.
+ *   engine retries under the task's budget unless the task's `retry`
+ *   refuses it (see `bodyRetry`). Other defects: as they are.
  * - Interrupted because the pass is over: nothing. The engine has moved on,
  *   and a body that settles after its pass suspended draws a warning.
  *   Because the run was canceled: an error, which a canceled run ignores.
@@ -491,18 +492,36 @@ export function errorOfCause(cause: Cause.Cause<unknown>): Error | undefined {
     }
     if (Cause.isDieReason(reason)) {
       const d = reason.defect;
-      return d instanceof Error ? d : typedFailureError(d);
+      return d instanceof Error ? d : typedFailureError(d, false);
     }
   }
   return undefined;
 }
 
-/** A typed failure as an `Error` the engine stores: named after its tag. */
-export function typedFailureError(e: unknown): Error {
+/**
+ * A typed failure as an `Error` the engine stores: named after its tag. A
+ * defect that is no `Error` is made into one the same way, with `typed`
+ * false.
+ */
+export function typedFailureError(e: unknown, typed = true): Error {
   const info = errorInfoOf(e);
   const err = new Error(info.message, { cause: e });
   err.name = info.name;
+  if (typed) typedFailures.set(err, e);
   return err;
+}
+
+/** The typed failure each error `typedFailureError` made for one stands for. */
+const typedFailures = new WeakMap<Error, unknown>();
+
+/**
+ * The typed failure `err` stands for, when `typedFailureError` made it for
+ * one, so a retry predicate is asked about the failure itself. A defect
+ * gives none.
+ */
+export function typedFailureOf(err: unknown): { readonly failure: unknown } | undefined {
+  if (!(err instanceof Error) || !typedFailures.has(err)) return undefined;
+  return { failure: typedFailures.get(err) };
 }
 
 /**

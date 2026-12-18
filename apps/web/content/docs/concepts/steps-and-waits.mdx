@@ -91,6 +91,7 @@ export const charge = task({
 | `backoff` | `"exponential"` | `"exponential"` doubles the delay each attempt. `"fixed"` always waits `minDelay`. |
 | `minDelay` | `"5s"` | Delay before the first retry. |
 | `maxDelay` | `"10m"` | Cap on the exponential delay. |
+| `shouldRetry` | none | `(error) => boolean`. Return `false` for a failure no retry can fix. See [Failures not worth retrying](#failures-not-worth-retrying). |
 
 The exponential delay before retry *n* is `minDelay * 2^(n-1)`, capped at
 `maxDelay`.
@@ -146,6 +147,46 @@ await step.do("validate", () => {
 ```
 
 An `AbortRunError` is never retried, at the step or the run level.
+
+### Failures not worth retrying
+
+Some failures are permanent: a declined card, a 404, a payload that fails
+validation. `retry.shouldRetry` says which, for errors you throw and for errors
+from code you don't own:
+
+```ts
+import Stripe from "stripe";
+import { StepError, task } from "runmill";
+
+export const charge = task({
+  id: "charge",
+  // Applies to the body and to every step without a `shouldRetry` of its own.
+  retry: { maxAttempts: 5, shouldRetry: (err) => !(err instanceof Stripe.errors.StripeCardError) },
+  run: async (payload: { orderId: string }, { step }) => {
+    try {
+      return await step.do("charge-card", () => stripe.paymentIntents.confirm(payload.orderId));
+    } catch (err) {
+      if (err instanceof StepError) return { declined: err.cause }; // after one attempt
+      throw err;
+    }
+  },
+});
+```
+
+- A step whose failure `shouldRetry` refuses fails at once, as an exhausted
+  step does: the body gets a `StepError` with `attempts` so far, and can catch
+  it. Left uncaught, it fails the run without a body retry.
+- A body failure it refuses fails the run at once.
+- It is asked once per failed attempt, on the pass that saw the failure, with
+  the error as thrown. What it decided is stored with the step, so a replay
+  gets the same `StepError` back and never asks again.
+- It never extends the budget: `maxAttempts` still caps the attempts it
+  allows. It is not asked about failures that never retry (`AbortRunError`,
+  an uncaught `StepError`, `WaitpointTimeoutError`, `EngineError`).
+- One that throws counts as `true`, and the run log says so.
+
+Unlike `AbortRunError`, it leaves the run going: the body decides what a
+failed step means.
 
 ## Durable sleeps
 
