@@ -61,6 +61,13 @@ sub.close();
 `useSyncExternalStore`. `RunSubscription` returns `{ run?, streams, error? }`.
 `TagSubscription` returns `{ runs, error? }` with runs ordered newest listed first (`listedAt`).
 
+## From Effect
+
+`runmill/effect` reads the same feed as Effect `Stream`s: `run.changes` emits
+the run's snapshots until it is final, and `run.stream(name)` emits one named
+stream's chunks. Interrupting either closes the WebSocket. See
+[Watch a run live](/docs/guides/effect#watch-a-run-live).
+
 ## Public tokens
 
 `RUNMILL_API_KEY` grants admin access and must stay on the backend. Give the

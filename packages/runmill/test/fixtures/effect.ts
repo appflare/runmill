@@ -816,6 +816,20 @@ export const fxAppApproval = Runmill.task({
   }),
 });
 
+/**
+ * A stream written between two token waits, so a reader can subscribe
+ * before it starts and see it end while the run waits.
+ */
+export const fxGatedStream = Runmill.task({
+  id: "fx-gated-stream",
+  run: Effect.fn("fx-gated-stream")(function* (payload: { key: string }) {
+    yield* Runmill.waitForToken({ id: `${payload.key}-go` });
+    yield* Runmill.stream("words", Stream.make("x", "y"));
+    yield* Runmill.waitForToken({ id: `${payload.key}-done` });
+    return "done";
+  }),
+});
+
 /** The Effect fixtures the test app serves. */
 export const effectAppTasks = Runmill.provide([fxAppCharge, fxAppApproval]);
 
@@ -852,6 +866,7 @@ export const effectTasks = [
       fxLockAtPassEnd,
       fxSameIdLate,
       fxBareSleeps,
+      fxGatedStream,
     ],
     CounterLive
   ),

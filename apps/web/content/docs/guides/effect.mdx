@@ -615,6 +615,49 @@ on every pass, as it does.
 Without a tracer of your own, that is with only Effect's built-in one, which
 exports nothing, Runmill makes no spans at all.
 
+## Watch a run live
+
+A `Run` streams its updates as Effect `Stream`s, over the same WebSocket feed
+the [realtime client](/docs/guides/realtime) and the React hooks use:
+
+```ts
+import * as Stream from "effect/Stream";
+
+const program = Effect.gen(function* () {
+  const run = yield* importOrders.trigger({ url });
+  // Every chunk of the run's "progress" stream, in order.
+  yield* run.stream("progress").pipe(Stream.runForEach((line) => Effect.logInfo(line)));
+  // Snapshots until the run is final; the last has the decoded output.
+  const last = yield* run.changes.pipe(Stream.runLast);
+});
+```
+
+- `run.changes` emits the run's snapshot (`PublicRun` from `runmill/client`:
+  status, metadata, tags, steps, output) when the stream starts and on every
+  change of status or metadata. It ends after the first snapshot with a final
+  status (`completed`, `failed`, or `canceled`); a completed run's output is
+  decoded with the task's `success` schema. A failed run is a snapshot, not a
+  failure of the stream.
+- `run.stream(name)` emits the chunks of the run's stream `name` as the text
+  the run stores (`Runmill.stream` writes a chunk that is not a string as
+  JSON). It emits the chunks stored when it starts, then the rest as they
+  arrive, each index once, though a replay writes the stream again. It ends
+  when the run's stream ends, or when the run is final. A run's snapshot does
+  not say which of its streams have ended, so a stream joined after it ended
+  ends only when the run does.
+
+Both need `Bindings`. Under `layerBindings` they open the feed through the
+Durable Object binding. Under `layerApp` they mint a token for the run and
+open the engine's WebSocket route with it, through `RUNMILL_FETCH` when one is
+given (a service binding, say) and with the global `WebSocket` otherwise. They
+wait for a queued run to start. Interrupting the stream, or ending it early
+with `Stream.take`, closes the feed. A feed that closes before the run is
+final, or a connection error, fails the stream with `RunmillError`; retry it
+with `Stream.retry` if the run may outlive a connection.
+
+Watching is not durable. In a task body, wait on a child with
+`triggerAndWait`.
+
 ## Serve tasks from an app
 
 An app serves Effect tasks the way it serves core ones (see
@@ -697,13 +740,15 @@ const client = createClient<typeof jobs>({
 await client.trigger("send-receipt", { orderId: "o_123" });
 ```
 
-The client types an Effect task's payload and output by its schema's
-`Encoded` side, the form the run stores. For a schema of plain JSON values
-that is the same as the `Type`. For some schemas the `Encoded` side is not
-the JSON form that goes over the wire: `Schema.DateTimeUtc` is encoded as a
-`DateTime.Utc`, which the client's types accept, while the run expects an ISO
-string, and `Schema.Option` likewise. For such a payload, encode it with the
-schema's JSON codec and send that:
+The client types an Effect task's payload and output by the form the run
+stores. Without a schema, that is the `run` parameter's type: SuperJSON
+carries a `Date`, a `Map` or a `Set` as itself. With one, it is the schema's
+JSON form, which types can only partly tell. A schema of plain values
+(strings, numbers, booleans, arrays, structs) keeps its shape. A value whose
+JSON form only its schema knows, such as a `Schema.DateTimeUtc`,
+`Schema.Option` or `Schema.Date` field, is typed as any JSON value. The
+`DateTime` or `Option` itself does not type-check, since the run would refuse
+it, and its JSON form does:
 
 ```ts
 export const RemindPayload = Schema.Struct({
@@ -712,17 +757,39 @@ export const RemindPayload = Schema.Struct({
   coupon: Schema.Option(Schema.String),
 });
 
+// client.trigger("remind-customer", ...) takes
+// { readonly orderId: string; readonly at: Json; readonly coupon: Json }
+await client.trigger("remind-customer", {
+  orderId: "o_123",
+  at: "2027-01-01T09:00:00.000Z",
+  coupon: { _tag: "Some", value: "TEN" },
+});
+```
+
+Types cannot check the shape of those JSON values; the schema does, when it
+decodes the payload. On the engine Worker that is at the trigger, which
+fails with `400`. To build the JSON form from the
+values themselves, encode with the schema's JSON codec. Effect types the
+result as any JSON value, so cast it to the parameter type:
+
+```ts
 const wire = Schema.encodeSync(Schema.toCodecJson(RemindPayload))({
   orderId: "o_123",
   at: DateTime.makeUnsafe("2027-01-01T09:00:00Z"),
   coupon: Option.some("TEN"),
 });
-// wire is { orderId: "o_123", at: "2027-01-01T09:00:00.000Z", coupon: { _tag: "Some", value: "TEN" } }
-await client.trigger("remind-customer", wire as never);
+await client.trigger("remind-customer", wire as Parameters<typeof client.trigger<"remind-customer">>[1]);
 ```
 
-The same holds for the HTTP API and `runmill trigger --payload`: they take the
-JSON form.
+Effect code that can import the task values does not need the client:
+`task.trigger(payload)` under [`layerApp`](#from-an-app-over-http) takes the
+schema's `Type`, encodes it with the schema, and triggers over HTTP, and
+`Run.result()` and `Run.changes` decode the output. The client is for code
+that cannot import the tasks or does not use Effect, such as a browser.
+
+An output is typed the same way: `client.runs.get` gives a `DateTimeUtc`
+field of the output as a JSON value, the ISO string the run stored. The HTTP
+API and `runmill trigger --payload` take the JSON form too.
 
 ## Test
 

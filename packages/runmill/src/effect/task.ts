@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import type * as Stream from "effect/Stream";
 import superjson from "superjson";
 import {
   EngineError,
@@ -22,6 +23,7 @@ import { batch as coreBatch } from "../ambient";
 import { withRunmill, withTaskContext } from "../context";
 import type { EnvInfo } from "../env";
 import type { QueueInput } from "../queue";
+import type { PublicRun } from "../client/subscriptions";
 import { ScheduleHandle, type SchedulePayload } from "../schedule";
 import {
   TaskHandle,
@@ -42,9 +44,11 @@ import {
   type TriggerError,
 } from "./errors";
 import { runmillError, waitSpan, wrapWaitUntil, type Schema } from "./ops";
+import { changes as runChanges, namedStream } from "./realtime";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
 import { Bindings, CurrentRun, PassStateKey } from "./services";
 import { span } from "./tracing";
+import type { ClientForm } from "./wire";
 
 /** What Runmill provides a task body itself: it needs no layer for these. */
 export type Provided = CurrentRun | Bindings | Scope.Scope;
@@ -120,18 +124,22 @@ const toHandle = Symbol.for("runmill/effect/toHandle");
  *
  * `R` is the services the body needs beyond what Runmill provides.
  */
-export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
+export class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
   /** Type only: the services the body requires. */
   declare readonly "~services": R;
   /** Type only: the payload and output types. */
   declare readonly "~types": { readonly payload: P; readonly success: A };
   /**
    * Type only: what the typed HTTP client (`createClient<typeof tasks>`)
-   * sends and gets back, which is what the run stores: a schema's encoded
-   * form, or the value itself without one. A structural marker, so the
-   * client's types need nothing from Effect.
+   * sends and gets back, which is what the run stores: a schema's JSON
+   * form, or the value itself without one (see `ClientForm`). A structural
+   * marker, so the client's types need nothing from Effect.
    */
-  declare readonly "~client": { readonly id: Id; readonly payload: PI; readonly output: AI };
+  declare readonly "~client": {
+    readonly id: Id;
+    readonly payload: ClientForm<P, PI>;
+    readonly output: ClientForm<A, AI>;
+  };
 
   readonly handle: TaskHandle<any, any, Id>;
   readonly body: BodyDef;
@@ -266,7 +274,7 @@ const unprovided = (id: string) => (): never => {
  * });
  * ```
  */
-export function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = P, AI = A>(
+export function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI> {
   const body: BodyDef = { id: def.id, payload: def.payload, success: def.success, run: def.run };
@@ -419,6 +427,30 @@ export class Run<A> {
       );
       return poll;
     });
+  }
+
+  /**
+   * The run's snapshots as it changes, over its WebSocket feed: the one it
+   * has when the stream starts, then one per change of status or metadata,
+   * ending with the first final one (`completed`, `failed`, `canceled`).
+   * A completed run's output is decoded with the task's `success` schema.
+   * Waits for a queued run to start. Interrupting the stream closes the
+   * feed. Not a durable operation: in a task body, wait with
+   * `triggerAndWait`.
+   */
+  get changes(): Stream.Stream<PublicRun<A>, RunmillError, Bindings> {
+    return runChanges<A>({ handle: this.#handle, success: this.#success, ctx: this.#ctx });
+  }
+
+  /**
+   * The chunks of the run's stream `name` (what `Runmill.stream(name, ...)`
+   * writes, each chunk as the text the run stores), in order and each once:
+   * those stored when the stream starts, then the rest as they arrive. It
+   * ends when the run's stream ends or the run is final. Interrupting it
+   * closes the feed.
+   */
+  stream(name: string): Stream.Stream<string, RunmillError, Bindings> {
+    return namedStream({ handle: this.#handle, success: this.#success, ctx: this.#ctx }, name);
   }
 
   #in<T>(fn: () => T): T {
