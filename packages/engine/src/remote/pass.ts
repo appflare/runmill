@@ -65,6 +65,30 @@ export interface RunPassOptions<Env = unknown> {
   warn?: (message: string) => void;
 }
 
+/**
+ * Where an app pass's body context carries its outcome hold (see
+ * `passHoldOf`): a registered symbol, enumerable so a context spread into a
+ * scoped one keeps it, and off the `TaskContext` type, like the executor's.
+ */
+const PASS_HOLD = Symbol.for("runmill.passHold");
+
+/** How long an app pass's outcome waits for the work held on it. */
+const OUTCOME_HOLD_MS = 10_000;
+
+/**
+ * Hold an app pass's outcome until `work` settles: for an SDK adapter whose
+ * body goes on after the pass ended for it, such as an Effect body whose
+ * pass scope runs asynchronous finalizers once the run parked. The engine
+ * reads the outcome as the end of the pass and closes the request, after
+ * which a serverless host may freeze the invocation and the next pass can
+ * start; so the outcome waits, up to 10 seconds and never past the
+ * invocation's deadline. Undefined for a context that is not an app pass's
+ * body.
+ */
+export function passHoldOf(ctx: TaskContext): ((work: Promise<unknown>) => void) | undefined {
+  return (ctx as { [PASS_HOLD]?: (work: Promise<unknown>) => void })[PASS_HOLD];
+}
+
 export interface RunningPass {
   /** Newline-delimited frames. Send it as the response body. */
   body: ReadableStream<Uint8Array>;
@@ -112,6 +136,15 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
     } catch {
       closed = true;
     }
+  };
+
+  // Work the body's adapter holds the outcome for (see `passHoldOf`).
+  const holds: Promise<unknown>[] = [];
+  const run: RunPassOptions<Env>["run"] = (payload, ctx) => {
+    (ctx as { [PASS_HOLD]?: (work: Promise<unknown>) => void })[PASS_HOLD] = (work) => {
+      holds.push(work);
+    };
+    return opts.run(payload, ctx);
   };
 
   let resolveDone!: (outcome: ReplayOutcome | undefined) => void;
@@ -197,9 +230,29 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         }
         resolveDone(outcome);
       };
+      // The outcome once the held work has settled, or the hold is up.
+      const report = (outcome: ReplayOutcome | undefined) => {
+        if (holds.length === 0) return finish(outcome);
+        const limit = Math.min(OUTCOME_HOLD_MS, (opts.deadline ?? Infinity) - Date.now() - 1_000);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = new Promise<boolean>((r) => (timer = setTimeout(() => r(true), Math.max(0, limit))));
+        void Promise.race([Promise.allSettled(holds).then(() => false), timedOut]).then((late) => {
+          clearTimeout(timer);
+          if (late) {
+            emit({
+              t: "log",
+              level: "warn",
+              message:
+                `the task body's cleanup was still running ${Math.max(0, limit)} ms after the pass ended; ` +
+                `the outcome went back without waiting for it`,
+            });
+          }
+          finish(outcome);
+        });
+      };
       const store = new FrameMemoStore(begin.memo, emit, now);
       executeReplay({
-        run: opts.run as ReplayOptions["run"],
+        run: run as ReplayOptions["run"],
         payload: begin.payload,
         store,
         now,
@@ -230,12 +283,12 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         createBatch: opts.host?.createBatch,
         readBatchOutcomes: opts.host?.readBatchOutcomes,
       }).then(
-        (outcome) => finish(outcome),
+        (outcome) => report(outcome),
         (err) => {
           // The executor only throws on a broken host hook. Report it as a
           // failed pass so the engine records the reason rather than a lost
           // session.
-          finish({
+          report({
             type: "failed",
             error: { name: err instanceof Error ? err.name : "Error", message: String(err?.message ?? err) },
             aborted: false,

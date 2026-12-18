@@ -48,6 +48,7 @@ const EXEMPT: Record<string, string> = {
   SIGNATURE_TOLERANCE_MS: "clock tolerance of a signed request",
   TOKEN_CLOCK_SKEW_MS: "clock skew tolerance",
   SEQ_PER_MS: "not a duration: sequence numbers per millisecond",
+  OUTCOME_HOLD_MS: "app-host cap on a pass's own finalizers, bounded by the host's wall-clock invocation deadline",
 };
 
 /** Drop comments and import/export lists, keeping offsets of everything else meaningful. */

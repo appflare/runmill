@@ -13,7 +13,7 @@ import {
   destroyEnvironmentStatus, awaitEnvironmentDestroy,
   publicToken, verifyPublicToken,
   isRunId, isWaitpointId, isBatchId,
-  AbortRunError, EngineError, StepError, WaitpointTimeoutError,
+  AbortRunError, NonRetryableError, RetryAfterError, EngineError, StepError, WaitpointTimeoutError,
   TaskDisabledError, RunFailedError, PayloadValidationError, PayloadTooLargeError,
   EngineQueueUnknownError,
 } from "runmill";
@@ -227,6 +227,7 @@ class RunHandle<O = unknown> {
   readonly publicAccessToken: string; // throws inside a task body; use publicToken()
   publicToken(opts?: { expiresIn?: DurationInput }): Promise<string>;
   state(): Promise<RunSnapshot>;
+  cancel(): Promise<boolean>;
   result(opts?: { timeoutMs?: number }): Promise<O>;
 }
 ```
@@ -249,6 +250,9 @@ class RunHandle<O = unknown> {
   `publicTokenExpiresIn`.
 - `state()` returns the current `RunSnapshot`. It throws before the queue
   dispatches the run.
+- `cancel()` stops the run as [`runs.cancel`](#runscancel) does and returns
+  `canceled`: `false` when the run had already settled. From an app it calls
+  `POST /api/runs/:id/cancel`, which takes the API key.
 - `result(opts?)` polls until completion. The default timeout is 30
   seconds. It throws `RunFailedError` if the run fails or is canceled (a
   canceled run reports the error name `RunCanceled`) and `Error` if it does not
@@ -2380,6 +2384,36 @@ class AbortRunError extends Error {
 Throw this error to fail the run without a step or task-body retry. User code
 may still catch it.
 
+### NonRetryableError
+
+```ts
+class NonRetryableError extends Error {
+  readonly name = "NonRetryableError";
+  constructor(message?: string, options?: { cause?: unknown });
+}
+```
+
+A failure no retry can fix. Thrown inside a step, it fails that step at once,
+as an exhausted step does: the body gets a `StepError` it can catch, and the
+run goes on. Thrown from the task body, it fails the run at once. `retry.onError`
+is not asked about it. See
+[Deciding retries per failure](/docs/concepts/steps-and-waits#deciding-retries-per-failure).
+
+### RetryAfterError
+
+```ts
+class RetryAfterError extends Error {
+  readonly name = "RetryAfterError";
+  readonly delay: DurationInput;
+  constructor(message: string, options: { delay: DurationInput; cause?: unknown });
+}
+```
+
+Retry the step, or the task body, after `delay` instead of the backoff.
+`maxAttempts` still caps the attempts, and `retry.onError` is not asked about
+it. A `delay` that is not a valid duration gets the normal backoff, and the run
+log says so.
+
 ### StepError
 
 ```ts
@@ -2391,8 +2425,8 @@ class StepError extends Error {
 }
 ```
 
-Runmill throws this error into the task body after a step exhausts its retries.
-Catch it to run compensation code. If it remains uncaught, the run fails. The
+Runmill throws this error into the task body after a step exhausts its retries,
+or at once after a `NonRetryableError` or a failure its `retry.onError` refused. Catch it to run compensation code. If it remains uncaught, the run fails. The
 original error is available as `cause`.
 
 ### WaitpointTimeoutError
@@ -2651,6 +2685,7 @@ return decoded values.
 | `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
 | `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
 | `maxDelay` | `DurationInput` | engine default | Backoff cap. |
+| `onError` | `(error: unknown, info: { attempt: number }) => void \| { retry: false } \| { delay: DurationInput }` | none | Decides one failed attempt: nothing for the backoff, `{ retry: false }` to stop (a step fails at once and the body gets its `StepError`; a body failure fails the run), or `{ delay }` for this retry's delay. `maxAttempts` still caps the attempts, and it is not asked once they are spent or about a thrown `NonRetryableError` or `RetryAfterError`. Decided once, on the pass that saw the failure; the decision is stored, so a replay never asks again. Set on a task, it applies to the body and to every step without its own. One that throws gets the backoff, and the run log says so. See [Deciding retries per failure](/docs/concepts/steps-and-waits#deciding-retries-per-failure). |
 
 ### TaskContext
 
@@ -2762,6 +2797,7 @@ type StreamSource =
 | `runmill/node` | Node.js | `serve`, `connect` |
 | `runmill/serve` | Anything with the Fetch API | `createServeHandler` |
 | `runmill/effect` | Wherever `runmill` runs, with `effect` `>=4.1 <5` | Effect v4 tasks, steps, waits, and triggers; see [runmill/effect](/docs/reference/sdk/effect) |
+| `runmill/effect/test` | Vitest under Cloudflare's Workers integration, with `effect` | The test engine as an Effect layer; see [runmill/effect/test](/docs/reference/sdk/effect-test) |
 
 ## serve
 

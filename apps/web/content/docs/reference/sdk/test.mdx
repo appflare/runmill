@@ -144,11 +144,13 @@ class TestEngine {
   trigger<P, O>(handle: TaskHandle<P, O>, payload: P,
     opts?: Omit<TriggerOptions, "env" | "force">): Promise<TestRun<O>>;
   tick<O>(handle: ScheduleHandle<O>): Promise<TestRun<O>>;
+  track<O>(handle: RunHandle<O>): Promise<TestRun<O>>;
   reconcileSchedules(): Promise<void>;
   advance(duration: DurationInput): Promise<void>;
   settle(opts?: { timeoutMs?: number }): Promise<void>;
   completeWaitpoint(tokenId: string, payload: unknown): Promise<void>;
   failStep(stepId: string, opts?: { times?: number; error?: Error }): void;
+  dispose(): void;
 }
 ```
 
@@ -187,6 +189,17 @@ Fires a schedule once with `{ scheduledAt: new Date(engine.now()) }`. This
 explicit tick does not apply the schedule's `enabled` predicate. To test the
 recurrence and predicate, call `reconcileSchedules()` and then `advance()`.
 
+### track
+
+```ts
+track<O>(handle: RunHandle<O>): Promise<TestRun<O>>
+```
+
+Returns a `TestRun` for a run started another way, such as
+`handle.trigger(payload, { env: engine.bindings })` or the `handle` of an
+Effect `Run`. `settle()` refreshes it as it does the runs `trigger()` returns.
+Unlike `trigger()`, it does not evaluate `enabled`: the run already exists.
+
 ### reconcileSchedules
 
 ```ts
@@ -218,7 +231,7 @@ Runs all work eligible at the current virtual time. It advances step retry
 delays, so multiple retry attempts can complete within one call. Sleeps and
 waitpoints remain parked until `advance()` or `completeWaitpoint()` moves them.
 The method stops after the queues have no runnable work or throws if it exceeds
-`timeoutMs`, which defaults to 10,000 milliseconds of real time. It refreshes
+`timeoutMs`, which defaults to 30,000 milliseconds of real time. It refreshes
 every tracked `TestRun` before returning.
 
 ### completeWaitpoint
@@ -248,9 +261,19 @@ await engine.settle(); // advances through both retry delays
 expect(run.step("welcome-email").attempts).toBe(3);
 ```
 
+### dispose
+
+```ts
+dispose(): void
+```
+
+Forgets the step failures `failStep()` injected for this engine. The engine's
+Durable Objects and their storage stay, as the Workers pool keeps them.
+`runmill/effect/test`'s layer calls it when its scope closes.
+
 ## TestRun
 
-`engine.trigger()` and `engine.tick()` return a `TestRun` containing the latest
+`engine.trigger()`, `engine.tick()` and `engine.track()` return a `TestRun` containing the latest
 run snapshot. `settle()` and `result()` refresh that snapshot.
 
 ```ts

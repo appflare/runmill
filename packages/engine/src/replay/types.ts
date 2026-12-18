@@ -101,8 +101,34 @@ export interface RetryOptions {
   backoff?: "exponential" | "fixed";
   minDelay?: DurationInput;
   maxDelay?: DurationInput;
+  /**
+   * Called with what a failed attempt of the step or the task body threw,
+   * and that attempt's number (1 for the first). Return nothing for the
+   * normal backoff, `{ retry: false }` for a failure no retry can fix, or
+   * `{ delay }` to retry after that delay instead of the backoff.
+   *
+   * Not retrying fails a step at once, as an exhausted step does: the body
+   * gets its `StepError` and can catch it, and the run goes on. For a body
+   * failure, it fails the run at once. The budget still caps the attempts.
+   *
+   * It is asked once per failed attempt, on the pass that saw the failure.
+   * What it decided, including when the next attempt runs, is stored with
+   * the step (or the run), so a replay never asks again. Given on a task, it
+   * applies to the body and to every step that has no `onError` of its own.
+   * It is not asked about a thrown `NonRetryableError` or `RetryAfterError`,
+   * which decide by themselves, about failures that never retry
+   * (`AbortRunError`, an uncaught `StepError` or `WaitpointTimeoutError`,
+   * `EngineError`), or once the budget is spent. One that throws, or
+   * returns a delay that is not a valid duration, gets the normal backoff,
+   * and the run log says so.
+   */
+  onError?: (error: unknown, info: { attempt: number }) => RetryDecision | void;
 }
 
+/** What `RetryOptions.onError` decides about a failed attempt. */
+export type RetryDecision = { retry: false } | { delay: DurationInput };
+
+/** The budget of `RetryOptions` with its defaults filled in. `onError` stays with the options. */
 export interface ResolvedRetry {
   maxAttempts: number;
   backoff: "exponential" | "fixed";

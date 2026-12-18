@@ -336,10 +336,14 @@ export const runs = {
       for (const name of knownQueues()) {
         let removed = false;
         for (let shard = 0; shard < queueShardsOf(name) && !removed; shard++) {
-          const stub = ns.get(
-            ns.idFromName(queueShardDOName(envName, name, shard))
-          ) as unknown as QueueCancelStub;
-          removed = await retryDOCall(() => stub.cancelPending(runId));
+          // A fresh stub per attempt: one broken by a reset (a deploy) fails
+          // every call made through it, so retrying on it never recovers.
+          removed = await retryDOCall(() => {
+            const stub = ns.get(
+              ns.idFromName(queueShardDOName(envName, name, shard))
+            ) as unknown as QueueCancelStub;
+            return stub.cancelPending(runId);
+          });
         }
         if (removed) break;
       }

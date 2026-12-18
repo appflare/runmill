@@ -2,6 +2,8 @@ export {
   AbortRunError,
   EngineError,
   EngineFormatError,
+  NonRetryableError,
+  RetryAfterError,
   IndexWindowTooWideError,
   FORMAT_REFUSAL_CODE,
   isFormatRefusal,
@@ -208,6 +210,7 @@ export type {
   SpanEvent,
   StepKind,
   RetryOptions,
+  RetryDecision,
   ResolvedRetry,
   StepOptions,
   StepContext,
@@ -453,6 +456,7 @@ export {
   type RunnerMessage,
 } from "./protocol";
 export {
+  passHoldOf,
   runPass,
   type PassHost,
   type ResidentWaitHost,

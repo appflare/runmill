@@ -16,6 +16,8 @@ import {
   EffectTask, EffectSchedule, Run,
   AbortRun, StepFailed, WaitTimeout, ChildRunFailed, TaskDisabled, PayloadInvalid,
   PayloadTooLarge, QueueUnknown, IdempotencyKeyReserved, RunmillError, RunFailed, ResultTimeout,
+  runs, schedules, waitpoints, queues, batches, bulk, metrics, publicToken, verifyPublicToken,
+  ScheduleNotFound, ReplayPayloadUnavailable,
 } from "runmill/effect";
 ```
 
@@ -44,7 +46,7 @@ type Schema<A> = Schema.Codec<any, any, never, never> & { readonly Type: A };
 ### task
 
 ```ts
-function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = P, AI = A>(
+function task<const Id extends string, P = void, A = unknown, E = unknown, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI>
 ```
@@ -61,7 +63,7 @@ runs as soon as it is defined; to run its body, pass it through
 | `payload` | `Schema<P>` | none | Payload schema. Triggers take its `Type`. The run stores the payload's JSON form and the body gets it decoded on every pass. Without one, the payload type is the `run` parameter's type and the payload is stored through SuperJSON. |
 | `success` | `Schema<A>` | none | Output schema. The run stores the output's JSON form; `triggerAndWait`, `Run.result`, and batch outcomes decode it. |
 | `queue` | `QueueInput` | the task id | As in the core [`TaskDef`](/docs/reference/sdk/runmill#taskdef). |
-| `retry` | `RetryOptions` | engine default | Task-level retry settings. A typed failure of the body is retried under it. |
+| `retry` | `RetryOptions<E>` | engine default | Task-level retry settings. A typed failure of the body is retried under it unless `while` or `until` refuses it, after the delay `delay` gives or the backoff. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | As in the core `TaskDef`. A refused trigger fails with `TaskDisabled`. |
 | `run` | `(payload: P) => Effect.Effect<A, E, R>` | required | The body. It runs from the top on every pass. |
 
@@ -75,16 +77,17 @@ What an uncaught failure of the body becomes:
 
 | Failure | Result |
 | --- | --- |
-| A typed failure | A failed attempt, retried under the task's `retry`, named after the failure's `_tag`. |
+| A typed failure | A failed attempt, retried under the task's `retry`, named after the failure's `_tag`. One the task's `retry.while` or `retry.until` refuses fails the run at once. |
+| `ChildRunFailed` | The run fails at once, with no body retry: the child's outcome is stored, so every attempt would read the same one. |
 | `AbortRun`, failed or died with | The run fails as aborted, with no retries. |
 | An exhausted step's failure, or `WaitTimeout` | The run fails as the engine fails it for core code (`StepError`, `WaitpointTimeoutError`), with no body retry. A restored step failure that is a primitive is the exception: it is a typed failure. |
-| A defect | Thrown to the engine as it is, and retried under the task's `retry`, as a thrown error in core code is. |
+| A defect | Thrown to the engine as it is, and retried under the task's `retry`, as a thrown error in core code is. A `NonRetryableError` fails the run at once, and a `RetryAfterError` sets the retry's delay, as in core. |
 | An output that cannot be stored | The run fails with an `EngineError` that asks for a `success` schema. |
 
 ### EffectTask
 
 ```ts
-class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
+class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
   readonly id: Id;
   readonly handle: TaskHandle<any, any, Id>;
   trigger(payload: P, opts?: TriggerOptions): Effect.Effect<Run<A>, TriggerError, Bindings>;
@@ -93,7 +96,12 @@ class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
 }
 ```
 
-When `P` is `void`, omit the payload argument.
+When `P` is `void`, omit the payload argument. `PI` and `AI` are the
+`Encoded` sides of the `payload` and `success` schemas, `never` without one.
+They type what [the typed client](/docs/guides/effect#the-typed-client)
+sends and gets back: the value's JSON form, with every value whose JSON form
+only its schema knows (a `DateTime`, an `Option`, a `Date`) typed as any JSON
+value; without a schema, `P` and `A` as they are.
 
 - `trigger(payload, opts?)` starts a run without waiting for it. The payload
   is encoded with the `payload` schema first; a payload the schema refuses, or
@@ -141,7 +149,7 @@ without `env`:
 ### schedule
 
 ```ts
-function schedule<const Id extends string, A = unknown, E = never, R = never>(
+function schedule<const Id extends string, A = unknown, E = unknown, R = never>(
   def: ScheduleDef<Id, A, E, R>
 ): EffectSchedule<Id, A, Exclude<R, Provided>>
 ```
@@ -159,7 +167,7 @@ Defines a schedule whose body is an Effect. `EffectSchedule` is an
 | `every` | `DurationLike` | none | Fixed interval, used when `cron` is omitted. |
 | `timezone` | `string` | UTC | IANA timezone for `cron`. |
 | `queue` | `string` | the schedule id | Queue the ticks run on. |
-| `retry` | `RetryOptions` | engine default | Retry settings for each tick's run. |
+| `retry` | `RetryOptions<E>` | engine default | Retry settings for each tick's run, as on `TaskDef`. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | Whether the schedule recurs in an environment. |
 | `success` | `Schema<A>` | none | Output schema. |
 | `run` | `(payload: SchedulePayload) => Effect.Effect<A, E, R>` | required | The body. It gets `{ scheduledAt: Date }`. |
@@ -275,7 +283,10 @@ class Run<A> {
   readonly publicAccessToken: string;
   readonly handle: RunHandle<unknown>;
   publicToken(opts?: { readonly expiresIn?: DurationLike }): Effect.Effect<string, RunmillError>;
+  cancel(): Effect.Effect<boolean, RunmillError>;
   result(opts?: { readonly timeout?: DurationLike }): Effect.Effect<A, RunFailed | ResultTimeout | RunmillError>;
+  readonly changes: Stream.Stream<PublicRun<A>, RunmillError, Bindings>;
+  stream(name: string): Stream.Stream<string, RunmillError, Bindings>;
 }
 ```
 
@@ -288,12 +299,109 @@ What `trigger` succeeds with.
   a trigger made outside a task body. A run triggered inside a body has none,
   and reading it throws; use `publicToken()`.
 - `handle` is the core `RunHandle`, for code that takes one, such as
-  `new TestRun(run.handle)` in `runmill/test`.
+  `engine.track(run.handle)` in `runmill/test`. In a test,
+  [`RunmillTest.track(run)`](/docs/reference/sdk/effect-test#track) wraps the
+  `Run` itself.
+- `cancel()` stops the run before it finishes, as core `runs.cancel` does,
+  and succeeds with `false` when the run had already settled, so repeated
+  calls are safe. Under `layerApp` it goes through the engine's HTTP API and
+  needs the API key. It is not recorded: in a task body, a replay cancels
+  again.
 - `result(opts?)` polls until the run settles, every 25 ms for 30 seconds by
   default, and decodes the output with the task's `success` schema. It fails
   with `RunFailed` for a failed or canceled run and `ResultTimeout` when the
   run has not settled in time. Polling is not durable: in a task body, wait on
   a child with `triggerAndWait`.
+- `changes` streams the run's snapshot (`PublicRun` from `runmill/client`)
+  when it starts and on every change of status or metadata, and ends after
+  the first with a final status. A completed run's output is decoded with the
+  task's `success` schema.
+- `stream(name)` streams the chunks of the run's stream `name`, as stored
+  text, in order and each once. It ends when that stream ends or the run is
+  final; joined after the stream ended, it ends when the run is final.
+
+  Both open the run's WebSocket feed from `Bindings`: through the Durable
+  Object binding under `layerBindings`, and with a token for the run over
+  HTTP under `layerApp` (through `RUNMILL_FETCH` when given, the global
+  `WebSocket` otherwise). They wait for a queued run to start, fail with
+  `RunmillError` on a connection error or a feed that closes before they
+  end, and close the feed when interrupted. See
+  [Watch a run live](/docs/guides/effect#watch-a-run-live).
+
+## Operations
+
+The core namespaces an app calls from its own code, as Effects that read the
+environment from `Bindings`. Each takes the core options without `env` and
+succeeds with what the core returns; see the
+[`runmill` reference](/docs/reference/sdk/runmill) for the options and
+results.
+
+```ts
+const runs: {
+  list(opts?: RunsListOptions): Effect.Effect<RunsPage, RunmillError, Bindings>;
+  get(runId: string): Effect.Effect<RunSnapshot | undefined, RunmillError, Bindings>;
+  trace(runId: string, opts?: { logs?: number }): Effect.Effect<RunTrace | undefined, RunmillError, Bindings>;
+  cancel(runId: string): Effect.Effect<{ canceled: boolean; pending: boolean }, RunmillError, Bindings>;
+  replay(runId: string, opts?: { payload?: unknown }): Effect.Effect<
+    { runId: RunId } | undefined,
+    PayloadInvalid | PayloadTooLarge | ReplayPayloadUnavailable | RunmillError,
+    Bindings
+  >;
+};
+
+const schedules: {
+  create<T extends ScheduleTask>(task: T, opts: ScheduleCreateOptions<PayloadOf<T>>): Effect.Effect<
+    DynamicScheduleDetail<PayloadOf<T>>, PayloadInvalid | PayloadTooLarge | RunmillError, Bindings>;
+  update<T extends ScheduleTask>(task: T, changes: ScheduleChanges<PayloadOf<T>>): Effect.Effect<
+    DynamicScheduleDetail<PayloadOf<T>>, PayloadInvalid | PayloadTooLarge | ScheduleNotFound | RunmillError, Bindings>;
+  get(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<DynamicScheduleDetail | undefined, RunmillError, Bindings>;
+  pause(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<DynamicScheduleDetail | undefined, RunmillError, Bindings>;
+  resume(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<DynamicScheduleDetail | undefined, RunmillError, Bindings>;
+  delete(task: ScheduleTask | string, ref: { id: string }): Effect.Effect<boolean, RunmillError, Bindings>;
+  list(opts?: SchedulesListOptions): Effect.Effect<SchedulesPage, RunmillError, Bindings>;
+};
+
+const waitpoints: { list(opts?: { limit?: number }); get(tokenId: string) };
+const queues: { list(); pause(name: string); resume(name: string) };
+const batches: { list(opts?); get(batchId: BatchId, opts?); outcomes(batchId: BatchId, opts?) };
+const bulk: { replay(target, opts?); cancel(target, opts?); get(bulkId: BulkId, opts?); list(opts?); confirm(bulkId: BulkId); abort(bulkId: BulkId) };
+const metrics: { runs(opts?: { range?: MetricsRange }); queues(opts?: { range?: MetricsRange }) };
+
+function publicToken(scope: PublicScope, opts?: { expiresIn?: DurationLike }): Effect.Effect<string, RunmillError, Bindings>;
+function verifyPublicToken(token: string): Effect.Effect<PublicClaims | undefined, RunmillError, Bindings>;
+
+type ScheduleTask<P = any> = EffectTask<string, P, any, any> | TaskHandle<P, any>;
+```
+
+`waitpoints`, `queues`, `batches`, `bulk` and `metrics` fail with
+`RunmillError` only.
+
+- `schedules.create` and `schedules.update` take `every` as a `DurationLike`.
+  For an Effect task with a `payload` schema, the payload is stored in its
+  JSON form, and every answer carrying a payload decodes it with the schema.
+- `runs.replay`'s `payload` is in the form the run stores: a schema's JSON
+  form, or the value itself without one.
+- `batches.outcomes` gives outputs as stored, not decoded.
+- An argument the core refuses, such as a bad cron or a limit out of range,
+  fails with `RunmillError`.
+- None of these is recorded in a run. Inside a task body, put one in a `step`
+  when its answer decides what the body does next.
+
+Every operation reaches the engine through its Durable Object binding, so it
+needs `layerBindings` or a task body. Under `layerApp` it fails with a
+`RunmillError` saying so: use [`runmill/client`](/docs/reference/sdk/client)
+over HTTP. The exceptions:
+
+- `publicToken` signs the token itself with the binding, and under
+  `layerApp` asks the engine (`POST /api/tokens`), so the token carries the
+  engine's signing key.
+- `verifyPublicToken` checks the signature and expiry with
+  `RUNMILL_SIGNING_KEY`, or else `RUNMILL_API_KEY`, from `Bindings`, and
+  succeeds with `undefined` for a token that does not verify.
+
+Not wrapped, because they belong to the CLI and the dashboard: the
+environment functions (`destroyEnvironment` and its status), `preflight`,
+`batches.kick` and `bulk.kick`.
 
 ## Body operations
 
@@ -336,6 +444,10 @@ Every failed attempt, typed failure or defect, is retried under the step's
 - `AbortRun` in the effect fails the run with no retries; caught, the step
   fails with `AbortRun` on every later pass.
 
+A typed failure that `retry.while` or `retry.until` refuses ends the step at
+once, with the attempts so far, and fails it as an exhausted step's typed
+failure does.
+
 A step fails the run with an `EngineError` when another call with the same id
 is running or waiting its turn in the pass, and when its result cannot be
 stored (no `success` schema and a value SuperJSON would not read back as
@@ -345,7 +457,7 @@ itself).
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `retry` | `RetryOptions` | the task's | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. |
+| `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. Its `while`, `until` and `delay` judge the step's typed failures; the task's never do. |
 | `timeout` | `DurationLike` | none | Time each attempt may take. A longer attempt is interrupted and counts as a defect named `TimeoutError`. |
 | `success` | `Schema<A>` | none | Schema of the result, stored through `Schema.toCodecJson`. It must cover every value the effect can succeed with; one that does not is a compile error. |
 | `error` | `Schema<E>` | none | Schema of the typed failure, stored when the step is exhausted and restored on every later pass. It must cover every failure the effect can fail with. A failure the schema does not encode is restored without it, with a warning in the run log. |
@@ -563,6 +675,27 @@ handler gets the request as the web `Request` it came in as and the Worker's
 WebSocket upgrade keeps its socket. See
 [Serve the dashboard and API from an Effect HTTP app](/docs/guides/effect#serve-the-dashboard-and-api-from-an-effect-http-app).
 
+## Tracing
+
+Runmill makes Effect spans through the `Tracer` in the fiber's context: in a
+body, the one the layer or runtime given to `provide` supplies; outside one,
+the caller's. With only Effect's built-in tracer, it makes none.
+
+| Span | Kind | Attributes |
+| --- | --- | --- |
+| `Runmill.pass <task id>` | consumer | `runmill.run.id`, `runmill.task.id`, `runmill.run.attempt`, `runmill.queue`, `runmill.environment`, `runmill.run.root_id`, `runmill.schedule.id`, `runmill.pass.end` (`suspended`, `canceled`) |
+| `Runmill.step <id>` | internal | `runmill.step.id`, `runmill.step.replayed` |
+| `Runmill.step.attempt <id>` | internal | `runmill.step.id`, `runmill.step.attempt` |
+| `Runmill.sleep`, `Runmill.sleepUntil` | internal | `runmill.wait.kind` (`sleep`), `runmill.wait.id`, `runmill.wait.duration_ms` or `runmill.wait.until`, `runmill.wait.parked` |
+| `Runmill.waitForToken` | internal | `runmill.wait.kind` (`token`), `runmill.wait.id`, `runmill.wait.timeout_ms`, `runmill.wait.parked` |
+| `Runmill.triggerAndWait <task id>` | internal | `runmill.wait.kind` (`child`), `runmill.trigger.task_id`, `runmill.wait.parked` |
+| `Runmill.trigger <task id>` | producer | `runmill.trigger.task_id`, `runmill.trigger.run_id`, `runmill.trigger.deduplicated` |
+
+Each pass is a trace of its own, and the body's spans sit under its pass span.
+A step replayed from storage has `runmill.step.replayed: true` and no attempt
+span. A wait that parks the run, and the pass it ends, end interrupted. See
+[Tracing](/docs/guides/effect#tracing).
+
 ## Errors
 
 Each error is a `Data.TaggedError`, so `Effect.catchTag` matches it by its
@@ -588,18 +721,59 @@ type TriggerError = TaskDisabled | PayloadInvalid | PayloadTooLarge | QueueUnkno
 | `PayloadTooLarge` | `message` | The payload is larger than the deployment can store. |
 | `QueueUnknown` | `message` | A trigger named a queue the deployment does not configure. |
 | `IdempotencyKeyReserved` | `message` | An idempotency key used an engine prefix (`child:`, `sched:`, `task:`). |
+| `ScheduleNotFound` | `message` | `schedules.update` named a dynamic schedule that does not exist. |
+| `ReplayPayloadUnavailable` | `message` | `runs.replay` without a payload could not read the source run's stored payload. |
 | `RunmillError` | `message`, `cause?` | Anything else the core SDK threw: a missing binding, an engine refusal, a network error. |
 | `RunFailed` | `runId`, `status`, `error: ErrorInfo` | `Run.result` read a run that failed or was canceled. |
 | `ResultTimeout` | `runId`, `status` | `Run.result` gave up before the run settled. |
 
-Over HTTP (`layerApp`), a queue the engine does not know and a payload that
-is too large currently fail with `RunmillError` rather than `QueueUnknown`
-and `PayloadTooLarge`.
+Trigger refusals fail with the same tags over HTTP (`layerApp`) as on a
+Worker.
 
 Misuse that no caller can recover from, such as a step inside a step, a
 second step with the same id beside the first, or a value that cannot be
 stored, is a defect: an `EngineError` that fails the run with a message saying
 what to change.
+
+### RetryOptions
+
+```ts
+interface RetryOptions<E = unknown> {
+  maxAttempts?: number;
+  backoff?: "exponential" | "fixed";
+  minDelay?: DurationInput;
+  maxDelay?: DurationInput;
+  while?: (error: E) => boolean;
+  until?: (error: E) => boolean;
+  delay?: (error: E) => DurationLike | undefined;
+}
+```
+
+The budget fields are the core
+[`RetryOptions`](/docs/reference/sdk/runmill#retryoptions). `while` and `until`
+judge a typed failure, as in `Effect.retry`: an attempt is retried while
+`while` returns true and until `until` does. `delay` gives the delay before
+retrying a typed failure in place of the backoff, and `undefined` keeps the
+backoff; `maxAttempts` still caps the attempts. A defect is retried under the
+budget after the backoff, unless it is core's `NonRetryableError` (not
+retried) or `RetryAfterError` (retried after its delay). A typed failure that
+is one of those classes, or has one as its direct `cause` (as
+`Effect.tryPromise`'s `UnknownError` does), decides the same way, before
+`while`, `until` and `delay` are asked. Each function is
+asked once per failed attempt, on the pass that saw the failure, and must be
+synchronous; what it decided, including when the next attempt runs, is stored,
+so a replay never asks again. One that throws, or a `delay` that is not a
+valid duration, gets the normal backoff, and the run log says so.
+
+On a step, `E` is the effect's failure type. On a task whose `run` is an
+`Effect.fn`, TypeScript has not inferred the body's failure type where `retry`
+is typed, so `E` is `unknown` there: annotate the parameter, or test with
+`instanceof`.
+
+There is no `schedule` option: a run keeps only the attempt count, the last
+failure, and when to try again, not the state an Effect `Schedule` decides its
+next delay from. See
+[Which failures are retried](/docs/guides/effect#which-failures-are-retried).
 
 ## Other types
 

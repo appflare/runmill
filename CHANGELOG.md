@@ -71,6 +71,30 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `.env`, the first file that sets one winning, the order in which the Vite
   plugin lets them override each other.
 
+### Retries
+
+- **`NonRetryableError` and `RetryAfterError` decide a retry where the error
+  is thrown.** A `NonRetryableError` thrown in a step fails the step at once,
+  as an exhausted step does: the body gets a catchable `StepError`, and the
+  run goes on. Thrown from the body, it fails the run at once.
+  `RetryAfterError(message, { delay })` retries after `delay` instead of the
+  backoff, such as when a rate limit says when it resets. Both keep their
+  message and `cause`, and are exported from `runmill` beside
+  `AbortRunError`.
+- **`retry.onError` decides a retry for errors from code you don't own.**
+  `onError: (error, { attempt }) => void | { retry: false } | { delay }` on a
+  task or a step's `retry` is asked about each failed attempt. Returning
+  nothing keeps the backoff, `{ retry: false }` stops as `NonRetryableError`
+  does, and `{ delay }` sets this retry's delay. Set on a task, it applies to
+  the body and to every step without its own. A thrown `NonRetryableError` or
+  `RetryAfterError` decides by itself, and `onError` is not asked about it.
+  `maxAttempts` caps every retry either asks for. The decision, including
+  when the next attempt runs, is made on the pass that saw the failure and
+  stored with the step or the run, so a replay never asks again. One that
+  throws, or a delay that is not a valid duration, gets the normal backoff,
+  and the run log says so. It runs where the pass runs, so an app's manifest
+  leaves it out.
+
 ### Effect
 
 - **`runmill/effect` defines, runs and triggers tasks as Effect v4
@@ -93,7 +117,19 @@ dashboard would notice. Internal fixes that change no answer are left out.
   and on every replay: through the step's `error` schema, as it is for a
   primitive or plain array, or structurally (same `_tag`, name, message and
   fields) for an error or plain object. A defect comes back as `StepFailed`.
-  Every failure of a step is retried, typed ones included.
+  Every failure of a step is retried, typed ones included, unless the step's
+  `retry` refuses it.
+- **`retry` takes `while`, `until` and `delay` over the typed failure.** On
+  a step, a typed failure `while` or `until` refuses ends the step at once,
+  as an exhausted one, and the body can catch it; on a task, a body failure
+  they refuse fails the run at once. `delay` gives the delay before retrying
+  one, in place of the backoff. A task's functions never judge a step's
+  failures. Defects are retried under the budget, except that
+  `Effect.die(new NonRetryableError(...))` and
+  `Effect.die(new RetryAfterError(...))` decide as they do in core. An uncaught `ChildRunFailed` now fails the
+  run at once instead of using the body's retry budget, since every attempt
+  would read the same stored outcome. There is no `schedule` option: a run
+  does not keep the state an Effect `Schedule` decides its delays from.
 - **Values are stored through `Schema.toCodecJson` with a schema and
   SuperJSON without one.** A value SuperJSON would not read back as itself,
   such as an `Option`, a `DateTime` or a class instance, fails with a message
@@ -108,9 +144,27 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **The typed client sees Effect tasks.** `createClient<typeof jobs>` reads
   an Effect task's id, payload and output from a structural marker, so a
   module of Effect tasks no longer makes every `client.trigger` a type error.
-  Payload and output are typed by the schema's `Encoded` side, which for
-  `Schema.DateTimeUtc` or `Schema.Option` is not the JSON form the run
-  expects.
+  Payload and output are typed by the JSON form the run stores: a schema's
+  `Encoded` side, with every value whose JSON form only the schema knows (a
+  `Schema.DateTimeUtc`, `Schema.Option` or `Schema.Date` field, say) typed
+  as a JSON value. Passing the `DateTime` or `Option` itself, which passed
+  the type check and then failed the trigger, is now a type error; the ISO
+  string or `{ _tag: "Some", value }` type-checks. A task without a schema
+  is typed by its `run` parameter as before, since SuperJSON carries its
+  `Date`, `Map` and `Set` values. Effect code that can import the tasks can
+  trigger them with `task.trigger` under `layerApp`, which encodes with the
+  schema itself.
+- **`Run.changes` and `Run.stream(name)` watch a run as Effect `Stream`s.**
+  `changes` emits the run's snapshot on every change of status or metadata
+  and ends with the first final one, its output decoded with the `success`
+  schema; `stream(name)` emits the chunks of one of the run's named streams
+  in order, each once, and ends when that stream ends or the run is final.
+  Both need `Bindings`: under `layerBindings` they open the run's feed
+  through the Durable Object binding, under `layerApp` over the engine's
+  WebSocket route with a token for that run. They wait for a queued run to
+  start, and interrupting them closes the feed. A stream joined after it
+  ended ends only when the run is final, since a run's snapshot does not say
+  which of its streams have ended.
 - **`wait.for` and `wait.until` take `{ id }`.** A named sleep is recorded
   under its id instead of its position among the body's sleeps, so sleeps in
   branches that run side by side keep their own wake times. Without an id
@@ -129,13 +183,64 @@ dashboard would notice. Internal fixes that change no answer are left out.
   the executor's own concurrent flag, so an adapter that queues a body's
   operations and hands them over one at a time does not have reordering
   reported as drift.
-- **Known gaps.** Over HTTP (`layerApp`), `QueueUnknown` and
-  `PayloadTooLarge` arrive as `RunmillError`. An uncaught `ChildRunFailed`
-  is retried under the body's budget. On an app host, async finalizers are
-  not awaited after the pass's outcome is returned. A single typed failure
-  cannot be marked non-retryable. An engine deployed before this release
-  drops the stored failure detail, so deploy the engine Worker before apps
-  that use `runmill/effect`.
+- **`runmill/effect/test` tests Effect tasks with Effects.**
+  `RunmillTest.layer(options?)` builds a test engine and provides it, with
+  the `Bindings` that trigger into it; closing its scope forgets the step
+  failures it injected. `settle`, `advance`, `completeWaitpoint` (which
+  encodes with a `schema` when given one) and `failStep` are Effects, and
+  `RunmillTest.track(run)` turns a `Run` into a `TestRun` that `settle`
+  refreshes and whose `result()` decodes with the task's `success` schema.
+  The engine's virtual clock is separate from Effect's `TestClock`, and
+  these helpers must not run under one. `@effect/vitest` for Effect 4.1
+  needs Vitest 5, which `@cloudflare/vitest-pool-workers` does not support,
+  so it is not tested. `runmill/test` still does not import `effect`.
+- **`engine.track(handle)` in `runmill/test`.** It returns a `TestRun`, which
+  `settle` refreshes, for a run started without `engine.trigger`. A `TestRun`
+  built with `new TestRun(handle)` is still not refreshed. `engine.dispose()`
+  forgets the step failures the engine injected.
+- **The operations an app calls are Effects.** `Runmill.runs`,
+  `schedules`, `waitpoints`, `queues`, `batches`, `bulk` and `metrics` wrap
+  the core namespaces of the same names, and `Runmill.publicToken` and
+  `verifyPublicToken` the core functions. Each reads the environment from
+  `Bindings` and fails with a tagged error: the new `ScheduleNotFound` and
+  `ReplayPayloadUnavailable`, `PayloadInvalid` and `PayloadTooLarge`, or
+  `RunmillError`. A dynamic schedule of an Effect task stores its payload in
+  the schema's JSON form and reads it back decoded. They need the Durable
+  Object binding (`layerBindings` or a task body); under `layerApp` they fail
+  saying so, except `publicToken`, which asks the engine to mint, and
+  `verifyPublicToken`. Environment destroy, `preflight` and the `kick`
+  calls are left to the CLI and the dashboard.
+- **`Run.cancel()` stops a triggered run**, under `layerBindings` and
+  `layerApp` alike, with `false` when it had already settled. The core
+  `RunHandle` has `cancel()` too.
+- **A trigger over HTTP keeps its typed refusal.** The trigger route answers
+  an unknown queue with `code: "queue_unknown"`, and the SDK's HTTP path
+  throws `EngineQueueUnknownError` for it and `PayloadTooLargeError` for a
+  413, so `layerApp` fails with `QueueUnknown` and `PayloadTooLarge` as a
+  Worker does.
+- **Effect tasks are traced through the app's `Tracer`.** Every pass, step
+  call, step attempt, wait, `trigger` and `triggerAndWait` makes an Effect
+  span (`Runmill.pass <task id>`, `Runmill.step <id>`,
+  `Runmill.step.attempt <id>`, `Runmill.sleep`, ...) with the run, task,
+  attempt, step and wait as `runmill.*` attributes, through the tracer the
+  layer or runtime given to `provide` supplies, such as `OtlpTracer.layer`. A
+  step whose result comes from storage has `runmill.step.replayed: true` and
+  no attempt span; a wait that parks the run ends interrupted with
+  `runmill.wait.parked: true`. Each pass is a trace of its own: a run does
+  not carry the trace of the code that triggered it, whose trigger span
+  records the run id instead. With only Effect's built-in tracer no spans
+  are made.
+- **On an app host, a pass's outcome waits for the pass scope to close.**
+  With `runmill/serve`, `next`, `node` or a connected runner, an Effect pass
+  that parks the run sends its outcome once its asynchronous finalizers
+  (a layer's release, an exporter's flush) are done, so a serverless host
+  does not freeze them and the next pass does not start beside them. A
+  finalizer still running after 10 seconds, or within a second of the
+  invocation's deadline, no longer holds it, and the run log says so. The
+  engine's `passHoldOf(ctx)` is how an adapter holds an app pass's outcome.
+- **Known gaps.** An engine deployed before this release drops the stored
+  failure detail, so deploy the engine Worker before apps that use
+  `runmill/effect`.
 
 ### Alchemy
 

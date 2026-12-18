@@ -19,6 +19,7 @@ import { type RunId,
   type TriggeredChild,
   engineWorkOf,
   engineLinkOf,
+  PayloadTooLargeError,
 } from "@runmill/engine";
 import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
@@ -26,6 +27,7 @@ import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo
 import { sdkConfig } from "./config";
 import { mintPublicToken, publicToken, signingSecretOrFallback } from "./public-tokens";
 import { QueueHandle, queueNameOf, queueShardsOf, type QueueInput } from "./queue";
+import { runs } from "./runs";
 import type { StandardSchemaV1 } from "./types/standard-schema";
 
 export class TaskDisabledError extends Error {
@@ -218,6 +220,7 @@ interface RunStub {
 export interface RunBackend {
   state(): Promise<RunSnapshot>;
   token(expiresIn?: DurationInput): Promise<string>;
+  cancel(): Promise<boolean>;
 }
 
 function doBackend(
@@ -230,6 +233,7 @@ function doBackend(
   return {
     state: () => stub().getState(),
     token: (expiresIn) => publicToken({ run: runId }, { expiresIn, env: vars }),
+    cancel: async () => (await runs.cancel(runId, { env: vars })).canceled,
   };
 }
 
@@ -256,6 +260,17 @@ function httpBackend(app: AppConfig, runId: RunId): RunBackend {
       const ctx = currentTaskContext();
       const work = ctx ? engineWorkOf(ctx) : undefined;
       return work ? work(mint) : mint();
+    },
+    cancel: async () => {
+      const cancel = async () => {
+        const res = await engineFetch(app, `/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+        if (!res.ok) throw await engineError(res, `canceling run ${runId}`);
+        return ((await res.json()) as { canceled: boolean }).canceled;
+      };
+      // Engine work in a run body, as a token mint over HTTP is.
+      const ctx = currentTaskContext();
+      const work = ctx ? engineWorkOf(ctx) : undefined;
+      return work ? work(cancel) : cancel();
     },
   };
 }
@@ -326,6 +341,15 @@ export class RunHandle<O = unknown> {
 
   async state(): Promise<RunSnapshot> {
     return this.#backend.state();
+  }
+
+  /**
+   * Stop the run before it finishes, as `runs.cancel` does: `false` when it
+   * had already reached a terminal state, so repeated calls are safe. From an
+   * app it goes through the engine's HTTP API, which takes the API key.
+   */
+  async cancel(): Promise<boolean> {
+    return this.#backend.cancel();
   }
 
   /**
@@ -715,7 +739,7 @@ export class TaskHandle<P, O, Id extends string = string> {
       }),
     });
     if (!res.ok) {
-      let body: { error?: string; issues?: ReadonlyArray<StandardSchemaV1.Issue> } = {};
+      let body: { error?: string; code?: string; issues?: ReadonlyArray<StandardSchemaV1.Issue> } = {};
       try {
         body = (await res.json()) as typeof body;
       } catch {
@@ -723,6 +747,11 @@ export class TaskHandle<P, O, Id extends string = string> {
       }
       if (res.status === 403) throw new TaskDisabledError(body.error ?? `task "${this.id}" is disabled`);
       if (res.status === 400 && body.issues) throw new PayloadValidationError(this.id, body.issues);
+      if (res.status === 413) throw new PayloadTooLargeError(body.error ?? `the payload of "${this.id}" is too large`);
+      if (res.status === 400 && body.code === "queue_unknown") {
+        const queue = opts.queue === undefined ? undefined : typeof opts.queue === "string" ? opts.queue : opts.queue.name;
+        throw new EngineQueueUnknownError(this.id, queue ?? queueNameOf(this.def.queue, this.id));
+      }
       throw new Error(`trigger "${this.id}" failed (${res.status}): ${body.error ?? res.statusText}`);
     }
     const body = (await res.json()) as { runId: RunId; deduplicated: boolean; token: string };

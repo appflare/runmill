@@ -15,10 +15,10 @@ import {
   EngineError,
   errorDetailOf,
   MAX_ERROR_DETAIL,
+  passHoldOf,
   StepError,
   WaitpointTimeoutError,
   withErrorDetail,
-  type RetryOptions,
   type StepContext,
 } from "@runmill/engine";
 import { wait as coreWait, type WaitToken } from "../ambient";
@@ -29,6 +29,7 @@ import {
   bodyState,
   decodeStored,
   encodeOutput,
+  endedOrCanceled,
   engineCall,
   engineErrors,
   errorOfCause,
@@ -37,11 +38,18 @@ import {
   typedFailureError,
 } from "./pass";
 import { Bindings, CurrentRun, currentRunOf, PassStateKey, type PassState } from "./services";
+import { stepRetry, type RetryOptions } from "./retry";
+import { defined, span } from "./tracing";
 
 /** Options of `step`. */
 export interface StepOptions<A = unknown, E = unknown> {
-  /** The step's retry budget, over the task's. Every failed attempt counts, typed or defect. */
-  readonly retry?: RetryOptions | undefined;
+  /**
+   * The step's retry budget, over the task's. Every failed attempt counts,
+   * typed or defect. `while`, `until` and `delay` judge a typed failure: one
+   * they do not retry ends the step at once, as an exhausted step does (see
+   * `RetryOptions`).
+   */
+  readonly retry?: RetryOptions<E> | undefined;
   /**
    * Time each attempt may take. An attempt that runs longer is interrupted,
    * which counts as a failed attempt (a defect, so an exhausted step fails
@@ -131,20 +139,42 @@ class StepTimeoutError extends Error {
  * when the attempt ends.
  *
  * `AbortRun` (`Runmill.abort`) inside the effect fails the run with no
- * retries; the step fails with `AbortRun`, on replay too.
+ * retries; the step fails with `AbortRun`, on replay too. A typed failure
+ * the step's `retry.while` or `retry.until` refuses, or a
+ * `NonRetryableError` defect, ends the step at once, as an exhausted one,
+ * and the body can catch it.
  */
 export const step = <A, E = never, R = never, SA = A, SE = E>(
   id: string,
   effect: StepEffect<A, E, R>,
   options: StepOptions<SA, SE> & Covers<A, SA, "success"> & Covers<E, SE, "error"> = {} as never
 ): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
+  Effect.suspend(() => {
+    // Whether an attempt ran on this pass: without one, the result came from storage.
+    const attempted = { ran: false };
+    return span(`Runmill.step ${id}`, { "runmill.step.id": id }, stepCall<A, E, R>(id, effect, options, attempted), {
+      end: () => ({ "runmill.step.replayed": !attempted.ran }),
+    });
+  });
+
+/** `step`, noting in `attempted` whether an attempt ran on this pass. */
+const stepCall = <A, E, R>(
+  id: string,
+  effect: StepEffect<A, E, R>,
+  options: StepOptions<any, any>,
+  attempted: { ran: boolean }
+): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
   Effect.flatMap(bodyState(`Runmill.step("${id}")`), (state) =>
     Effect.flatMap(Effect.context<Exclude<R, Scope.Scope>>(), (context) => {
       const opts = options as StepOptions;
-      const callback = attemptCallback(state, id, effect as StepEffect<unknown, unknown, never>, opts, context);
+      const attempt = attemptCallback(state, id, effect as StepEffect<unknown, unknown, never>, opts, context);
+      const callback = (info: StepContext) => {
+        attempted.ran = true;
+        return attempt(info);
+      };
       const run = async (): Promise<StepOutcome> => {
         try {
-          const value = await state.body.step.do(id, { retry: opts.retry }, callback);
+          const value = await state.body.step.do(id, { retry: stepRetry(opts.retry) }, callback);
           return { type: "ok", value };
         } catch (err) {
           if (err instanceof AbortRunError) return { type: "abort", message: err.message };
@@ -205,6 +235,7 @@ function attemptCallback(
         orElse: () => Effect.die(new StepTimeoutError(`step "${id}" attempt ${info.attempt} timed out after ${ms} ms`)),
       });
     }
+    attempt = span(`Runmill.step.attempt ${id}`, { "runmill.step.id": id, "runmill.step.attempt": info.attempt }, attempt);
     const program = attempt.pipe(
       Effect.provideService(Scope.Scope, scope),
       Effect.onExit((exit) => Scope.close(scope, exit)),
@@ -212,6 +243,7 @@ function attemptCallback(
     );
     const fiber = Effect.runForkWith(context)(program);
     const unsubscribe = interruptOnPassOver(fiber, state.passEnd, state.cancel);
+    passHoldOf(state.body)?.(new Promise<void>((done) => fiber.addObserver(() => done())));
     return new Promise<unknown>((resolve, reject) => {
       fiber.addObserver((exit) => {
         unsubscribe();
@@ -395,7 +427,9 @@ export const sleep = (duration: DurationLike, options: SleepOptions = {}): Effec
           `Runmill.sleep${options.id === undefined ? "" : ` "${options.id}"`}`,
           () => state.body.wait.for(ms, { id: options.id }),
           waitIdentity("sleep", "Runmill.sleep", options.id, `Runmill.sleep("7 days", { id: "remind-customer" })`)
-        ).pipe(Effect.orDie, Effect.asVoid)
+        ).pipe(Effect.orDie, Effect.asVoid, (call) =>
+          waitSpan(state, "Runmill.sleep", { "runmill.wait.kind": "sleep", "runmill.wait.id": options.id, "runmill.wait.duration_ms": ms }, call)
+        )
     )
   );
 
@@ -407,8 +441,24 @@ export const sleepUntil = (at: Date | DateTime.DateTime, options: SleepOptions =
       `Runmill.sleepUntil${options.id === undefined ? "" : ` "${options.id}"`}`,
       () => state.body.wait.until(toDate(at), { id: options.id }),
       waitIdentity("sleep", "Runmill.sleepUntil", options.id, `Runmill.sleepUntil(deadline, { id: "renewal-deadline" })`)
-    ).pipe(Effect.orDie, Effect.asVoid)
+    ).pipe(Effect.orDie, Effect.asVoid, (call) =>
+      waitSpan(state, "Runmill.sleepUntil", { "runmill.wait.kind": "sleep", "runmill.wait.id": options.id, "runmill.wait.until": toDate(at).toISOString() }, call)
+    )
   );
+
+/**
+ * The span of a wait (a sleep, a token wait, `triggerAndWait`). One that
+ * parks the run ends interrupted, with `runmill.wait.parked` set.
+ */
+export const waitSpan = <A, E, R>(
+  state: PassState,
+  name: string,
+  attributes: Record<string, unknown>,
+  effect: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> =>
+  span(name, defined(attributes), effect, {
+    end: (exit) => (Exit.hasInterrupts(exit) && endedOrCanceled(state) ? { "runmill.wait.parked": true } : undefined),
+  });
 
 /**
  * How `engineCall` guards a wait: one with an id may not run beside another
@@ -463,7 +513,9 @@ export const waitForToken = <A = unknown>(
         engineErrors.set(timedOut, err);
         return Effect.fail(timedOut);
       }),
-      Effect.flatMap((value) => decodeStored(`the completion of token "${options.id ?? "(generated)"}"`, options.success, value) as Effect.Effect<A>)
+      Effect.flatMap((value) => decodeStored(`the completion of token "${options.id ?? "(generated)"}"`, options.success, value) as Effect.Effect<A>),
+      (call) =>
+        waitSpan(state, "Runmill.waitForToken", { "runmill.wait.kind": "token", "runmill.wait.id": options.id, "runmill.wait.timeout_ms": timeout }, call)
     );
   });
 

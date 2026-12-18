@@ -59,6 +59,29 @@ identified by its task and payload (or its `idempotencyKey`), not by its
 order. See also
 [Where order matching stops](/docs/concepts/child-runs#where-order-matching-stops).
 
+## Retries
+
+Trigger.dev retries the whole attempt; Runmill retries the step that failed,
+and the body only for a failure outside a step
+([Errors & Retrying](https://trigger.dev/docs/errors-retrying)).
+
+| Trigger.dev | Runmill |
+| --- | --- |
+| `throw new AbortTaskRunError(message)` | `throw new AbortRunError(message)`: the run fails, with no step or body retry |
+| `catchError` (or `handleError`) | `retry: { onError: (error, { attempt }) => ... }` on the task, or on a step's `retry` for that step. Set on the task, it judges the body's failures and each step's without its own |
+| `catchError` returning `{ skipRetrying: true }` | `onError` returning `{ retry: false }`: a step fails at once and the body can catch its `StepError`; a body failure fails the run |
+| `catchError` returning `{ retryDelayInMs }` | `onError` returning `{ delay: ms }`, or a duration such as `"30s"` |
+| `catchError` returning `{ retryAt }` | `onError` returning `{ delay: retryAt.getTime() - Date.now() }` |
+| `catchError` returning nothing | `onError` returning nothing: the normal backoff |
+| None | `throw new NonRetryableError(message)` where the error happens: a step fails at once and the body can catch its `StepError`; from the body, the run fails |
+| None | `throw new RetryAfterError(message, { delay })`: retry after `delay` instead of the backoff, under `maxAttempts` |
+| `retry.onThrow(fn, { maxAttempts })` | `step.do(id, { retry: { maxAttempts } }, fn)` |
+
+`maxAttempts` caps every retry `onError` or `RetryAfterError` asks for, and a
+thrown `NonRetryableError` or `RetryAfterError` decides by itself: `onError`
+is not asked about it. See
+[Deciding retries per failure](/docs/concepts/steps-and-waits#deciding-retries-per-failure).
+
 ## Batches
 
 ```ts

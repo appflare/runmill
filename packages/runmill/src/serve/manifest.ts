@@ -3,7 +3,14 @@
  * same task handles the Worker would register, so a task moves between the
  * two by moving its import.
  */
-import { EngineError, type AppManifest, type AppTaskManifest, type QueueConfig, parseDuration } from "@runmill/engine";
+import {
+  EngineError,
+  type AppManifest,
+  type AppTaskManifest,
+  type QueueConfig,
+  type RetryOptions,
+  parseDuration,
+} from "@runmill/engine";
 import { queueNameOf, queueSettingsOf, resolveQueueSettings, sameRateLimit } from "../queue";
 import { ScheduleHandle } from "../schedule";
 import { TaskHandle } from "../task";
@@ -20,6 +27,16 @@ export function collectTasks(input: unknown): Array<TaskHandle<any, any>> {
     handles.push(value);
   }
   return handles;
+}
+
+/**
+ * The budget of a task's retry options, for the engine: `onError` runs
+ * in the app's pass, and a `retry` that held only it is none.
+ */
+function retryBudget(retry: RetryOptions | undefined): RetryOptions | undefined {
+  if (retry === undefined) return undefined;
+  const { onError: _onError, ...budget } = retry;
+  return Object.keys(budget).length > 0 ? budget : undefined;
 }
 
 export function buildManifest(
@@ -52,7 +69,7 @@ export function buildManifest(
       kind: handle instanceof ScheduleHandle ? "schedule" : "task",
       queue,
       queueConfig: Object.keys(declared).length > 0 ? declared : undefined,
-      retry: handle.def.retry,
+      retry: retryBudget(handle.def.retry),
       hasSchema: handle.def.schema !== undefined,
     };
     if (handle instanceof ScheduleHandle) {

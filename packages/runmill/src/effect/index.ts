@@ -92,6 +92,12 @@
  * `bigint`, and a value holding a class instance fails with a message that
  * asks for a schema.
  *
+ * **Spans go through the app's `Tracer`.** Each pass, step call, step
+ * attempt, wait and trigger makes a span through the tracer the layer or
+ * runtime given to `provide` supplies (an OTLP tracer layer, say). A step
+ * replayed from storage has `runmill.step.replayed` set and no attempt span.
+ * With only Effect's built-in tracer no spans are made.
+ *
  * Every fiber of a pass runs on a scheduler that dispatches through
  * microtasks, so the engine sees a body that forks and joins fibers between
  * its calls as one that does one thing at a time.
@@ -105,9 +111,11 @@ export {
   PayloadInvalid,
   PayloadTooLarge,
   QueueUnknown,
+  ReplayPayloadUnavailable,
   ResultTimeout,
   RunFailed,
   RunmillError,
+  ScheduleNotFound,
   StepFailed,
   TaskDisabled,
   WaitTimeout,
@@ -116,6 +124,20 @@ export {
 } from "./errors";
 export { Bindings, CurrentRun, layerApp, layerBindings, type BindingsShape, type CurrentRunShape } from "./services";
 export { mount, type RunmillHttpHandler } from "./http";
+export {
+  batches,
+  bulk,
+  metrics,
+  publicToken,
+  queues,
+  runs,
+  schedules,
+  verifyPublicToken,
+  waitpoints,
+  type ScheduleChanges,
+  type ScheduleCreateOptions,
+  type ScheduleTask,
+} from "./operations";
 export {
   abort,
   completeToken,
@@ -153,5 +175,6 @@ export {
   type TriggerOptions,
 } from "./task";
 export type { DurationLike } from "./codec";
+export type { RetryOptions } from "./retry";
 export type { WaitToken } from "../ambient";
 export type { SchedulePayload } from "../schedule";

@@ -112,7 +112,7 @@ describe("onboarding drip", () => {
 
 After each action, call `settle()` before asserting. It drives every queue until
 no work can run at the current virtual time. The default real-time timeout is
-10 seconds and `{ timeoutMs }` overrides it. `settle()` advances step retry
+30 seconds and `{ timeoutMs }` overrides it. `settle()` advances step retry
 delays, but it does not advance sleeps or complete waitpoints. Use `advance()`
 and `completeWaitpoint()` for those.
 
@@ -148,6 +148,9 @@ const engine = await createTestEngine({
   expect(run.step("welcome-email").attempts).toBe(3);
   ```
 
+- **`engine.track(runHandle)`.** Returns a `TestRun` for a run started some
+  other way, such as `handle.trigger(payload, { env: engine.bindings })`, so
+  that `settle()` refreshes it too.
 - **`engine.tick(scheduleHandle)`.** Fires a schedule once at the current
   virtual time without applying its `enabled` predicate.
 - **`engine.reconcileSchedules()`.** Arms schedule recurrences for the test
@@ -162,7 +165,8 @@ override it.
 
 ## `TestRun`
 
-`trigger()` and `tick()` return a `TestRun`. Each `settle()` refreshes it.
+`trigger()`, `tick()` and `track()` return a `TestRun`. Each `settle()`
+refreshes it.
 
 - `run.status` is `"queued"` before dispatch and then reports the engine status:
   `running`, `waiting`, `completed`, `failed`, `canceled`, or `pending-version`.
@@ -173,3 +177,10 @@ override it.
   was canceled.
 - `run.runId` and `run.taskId` identify the run and task. `run.refresh()`
   fetches the current snapshot.
+
+## Effect tasks
+
+Tasks written with `runmill/effect` have Effect-shaped helpers in
+`runmill/effect/test`: the engine as a layer, `settle`, `advance` and
+`completeWaitpoint` as Effects, and a `TestRun` whose `result()` decodes with
+the task's schema. See [Test in the Effect guide](/docs/guides/effect#test).

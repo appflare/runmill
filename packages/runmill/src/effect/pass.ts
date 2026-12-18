@@ -17,12 +17,14 @@ import {
   engineWorkOf,
   markConcurrentOf,
   passEndOf,
+  passHoldOf,
   type LoggerApi,
   type TaskContext,
 } from "@runmill/engine";
 import { AbortRun, errorInfoOf } from "./errors";
 import { decodeJson, encodeJson, unserializablePart, type AnySchema } from "./codec";
 import { Bindings, CurrentRun, currentRunOf, PassLock, PassStateKey, type PassState } from "./services";
+import { defined, span } from "./tracing";
 
 /**
  * The scheduler every fiber of a pass runs on: it dispatches through
@@ -413,7 +415,7 @@ export function runBody(def: BodyDef, source: ServiceSource) {
         const existing = yield* Effect.provideContext(Logger.CurrentLoggers, services);
         const loggers = new Set([...existing].filter((l) => l !== Logger.defaultLogger));
         loggers.add(runLogger(ctx.logger));
-        return yield* Effect.suspend(() => def.run(input)).pipe(
+        return yield* passSpan(ctx, passEnd, cancel, Effect.suspend(() => def.run(input))).pipe(
           Effect.provideService(CurrentRun, currentRunOf(state)),
           Effect.provideService(Bindings, bindings),
           Effect.provideService(Logger.CurrentLoggers, loggers),
@@ -424,6 +426,8 @@ export function runBody(def: BodyDef, source: ServiceSource) {
 
     const fiber = Effect.runFork(program, { scheduler: passScheduler() });
     const unsubscribe = interruptOnPassOver(fiber, passEnd, cancel);
+    // On an app host, the outcome waits for the pass scope to close.
+    passHoldOf(ctx)?.(new Promise<void>((done) => fiber.addObserver(() => done())));
     return new Promise<unknown>((resolve, reject) => {
       fiber.addObserver((exit) => {
         unsubscribe();
@@ -439,6 +443,40 @@ export function runBody(def: BodyDef, source: ServiceSource) {
 const NEVER = Symbol("never");
 
 /**
+ * The span of one pass of the body. A pass the run parked or a cancel
+ * stopped ends interrupted, with `runmill.pass.end` saying which.
+ */
+function passSpan<A, E, R>(
+  ctx: TaskContext,
+  passEnd: AbortSignal | undefined,
+  cancel: AbortSignal | undefined,
+  body: Effect.Effect<A, E, R>
+): Effect.Effect<A, E, R> {
+  return span(
+    `Runmill.pass ${ctx.run.taskId}`,
+    defined({
+      "runmill.run.id": ctx.run.id,
+      "runmill.task.id": ctx.run.taskId,
+      "runmill.run.attempt": ctx.run.attempt,
+      "runmill.queue": ctx.run.queue,
+      "runmill.environment": ctx.environment.name,
+      "runmill.run.root_id": ctx.run.rootId,
+      "runmill.schedule.id": ctx.schedule?.id,
+    }),
+    body,
+    {
+      kind: "consumer",
+      end: (exit) => {
+        if (!Exit.hasInterrupts(exit)) return undefined;
+        if (cancel?.aborted) return { "runmill.pass.end": "canceled" };
+        if (passEnd?.aborted) return { "runmill.pass.end": "suspended" };
+        return undefined;
+      },
+    }
+  );
+}
+
+/**
  * What a body's `Exit` becomes for the engine.
  *
  * - Success: the output, encoded with `success` when the task has one.
@@ -448,7 +486,8 @@ const NEVER = Symbol("never");
  *   timeout): that error, which fails the run without a body retry.
  * - `EngineError` defects: as they are.
  * - Any other typed failure: an `Error` named after its `_tag`, which the
- *   engine retries under the task's budget. Other defects: as they are.
+ *   engine retries under the task's budget unless the task's `retry`
+ *   refuses it (see `bodyRetry`). Other defects: as they are.
  * - Interrupted because the pass is over: nothing. The engine has moved on,
  *   and a body that settles after its pass suspended draws a warning.
  *   Because the run was canceled: an error, which a canceled run ignores.
@@ -491,18 +530,36 @@ export function errorOfCause(cause: Cause.Cause<unknown>): Error | undefined {
     }
     if (Cause.isDieReason(reason)) {
       const d = reason.defect;
-      return d instanceof Error ? d : typedFailureError(d);
+      return d instanceof Error ? d : typedFailureError(d, false);
     }
   }
   return undefined;
 }
 
-/** A typed failure as an `Error` the engine stores: named after its tag. */
-export function typedFailureError(e: unknown): Error {
+/**
+ * A typed failure as an `Error` the engine stores: named after its tag. A
+ * defect that is no `Error` is made into one the same way, with `typed`
+ * false.
+ */
+export function typedFailureError(e: unknown, typed = true): Error {
   const info = errorInfoOf(e);
   const err = new Error(info.message, { cause: e });
   err.name = info.name;
+  if (typed) typedFailures.set(err, e);
   return err;
+}
+
+/** The typed failure each error `typedFailureError` made for one stands for. */
+const typedFailures = new WeakMap<Error, unknown>();
+
+/**
+ * The typed failure `err` stands for, when `typedFailureError` made it for
+ * one, so a retry predicate is asked about the failure itself. A defect
+ * gives none.
+ */
+export function typedFailureOf(err: unknown): { readonly failure: unknown } | undefined {
+  if (!(err instanceof Error) || !typedFailures.has(err)) return undefined;
+  return { failure: typedFailures.get(err) };
 }
 
 /**

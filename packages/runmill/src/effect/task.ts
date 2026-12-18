@@ -8,13 +8,13 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import type * as Stream from "effect/Stream";
 import superjson from "superjson";
 import {
   EngineError,
   type BatchMemberOptions,
   type BatchOutcomeQuery,
   type BatchTriggerResult,
-  type RetryOptions,
   type RunSnapshot,
   type TaskContext,
 } from "@runmill/engine";
@@ -22,6 +22,7 @@ import { batch as coreBatch } from "../ambient";
 import { withRunmill, withTaskContext } from "../context";
 import type { EnvInfo } from "../env";
 import type { QueueInput } from "../queue";
+import type { PublicRun } from "../client/subscriptions";
 import { ScheduleHandle, type SchedulePayload } from "../schedule";
 import {
   TaskHandle,
@@ -41,9 +42,13 @@ import {
   triggerErrorOf,
   type TriggerError,
 } from "./errors";
-import { runmillError, wrapWaitUntil, type Schema } from "./ops";
+import { runmillError, waitSpan, wrapWaitUntil, type Schema } from "./ops";
+import { changes as runChanges, namedStream } from "./realtime";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
 import { Bindings, CurrentRun, PassStateKey } from "./services";
+import { bodyRetry, type RetryOptions } from "./retry";
+import { span } from "./tracing";
+import type { ClientForm } from "./wire";
 
 /** What Runmill provides a task body itself: it needs no layer for these. */
 export type Provided = CurrentRun | Bindings | Scope.Scope;
@@ -77,7 +82,12 @@ export interface TaskDef<Id extends string, P, A, E, R, PI = P, AI = A> {
    */
   readonly success?: (Schema<A> & { readonly Encoded: AI }) | undefined;
   readonly queue?: QueueInput | undefined;
-  readonly retry?: RetryOptions | undefined;
+  /**
+   * The body's retry budget, which steps inherit. `while`, `until` and
+   * `delay` judge the body's typed failures (see `RetryOptions`); an uncaught
+   * `ChildRunFailed` is never retried.
+   */
+  readonly retry?: RetryOptions<E> | undefined;
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   /**
    * The body. It runs from the top on every pass; `Runmill.step` results
@@ -95,7 +105,7 @@ export interface ScheduleDef<Id extends string, A, E, R> {
   readonly every?: DurationLike | undefined;
   readonly timezone?: string | undefined;
   readonly queue?: string | undefined;
-  readonly retry?: RetryOptions | undefined;
+  readonly retry?: RetryOptions<E> | undefined;
   /** Schedules recur in every environment unless this says otherwise. */
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   readonly success?: Schema<A> | undefined;
@@ -119,18 +129,22 @@ const toHandle = Symbol.for("runmill/effect/toHandle");
  *
  * `R` is the services the body needs beyond what Runmill provides.
  */
-export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
+export class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
   /** Type only: the services the body requires. */
   declare readonly "~services": R;
   /** Type only: the payload and output types. */
   declare readonly "~types": { readonly payload: P; readonly success: A };
   /**
    * Type only: what the typed HTTP client (`createClient<typeof tasks>`)
-   * sends and gets back, which is what the run stores: a schema's encoded
-   * form, or the value itself without one. A structural marker, so the
-   * client's types need nothing from Effect.
+   * sends and gets back, which is what the run stores: a schema's JSON
+   * form, or the value itself without one (see `ClientForm`). A structural
+   * marker, so the client's types need nothing from Effect.
    */
-  declare readonly "~client": { readonly id: Id; readonly payload: PI; readonly output: AI };
+  declare readonly "~client": {
+    readonly id: Id;
+    readonly payload: ClientForm<P, PI>;
+    readonly output: ClientForm<A, AI>;
+  };
 
   readonly handle: TaskHandle<any, any, Id>;
   readonly body: BodyDef;
@@ -168,7 +182,15 @@ export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
             );
           return settle(ctx ? withTaskContext(ctx, call) : call()).pipe(
             Effect.catch(failTrigger),
-            Effect.map((handle) => new Run<A>(handle, this.body.success, ctx))
+            Effect.map((handle) => new Run<A>(handle, this.body.success, ctx)),
+            (trigger) =>
+              span(`Runmill.trigger ${this.id}`, { "runmill.trigger.task_id": this.id }, trigger, {
+                kind: "producer",
+                end: (exit) =>
+                  exit._tag === "Success"
+                    ? { "runmill.trigger.run_id": exit.value.runId, "runmill.trigger.deduplicated": exit.value.deduplicated }
+                    : undefined,
+              })
           );
         })
       )
@@ -202,7 +224,9 @@ export class EffectTask<Id extends string, P, A, R, PI = P, AI = A> {
             outcome.ok
               ? (decodeStored(`the output of a "${this.id}" child`, this.body.success, outcome.output) as Effect.Effect<A>)
               : Effect.fail(new ChildRunFailed({ taskId: this.id, error: outcome.error }))
-          )
+          ),
+          (call) =>
+            waitSpan(state, `Runmill.triggerAndWait ${this.id}`, { "runmill.wait.kind": "child", "runmill.trigger.task_id": this.id }, call)
         )
       )
     );
@@ -255,14 +279,14 @@ const unprovided = (id: string) => (): never => {
  * });
  * ```
  */
-export function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = P, AI = A>(
+export function task<const Id extends string, P = void, A = unknown, E = unknown, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI> {
   const body: BodyDef = { id: def.id, payload: def.payload, success: def.success, run: def.run };
   const handle = new TaskHandle<any, any, Id>({
     id: def.id,
     queue: def.queue,
-    retry: def.retry,
+    retry: bodyRetry(def.retry),
     enabled: def.enabled,
     schema: def.payload === undefined ? undefined : payloadStandardSchema(def.payload),
     run: unprovided(def.id),
@@ -271,7 +295,7 @@ export function task<const Id extends string, P = void, A = unknown, E = never, 
 }
 
 /** Define a schedule whose body is an Effect. It gets `{ scheduledAt }`. */
-export function schedule<const Id extends string, A = unknown, E = never, R = never>(
+export function schedule<const Id extends string, A = unknown, E = unknown, R = never>(
   def: ScheduleDef<Id, A, E, R>
 ): EffectSchedule<Id, A, Exclude<R, Provided>> {
   const body: BodyDef = { id: def.id, payload: undefined, success: def.success, run: def.run };
@@ -281,7 +305,7 @@ export function schedule<const Id extends string, A = unknown, E = never, R = ne
     every: def.every === undefined ? undefined : toMillis(def.every),
     timezone: def.timezone,
     queue: def.queue,
-    retry: def.retry,
+    retry: bodyRetry(def.retry),
     enabled: def.enabled,
     run: unprovided(def.id),
   });
@@ -289,7 +313,7 @@ export function schedule<const Id extends string, A = unknown, E = never, R = ne
 }
 
 /** A payload in the form the run stores, or why it cannot be. */
-function encodePayload(body: BodyDef, payload: unknown): Effect.Effect<unknown, PayloadInvalid> {
+export function encodePayload(body: BodyDef, payload: unknown): Effect.Effect<unknown, PayloadInvalid> {
   if (body.payload !== undefined) {
     const encoded = encodeJson(body.payload, payload);
     return encoded.ok
@@ -362,6 +386,15 @@ export class Run<A> {
   }
 
   /**
+   * Stop the run before it finishes, as `runs.cancel` does: `false` when it
+   * had already settled, so repeated calls are safe. Over HTTP it needs the
+   * API key. Not recorded: in a task body, a replay cancels again.
+   */
+  cancel(): Effect.Effect<boolean, RunmillError> {
+    return Effect.suspend(() => settle(this.#in(() => this.#handle.cancel()))).pipe(Effect.mapError(runmillError));
+  }
+
+  /**
    * Poll until the run settles (every 25 ms, for 30 seconds by default) and
    * decode its output. Polling is not a durable operation: in a task body,
    * wait on a child with `triggerAndWait`.
@@ -399,6 +432,30 @@ export class Run<A> {
       );
       return poll;
     });
+  }
+
+  /**
+   * The run's snapshots as it changes, over its WebSocket feed: the one it
+   * has when the stream starts, then one per change of status or metadata,
+   * ending with the first final one (`completed`, `failed`, `canceled`).
+   * A completed run's output is decoded with the task's `success` schema.
+   * Waits for a queued run to start. Interrupting the stream closes the
+   * feed. Not a durable operation: in a task body, wait with
+   * `triggerAndWait`.
+   */
+  get changes(): Stream.Stream<PublicRun<A>, RunmillError, Bindings> {
+    return runChanges<A>({ handle: this.#handle, success: this.#success, ctx: this.#ctx });
+  }
+
+  /**
+   * The chunks of the run's stream `name` (what `Runmill.stream(name, ...)`
+   * writes, each chunk as the text the run stores), in order and each once:
+   * those stored when the stream starts, then the rest as they arrive. It
+   * ends when the run's stream ends or the run is final. Interrupting it
+   * closes the feed.
+   */
+  stream(name: string): Stream.Stream<string, RunmillError, Bindings> {
+    return namedStream({ handle: this.#handle, success: this.#success, ctx: this.#ctx }, name);
   }
 
   #in<T>(fn: () => T): T {
