@@ -756,7 +756,10 @@ judge a typed failure, as in `Effect.retry`: an attempt is retried while
 retrying a typed failure in place of the backoff, and `undefined` keeps the
 backoff; `maxAttempts` still caps the attempts. A defect is retried under the
 budget after the backoff, unless it is core's `NonRetryableError` (not
-retried) or `RetryAfterError` (retried after its delay). Each function is
+retried) or `RetryAfterError` (retried after its delay). A typed failure that
+is one of those classes, or has one as its direct `cause` (as
+`Effect.tryPromise`'s `UnknownError` does), decides the same way, before
+`while`, `until` and `delay` are asked. Each function is
 asked once per failed attempt, on the pass that saw the failure, and must be
 synchronous; what it decided, including when the next attempt runs, is stored,
 so a replay never asks again. One that throws, or a `delay` that is not a

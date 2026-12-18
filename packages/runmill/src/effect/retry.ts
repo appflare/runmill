@@ -20,7 +20,9 @@ import { typedFailureOf } from "./pass";
  * replay), or fails the run at once for a failure of the body. A defect is
  * retried under the budget after the backoff, unless it is a
  * `NonRetryableError` (not retried) or a `RetryAfterError` (retried after
- * its delay). Each function is asked once per failed attempt, on the pass
+ * its delay). A typed failure that is one of those classes, or has one as
+ * its direct `cause` (as `Effect.tryPromise`'s `UnknownError` does), decides
+ * the same way, before `while`, `until` and `delay`. Each function is asked once per failed attempt, on the pass
  * that saw the failure, and must be synchronous: what it decided is stored,
  * and a replay never asks again.
  *
