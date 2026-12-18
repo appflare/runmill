@@ -30,12 +30,12 @@ export function collectTasks(input: unknown): Array<TaskHandle<any, any>> {
 }
 
 /**
- * The budget of a task's retry options, for the engine: `shouldRetry` runs
+ * The budget of a task's retry options, for the engine: `onError` runs
  * in the app's pass, and a `retry` that held only it is none.
  */
 function retryBudget(retry: RetryOptions | undefined): RetryOptions | undefined {
   if (retry === undefined) return undefined;
-  const { shouldRetry: _shouldRetry, ...budget } = retry;
+  const { onError: _onError, ...budget } = retry;
   return Object.keys(budget).length > 0 ? budget : undefined;
 }
 

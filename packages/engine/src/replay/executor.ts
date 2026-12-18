@@ -1,5 +1,5 @@
 import superjson from "superjson";
-import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "../errors";
+import { AbortRunError, EngineError, NonRetryableError, RetryAfterError, StepError, WaitpointTimeoutError } from "../errors";
 import { parseDuration, type DurationInput } from "../duration";
 import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
@@ -246,23 +246,36 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   const runAttempts = opts.runAttempts ?? 0;
 
   /**
-   * Whether `shouldRetry` lets the failure `err` of `what` have another
-   * attempt (see `RetryOptions.shouldRetry`). Asked only on the pass that
-   * saw the failure: what it decides is stored as the step's or the run's
-   * outcome.
+   * The delay before the next attempt after `err` failed attempt `attempt`
+   * of `what`, or undefined when it gets none: the budget is spent, `err` is
+   * a `NonRetryableError`, or `onError` said so. A `RetryAfterError` gives
+   * its own delay, and `onError` is asked about anything else. Decided only
+   * on the pass that saw the failure: what it decides is stored as the
+   * step's or the run's outcome.
    */
-  function retryAllowed(shouldRetry: RetryOptions["shouldRetry"], err: unknown, what: string): boolean {
-    if (shouldRetry === undefined) return true;
+  function retryDelay(
+    retry: ResolvedRetry,
+    onError: RetryOptions["onError"],
+    err: unknown,
+    attempt: number,
+    what: string
+  ): number | undefined {
+    if (attempt >= retry.maxAttempts || err instanceof NonRetryableError) return undefined;
     try {
-      return shouldRetry(err) !== false;
-    } catch (predicateErr) {
-      const message = `retry.shouldRetry threw on a failure of ${what}, so the failure is retried: ${thrownText(
-        () => (predicateErr instanceof Error ? predicateErr.message : predicateErr),
+      if (err instanceof RetryAfterError) return parseDuration(err.delay);
+      const decision = onError?.(err, { attempt });
+      if (decision === undefined) return backoffDelay(retry, attempt);
+      if ("delay" in decision) return parseDuration(decision.delay);
+      return decision.retry === false ? undefined : backoffDelay(retry, attempt);
+    } catch (decideErr) {
+      const source = err instanceof RetryAfterError ? "RetryAfterError" : "retry.onError";
+      const message = `${source} could not decide the retry of ${what}, so it gets the normal backoff: ${thrownText(
+        () => (decideErr instanceof Error ? decideErr.message : decideErr),
         "(could not be read)"
       )}`;
       warn(message);
       opts.emitLog?.("warn", message);
-      return true;
+      return backoffDelay(retry, attempt);
     }
   }
 
@@ -613,18 +626,21 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
         throw err;
       }
-      const retry = resolveRetry(taskRetry, stepOpts.retry);
-      if (
-        entry.attempts >= retry.maxAttempts ||
-        !retryAllowed(stepOpts.retry?.shouldRetry ?? opts.retry?.shouldRetry, err, `step "${entry.id}"`)
-      ) {
+      const delay = retryDelay(
+        resolveRetry(taskRetry, stepOpts.retry),
+        stepOpts.retry?.onError ?? opts.retry?.onError,
+        err,
+        entry.attempts,
+        `step "${entry.id}"`
+      );
+      if (delay === undefined) {
         entry.status = "failed";
         entry.error = serializeError(err);
         persist(entry);
         emitSpan(stepSpan({ endedAt: now(), status: "failed", error: entry.error }));
         throw new StepError(entry.id, err, entry.attempts);
       }
-      const resumeAt = now() + backoffDelay(retry, entry.attempts);
+      const resumeAt = now() + delay;
       entry.status = "pending";
       entry.resumeAt = resumeAt;
       entry.error = serializeError(err);
@@ -1991,13 +2007,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       // A task body failure outside a step uses the task retry budget. The
       // caller persists runAttempts between passes.
       const attempts = runAttempts + 1;
-      if (attempts >= taskRetry.maxAttempts || !retryAllowed(opts.retry?.shouldRetry, err, "the task body")) {
+      const delay = retryDelay(taskRetry, opts.retry?.onError, err, attempts, "the task body");
+      if (delay === undefined) {
         return { type: "failed" as const, error, aborted: false, runAttempts: attempts };
       }
       return {
         type: "suspended" as const,
         reason: "run-retry" as const,
-        resumeAt: now() + backoffDelay(taskRetry, attempts),
+        resumeAt: now() + delay,
         runAttempts: attempts,
         error,
       };

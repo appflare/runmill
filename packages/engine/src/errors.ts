@@ -1,3 +1,4 @@
+import type { DurationInput } from "./duration";
 import { thrownText } from "./serialize";
 /**
  * Fail the run immediately, without retrying the step or task body. User code
@@ -5,6 +6,33 @@ import { thrownText } from "./serialize";
  */
 export class AbortRunError extends Error {
   override readonly name = "AbortRunError";
+}
+
+/**
+ * A failure no retry can fix. Thrown inside a step, it fails that step at
+ * once, as an exhausted step does: the body gets a `StepError` it can catch,
+ * and the run goes on. Thrown from the task body, it fails the run at once.
+ * `retry.onError` is not asked about it.
+ */
+export class NonRetryableError extends Error {
+  override readonly name = "NonRetryableError";
+}
+
+/**
+ * A failure worth another attempt after `delay` rather than after the
+ * backoff, such as a rate limit that says when it resets. The retry budget
+ * still caps the attempts, and `retry.onError` is not asked about it. A
+ * `delay` that is not a valid duration gets the normal backoff, and the run
+ * log says so.
+ */
+export class RetryAfterError extends Error {
+  override readonly name = "RetryAfterError";
+  readonly delay: DurationInput;
+
+  constructor(message: string, options: { delay: DurationInput; cause?: unknown }) {
+    super(message, options.cause === undefined ? undefined : { cause: options.cause });
+    this.delay = options.delay;
+  }
 }
 
 /**

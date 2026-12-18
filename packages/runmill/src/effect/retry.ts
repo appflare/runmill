@@ -2,7 +2,7 @@
  * The `retry` option of a step and a task: the core budget, and which typed
  * failures are worth another attempt.
  */
-import type { RetryOptions as CoreRetryOptions } from "@runmill/engine";
+import type { RetryDecision, RetryOptions as CoreRetryOptions } from "@runmill/engine";
 import { ChildRunFailed } from "./errors";
 import { typedFailureOf } from "./pass";
 
@@ -28,20 +28,20 @@ import { typedFailureOf } from "./pass";
  * run keeps none of that between passes, only the attempt count, the last
  * failure, and when to try again.
  */
-export interface RetryOptions<E = unknown> extends Omit<CoreRetryOptions, "shouldRetry"> {
+export interface RetryOptions<E = unknown> extends Omit<CoreRetryOptions, "onError"> {
   /** Retry a typed failure only while this returns true. */
   readonly while?: ((error: E) => boolean) | undefined;
   /** Stop retrying at the first typed failure for which this returns true. */
   readonly until?: ((error: E) => boolean) | undefined;
 }
 
-/** Whether `options` lets `err`, the error a failed attempt threw to the engine, have another attempt. */
-function retryable(options: RetryOptions<any> | undefined, err: unknown): boolean {
+/** What `options` decides about `err`, the error a failed attempt threw to the engine. */
+function decide(options: RetryOptions<any> | undefined, err: unknown): RetryDecision | undefined {
   const typed = typedFailureOf(err);
-  if (typed === undefined) return true;
-  if (options?.while !== undefined && !options.while(typed.failure)) return false;
-  if (options?.until !== undefined && options.until(typed.failure)) return false;
-  return true;
+  if (typed === undefined) return undefined;
+  if (options?.while !== undefined && !options.while(typed.failure)) return { retry: false };
+  if (options?.until !== undefined && options.until(typed.failure)) return { retry: false };
+  return undefined;
 }
 
 /** Core options without the Effect predicates. */
@@ -52,11 +52,11 @@ function budgetOf(options: RetryOptions<any> | undefined): CoreRetryOptions {
 }
 
 /**
- * A step's core retry options. It always carries a `shouldRetry`, so the
+ * A step's core retry options. It always carries an `onError`, so the
  * task's, which is over the body's failures, never judges the step's.
  */
 export function stepRetry(options: RetryOptions<any> | undefined): CoreRetryOptions {
-  return { ...budgetOf(options), shouldRetry: (err) => retryable(options, err) };
+  return { ...budgetOf(options), onError: (err) => decide(options, err) };
 }
 
 /**
@@ -67,6 +67,7 @@ export function stepRetry(options: RetryOptions<any> | undefined): CoreRetryOpti
 export function bodyRetry(options: RetryOptions<any> | undefined): CoreRetryOptions {
   return {
     ...budgetOf(options),
-    shouldRetry: (err) => !(typedFailureOf(err)?.failure instanceof ChildRunFailed) && retryable(options, err),
+    onError: (err) =>
+      typedFailureOf(err)?.failure instanceof ChildRunFailed ? { retry: false } : decide(options, err),
   };
 }

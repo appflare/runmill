@@ -1,10 +1,11 @@
 /**
- * Fixtures for failures that are not retried: `retry.shouldRetry` on a core
- * task, `while` and `until` on Effect steps and tasks, and an uncaught
+ * Fixtures for failures that are not retried: `retry.onError` and
+ * `NonRetryableError` on a core task, `while` and `until` on Effect steps and tasks, and an uncaught
  * `ChildRunFailed`. Each records what its passes saw in `fx`.
  */
 import * as Effect from "effect/Effect";
 import * as Runmill from "../../src/effect/index";
+import { NonRetryableError } from "../../src/index";
 import { task } from "../../src/worker";
 import { CardDeclined, fx, fxChild, Oops } from "./effect";
 
@@ -12,15 +13,23 @@ class Permanent extends Error {
   override readonly name = "Permanent";
 }
 
-/** A core task whose step and body failures `shouldRetry` judges. */
+/**
+ * A core task whose step and body failures `onError` judges, or whose step
+ * throws a `NonRetryableError` (mode `class`).
+ */
 export const coreNonRetryable = task({
   id: "core-non-retryable",
-  retry: { maxAttempts: 3, minDelay: "10ms", shouldRetry: (err) => !(err instanceof Permanent) },
+  retry: {
+    maxAttempts: 3,
+    minDelay: "10ms",
+    onError: (err) => (err instanceof Permanent ? { retry: false } : undefined),
+  },
   run: async (payload: { key: string; mode: string }, { step, wait }) => {
     fx.push(`${payload.key}:passes`, 1);
     if (payload.mode === "body") throw new Permanent("bad input");
     const charge = step.do("charge", () => {
       fx.push(`${payload.key}:attempts`, 1);
+      if (payload.mode === "class") throw new NonRetryableError("card declined");
       throw new Permanent("card declined");
     });
     if (payload.mode === "step-uncaught") return charge;
