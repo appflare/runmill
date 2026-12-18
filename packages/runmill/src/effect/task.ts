@@ -289,7 +289,7 @@ export function schedule<const Id extends string, A = unknown, E = never, R = ne
 }
 
 /** A payload in the form the run stores, or why it cannot be. */
-function encodePayload(body: BodyDef, payload: unknown): Effect.Effect<unknown, PayloadInvalid> {
+export function encodePayload(body: BodyDef, payload: unknown): Effect.Effect<unknown, PayloadInvalid> {
   if (body.payload !== undefined) {
     const encoded = encodeJson(body.payload, payload);
     return encoded.ok
@@ -359,6 +359,15 @@ export class Run<A> {
     return Effect.suspend(() => settle(this.#in(() => this.#handle.publicToken({ expiresIn })))).pipe(
       Effect.mapError(runmillError)
     );
+  }
+
+  /**
+   * Stop the run before it finishes, as `runs.cancel` does: `false` when it
+   * had already settled, so repeated calls are safe. Over HTTP it needs the
+   * API key. Not recorded: in a task body, a replay cancels again.
+   */
+  cancel(): Effect.Effect<boolean, RunmillError> {
+    return Effect.suspend(() => settle(this.#in(() => this.#handle.cancel()))).pipe(Effect.mapError(runmillError));
   }
 
   /**

@@ -105,9 +105,11 @@ export {
   PayloadInvalid,
   PayloadTooLarge,
   QueueUnknown,
+  ReplayPayloadUnavailable,
   ResultTimeout,
   RunFailed,
   RunmillError,
+  ScheduleNotFound,
   StepFailed,
   TaskDisabled,
   WaitTimeout,
@@ -116,6 +118,20 @@ export {
 } from "./errors";
 export { Bindings, CurrentRun, layerApp, layerBindings, type BindingsShape, type CurrentRunShape } from "./services";
 export { mount, type RunmillHttpHandler } from "./http";
+export {
+  batches,
+  bulk,
+  metrics,
+  publicToken,
+  queues,
+  runs,
+  schedules,
+  verifyPublicToken,
+  waitpoints,
+  type ScheduleChanges,
+  type ScheduleCreateOptions,
+  type ScheduleTask,
+} from "./operations";
 export {
   abort,
   completeToken,
