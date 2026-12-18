@@ -1,0 +1,81 @@
+name: docs
+
+# Builds the documentation site (apps/web, Fumadocs on Next.js, a static
+# export to apps/web/out) and deploys it as the Worker `runmill-web` on
+# runmill.dev, in the account that owns the zone. The token and account id
+# come from the DOCS_CLOUDFLARE_API_TOKEN and DOCS_CLOUDFLARE_ACCOUNT_ID
+# repository secrets. The token is an account token limited to Workers
+# Scripts on the account, and Workers Routes, DNS and Zone read on the
+# runmill.dev zone. Without either secret the deploy is skipped with a notice.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/web/**"
+      - "bun.lock"
+      - "package.json"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time, never cancelled halfway; a newer push waits and deploys
+# after it.
+concurrency:
+  group: docs-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deploy:
+    name: build and deploy runmill.dev
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+        working-directory: apps/web
+      - name: Check the export has its pages
+        working-directory: apps/web/out
+        run: |
+          for file in index.html 404.html docs.html llms.txt; do
+            test -s "${file}" || { echo "::error::apps/web/out/${file} is missing"; exit 1; }
+          done
+      - name: Check the deploy secrets
+        id: secrets
+        env:
+          TOKEN: ${{ secrets.DOCS_CLOUDFLARE_API_TOKEN }}
+          ACCOUNT: ${{ secrets.DOCS_CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [[ -n "${TOKEN}" && -n "${ACCOUNT}" ]]; then
+            echo "ready=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::DOCS_CLOUDFLARE_API_TOKEN or DOCS_CLOUDFLARE_ACCOUNT_ID is not set; skipping the deploy"
+          fi
+      - name: Deploy runmill.dev
+        if: steps.secrets.outputs.ready == 'true' && github.ref == 'refs/heads/main'
+        working-directory: apps/web
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.DOCS_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.DOCS_CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_SEND_METRICS: "false"
+        run: bunx wrangler deploy
+      # A new custom domain can take a few minutes to get its certificate, so
+      # a first deploy that does not answer yet is a warning, not a failure.
+      - name: Check runmill.dev answers
+        if: steps.secrets.outputs.ready == 'true' && github.ref == 'refs/heads/main'
+        run: |
+          status=$(curl -sS -o /dev/null -w '%{http_code}' --retry 5 --retry-delay 10 \
+            --retry-all-errors https://runmill.dev/ || true)
+          [[ "${status}" == 200 ]] || echo "::warning::https://runmill.dev/ answered ${status}, expected 200"

@@ -6,7 +6,8 @@
   "assets": {
     "directory": "./out",
     "not_found_handling": "404-page"
-  }
-  // Once the runmill.dev zone lives on the deploying account, route the apex:
-  // "routes": [{ "pattern": "runmill.dev", "custom_domain": true }]
+  },
+  // The apex, in the account that owns the runmill.dev zone. No account_id
+  // here: .github/workflows/docs.yml deploys with DOCS_CLOUDFLARE_ACCOUNT_ID.
+  "routes": [{ "pattern": "runmill.dev", "custom_domain": true }]
 }
