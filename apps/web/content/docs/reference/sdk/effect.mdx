@@ -46,7 +46,7 @@ type Schema<A> = Schema.Codec<any, any, never, never> & { readonly Type: A };
 ### task
 
 ```ts
-function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = never, AI = never>(
+function task<const Id extends string, P = void, A = unknown, E = unknown, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI>
 ```
@@ -149,7 +149,7 @@ without `env`:
 ### schedule
 
 ```ts
-function schedule<const Id extends string, A = unknown, E = never, R = never>(
+function schedule<const Id extends string, A = unknown, E = unknown, R = never>(
   def: ScheduleDef<Id, A, E, R>
 ): EffectSchedule<Id, A, Exclude<R, Provided>>
 ```
@@ -339,10 +339,10 @@ results.
 ```ts
 const runs: {
   list(opts?: RunsListOptions): Effect.Effect<RunsPage, RunmillError, Bindings>;
-  get(runId: RunId): Effect.Effect<RunSnapshot | undefined, RunmillError, Bindings>;
-  trace(runId: RunId, opts?: { logs?: number }): Effect.Effect<RunTrace | undefined, RunmillError, Bindings>;
-  cancel(runId: RunId): Effect.Effect<{ canceled: boolean; pending: boolean }, RunmillError, Bindings>;
-  replay(runId: RunId, opts?: { payload?: unknown }): Effect.Effect<
+  get(runId: string): Effect.Effect<RunSnapshot | undefined, RunmillError, Bindings>;
+  trace(runId: string, opts?: { logs?: number }): Effect.Effect<RunTrace | undefined, RunmillError, Bindings>;
+  cancel(runId: string): Effect.Effect<{ canceled: boolean; pending: boolean }, RunmillError, Bindings>;
+  replay(runId: string, opts?: { payload?: unknown }): Effect.Effect<
     { runId: RunId } | undefined,
     PayloadInvalid | PayloadTooLarge | ReplayPayloadUnavailable | RunmillError,
     Bindings

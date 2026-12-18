@@ -22,8 +22,8 @@ npm install runmill@next effect
 ```
 
 `effect` is an optional peer dependency of `runmill`, at `>=4.1 <5`. Only the
-`runmill/effect` entry point imports it; the rest of the SDK and the engine do
-not. Effect v3 is not supported.
+`runmill/effect` and `runmill/effect/test` entry points import it; the rest of
+the SDK and the engine do not. Effect v3 is not supported.
 
 ## Define a task
 
@@ -659,8 +659,11 @@ open the engine's WebSocket route with it, through `RUNMILL_FETCH` when one is
 given (a service binding, say) and with the global `WebSocket` otherwise. They
 wait for a queued run to start. Interrupting the stream, or ending it early
 with `Stream.take`, closes the feed. A feed that closes before the run is
-final, or a connection error, fails the stream with `RunmillError`; retry it
-with `Stream.retry` if the run may outlive a connection.
+final, or a connection error, fails the stream with `RunmillError`. Retrying
+`run.changes` with `Stream.retry` is safe, since each snapshot is the whole
+state. Retrying `run.stream(name)` starts the stream again from its first
+chunk, so a consumer that must not see a chunk twice should skip the chunks it
+already has.
 
 Watching is not durable. In a task body, wait on a child with
 `triggerAndWait`.
@@ -807,18 +810,22 @@ describes, with a Worker whose `createRunmill` registers the handles from
 fresh engine and the `Bindings` that trigger into it, so `task.trigger` needs
 nothing else.
 
+The example tests a `fulfillOrder` task that loads the order in a
+`load-order` step, sleeps for an hour, waits for the token
+`approve-${orderId}` with a `Decision` schema, and returns a `Receipt`:
+
 ```ts
 import * as Effect from "effect/Effect";
 import { describe, expect, it } from "vitest";
 import * as RunmillTest from "runmill/effect/test";
-import { Decision, placeOrder, Receipt } from "../src/jobs/orders";
+import { Decision, fulfillOrder, Receipt } from "../src/jobs/orders";
 
-describe("place-order", () => {
+describe("fulfill-order", () => {
   it("ships once approved, an hour after the order loads", () =>
     Effect.gen(function* () {
       yield* RunmillTest.failStep("load-order"); // the first attempt fails
 
-      const run = yield* RunmillTest.track(yield* placeOrder.trigger({ orderId: "o_1" }));
+      const run = yield* RunmillTest.track(yield* fulfillOrder.trigger({ orderId: "o_1" }));
       yield* RunmillTest.settle(); // runs through the step's retry
       expect(run.step("load-order").attempts).toBe(2);
       expect(run.status).toBe("waiting"); // parked on Runmill.sleep("1 hour")
@@ -1059,8 +1066,9 @@ const charged = yield* Runmill.step("charge", charge(payload.orderId), {
   `Effect.die(new NonRetryableError(message))` ends the step at once (it comes
   back as `StepFailed`) or, from the body, fails the run at once;
   `Effect.die(new RetryAfterError(message, { delay }))` retries after `delay`.
-  Both come from `runmill`. Failing with them in the error channel makes them
-  typed failures, which only `while`, `until` and `delay` judge.
+  Both come from `runmill`. A typed failure that is one of them, or wraps one
+  as its `cause` (as `Effect.tryPromise` does when the promise rejects with
+  one), decides the same way, before `while`, `until` and `delay` are asked.
 - `Runmill.abort` fails the whole run, and an uncaught `ChildRunFailed` fails
   it at once.
 - `maxAttempts` caps every retry, whatever `delay` gives.

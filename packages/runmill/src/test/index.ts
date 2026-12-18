@@ -302,7 +302,8 @@ export class TestEngine {
    * A `TestRun` for a run started another way: a `RunHandle` from
    * `handle.trigger(payload, { env: engine.bindings })`, or the `handle` of
    * an Effect `Run`. `settle` refreshes it as it does the runs `trigger`
-   * returns. Tracking the same run twice gives two views of it.
+   * returns. Tracking a run again replaces its earlier `TestRun`, which
+   * `settle` then no longer refreshes.
    */
   async track<O>(handle: RunHandle<O>): Promise<TestRun<O>> {
     const testRun = new TestRun<O>(handle);
