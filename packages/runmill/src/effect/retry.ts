@@ -2,7 +2,7 @@
  * The `retry` option of a step and a task: the core budget, and which typed
  * failures are worth another attempt.
  */
-import type { RetryDecision, RetryOptions as CoreRetryOptions } from "@runmill/engine";
+import { NonRetryableError, RetryAfterError, type RetryDecision, type RetryOptions as CoreRetryOptions } from "@runmill/engine";
 import { toMillis, type DurationLike } from "./codec";
 import { ChildRunFailed } from "./errors";
 import { typedFailureOf } from "./pass";
@@ -45,10 +45,24 @@ export interface RetryOptions<E = unknown> extends Omit<CoreRetryOptions, "onErr
 function decide(options: RetryOptions<any> | undefined, err: unknown): RetryDecision | undefined {
   const typed = typedFailureOf(err);
   if (typed === undefined) return undefined;
+  // A typed failure that is, or wraps (as `Effect.tryPromise`'s `UnknownError`
+  // does), one of the core classes decides by itself, as it does in core.
+  const marked = markedFailure(typed.failure);
+  if (marked instanceof NonRetryableError) return { retry: false };
+  if (marked instanceof RetryAfterError) return { delay: marked.delay };
   if (options?.while !== undefined && !options.while(typed.failure)) return { retry: false };
   if (options?.until !== undefined && options.until(typed.failure)) return { retry: false };
   const delay = options?.delay?.(typed.failure);
   return delay === undefined ? undefined : { delay: toMillis(delay) };
+}
+
+/** `failure` or its direct `cause`, when either is `NonRetryableError` or `RetryAfterError`. */
+function markedFailure(failure: unknown): NonRetryableError | RetryAfterError | undefined {
+  const isMarked = (v: unknown): v is NonRetryableError | RetryAfterError =>
+    v instanceof NonRetryableError || v instanceof RetryAfterError;
+  if (isMarked(failure)) return failure;
+  const cause = failure instanceof Error ? failure.cause : undefined;
+  return isMarked(cause) ? cause : undefined;
 }
 
 /** Core options without the Effect functions. */

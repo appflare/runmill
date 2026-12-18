@@ -50,6 +50,7 @@ type Mode =
   | "step-delay"
   | "die-non-retryable"
   | "die-retry-after"
+  | "try-promise-non-retryable"
   | "body"
   | "body-die"
   | "body-retried"
@@ -95,6 +96,17 @@ export const fxNonRetryable = Runmill.task({
         const caught = yield* Runmill.step("charge", attempt.pipe(Effect.andThen(Effect.die(defect))), {
           retry: { maxAttempts: 2, minDelay: "10ms" },
         }).pipe(Effect.catchTag("StepFailed", (e) => Effect.succeed({ attempts: e.attempts, error: e.error })));
+        yield* Effect.sync(() => fx.push(payload.key, caught));
+        return caught;
+      }
+      case "try-promise-non-retryable": {
+        // `Effect.tryPromise` makes the rejection a typed `UnknownError` whose
+        // `cause` is the NonRetryableError; it still ends the step at once.
+        const caught = yield* Runmill.step(
+          "charge",
+          attempt.pipe(Effect.andThen(Effect.tryPromise(() => Promise.reject(new NonRetryableError("gone"))))),
+          { retry: { maxAttempts: 3, minDelay: "10ms" } }
+        ).pipe(Effect.catchTag("UnknownError", () => Effect.succeed("caught")));
         yield* Effect.sync(() => fx.push(payload.key, caught));
         return caught;
       }

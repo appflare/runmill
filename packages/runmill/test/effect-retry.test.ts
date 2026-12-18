@@ -202,6 +202,15 @@ describe("runmill/effect retry while, until and delay", () => {
     expect(fx.of(`${key}:attempts`)).toHaveLength(2);
   });
 
+  it("ends a step at once on a NonRetryableError wrapped by Effect.tryPromise", async () => {
+    const engine = await createTestEngine();
+    const key = fresh();
+    const run = await engine.trigger(fxNonRetryable.handle, { key, mode: "try-promise-non-retryable" });
+    await engine.settle();
+    expect(await run.result()).toBe("caught");
+    expect(fx.of(`${key}:attempts`)).toHaveLength(1);
+  });
+
   it("fails the run at once on a NonRetryableError defect of the body", async () => {
     const engine = await createTestEngine();
     const key = fresh();
