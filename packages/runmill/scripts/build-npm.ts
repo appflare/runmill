@@ -88,7 +88,7 @@ const manifest = {
   homepage: pkg.homepage,
   repository: {
     type: "git",
-    url: "git+https://github.com/runmill/runmill.git",
+    url: "git+https://github.com/appflare/runmill.git",
     directory: "packages/runmill",
   },
   author: pkg.author,

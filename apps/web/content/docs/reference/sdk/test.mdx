@@ -49,7 +49,7 @@ exports. `runmill/test` reads those exports itself, so a test file that
 imports only a task module, not the Worker entry or `runmill/worker`, still
 finds the class. Add `"@cloudflare/vitest-plugin/types"` to `types` in
 `tsconfig.json` for the `cloudflare:test` types.
-[`examples/cf`](https://github.com/runmill/runmill/tree/main/examples/cf) runs
+[`examples/cf`](https://github.com/appflare/runmill/tree/main/examples/cf) runs
 one test file with this config. We have not checked whether the pool settings
 below (serial files, no isolated storage) matter under the plugin with several
 test files; if tests interrupt each other, they are the first thing to look at.
