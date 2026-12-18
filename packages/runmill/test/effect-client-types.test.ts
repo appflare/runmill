@@ -1,17 +1,20 @@
 /**
  * Type-level checks for what the typed client takes and gives for Effect
- * tasks. The assertions run as no-ops; `tsc --noEmit` is what enforces
- * them, `@ts-expect-error` included.
+ * tasks, and for the realtime streams on `Run`. The assertions run as
+ * no-ops; `tsc --noEmit` is what enforces them, `@ts-expect-error`
+ * included.
  */
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type * as Stream from "effect/Stream";
 import { describe, expectTypeOf, it } from "vitest";
 import { createClient, type PublicRun } from "../src/client/index";
 import * as Runmill from "../src/effect/index";
 import type { Json } from "../src/effect/wire";
 import type * as EffectTasks from "./fixtures/effect";
+import type { Receipt } from "./fixtures/effect";
 
 const withDate = Runmill.task({
   id: "types-with-date",
@@ -73,6 +76,16 @@ describe("the typed client for Effect tasks", () => {
   it("types an output by its JSON form", () => {
     expectTypeOf(client.runs.get<"fx-order">).returns.resolves.toEqualTypeOf<
       PublicRun<{ readonly orderId: string; readonly approvedBy: string; readonly placedAt: Json }> | undefined
+    >();
+  });
+});
+
+describe("realtime streams on Run", () => {
+  it("streams decoded snapshots and text chunks, needing Bindings", () => {
+    type R = Runmill.Run<Receipt>;
+    expectTypeOf<R["changes"]>().toEqualTypeOf<Stream.Stream<PublicRun<Receipt>, Runmill.RunmillError, Runmill.Bindings>>();
+    expectTypeOf<ReturnType<R["stream"]>>().toEqualTypeOf<
+      Stream.Stream<string, Runmill.RunmillError, Runmill.Bindings>
     >();
   });
 });

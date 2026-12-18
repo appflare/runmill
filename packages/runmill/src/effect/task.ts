@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
+import type * as Stream from "effect/Stream";
 import superjson from "superjson";
 import {
   EngineError,
@@ -22,6 +23,7 @@ import { batch as coreBatch } from "../ambient";
 import { withRunmill, withTaskContext } from "../context";
 import type { EnvInfo } from "../env";
 import type { QueueInput } from "../queue";
+import type { PublicRun } from "../client/subscriptions";
 import { ScheduleHandle, type SchedulePayload } from "../schedule";
 import {
   TaskHandle,
@@ -42,6 +44,7 @@ import {
   type TriggerError,
 } from "./errors";
 import { runmillError, wrapWaitUntil, type Schema } from "./ops";
+import { changes as runChanges, namedStream } from "./realtime";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
 import { Bindings, CurrentRun, PassStateKey } from "./services";
 import type { ClientForm } from "./wire";
@@ -404,6 +407,30 @@ export class Run<A> {
       );
       return poll;
     });
+  }
+
+  /**
+   * The run's snapshots as it changes, over its WebSocket feed: the one it
+   * has when the stream starts, then one per change of status or metadata,
+   * ending with the first final one (`completed`, `failed`, `canceled`).
+   * A completed run's output is decoded with the task's `success` schema.
+   * Waits for a queued run to start. Interrupting the stream closes the
+   * feed. Not a durable operation: in a task body, wait with
+   * `triggerAndWait`.
+   */
+  get changes(): Stream.Stream<PublicRun<A>, RunmillError, Bindings> {
+    return runChanges<A>({ handle: this.#handle, success: this.#success, ctx: this.#ctx });
+  }
+
+  /**
+   * The chunks of the run's stream `name` (what `Runmill.stream(name, ...)`
+   * writes, each chunk as the text the run stores), in order and each once:
+   * those stored when the stream starts, then the rest as they arrive. It
+   * ends when the run's stream ends or the run is final. Interrupting it
+   * closes the feed.
+   */
+  stream(name: string): Stream.Stream<string, RunmillError, Bindings> {
+    return namedStream({ handle: this.#handle, success: this.#success, ctx: this.#ctx }, name);
   }
 
   #in<T>(fn: () => T): T {

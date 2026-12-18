@@ -281,6 +281,8 @@ class Run<A> {
   readonly handle: RunHandle<unknown>;
   publicToken(opts?: { readonly expiresIn?: DurationLike }): Effect.Effect<string, RunmillError>;
   result(opts?: { readonly timeout?: DurationLike }): Effect.Effect<A, RunFailed | ResultTimeout | RunmillError>;
+  readonly changes: Stream.Stream<PublicRun<A>, RunmillError, Bindings>;
+  stream(name: string): Stream.Stream<string, RunmillError, Bindings>;
 }
 ```
 
@@ -299,6 +301,21 @@ What `trigger` succeeds with.
   with `RunFailed` for a failed or canceled run and `ResultTimeout` when the
   run has not settled in time. Polling is not durable: in a task body, wait on
   a child with `triggerAndWait`.
+- `changes` streams the run's snapshot (`PublicRun` from `runmill/client`)
+  when it starts and on every change of status or metadata, and ends after
+  the first with a final status. A completed run's output is decoded with the
+  task's `success` schema.
+- `stream(name)` streams the chunks of the run's stream `name`, as stored
+  text, in order and each once. It ends when that stream ends or the run is
+  final; joined after the stream ended, it ends when the run is final.
+
+  Both open the run's WebSocket feed from `Bindings`: through the Durable
+  Object binding under `layerBindings`, and with a token for the run over
+  HTTP under `layerApp` (through `RUNMILL_FETCH` when given, the global
+  `WebSocket` otherwise). They wait for a queued run to start, fail with
+  `RunmillError` on a connection error or a feed that closes before they
+  end, and close the feed when interrupted. See
+  [Watch a run live](/docs/guides/effect#watch-a-run-live).
 
 ## Body operations
 

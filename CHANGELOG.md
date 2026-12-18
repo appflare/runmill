@@ -118,6 +118,17 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `Date`, `Map` and `Set` values. Effect code that can import the tasks can
   trigger them with `task.trigger` under `layerApp`, which encodes with the
   schema itself.
+- **`Run.changes` and `Run.stream(name)` watch a run as Effect `Stream`s.**
+  `changes` emits the run's snapshot on every change of status or metadata
+  and ends with the first final one, its output decoded with the `success`
+  schema; `stream(name)` emits the chunks of one of the run's named streams
+  in order, each once, and ends when that stream ends or the run is final.
+  Both need `Bindings`: under `layerBindings` they open the run's feed
+  through the Durable Object binding, under `layerApp` over the engine's
+  WebSocket route with a token for that run. They wait for a queued run to
+  start, and interrupting them closes the feed. A stream joined after it
+  ended ends only when the run is final, since a run's snapshot does not say
+  which of its streams have ended.
 - **`wait.for` and `wait.until` take `{ id }`.** A named sleep is recorded
   under its id instead of its position among the body's sleeps, so sleeps in
   branches that run side by side keep their own wake times. Without an id
