@@ -92,6 +92,12 @@
  * `bigint`, and a value holding a class instance fails with a message that
  * asks for a schema.
  *
+ * **Spans go through the app's `Tracer`.** Each pass, step call, step
+ * attempt, wait and trigger makes a span through the tracer the layer or
+ * runtime given to `provide` supplies (an OTLP tracer layer, say). A step
+ * replayed from storage has `runmill.step.replayed` set and no attempt span.
+ * With only Effect's built-in tracer no spans are made.
+ *
  * Every fiber of a pass runs on a scheduler that dispatches through
  * microtasks, so the engine sees a body that forks and joins fibers between
  * its calls as one that does one thing at a time.

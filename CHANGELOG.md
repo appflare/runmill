@@ -164,9 +164,28 @@ dashboard would notice. Internal fixes that change no answer are left out.
   throws `EngineQueueUnknownError` for it and `PayloadTooLargeError` for a
   413, so `layerApp` fails with `QueueUnknown` and `PayloadTooLarge` as a
   Worker does.
+- **Effect tasks are traced through the app's `Tracer`.** Every pass, step
+  call, step attempt, wait, `trigger` and `triggerAndWait` makes an Effect
+  span (`Runmill.pass <task id>`, `Runmill.step <id>`,
+  `Runmill.step.attempt <id>`, `Runmill.sleep`, ...) with the run, task,
+  attempt, step and wait as `runmill.*` attributes, through the tracer the
+  layer or runtime given to `provide` supplies, such as `OtlpTracer.layer`. A
+  step whose result comes from storage has `runmill.step.replayed: true` and
+  no attempt span; a wait that parks the run ends interrupted with
+  `runmill.wait.parked: true`. Each pass is a trace of its own: a run does
+  not carry the trace of the code that triggered it, whose trigger span
+  records the run id instead. With only Effect's built-in tracer no spans
+  are made.
+- **On an app host, a pass's outcome waits for the pass scope to close.**
+  With `runmill/serve`, `next`, `node` or a connected runner, an Effect pass
+  that parks the run sends its outcome once its asynchronous finalizers
+  (a layer's release, an exporter's flush) are done, so a serverless host
+  does not freeze them and the next pass does not start beside them. A
+  finalizer still running after 10 seconds, or within a second of the
+  invocation's deadline, no longer holds it, and the run log says so. The
+  engine's `passHoldOf(ctx)` is how an adapter holds an app pass's outcome.
 - **Known gaps.** An uncaught `ChildRunFailed`
-  is retried under the body's budget. On an app host, async finalizers are
-  not awaited after the pass's outcome is returned. A single typed failure
+  is retried under the body's budget. A single typed failure
   cannot be marked non-retryable. An engine deployed before this release
   drops the stored failure detail, so deploy the engine Worker before apps
   that use `runmill/effect`.
