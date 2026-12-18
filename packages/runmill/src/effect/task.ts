@@ -15,7 +15,6 @@ import {
   type BatchMemberOptions,
   type BatchOutcomeQuery,
   type BatchTriggerResult,
-  type RetryOptions,
   type RunSnapshot,
   type TaskContext,
 } from "@runmill/engine";
@@ -47,6 +46,7 @@ import { runmillError, waitSpan, wrapWaitUntil, type Schema } from "./ops";
 import { changes as runChanges, namedStream } from "./realtime";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
 import { Bindings, CurrentRun, PassStateKey } from "./services";
+import { bodyRetry, type RetryOptions } from "./retry";
 import { span } from "./tracing";
 import type { ClientForm } from "./wire";
 
@@ -82,7 +82,12 @@ export interface TaskDef<Id extends string, P, A, E, R, PI = P, AI = A> {
    */
   readonly success?: (Schema<A> & { readonly Encoded: AI }) | undefined;
   readonly queue?: QueueInput | undefined;
-  readonly retry?: RetryOptions | undefined;
+  /**
+   * The body's retry budget, which steps inherit. `while` and `until` judge
+   * the body's typed failures (see `RetryOptions`); an uncaught
+   * `ChildRunFailed` is never retried.
+   */
+  readonly retry?: RetryOptions<E> | undefined;
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   /**
    * The body. It runs from the top on every pass; `Runmill.step` results
@@ -100,7 +105,7 @@ export interface ScheduleDef<Id extends string, A, E, R> {
   readonly every?: DurationLike | undefined;
   readonly timezone?: string | undefined;
   readonly queue?: string | undefined;
-  readonly retry?: RetryOptions | undefined;
+  readonly retry?: RetryOptions<E> | undefined;
   /** Schedules recur in every environment unless this says otherwise. */
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   readonly success?: Schema<A> | undefined;
@@ -274,14 +279,14 @@ const unprovided = (id: string) => (): never => {
  * });
  * ```
  */
-export function task<const Id extends string, P = void, A = unknown, E = never, R = never, PI = never, AI = never>(
+export function task<const Id extends string, P = void, A = unknown, E = unknown, R = never, PI = never, AI = never>(
   def: TaskDef<Id, P, A, E, R, PI, AI>
 ): EffectTask<Id, P, A, Exclude<R, Provided>, PI, AI> {
   const body: BodyDef = { id: def.id, payload: def.payload, success: def.success, run: def.run };
   const handle = new TaskHandle<any, any, Id>({
     id: def.id,
     queue: def.queue,
-    retry: def.retry,
+    retry: bodyRetry(def.retry),
     enabled: def.enabled,
     schema: def.payload === undefined ? undefined : payloadStandardSchema(def.payload),
     run: unprovided(def.id),
@@ -290,7 +295,7 @@ export function task<const Id extends string, P = void, A = unknown, E = never, 
 }
 
 /** Define a schedule whose body is an Effect. It gets `{ scheduledAt }`. */
-export function schedule<const Id extends string, A = unknown, E = never, R = never>(
+export function schedule<const Id extends string, A = unknown, E = unknown, R = never>(
   def: ScheduleDef<Id, A, E, R>
 ): EffectSchedule<Id, A, Exclude<R, Provided>> {
   const body: BodyDef = { id: def.id, payload: undefined, success: def.success, run: def.run };
@@ -300,7 +305,7 @@ export function schedule<const Id extends string, A = unknown, E = never, R = ne
     every: def.every === undefined ? undefined : toMillis(def.every),
     timezone: def.timezone,
     queue: def.queue,
-    retry: def.retry,
+    retry: bodyRetry(def.retry),
     enabled: def.enabled,
     run: unprovided(def.id),
   });

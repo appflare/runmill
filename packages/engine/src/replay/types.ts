@@ -101,8 +101,25 @@ export interface RetryOptions {
   backoff?: "exponential" | "fixed";
   minDelay?: DurationInput;
   maxDelay?: DurationInput;
+  /**
+   * Whether a failure is worth another attempt, given what the step or the
+   * task body threw. Return false for a failure no retry can fix: a step
+   * then fails at once, as an exhausted step does, and the body gets its
+   * `StepError` and can catch it; a failure of the body fails the run at
+   * once. The budget still caps the attempts the predicate allows.
+   *
+   * It is asked once per failed attempt, on the pass that saw the failure.
+   * What it decided is stored with the step (or the run), so a replay hands
+   * back the stored failure and never asks again. Given on a task, it
+   * applies to the body and to every step that has no `shouldRetry` of its
+   * own. It is not asked about failures that never retry (`AbortRunError`,
+   * an uncaught `StepError` or `WaitpointTimeoutError`, `EngineError`).
+   * One that throws counts as true, and the run log says so.
+   */
+  shouldRetry?: (error: unknown) => boolean;
 }
 
+/** The budget of `RetryOptions` with its defaults filled in. `shouldRetry` stays with the options. */
 export interface ResolvedRetry {
   maxAttempts: number;
   backoff: "exponential" | "fixed";

@@ -2395,8 +2395,8 @@ class StepError extends Error {
 }
 ```
 
-Runmill throws this error into the task body after a step exhausts its retries.
-Catch it to run compensation code. If it remains uncaught, the run fails. The
+Runmill throws this error into the task body after a step exhausts its retries,
+or after a failure its `retry.shouldRetry` refused. Catch it to run compensation code. If it remains uncaught, the run fails. The
 original error is available as `cause`.
 
 ### WaitpointTimeoutError
@@ -2655,6 +2655,7 @@ return decoded values.
 | `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
 | `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
 | `maxDelay` | `DurationInput` | engine default | Backoff cap. |
+| `shouldRetry` | `(error: unknown) => boolean` | none | Whether a failure gets another attempt. `false` fails a step at once (the body gets its `StepError`) or, for a body failure, the run. Asked once per failed attempt; what it decided is stored, so a replay never asks again. Set on a task, it applies to the body and to every step without its own. See [Failures not worth retrying](/docs/concepts/steps-and-waits#failures-not-worth-retrying). |
 
 ### TaskContext
 

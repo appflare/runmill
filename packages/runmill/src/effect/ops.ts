@@ -19,7 +19,6 @@ import {
   StepError,
   WaitpointTimeoutError,
   withErrorDetail,
-  type RetryOptions,
   type StepContext,
 } from "@runmill/engine";
 import { wait as coreWait, type WaitToken } from "../ambient";
@@ -39,12 +38,18 @@ import {
   typedFailureError,
 } from "./pass";
 import { Bindings, CurrentRun, currentRunOf, PassStateKey, type PassState } from "./services";
+import { stepRetry, type RetryOptions } from "./retry";
 import { defined, span } from "./tracing";
 
 /** Options of `step`. */
 export interface StepOptions<A = unknown, E = unknown> {
-  /** The step's retry budget, over the task's. Every failed attempt counts, typed or defect. */
-  readonly retry?: RetryOptions | undefined;
+  /**
+   * The step's retry budget, over the task's. Every failed attempt counts,
+   * typed or defect. `while` and `until` judge a typed failure: one they do
+   * not retry ends the step at once, as an exhausted step does (see
+   * `RetryOptions`).
+   */
+  readonly retry?: RetryOptions<E> | undefined;
   /**
    * Time each attempt may take. An attempt that runs longer is interrupted,
    * which counts as a failed attempt (a defect, so an exhausted step fails
@@ -134,7 +139,9 @@ class StepTimeoutError extends Error {
  * when the attempt ends.
  *
  * `AbortRun` (`Runmill.abort`) inside the effect fails the run with no
- * retries; the step fails with `AbortRun`, on replay too.
+ * retries; the step fails with `AbortRun`, on replay too. A typed failure
+ * the step's `retry.while` or `retry.until` refuses ends the step at once,
+ * as an exhausted one, and the body can catch it.
  */
 export const step = <A, E = never, R = never, SA = A, SE = E>(
   id: string,
@@ -153,7 +160,7 @@ export const step = <A, E = never, R = never, SA = A, SE = E>(
 const stepCall = <A, E, R>(
   id: string,
   effect: StepEffect<A, E, R>,
-  options: StepOptions,
+  options: StepOptions<any, any>,
   attempted: { ran: boolean }
 ): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
   Effect.flatMap(bodyState(`Runmill.step("${id}")`), (state) =>
@@ -166,7 +173,7 @@ const stepCall = <A, E, R>(
       };
       const run = async (): Promise<StepOutcome> => {
         try {
-          const value = await state.body.step.do(id, { retry: opts.retry }, callback);
+          const value = await state.body.step.do(id, { retry: stepRetry(opts.retry) }, callback);
           return { type: "ok", value };
         } catch (err) {
           if (err instanceof AbortRunError) return { type: "abort", message: err.message };

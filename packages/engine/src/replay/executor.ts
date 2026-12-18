@@ -3,7 +3,7 @@ import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "..
 import { parseDuration, type DurationInput } from "../duration";
 import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
-import { deserializeError, serializeError, withoutDetail } from "../serialize";
+import { deserializeError, serializeError, thrownText, withoutDetail } from "../serialize";
 import { byteLength } from "../storage/spill";
 import { assertTokenId } from "../keys";
 import {
@@ -244,6 +244,27 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   const warn = opts.warn ?? (() => {});
   const taskRetry = resolveRetry(DEFAULT_RETRY, opts.retry);
   const runAttempts = opts.runAttempts ?? 0;
+
+  /**
+   * Whether `shouldRetry` lets the failure `err` of `what` have another
+   * attempt (see `RetryOptions.shouldRetry`). Asked only on the pass that
+   * saw the failure: what it decides is stored as the step's or the run's
+   * outcome.
+   */
+  function retryAllowed(shouldRetry: RetryOptions["shouldRetry"], err: unknown, what: string): boolean {
+    if (shouldRetry === undefined) return true;
+    try {
+      return shouldRetry(err) !== false;
+    } catch (predicateErr) {
+      const message = `retry.shouldRetry threw on a failure of ${what}, so the failure is retried: ${thrownText(
+        () => (predicateErr instanceof Error ? predicateErr.message : predicateErr),
+        "(could not be read)"
+      )}`;
+      warn(message);
+      opts.emitLog?.("warn", message);
+      return true;
+    }
+  }
 
   const entries = new Map<string, MemoEntry>();
   for (const e of store.all()) entries.set(e.key, e);
@@ -593,7 +614,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         throw err;
       }
       const retry = resolveRetry(taskRetry, stepOpts.retry);
-      if (entry.attempts >= retry.maxAttempts) {
+      if (
+        entry.attempts >= retry.maxAttempts ||
+        !retryAllowed(stepOpts.retry?.shouldRetry ?? opts.retry?.shouldRetry, err, `step "${entry.id}"`)
+      ) {
         entry.status = "failed";
         entry.error = serializeError(err);
         persist(entry);
@@ -1967,7 +1991,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       // A task body failure outside a step uses the task retry budget. The
       // caller persists runAttempts between passes.
       const attempts = runAttempts + 1;
-      if (attempts >= taskRetry.maxAttempts) {
+      if (attempts >= taskRetry.maxAttempts || !retryAllowed(opts.retry?.shouldRetry, err, "the task body")) {
         return { type: "failed" as const, error, aborted: false, runAttempts: attempts };
       }
       return {

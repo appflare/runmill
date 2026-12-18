@@ -63,7 +63,7 @@ runs as soon as it is defined; to run its body, pass it through
 | `payload` | `Schema<P>` | none | Payload schema. Triggers take its `Type`. The run stores the payload's JSON form and the body gets it decoded on every pass. Without one, the payload type is the `run` parameter's type and the payload is stored through SuperJSON. |
 | `success` | `Schema<A>` | none | Output schema. The run stores the output's JSON form; `triggerAndWait`, `Run.result`, and batch outcomes decode it. |
 | `queue` | `QueueInput` | the task id | As in the core [`TaskDef`](/docs/reference/sdk/runmill#taskdef). |
-| `retry` | `RetryOptions` | engine default | Task-level retry settings. A typed failure of the body is retried under it. |
+| `retry` | `RetryOptions<E>` | engine default | Task-level retry settings. A typed failure of the body is retried under it unless `while` or `until` refuses it. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | As in the core `TaskDef`. A refused trigger fails with `TaskDisabled`. |
 | `run` | `(payload: P) => Effect.Effect<A, E, R>` | required | The body. It runs from the top on every pass. |
 
@@ -77,7 +77,8 @@ What an uncaught failure of the body becomes:
 
 | Failure | Result |
 | --- | --- |
-| A typed failure | A failed attempt, retried under the task's `retry`, named after the failure's `_tag`. |
+| A typed failure | A failed attempt, retried under the task's `retry`, named after the failure's `_tag`. One the task's `retry.while` or `retry.until` refuses fails the run at once. |
+| `ChildRunFailed` | The run fails at once, with no body retry: the child's outcome is stored, so every attempt would read the same one. |
 | `AbortRun`, failed or died with | The run fails as aborted, with no retries. |
 | An exhausted step's failure, or `WaitTimeout` | The run fails as the engine fails it for core code (`StepError`, `WaitpointTimeoutError`), with no body retry. A restored step failure that is a primitive is the exception: it is a typed failure. |
 | A defect | Thrown to the engine as it is, and retried under the task's `retry`, as a thrown error in core code is. |
@@ -166,7 +167,7 @@ Defines a schedule whose body is an Effect. `EffectSchedule` is an
 | `every` | `DurationLike` | none | Fixed interval, used when `cron` is omitted. |
 | `timezone` | `string` | UTC | IANA timezone for `cron`. |
 | `queue` | `string` | the schedule id | Queue the ticks run on. |
-| `retry` | `RetryOptions` | engine default | Retry settings for each tick's run. |
+| `retry` | `RetryOptions<E>` | engine default | Retry settings for each tick's run, as on `TaskDef`. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | Whether the schedule recurs in an environment. |
 | `success` | `Schema<A>` | none | Output schema. |
 | `run` | `(payload: SchedulePayload) => Effect.Effect<A, E, R>` | required | The body. It gets `{ scheduledAt: Date }`. |
@@ -443,6 +444,10 @@ Every failed attempt, typed failure or defect, is retried under the step's
 - `AbortRun` in the effect fails the run with no retries; caught, the step
   fails with `AbortRun` on every later pass.
 
+A typed failure that `retry.while` or `retry.until` refuses ends the step at
+once, with the attempts so far, and fails it as an exhausted step's typed
+failure does.
+
 A step fails the run with an `EngineError` when another call with the same id
 is running or waiting its turn in the pass, and when its result cannot be
 stored (no `success` schema and a value SuperJSON would not read back as
@@ -452,7 +457,7 @@ itself).
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `retry` | `RetryOptions` | the task's | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. |
+| `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. Its `while` and `until` judge the step's typed failures; the task's never do. |
 | `timeout` | `DurationLike` | none | Time each attempt may take. A longer attempt is interrupted and counts as a defect named `TimeoutError`. |
 | `success` | `Schema<A>` | none | Schema of the result, stored through `Schema.toCodecJson`. It must cover every value the effect can succeed with; one that does not is a compile error. |
 | `error` | `Schema<E>` | none | Schema of the typed failure, stored when the step is exhausted and restored on every later pass. It must cover every failure the effect can fail with. A failure the schema does not encode is restored without it, with a warning in the run log. |
@@ -729,6 +734,37 @@ Misuse that no caller can recover from, such as a step inside a step, a
 second step with the same id beside the first, or a value that cannot be
 stored, is a defect: an `EngineError` that fails the run with a message saying
 what to change.
+
+### RetryOptions
+
+```ts
+interface RetryOptions<E = unknown> {
+  maxAttempts?: number;
+  backoff?: "exponential" | "fixed";
+  minDelay?: DurationInput;
+  maxDelay?: DurationInput;
+  while?: (error: E) => boolean;
+  until?: (error: E) => boolean;
+}
+```
+
+The budget fields are the core
+[`RetryOptions`](/docs/reference/sdk/runmill#retryoptions). `while` and `until`
+judge a typed failure, as in `Effect.retry`: an attempt is retried while
+`while` returns true and until `until` does. A defect is always retried under
+the budget. Each is asked once per failed attempt, on the pass that saw the
+failure, and must be synchronous; what it decided is stored, so a replay never
+asks again. One that throws counts as a retry, and the run log says so.
+
+On a step, `E` is the effect's failure type. On a task whose `run` is an
+`Effect.fn`, TypeScript has not inferred the body's failure type where `retry`
+is typed, so `E` is `unknown` there: annotate the parameter, or test with
+`instanceof`.
+
+There is no `schedule` option: a run keeps only the attempt count, the last
+failure, and when to try again, not the state an Effect `Schedule` decides its
+next delay from. See
+[Which failures are retried](/docs/guides/effect#which-failures-are-retried).
 
 ## Other types
 

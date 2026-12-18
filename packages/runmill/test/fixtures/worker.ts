@@ -22,6 +22,7 @@ import {
 import { createServeHandler } from "../../src/serve/index";
 import type { AlertChannel, AlertDelivery } from "../../src/alerts";
 import { effectAppTasks, effectTasks } from "./effect";
+import { effectRetryTasks } from "./effect-retry";
 
 export const receipts: string[] = [];
 
@@ -1124,6 +1125,7 @@ export const Runmill = createRunmill({
     handleShape,
     spawnTwice,
     ...effectTasks,
+    ...effectRetryTasks,
   ],
   queues: {
     emails: { concurrency: 10 },

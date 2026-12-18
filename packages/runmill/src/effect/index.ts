@@ -175,5 +175,6 @@ export {
   type TriggerOptions,
 } from "./task";
 export type { DurationLike } from "./codec";
+export type { RetryOptions } from "./retry";
 export type { WaitToken } from "../ambient";
 export type { SchedulePayload } from "../schedule";
