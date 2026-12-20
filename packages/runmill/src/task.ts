@@ -211,6 +211,7 @@ interface QueueStub {
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
+  peekState(): Promise<RunSnapshot | undefined>;
 }
 
 /**
@@ -219,6 +220,8 @@ interface RunStub {
  */
 export interface RunBackend {
   state(): Promise<RunSnapshot>;
+  /** `state`, but `undefined` for a run that does not exist or has not started yet. */
+  peek(): Promise<RunSnapshot | undefined>;
   token(expiresIn?: DurationInput): Promise<string>;
   cancel(): Promise<boolean>;
 }
@@ -232,6 +235,7 @@ function doBackend(
   const stub = () => ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStub;
   return {
     state: () => stub().getState(),
+    peek: () => stub().peekState(),
     token: (expiresIn) => publicToken({ run: runId }, { expiresIn, env: vars }),
     cancel: async () => (await runs.cancel(runId, { env: vars })).canceled,
   };
@@ -242,6 +246,15 @@ function httpBackend(app: AppConfig, runId: RunId): RunBackend {
     state: async () => {
       const res = await engineFetch(app, `/api/runs/${encodeURIComponent(runId)}`);
       if (!res.ok) throw await engineError(res, `reading run ${runId}`);
+      return ((await res.json()) as { run: RunSnapshot }).run;
+    },
+    peek: async () => {
+      const res = await engineFetch(app, `/api/runs/${encodeURIComponent(runId)}`);
+      if (!res.ok) {
+        const err = await engineError(res, `reading run ${runId}`);
+        if (res.status === 404 && err.message.endsWith(": run not found")) return undefined;
+        throw err;
+      }
       return ((await res.json()) as { run: RunSnapshot }).run;
     },
     token: async (expiresIn) => {
@@ -344,6 +357,17 @@ export class RunHandle<O = unknown> {
   }
 
   /**
+   * The run's state, or `undefined` while its object does not exist: a run
+   * that is still delayed or queued, or one retention or `destroy()` removed.
+   * Unlike `state()`, a run that has not started does not make the run object
+   * throw, which workerd would report as an unhandled rejection where the
+   * object runs, even though the caller catches it.
+   */
+  async peek(): Promise<RunSnapshot | undefined> {
+    return this.#backend.peek();
+  }
+
+  /**
    * Stop the run before it finishes, as `runs.cancel` does: `false` when it
    * had already reached a terminal state, so repeated calls are safe. From an
    * app it goes through the engine's HTTP API, which takes the API key.
@@ -362,9 +386,10 @@ export class RunHandle<O = unknown> {
     for (;;) {
       let snap: RunSnapshot | undefined;
       try {
-        snap = await this.state();
+        // A run that has not started reads as undefined, not as a throw.
+        snap = await this.peek();
       } catch {
-        // A queued run may not have Durable Object state yet.
+        // Keep polling through a failed read until the deadline.
       }
       if (snap?.status === "completed") {
         return superjson.parse(snap.output!) as O;

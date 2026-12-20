@@ -4769,12 +4769,15 @@ export function defineRunmill<Env = unknown>(
     }
 
     /**
-     * `getState` for a reader that may arrive before the run's first start:
-     * `undefined` while nothing has named this object, which for a run the
-     * queue admitted means it is delayed or queued. Every other failure
-     * throws as it does from `getState`. The test harness reads tracked runs
-     * this way, because a throw out of an RPC method is reported as an
-     * unhandled rejection where the object runs, even when the caller
+     * `getState` for a reader that may arrive before the run's first start.
+     * It answers `undefined` for any object nothing has named: a run that is
+     * still delayed or queued, one that never existed, one retention or
+     * `destroy()` deleted, a cancel that arrived before the first start, or
+     * a cold object of another role. So `undefined` says only that there is
+     * no run here to read, not why. A named object reads as `getState` does,
+     * so storage errors and format refusals still throw. `RunHandle.peek()`
+     * reads runs this way, because a throw out of an RPC method is reported
+     * as an unhandled rejection where the object runs, even when the caller
      * catches it.
      */
     async peekState(): Promise<RunSnapshot | undefined> {

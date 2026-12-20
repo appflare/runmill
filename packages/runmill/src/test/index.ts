@@ -92,19 +92,7 @@ export interface StepView {
 export class TestRun<O = unknown> {
   #snapshot: RunSnapshot | undefined;
 
-  constructor(
-    private readonly handle: RunHandle<O>,
-    /**
-     * Reads the run, `undefined` while it has not started. The engine passes
-     * one that never makes the run object throw. Without it the handle reads
-     * the run, and a run that has not started logs a rejection on the way.
-     */
-    private readonly read: () => Promise<RunSnapshot | undefined> = () =>
-      handle.state().catch((err: unknown) => {
-        if (isUninitialized(err)) return undefined;
-        throw err;
-      })
-  ) {}
+  constructor(private readonly handle: RunHandle<O>) {}
 
   get runId(): string {
     return this.handle.runId;
@@ -183,7 +171,7 @@ export class TestRun<O = unknown> {
 
   async refresh(): Promise<RunSnapshot | undefined> {
     // A run that has not started has no snapshot yet, and reads as "queued".
-    this.#snapshot = (await this.read()) ?? this.#snapshot;
+    this.#snapshot = (await retryDOCall(() => this.handle.peek())) ?? this.#snapshot;
     return this.#snapshot;
   }
 }
@@ -301,7 +289,7 @@ export class TestEngine {
         [opts?: TriggerOptions]
       >)
     );
-    const testRun = new TestRun<O>(run, () => this.#readRun(run.runId));
+    const testRun = new TestRun<O>(run);
     this.#tracked.set(run.runId, testRun as TestRun<unknown>);
     this.#markUsed(opts.queue ?? handle.def.queue, handle.id);
     await testRun.refresh();
@@ -316,7 +304,7 @@ export class TestEngine {
    * `settle` then no longer refreshes.
    */
   async track<O>(handle: RunHandle<O>): Promise<TestRun<O>> {
-    const testRun = new TestRun<O>(handle, () => this.#readRun(handle.runId));
+    const testRun = new TestRun<O>(handle);
     this.#tracked.set(handle.runId as RunId, testRun as TestRun<unknown>);
     await testRun.refresh();
     return testRun;
@@ -342,7 +330,7 @@ export class TestEngine {
   async tick<O>(handle: ScheduleHandle<O>): Promise<TestRun<O>> {
     const payload: SchedulePayload = { scheduledAt: new Date(this.now()) };
     const run = await handle.trigger(payload, { env: this.vars, force: true });
-    const testRun = new TestRun<O>(run, () => this.#readRun(run.runId));
+    const testRun = new TestRun<O>(run);
     this.#tracked.set(run.runId, testRun as TestRun<unknown>);
     return testRun;
   }

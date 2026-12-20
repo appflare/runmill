@@ -52,7 +52,7 @@ describe("runmill/effect/test", () => {
     ));
 
   it("tracks a delayed run as queued until it starts, with no unhandled rejection", async () => {
-    const rejections = await unhandledRejectionsDuring(() =>
+    const rejections = await unhandledRejectionsDuring("not initialized", () =>
       runTest(
         Effect.gen(function* () {
           const run = yield* RunmillTest.track(yield* fxLeaf.trigger({ n: 7 }, { delay: "30 minutes" }));

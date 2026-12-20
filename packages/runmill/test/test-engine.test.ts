@@ -69,7 +69,7 @@ describe("createTestEngine", () => {
 
   it("reports a delayed run as queued until it starts, with no unhandled rejection", async () => {
     const engine = await createTestEngine();
-    const rejections = await unhandledRejectionsDuring(async () => {
+    const rejections = await unhandledRejectionsDuring("not initialized", async () => {
       const run = await engine.trigger(sendReceipt, { orderId: "delayed-1", to: "a@b.c" }, { delay: "30m" });
       await engine.settle();
       expect(run.status).toBe("queued");
@@ -80,6 +80,30 @@ describe("createTestEngine", () => {
       expect(await run.result()).toEqual({ sent: true, to: "a@b.c" });
     });
     expect(rejections).toEqual([]);
+  });
+
+  it("awaits a delayed run's result with no unhandled rejection", async () => {
+    const engine = await createTestEngine();
+    const rejections = await unhandledRejectionsDuring("not initialized", async () => {
+      const run = await engine.trigger(sendReceipt, { orderId: "delayed-2", to: "d@e.f" }, { delay: "30m" });
+      // result() polls every 25 ms, so it reads the run several times before it starts.
+      const result = run.result();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await engine.advance("30m");
+      await engine.settle();
+      expect(await result).toEqual({ sent: true, to: "d@e.f" });
+    });
+    expect(rejections).toEqual([]);
+  });
+
+  it("tracks a run another engine triggered, reading it where its handle points", async () => {
+    const owner = await createTestEngine();
+    const other = await createTestEngine();
+    const handle = await sendReceipt.trigger({ orderId: "elsewhere-1", to: "g@h.i" }, { env: owner.bindings });
+    const tracked = await other.track(handle);
+    await owner.settle();
+    await tracked.refresh();
+    expect(tracked.status).toBe("completed");
   });
 
   it("honors enabled predicates under env name \"test\"", async () => {
