@@ -112,6 +112,7 @@ export interface HandlerOptions {
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
+  peekState(): Promise<RunSnapshot | undefined>;
   logs(opts?: { limit?: number }): Promise<LogLine[]>;
   fetch(req: Request): Promise<Response>;
 }
@@ -754,7 +755,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       ) as unknown as RunStub;
       if (m[2]) return stub.fetch(req); // Forward the WebSocket upgrade.
       try {
-        const run = await stub.getState();
+        // peekState, not getState: a run polled before it starts (delayed or
+        // queued) has no object yet, and getState's throw would be logged as
+        // an unhandled rejection in the engine Worker on every poll.
+        const run = await stub.peekState();
+        if (run === undefined) return json({ error: "run not found" }, 404);
         const logs =
           url.searchParams.get("logs") === "1" ? await stub.logs() : undefined;
         return json({ run, logs });
