@@ -1,16 +1,26 @@
 /**
  * Retiring a code-defined schedule that the code no longer defines (#12):
- * a reconcile deactivates it, leaves dynamic schedules alone, never lets an
- * older Worker version retire a schedule a newer one configured, and a
- * schedule added back is active again. The test engine's reconcile does the
- * same.
+ * a reconcile deactivates it, leaves dynamic and app schedules alone,
+ * follows the same-version rule as configuring one, never rejects over it,
+ * and does nothing while no code has registered its schedules. A schedule
+ * added back is active again. The test engine's reconcile does the same.
+ *
+ * Most tests pass the schedule set explicitly (`reconcileScheduleSet`), as a
+ * deploy whose code holds just those schedules would, because the fixtures'
+ * `createRunmill` registers schedules of its own for the whole file.
  */
 import { env } from "cloudflare:test";
-import { afterEach, describe, expect, it } from "vitest";
-import { retryDOCall, scheduleDOName, type ScheduleState } from "@runmill/engine";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  alertDOName,
+  retryDOCall,
+  scheduleDOName,
+  setTestEnvOverride,
+  type ScheduleState,
+} from "@runmill/engine";
 import { reconcileSchedules, schedule, schedules } from "../src/index";
-import { registerApp } from "../src/apps";
-import { registerSchedules, unregisterSchedules } from "../src/schedule";
+import { registerApp, removeApp } from "../src/apps";
+import { reconcileScheduleSet } from "../src/schedule";
 import { createTestEngine } from "../src/test/index";
 import { sendDigest } from "./fixtures/worker";
 
@@ -26,74 +36,96 @@ interface ScheduleStub {
   scheduleState(): Promise<ScheduleState>;
 }
 
-/**
- * A fresh environment per test, because a reconcile looks at every schedule
- * in its environment. `uploadedAt` stands in for the Worker version's upload
- * time, as `CF_VERSION_METADATA` reports it.
- */
+/** A fresh environment per test, because a reconcile looks at every schedule in its environment. */
 const freshEnv = () => `retire-${crypto.randomUUID().slice(0, 8)}`;
-const varsFor = (name: string, uploadedAt?: number) => {
-  const vars: Record<string, unknown> = { ...(env as unknown as Record<string, unknown>), RUNMILL_ENV: name };
-  if (uploadedAt !== undefined) {
-    vars.CF_VERSION_METADATA = {
-      id: `v-${uploadedAt}`,
-      tag: "",
-      timestamp: new Date(uploadedAt).toISOString(),
-    };
-  }
-  return vars;
-};
-const state = (envName: string, key: string) =>
-  retryDOCall(() =>
-    (env.RUNMILL.get(env.RUNMILL.idFromName(scheduleDOName(envName, key))) as unknown as ScheduleStub).scheduleState()
-  );
-const advance = (envName: string, key: string, ms: number) =>
-  retryDOCall(() =>
-    (env.RUNMILL.get(env.RUNMILL.idFromName(scheduleDOName(envName, key))) as unknown as ScheduleStub).advanceClock(ms)
+const varsFor = (name: string): Record<string, unknown> => ({
+  ...(env as unknown as Record<string, unknown>),
+  RUNMILL_ENV: name,
+});
+const stub = (envName: string, key: string) =>
+  env.RUNMILL.get(env.RUNMILL.idFromName(scheduleDOName(envName, key))) as unknown as ScheduleStub;
+const state = (envName: string, key: string) => retryDOCall(() => stub(envName, key).scheduleState());
+const advance = (envName: string, key: string, ms: number) => retryDOCall(() => stub(envName, key).advanceClock(ms));
+/** The schedule objects of `envName` run Worker version `id`, as during a gradual deployment. */
+const objectsRun = (envName: string, id: string | undefined) =>
+  setTestEnvOverride(
+    envName,
+    id === undefined ? undefined : { ...varsFor(envName), CF_VERSION_METADATA: { id, tag: "", timestamp: "2026-12-01T00:00:00.000Z" } }
   );
 
 const retired = schedule({ id: "retire-me", every: "15m", run: () => "tick" });
-const added = schedule({ id: "retire-added", every: "15m", run: () => "tick" });
+const kept = schedule({ id: "retire-kept", every: "15m", run: () => "tick" });
+const switchedOff = schedule({ id: "retire-off", every: "15m", enabled: () => false, run: () => "tick" });
 
-afterEach(() => unregisterSchedules([retired.id, added.id]));
+/** What each test logged; captured so a test can read it. */
+const logs: Record<"log" | "warn" | "error", unknown[][]> = { log: [], warn: [], error: [] };
+const originals = { log: console.log, warn: console.warn, error: console.error };
+beforeEach(() => {
+  for (const level of ["log", "warn", "error"] as const) {
+    logs[level] = [];
+    console[level] = (...args: unknown[]) => void logs[level].push(args);
+  }
+});
+afterEach(() => void Object.assign(console, originals));
 
 describe("a schedule removed from the code", () => {
   it("stops ticking at the next reconcile, and runs again once added back", async () => {
     const name = freshEnv();
     const vars = varsFor(name);
-    registerSchedules([retired]);
-    await reconcileSchedules(vars);
+    await reconcileScheduleSet(vars, { handles: [retired, kept] });
     expect((await state(name, retired.id)).active).toBe(true);
 
-    unregisterSchedules([retired.id]);
-    await reconcileSchedules(vars);
+    const result = await reconcileScheduleSet(vars, { handles: [kept] });
+    expect(result).toMatchObject({ refused: [], failed: [] });
     const after = await state(name, retired.id);
     expect(after.active).toBe(false);
     expect(after.nextTick).toBeUndefined();
     expect(after.removedAt).toBeTypeOf("number");
     // Its specification is kept: it was deactivated, not deleted.
     expect(after.everyMs).toBe(15 * 60_000);
+    expect((await state(name, kept.id)).active).toBe(true);
 
     await advance(name, retired.id, 31 * 60_000);
     expect((await state(name, retired.id)).lastTick).toBeUndefined();
 
-    registerSchedules([retired]);
-    await reconcileSchedules(vars);
+    await reconcileScheduleSet(vars, { handles: [retired, kept] });
     const back = await state(name, retired.id);
     expect(back.active).toBe(true);
     expect(back.removedAt).toBeUndefined();
+  });
+
+  it("is retired by the public reconcileSchedules, which registers the fixtures' schedules", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [retired] });
+    const result = await reconcileSchedules(vars);
+    expect(result.applied.length).toBeGreaterThan(0);
+    expect(result.failed).toEqual([]);
+    expect((await state(name, retired.id)).active).toBe(false);
+  });
+
+  it("keeps a schedule the code still defines with enabled: () => false, without marking it removed", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [switchedOff, kept] });
+    await reconcileScheduleSet(vars, { handles: [switchedOff, kept] });
+    const off = await state(name, switchedOff.id);
+    expect(off.active).toBe(false);
+    expect(off.removedAt).toBeUndefined();
+    expect(off.everyMs).toBe(15 * 60_000);
+    expect(logs.log).toEqual([]);
   });
 
   it("leaves dynamic schedules alone", async () => {
     const name = freshEnv();
     const vars = varsFor(name);
     await schedules.create(sendDigest, { id: "kept", every: "1h", payload: { userId: "u" }, env: vars });
-    await reconcileSchedules(vars);
+    await reconcileScheduleSet(vars, { handles: [] });
     const dynamic = await schedules.get(sendDigest, { id: "kept", env: vars });
     expect(dynamic?.active).toBe(true);
   });
 
-  it("leaves a schedule that a registered app declares alone", async () => {
+  it("leaves a schedule that a registered app declares alone, until the app is removed", async () => {
     const name = freshEnv();
     const vars = varsFor(name);
     await registerApp(vars, {
@@ -106,47 +138,113 @@ describe("a schedule removed from the code", () => {
       ],
     });
     expect((await state(name, "app-beat")).active).toBe(true);
-    await reconcileSchedules(vars);
+    await reconcileScheduleSet(vars, { handles: [] });
     expect((await state(name, "app-beat")).active).toBe(true);
+
+    await removeApp(vars, "retire-app");
+    await reconcileScheduleSet(vars, { handles: [] });
+    expect((await state(name, "app-beat")).active).toBe(false);
   });
 
-  it("is not retired by a Worker version older than the one that configured it", async () => {
+  it("is retired when an app serves its id only as a plain task", async () => {
     const name = freshEnv();
-    const v1 = Date.UTC(2026, 11, 1);
-    const v2 = v1 + 86_400_000;
-    const v3 = v2 + 86_400_000;
-    // v2 adds a schedule while an isolate on v1, which lacks it, still reconciles.
-    registerSchedules([added]);
-    await reconcileSchedules(varsFor(name, v2));
-    unregisterSchedules([added.id]);
-    await reconcileSchedules(varsFor(name, v1));
-    expect((await state(name, added.id)).active).toBe(true);
-    // Nor by a Worker that reports no version at all.
-    await reconcileSchedules(varsFor(name));
-    expect((await state(name, added.id)).active).toBe(true);
-
-    // The version that configured it, or a newer one, may.
-    await reconcileSchedules(varsFor(name, v3));
-    expect((await state(name, added.id)).active).toBe(false);
-  });
-
-  it("is retired by the same version that last configured it", async () => {
-    const name = freshEnv();
-    const v1 = Date.UTC(2026, 11, 1);
-    registerSchedules([retired]);
-    await reconcileSchedules(varsFor(name, v1));
-    unregisterSchedules([retired.id]);
-    await reconcileSchedules(varsFor(name, v1));
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [retired] });
+    await registerApp(vars, {
+      version: 1,
+      app: "retire-task-app",
+      url: "https://retire-task-app.local/api/runmill",
+      queues: {},
+      tasks: [{ id: retired.id, kind: "task", queue: retired.id, hasSchema: false }],
+    });
+    await reconcileScheduleSet(vars, { handles: [] });
     expect((await state(name, retired.id)).active).toBe(false);
+  });
+
+  it("is refused by code on another Worker version than its object runs, and retired by its own", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    try {
+      // v2 has the schedule; its object moved to v2.
+      objectsRun(name, "v2");
+      await reconcileScheduleSet(vars, { handles: [retired], version: "v2" });
+      // An isolate still on v1, whose code lacks it, changes nothing, and does not reject.
+      const old = await reconcileScheduleSet(vars, { handles: [], version: "v1" });
+      expect(old.refused).toEqual([{ refused: true, key: retired.id, runs: "v2" }]);
+      expect(old.failed).toEqual([]);
+      expect((await state(name, retired.id)).active).toBe(true);
+
+      // A rollback: the objects run v1 again, and v1's code retires what only v2 defined.
+      objectsRun(name, "v1");
+      const rolledBack = await reconcileScheduleSet(vars, { handles: [], version: "v1" });
+      expect(rolledBack.refused).toEqual([]);
+      expect((await state(name, retired.id)).active).toBe(false);
+    } finally {
+      objectsRun(name, undefined);
+    }
+  });
+
+  it("reports a hub that cannot be read without rejecting the reconcile", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [retired] });
+    const hubId = env.RUNMILL.idFromName(alertDOName(name));
+    const broken = new Proxy(
+      {},
+      { get: () => async () => { throw new Error("hub down"); } }
+    );
+    const ns = {
+      idFromName: (n: string) => env.RUNMILL.idFromName(n),
+      get: (id: DurableObjectId) => (id.equals(hubId) ? broken : env.RUNMILL.get(id)),
+    };
+    const result = await reconcileScheduleSet({ ...vars, RUNMILL: ns }, { handles: [kept] });
+    expect(result.applied).toHaveLength(1);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]!.key).toBeUndefined();
+    expect(String(result.failed[0]!.error)).toContain("hub down");
+    expect(logs.error).toHaveLength(1);
+    expect((await state(name, retired.id)).active).toBe(true);
+    expect((await state(name, kept.id)).active).toBe(true);
+  });
+
+  it("reports a schedule that cannot be deactivated, and still deactivates the others", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [retired, kept] });
+    const stuckId = env.RUNMILL.idFromName(scheduleDOName(name, retired.id));
+    const ns = {
+      idFromName: (n: string) => env.RUNMILL.idFromName(n),
+      get: (id: DurableObjectId) =>
+        id.equals(stuckId)
+          ? { retireSchedule: async () => { throw new Error("schedule down"); } }
+          : env.RUNMILL.get(id),
+    };
+    const result = await reconcileScheduleSet({ ...vars, RUNMILL: ns }, { handles: [] });
+    expect(result.failed.map((f) => f.key)).toEqual([retired.id]);
+    expect((await state(name, retired.id)).active).toBe(true);
+    expect((await state(name, kept.id)).active).toBe(false);
   });
 
   it("is retired by the test engine's reconcile too", async () => {
     const engine = await createTestEngine();
-    registerSchedules([retired]);
-    await engine.reconcileSchedules();
+    await reconcileScheduleSet(varsFor(engine.internalEnv), { handles: [retired] });
     expect((await state(engine.internalEnv, retired.id)).active).toBe(true);
-    unregisterSchedules([retired.id]);
     await engine.reconcileSchedules();
     expect((await state(engine.internalEnv, retired.id)).active).toBe(false);
+  });
+});
+
+describe("a reconcile before createRunmill registered any schedule", () => {
+  it("applies nothing and retires nothing, and says so", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [retired] });
+    // A module instance no createRunmill has run in, as before a lazy engine loads.
+    vi.resetModules();
+    const fresh = await import("../src/schedule");
+    const result = await fresh.reconcileSchedules(vars);
+    expect(result).toEqual({ applied: [], refused: [], failed: [] });
+    expect((await state(name, retired.id)).active).toBe(true);
+    expect(logs.warn.flat().join(" ")).toContain("before createRunmill registered the schedules");
   });
 });

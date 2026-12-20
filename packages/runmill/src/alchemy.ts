@@ -203,10 +203,11 @@ export interface RunmillEngine {
    * requests: Runmill checks its own API key.
    *
    * The first request an isolate serves also arms the code-defined
-   * schedules (`reconcileSchedules`), in the request's `waitUntil`. Each
-   * schedule object takes the specification only from code on the Worker
-   * version it runs itself. A failure, or a schedule whose object runs
-   * another version, is tried again on a later request, a second after it,
+   * schedules (`reconcileSchedules`), in the request's `waitUntil`, and
+   * deactivates the ones removed from the code. Each schedule object takes
+   * the specification, or is deactivated, only by code on the Worker version
+   * it runs itself. A failure, or a schedule whose object runs another
+   * version, is tried again on a later request, a second after it,
    * then twice as long each time up to ten minutes; once every schedule took
    * it, that isolate does not reconcile again.
    */
@@ -223,7 +224,9 @@ interface Loaded {
   readonly Engine: new (state: unknown, env: unknown) => EngineInstance;
   readonly methods: readonly string[];
   readonly handler: RunmillHttpHandler;
-  readonly reconcile: (env: Record<string, unknown>) => Promise<{ refused: readonly unknown[] }>;
+  readonly reconcile: (
+    env: Record<string, unknown>
+  ) => Promise<{ refused: readonly unknown[]; failed: readonly unknown[] }>;
 }
 
 /** Wait after the first failed reconcile, doubled after each further one up to {@link RECONCILE_MAX_BACKOFF_MS}. */
@@ -331,14 +334,15 @@ export function engine(config: EngineConfig): RunmillEngine {
       load()
         .then((l) => l.reconcile(workerEnv as Record<string, unknown>))
         .then(
-          ({ refused }) => {
-            if (refused.length === 0) {
+          ({ refused, failed }) => {
+            if (refused.length === 0 && failed.length === 0) {
               arming.done = true;
             } else if (run === arming.run) {
-              // Their objects run another Worker version. Once they move to
-              // this one, a later try arms them.
+              // Refused: their objects run another Worker version, and once
+              // they move to this one a later try arms them. Failed: retiring
+              // a schedule removed from the code (logged by the reconcile).
               const wait = retryLater();
-              if (wait >= RECONCILE_MAX_BACKOFF_MS && !arming.warnedRefused) {
+              if (refused.length > 0 && wait >= RECONCILE_MAX_BACKOFF_MS && !arming.warnedRefused) {
                 // Past any default deferred code update or rollout step.
                 arming.warnedRefused = true;
                 console.warn(
@@ -346,7 +350,7 @@ export function engine(config: EngineConfig): RunmillEngine {
                     "the Worker that reconciles must host the Runmill class, and a raised max_delay delays this too"
                 );
               } else {
-                console.info(`[runmill] trying the refused schedules again on a request in ${wait / 1000}s`);
+                console.info(`[runmill] trying the schedules left over again on a request in ${wait / 1000}s`);
               }
             }
           },

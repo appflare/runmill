@@ -32,6 +32,7 @@ export {
   schedule,
   ScheduleHandle,
   reconcileSchedules,
+  type ReconcileFailure,
   type ReconcileResult,
   type ScheduleDef,
   type SchedulePayload,

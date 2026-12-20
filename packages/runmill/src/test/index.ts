@@ -349,7 +349,7 @@ export class TestEngine {
    * environment name.
    */
   async reconcileSchedules(): Promise<void> {
-    await reconcileScheduleSet(this.vars, allRegisteredSchedules(), this.#envInfo());
+    await reconcileScheduleSet(this.vars, { infoOverride: this.#envInfo() });
   }
 
   /**
