@@ -24,7 +24,7 @@ interface ScheduleStub {
     timezone?: string;
     active: boolean;
     version?: string;
-  }): Promise<ScheduleState>;
+  }): Promise<ScheduleState>; // or a ScheduleRefusal, when it names another version
   scheduleState(): Promise<ScheduleState>;
   advanceClock(ms: number): Promise<void>;
 }
@@ -69,16 +69,18 @@ describe("schedule DO", () => {
         everyMs: parseDuration("15m"),
         active: true,
       };
-      await expect(s.configureSchedule({ ...spec, version: "v1" })).rejects.toThrow(
-        /runs on Worker version v2, not v1/
-      );
+      expect(await s.configureSchedule({ ...spec, version: "v1" })).toEqual({
+        refused: true,
+        key: "versioned",
+        runs: "v2",
+      });
       expect((await s.scheduleState()).active).toBe(false);
-      expect((await s.configureSchedule({ ...spec, version: "v2" })).active).toBe(true);
+      expect(await s.configureSchedule({ ...spec, version: "v2" })).toMatchObject({ active: true });
       // v1 cannot switch it off again.
-      await expect(s.configureSchedule({ ...spec, active: false, version: "v1" })).rejects.toThrow();
+      expect(await s.configureSchedule({ ...spec, active: false, version: "v1" })).toMatchObject({ refused: true });
       expect((await s.scheduleState()).active).toBe(true);
       // A call that names no version is applied, as before.
-      expect((await s.configureSchedule({ ...spec, active: false })).active).toBe(false);
+      expect(await s.configureSchedule({ ...spec, active: false })).toMatchObject({ active: false });
     } finally {
       setTestEnvOverride(testEnv, undefined);
     }
