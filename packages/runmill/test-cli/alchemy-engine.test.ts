@@ -3,6 +3,8 @@
  * the engine it loads, and how it arms code-defined schedules. The engine
  * (`runmill/worker`) and the schedule reconcile need workerd, so this
  * replaces them with stand-ins that record what `engine()` passes them.
+ * `mock.module` and `__ALCHEMY_RUNTIME__` reach the whole process, so
+ * `bun run test` runs each file with `--isolate`.
  */
 import { afterEach, describe, expect, it, mock, setSystemTime } from "bun:test";
 import * as Cloudflare from "@alchemy.run/cloudflare";
@@ -26,12 +28,14 @@ mock.module("../src/worker", () => ({
   },
 }));
 
-/** Each reconcile call's env and version binding; `reconcileOutcome` decides how it ends. */
-const reconciles: Array<{ env: unknown; versionBinding?: string }> = [];
-let reconcileOutcome: () => Promise<unknown> = async () => [];
+/** Each reconcile call's env; `reconcileOutcome` decides how it ends. */
+const reconciles: unknown[] = [];
+type Outcome = { applied: unknown[]; refused: unknown[] };
+const applied = async (): Promise<Outcome> => ({ applied: [], refused: [] });
+let reconcileOutcome: () => Promise<Outcome> = applied;
 mock.module("../src/schedule", () => ({
-  reconcileSchedulesOnOwnVersion: (env: unknown, versionBinding?: string) => {
-    reconciles.push({ env, versionBinding });
+  reconcileSchedules: (env: unknown) => {
+    reconciles.push(env);
     return reconcileOutcome();
   },
 }));
@@ -46,25 +50,45 @@ const workerEnv = { CF_VERSION_METADATA: { id: "v1", tag: "", timestamp: "2026-1
  * One request through `runmill.mount` around an app that answers "app".
  * Waits for what the request handed `waitUntil`, as the runtime would.
  */
-async function request(runmill: ReturnType<typeof RunmillAlchemy.engine>, url = "https://example.com/") {
+async function request(
+  runmill: ReturnType<typeof RunmillAlchemy.engine>,
+  url = "https://example.com/",
+  { waitUntil = true, settle = true } = {}
+) {
   const background: Promise<unknown>[] = [];
+  const raw = waitUntil
+    ? { waitUntil: (p: Promise<unknown>) => background.push(p) }
+    : {
+        get waitUntil(): never {
+          throw new Error("no execution context");
+        },
+      };
   const response = await Effect.runPromise(
     runmill.mount(Effect.succeed(HttpServerResponse.text("app"))).pipe(
       Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(new Request(url))),
       Effect.provideService(WorkerEnvironment, workerEnv),
-      Effect.provideService(Cloudflare.WorkerExecutionContext, {
-        raw: { waitUntil: (p: Promise<unknown>) => background.push(p) },
-      } as never)
+      Effect.provideService(Cloudflare.WorkerExecutionContext, { raw } as never)
     ) as Effect.Effect<HttpServerResponse.HttpServerResponse>
   );
-  await Promise.all(background);
+  if (settle) await Promise.all(background);
   return HttpServerResponse.toWeb(response).text();
 }
 
+/** Replaces `console[level]` for one test, collecting what it was given. */
+function capture(level: "error" | "info" | "warn") {
+  const original = console[level];
+  const calls: unknown[][] = [];
+  console[level] = (...args: unknown[]) => void calls.push(args);
+  restores.push(() => (console[level] = original));
+  return calls;
+}
+const restores: Array<() => void> = [];
+
 afterEach(() => {
   reconciles.length = 0;
-  reconcileOutcome = async () => [];
+  reconcileOutcome = applied;
   setSystemTime();
+  for (const restore of restores.splice(0)) restore();
 });
 
 describe("engine({ basePath })", () => {
@@ -78,10 +102,10 @@ describe("engine({ basePath })", () => {
 });
 
 describe("engine().mount arms code-defined schedules", () => {
-  it("reconciles on an isolate's first request, with the Worker's env and version binding, and not again", async () => {
-    const runmill = RunmillAlchemy.engine({ tasks: [], versionBinding: "CF_VERSION_METADATA" });
+  it("reconciles on an isolate's first request, with the Worker's env, and not again", async () => {
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
     expect(await request(runmill)).toBe("app");
-    expect(reconciles).toEqual([{ env: workerEnv, versionBinding: "CF_VERSION_METADATA" }]);
+    expect(reconciles).toEqual([workerEnv]);
     await request(runmill);
     await request(runmill, "https://example.com/admin/runmill/api/environment");
     expect(reconciles).toHaveLength(1);
@@ -89,9 +113,8 @@ describe("engine().mount arms code-defined schedules", () => {
 
   it("tries a failed reconcile again on a later request, after a backoff that doubles", async () => {
     const runmill = RunmillAlchemy.engine({ tasks: [] });
-    const errors = console.error;
-    console.error = () => {};
-    try {
+    const errors = capture("error");
+    {
       let t = Date.parse("2026-12-20T00:00:00.000Z");
       setSystemTime(new Date(t));
       reconcileOutcome = async () => {
@@ -114,7 +137,7 @@ describe("engine().mount arms code-defined schedules", () => {
       await request(runmill);
       expect(reconciles).toHaveLength(2);
 
-      reconcileOutcome = async () => [];
+      reconcileOutcome = applied;
       setSystemTime(new Date((t += 1)));
       await request(runmill);
       expect(reconciles).toHaveLength(3);
@@ -122,15 +145,46 @@ describe("engine().mount arms code-defined schedules", () => {
       setSystemTime(new Date((t += 3_600_000)));
       await request(runmill);
       expect(reconciles).toHaveLength(3);
-    } finally {
-      console.error = errors;
     }
+    expect(errors).toHaveLength(2);
+  });
+
+  it("tries again while any schedule is refused, after the same backoff, and logs it as info", async () => {
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
+    const errors = capture("error");
+    const infos = capture("info");
+    let t = Date.parse("2026-12-20T00:00:00.000Z");
+    setSystemTime(new Date(t));
+    // During a gradual deployment one object still runs the other version.
+    reconcileOutcome = async () => ({ applied: [{}], refused: [{ refused: true, key: "b", runs: "v0" }] });
+    await request(runmill);
+    expect(reconciles).toHaveLength(1);
+
+    setSystemTime(new Date((t += 999)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(1);
+
+    setSystemTime(new Date((t += 1)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(2);
+
+    // It moved to this version: the next try arms it, and that is the last.
+    reconcileOutcome = applied;
+    setSystemTime(new Date((t += 2_000)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(3);
+    setSystemTime(new Date((t += 3_600_000)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(3);
+
+    expect(errors).toEqual([]);
+    expect(infos).toHaveLength(2);
   });
 
   it("starts no second reconcile while one is running", async () => {
     const runmill = RunmillAlchemy.engine({ tasks: [] });
     let finish!: () => void;
-    reconcileOutcome = () => new Promise<void>((resolve) => (finish = resolve));
+    reconcileOutcome = () => new Promise<Outcome>((resolve) => (finish = () => resolve({ applied: [], refused: [] })));
     const first = request(runmill);
     await new Promise((r) => setTimeout(r, 10));
     const second = request(runmill);
@@ -138,6 +192,41 @@ describe("engine().mount arms code-defined schedules", () => {
     expect(reconciles).toHaveLength(1);
     finish();
     await Promise.all([first, second]);
+    expect(reconciles).toHaveLength(1);
+  });
+
+  it("takes a reconcile still running after a minute as abandoned and starts another", async () => {
+    // workerd drops what outlives the request's waitUntil window without
+    // settling it, so the first reconcile here never ends.
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
+    let t = Date.parse("2026-12-20T00:00:00.000Z");
+    setSystemTime(new Date(t));
+    reconcileOutcome = () => new Promise<Outcome>(() => {});
+    await request(runmill, undefined, { settle: false });
+    expect(reconciles).toHaveLength(1);
+
+    setSystemTime(new Date((t += 59_999)));
+    await request(runmill, undefined, { settle: false });
+    expect(reconciles).toHaveLength(1);
+
+    reconcileOutcome = applied;
+    setSystemTime(new Date((t += 1)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(2);
+    setSystemTime(new Date((t += 120_000)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(2);
+  });
+
+  it("warns once, and arms nothing, when a request has no waitUntil", async () => {
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
+    const warnings = capture("warn");
+    expect(await request(runmill, undefined, { waitUntil: false })).toBe("app");
+    await request(runmill, undefined, { waitUntil: false });
+    expect(reconciles).toEqual([]);
+    expect(warnings).toHaveLength(1);
+    // A later request that has one arms the schedules.
+    await request(runmill);
     expect(reconciles).toHaveLength(1);
   });
 });

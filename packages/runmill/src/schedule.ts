@@ -5,10 +5,12 @@ import {
   validateRecurrence,
   type DurationInput,
   type RetryOptions,
+  type ScheduleRefusal,
   type ScheduleState,
   type TaskContext,
   workerCodeVersion,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { ambientContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { TaskHandle } from "./task";
@@ -46,7 +48,7 @@ interface ScheduleStub {
     timezone?: string;
     active: boolean;
     version?: string;
-  }): Promise<ScheduleState>;
+  }): Promise<ScheduleState | ScheduleRefusal>;
 }
 
 /**
@@ -83,9 +85,14 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
 
   /**
    * `version`, a Worker version id, makes the schedule object refuse the
-   * specification unless it runs that version itself.
+   * specification, answering a {@link ScheduleRefusal}, unless it runs that
+   * version itself. Without `version` it is always applied.
    */
-  async reconcile(vars: Record<string, unknown>, infoOverride?: EnvInfo, version?: string): Promise<ScheduleState> {
+  async reconcile(
+    vars: Record<string, unknown>,
+    infoOverride?: EnvInfo,
+    version?: string
+  ): Promise<ScheduleState | ScheduleRefusal> {
     // Tests may present "test" to predicates while isolating Durable Object
     // names under a unique environment prefix.
     const envInfo = infoOverride ?? resolveEnvInfo(vars);
@@ -130,29 +137,45 @@ export function registerSchedules(handles: Array<ScheduleHandle<any>>): void {
   }
 }
 
+/** What {@link reconcileSchedules} did. */
+export interface ReconcileResult {
+  /** The state of each schedule that took its specification. */
+  applied: ScheduleState[];
+  /**
+   * The schedules whose objects run another Worker version and kept their
+   * specification. Expected during a gradual deployment: code on that version
+   * configures them.
+   */
+  refused: ScheduleRefusal[];
+}
+
 /**
  * Apply every registered schedule to the current environment. Enabled
  * schedules arm their recurrence, and disabled schedules deactivate.
  * Repeated calls update the same schedule state.
+ *
+ * When the Worker has version metadata (`CF_VERSION_METADATA`, or the
+ * binding `createRunmill`'s `versionBinding` names), each schedule object
+ * takes the specification only if it runs that same Worker version, so
+ * during a gradual deployment code on one version cannot undo what the other
+ * set. The rest are listed in `refused`, changed in nothing. Without version
+ * metadata (local tests) every schedule takes it.
  */
-export async function reconcileSchedules(env?: unknown): Promise<ScheduleState[]> {
+export async function reconcileSchedules(env?: unknown): Promise<ReconcileResult> {
   const vars = (env ?? ambientContext()?.env) as Record<string, unknown> | undefined;
   if (!vars) throw new Error("reconcileSchedules: no ambient context and no env argument");
-  return Promise.all(registered.map((s) => s.reconcile(vars)));
-}
-
-/**
- * `reconcileSchedules` for code that runs it without being asked
- * (`runmill/alchemy`'s mount), not part of the public API. Each schedule
- * object takes its specification only if it runs the Worker version this
- * isolate runs, so during a gradual deployment an isolate on one version
- * cannot undo what the other version set. Without version metadata, every
- * object takes it, as from `reconcileSchedules`.
- */
-export async function reconcileSchedulesOnOwnVersion(
-  env: Record<string, unknown>,
-  versionBinding?: string
-): Promise<ScheduleState[]> {
-  const version = workerCodeVersion(env, versionBinding)?.id;
-  return Promise.all(registered.map((s) => s.reconcile(env, undefined, version)));
+  const version = workerCodeVersion(vars, sdkConfig().versionBinding)?.id;
+  const result: ReconcileResult = { applied: [], refused: [] };
+  for (const outcome of await Promise.all(registered.map((s) => s.reconcile(vars, undefined, version)))) {
+    if ("refused" in outcome) result.refused.push(outcome);
+    else result.applied.push(outcome);
+  }
+  if (result.refused.length > 0) {
+    // Expected while a gradual deployment is in progress, so not an error.
+    console.info(
+      `[runmill] ${result.refused.length} schedule(s) run on another Worker version than ${version} ` +
+        `and kept their specification: ${result.refused.map((r) => `${r.key} (${r.runs})`).join(", ")}`
+    );
+  }
+  return result;
 }

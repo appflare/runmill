@@ -203,11 +203,12 @@ export interface RunmillEngine {
    * requests: Runmill checks its own API key.
    *
    * The first request an isolate serves also arms the code-defined
-   * schedules (`reconcileSchedules`), in the request's `waitUntil`. A
-   * failure is tried again on a later request, a second after it, then
-   * twice as long after each failure up to ten minutes; a success is not
-   * repeated in that isolate. Each schedule object takes the specification
-   * only from code on the Worker version it runs itself.
+   * schedules (`reconcileSchedules`), in the request's `waitUntil`. Each
+   * schedule object takes the specification only from code on the Worker
+   * version it runs itself. A failure, or a schedule whose object runs
+   * another version, is tried again on a later request, a second after it,
+   * then twice as long each time up to ten minutes; once every schedule took
+   * it, that isolate does not reconcile again.
    */
   readonly mount: <E, R>(
     app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
@@ -222,12 +223,18 @@ interface Loaded {
   readonly Engine: new (state: unknown, env: unknown) => EngineInstance;
   readonly methods: readonly string[];
   readonly handler: RunmillHttpHandler;
-  readonly reconcile: (env: Record<string, unknown>) => Promise<unknown>;
+  readonly reconcile: (env: Record<string, unknown>) => Promise<{ refused: readonly unknown[] }>;
 }
 
 /** Wait after the first failed reconcile, doubled after each further one up to {@link RECONCILE_MAX_BACKOFF_MS}. */
 const RECONCILE_BACKOFF_MS = 1_000;
 const RECONCILE_MAX_BACKOFF_MS = 600_000;
+/**
+ * A reconcile still running after this long is taken as abandoned: when it
+ * outlives the request's `waitUntil` window, workerd drops it without
+ * settling it, and the isolate would otherwise never try again.
+ */
+const RECONCILE_ABANDONED_MS = 60_000;
 
 /**
  * Host Runmill in an Effect-native Worker. `config` is what `createRunmill`
@@ -240,13 +247,13 @@ export function engine(config: EngineConfig): RunmillEngine {
   let loading: Promise<Loaded> | undefined;
   const load = (): Promise<Loaded> =>
     (loading ??= Promise.all([import("./worker"), import("./schedule")]).then(
-      ([{ createRunmill, createRunmillHandler }, { reconcileSchedulesOnOwnVersion }]) => {
+      ([{ createRunmill, createRunmillHandler }, { reconcileSchedules }]) => {
         const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
         return {
           Engine,
           methods: rpcMethods(Engine),
           handler: createRunmillHandler({ basePath }),
-          reconcile: (env) => reconcileSchedulesOnOwnVersion(env, runmillConfig.versionBinding),
+          reconcile: reconcileSchedules,
         };
       }
     ));
@@ -289,27 +296,48 @@ export function engine(config: EngineConfig): RunmillEngine {
 
   // Code-defined schedules, armed once per isolate from the first request
   // that can wait for it. Nothing else calls reconcileSchedules for this engine.
-  const arming = { done: false, running: false, failures: 0, retryAt: 0 };
+  // `run` numbers each reconcile, so one taken as abandoned that settles
+  // after all cannot clear the flag of the one that replaced it.
+  const arming = { done: false, runningSince: 0, run: 0, failures: 0, retryAt: 0, warnedNoWaitUntil: false };
   const armSchedules = Effect.gen(function* () {
     const { env: workerEnv, waitUntil } = yield* Bindings;
-    if (arming.done || arming.running || waitUntil === undefined || Date.now() < arming.retryAt) return;
-    arming.running = true;
+    const now = Date.now();
+    if (arming.done || now - arming.runningSince < RECONCILE_ABANDONED_MS || now < arming.retryAt) return;
+    if (waitUntil === undefined) {
+      if (!arming.warnedNoWaitUntil) {
+        arming.warnedNoWaitUntil = true;
+        console.warn("[runmill] mount has no waitUntil for this request, so it cannot arm code-defined schedules");
+      }
+      return;
+    }
+    const run = ++arming.run;
+    arming.runningSince = now;
+    const retryLater = () => {
+      const wait = Math.min(RECONCILE_BACKOFF_MS * 2 ** arming.failures, RECONCILE_MAX_BACKOFF_MS);
+      arming.failures++;
+      arming.retryAt = Date.now() + wait;
+      return wait;
+    };
     waitUntil(
       load()
         .then((l) => l.reconcile(workerEnv as Record<string, unknown>))
         .then(
-          () => {
-            arming.done = true;
+          ({ refused }) => {
+            if (refused.length === 0) {
+              arming.done = true;
+            } else if (run === arming.run) {
+              // Their objects run another Worker version. Once they move to
+              // this one, a later try arms them.
+              console.info(`[runmill] trying the refused schedules again on a request in ${retryLater() / 1000}s`);
+            }
           },
           (err: unknown) => {
-            const wait = Math.min(RECONCILE_BACKOFF_MS * 2 ** arming.failures, RECONCILE_MAX_BACKOFF_MS);
-            arming.failures++;
-            arming.retryAt = Date.now() + wait;
-            console.error(`[runmill] arming schedules failed; trying again on a request in ${wait / 1000}s`, err);
+            if (run !== arming.run) return;
+            console.error(`[runmill] arming schedules failed; trying again on a request in ${retryLater() / 1000}s`, err);
           }
         )
         .finally(() => {
-          arming.running = false;
+          if (run === arming.run) arming.runningSince = 0;
         })
     );
   });

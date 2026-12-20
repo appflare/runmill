@@ -32,6 +32,7 @@ export {
   schedule,
   ScheduleHandle,
   reconcileSchedules,
+  type ReconcileResult,
   type ScheduleDef,
   type SchedulePayload,
 } from "./schedule";
@@ -158,6 +159,8 @@ export {
   type StepContext,
   type EnvironmentInfo,
   type ScheduleInfo,
+  type ScheduleRefusal,
+  type ScheduleState,
   type IndexRow,
   type LogLine,
   type MetricsRange,

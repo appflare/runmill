@@ -6,7 +6,6 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { retryDOCall, setTestEnvOverride } from "@runmill/engine";
 import { reconcileSchedules, schedule } from "../src/index";
-import { reconcileSchedulesOnOwnVersion } from "../src/schedule";
 import { heartbeat, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -37,10 +36,11 @@ const scheduleStub = (id: string): ScheduleStub => ({
 
 describe("schedules", () => {
   it("arms by default and applies enabled per environment", async () => {
-    const states = await reconcileSchedules(testVars());
+    const { applied, refused } = await reconcileSchedules(testVars());
     // heartbeat, nightly-cleanup, spread-beat, and fx-schedule from the
     // runmill/effect fixtures.
-    expect(states).toHaveLength(4);
+    expect(applied).toHaveLength(4);
+    expect(refused).toEqual([]);
 
     // A schedule without `enabled` is active in any environment.
     const hb = await scheduleStub("heartbeat").scheduleState();
@@ -52,17 +52,25 @@ describe("schedules", () => {
     expect(nightly.active).toBe(false);
   });
 
-  it("an automatic reconcile is refused by schedule objects on another Worker version", async () => {
+  it("is refused, without failing, by schedule objects on another Worker version", async () => {
     const version = (id: string) => ({ id, tag: "", timestamp: "2026-12-01T00:00:00.000Z" });
     // The schedule objects run v2, as during a gradual deployment.
     setTestEnvOverride("sdktest", { ...testVars(), CF_VERSION_METADATA: version("v2") });
+    const info = console.info;
+    const logged: unknown[][] = [];
+    console.info = (...args: unknown[]) => void logged.push(args);
     try {
-      await expect(
-        reconcileSchedulesOnOwnVersion({ ...testVars(), CF_VERSION_METADATA: version("v1") })
-      ).rejects.toThrow(/runs on Worker version v2, not v1/);
-      const states = await reconcileSchedulesOnOwnVersion({ ...testVars(), CF_VERSION_METADATA: version("v2") });
-      expect(states).toHaveLength(4);
+      // Code on v1 changes nothing: every schedule is listed as refused.
+      const old = await reconcileSchedules({ ...testVars(), CF_VERSION_METADATA: version("v1") });
+      expect(old.applied).toEqual([]);
+      expect(old.refused).toHaveLength(4);
+      expect(old.refused).toContainEqual({ refused: true, key: "heartbeat", runs: "v2" });
+      expect(logged).toHaveLength(1);
+      const current = await reconcileSchedules({ ...testVars(), CF_VERSION_METADATA: version("v2") });
+      expect(current.applied).toHaveLength(4);
+      expect(current.refused).toEqual([]);
     } finally {
+      console.info = info;
       setTestEnvOverride("sdktest", undefined);
     }
   });
