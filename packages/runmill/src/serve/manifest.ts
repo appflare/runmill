@@ -46,6 +46,14 @@ export function buildManifest(
   const queues: Record<string, QueueConfig> = {};
   const tasks: AppTaskManifest[] = [];
   for (const handle of handles) {
+    // An app's runs settle in the engine Worker, whose registry does not
+    // hold the app's tasks, so a period set here would be silently ignored.
+    if (handle.def.retention !== undefined) {
+      throw new EngineError(
+        `task "${handle.id}": retention is not supported on a task an app serves; ` +
+          `its runs use the engine Worker's createRunmill({ retention })`
+      );
+    }
     const queue = queueNameOf(handle.def.queue, handle.id);
     const declared = resolveQueueSettings(queue, queueSettingsOf(handle.def.queue));
     const existing = queues[queue];

@@ -10,7 +10,7 @@ import {
 } from "@runmill/engine";
 import { ambientContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
-import { TaskHandle } from "./task";
+import { TaskHandle, type TaskRetention } from "./task";
 import { queueNameOf } from "./queue";
 
 /** What a scheduled run receives as its payload. */
@@ -26,6 +26,12 @@ export interface ScheduleDef<O> {
   timezone?: string;
   queue?: string;
   retry?: RetryOptions;
+  /**
+   * How long this schedule's runs are kept, overriding
+   * `createRunmill({ retention })`, as on `task()`. Useful for a frequent
+   * schedule whose ticks mostly find nothing to do.
+   */
+  retention?: TaskRetention;
   /**
    * Schedules recur in every environment by default. Use
    * `enabled: (env) => env.isProduction` to restrict recurrence.
@@ -57,6 +63,7 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
       id: scheduleDef.id,
       queue: scheduleDef.queue,
       retry: scheduleDef.retry,
+      retention: scheduleDef.retention,
       // `enabled` controls recurrence during reconciliation, not manual triggers.
       run: scheduleDef.run,
     });

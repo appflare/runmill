@@ -2,11 +2,12 @@
  * Static schedule reconciliation, environment gating, interval ticks, and
  * manual schedule triggers.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { retryDOCall } from "@runmill/engine";
+import { retryDOCall, runDOName } from "@runmill/engine";
+import { readRun } from "../../engine/test/fixtures/run-record";
 import { reconcileSchedules, schedule } from "../src/index";
-import { heartbeat, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
+import { doomed, heartbeatSchedules, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -82,6 +83,47 @@ describe("schedules", () => {
       { env: testVars() }
     );
     expect(await run.result()).toBe("cleaned");
+  });
+});
+
+/** How long after now the run is due for deletion, once it has settled and been given a time. */
+async function keptFor(runId: string): Promise<number> {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const run = await retryDOCall(() =>
+      runInDurableObject(env.RUNMILL.get(env.RUNMILL.idFromName(runDOName("sdktest", runId as `run_${string}`))), (_i, state) =>
+        readRun(state)
+      )
+    );
+    if (run?.pruneAt !== undefined) return Number(run.pruneAt) - Date.now();
+    if (Date.now() > deadline) throw new Error(`run ${runId} never got a deletion time`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const HOUR = 3_600_000;
+
+describe("per-task retention", () => {
+  it("keeps a schedule's ticks for the schedule's own completedRuns", async () => {
+    await reconcileSchedules(testVars());
+    const before = new Set(heartbeatSchedules.keys());
+    await scheduleStub("heartbeat").advanceClock(16 * 60_000);
+    const deadline = Date.now() + 20_000;
+    let runId: string | undefined;
+    while ((runId = [...heartbeatSchedules.keys()].find((id) => !before.has(id))) === undefined) {
+      if (Date.now() > deadline) throw new Error("schedule never fired");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const kept = await keptFor(runId);
+    expect(kept).toBeGreaterThan(HOUR - 60_000);
+    expect(kept).toBeLessThanOrEqual(HOUR);
+  });
+
+  it("keeps a task's failed run for the task's own failedRuns", async () => {
+    const run = await doomed.trigger({ key: "retention" }, { env: testVars() });
+    const kept = await keptFor(run.runId);
+    expect(kept).toBeGreaterThan(2 * HOUR - 60_000);
+    expect(kept).toBeLessThanOrEqual(2 * HOUR);
   });
 });
 
