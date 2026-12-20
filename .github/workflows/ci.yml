@@ -1,0 +1,111 @@
+name: ci
+
+# Typecheck and test every pull request and every push to main. The engine and
+# SDK suites run on workerd (vitest-pool-workers) and need no Cloudflare
+# account or secrets. The chaos and end-to-end suites, the local compares and
+# the deployed A/B are not run here (see docs/verification.md and AGENTS.md).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request replaces the run in progress.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Vitest retries a failed test up to twice on CI, and reports it as flaky
+  # (see the configs and issue #24).
+  CI: "true"
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  typecheck:
+    name: typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      # The SDK serves the dashboard from a generated module that is checked in.
+      # Rebuilding it from the dashboard's source must change nothing.
+      - name: Check the embedded dashboard is current
+        run: |
+          bun run --cwd packages/dashboard build
+          git diff --exit-code -- packages/runmill/src/dashboard/assets.gen.ts || {
+            echo "::error::packages/runmill/src/dashboard/assets.gen.ts is stale; run 'bun run build' in packages/dashboard and commit it"
+            exit 1
+          }
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [packages/runmill, examples/cf]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run test
+        working-directory: ${{ matrix.package }}
+
+  # The engine suite runs its test files one after another in one workerd, which
+  # takes well over half an hour on a hosted runner, so it is split by file.
+  engine-shard:
+    name: engine shard ${{ matrix.shard }}/6
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bunx vitest run --shard=${{ matrix.shard }}/6
+        working-directory: packages/engine
+      # The rest of the package's `test` script: the compares' plumbing, under Bun.
+      - if: matrix.shard == 1
+        run: bun test ./test/compare.bun.test.ts
+        working-directory: packages/engine
+
+  # The required check for the engine: passes only when every shard passed.
+  engine:
+    name: test packages/engine
+    needs: engine-shard
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.engine-shard.result }}
+        run: |
+          [[ "${RESULT}" == success ]] || { echo "::error::an engine shard did not pass (${RESULT})"; exit 1; }
