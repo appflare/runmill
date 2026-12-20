@@ -2681,7 +2681,7 @@ return decoded values.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. |
+| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. Counts stored failures only: a step cut off before its result is stored runs again without spending one, so `1` does not make a step at-most-once (see [A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)). |
 | `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
 | `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
 | `maxDelay` | `DurationInput` | engine default | Backoff cap. |
