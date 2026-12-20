@@ -1,5 +1,6 @@
 import * as ScrollAreaPrimitive from "@radix-ui/react-scroll-area";
 import * as React from "react";
+import { styleNonce } from "@/lib/style-nonce";
 import { cn } from "@/lib/utils";
 
 const ScrollArea = React.forwardRef<
@@ -11,7 +12,7 @@ const ScrollArea = React.forwardRef<
     className={cn("relative overflow-hidden", className)}
     {...props}
   >
-    <ScrollAreaPrimitive.Viewport className="h-full w-full">
+    <ScrollAreaPrimitive.Viewport className="h-full w-full" nonce={styleNonce}>
       {children}
     </ScrollAreaPrimitive.Viewport>
     <ScrollBar />

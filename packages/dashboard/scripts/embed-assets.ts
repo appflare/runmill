@@ -2,6 +2,7 @@
  * Convert the built dashboard into a TypeScript module because Workers have no
  * filesystem. The Runmill handler serves the embedded files from memory.
  */
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
@@ -35,6 +36,7 @@ function* walk(dir: string): Generator<string> {
 }
 
 const entries: string[] = [];
+const build = createHash("sha256");
 let total = 0;
 // Sorted, so the generated file does not depend on the order the directory
 // lists its files in.
@@ -50,6 +52,7 @@ for (const file of [...walk(DIST)].sort()) {
   }
   const raw = readFileSync(file);
   total += raw.length;
+  build.update(key).update(raw);
   const value = textType
     ? `{ contentType: ${JSON.stringify(textType)}, text: ${JSON.stringify(raw.toString("utf8"))} }`
     : `{ contentType: ${JSON.stringify(binaryType)}, base64: ${JSON.stringify(raw.toString("base64"))} }`;
@@ -67,7 +70,10 @@ import type { EmbeddedAsset } from "./serve";
 export const DASHBOARD_ASSETS: Record<string, EmbeddedAsset> = {
 `;
 
-const output = `${header}${entries.join("\n")}\n};\n`;
+// Asset names are fixed and cached for an hour, so the HTML asks for them
+// with this id: a new build never runs against a cached older bundle.
+const buildId = build.digest("hex").slice(0, 12);
+const output = `${header}${entries.join("\n")}\n};\n\nexport const DASHBOARD_BUILD = ${JSON.stringify(buildId)};\n`;
 // Skip identical rewrites: the file sits under packages/runmill/src, and a
 // fresh mtime there makes vitest-pool-workers invalidate live Durable Objects
 // in any test run that overlaps a build.
