@@ -9,7 +9,8 @@ import * as Option from "effect/Option";
 import { describe, expect, it } from "vitest";
 import type { Bindings } from "../src/effect/index";
 import * as RunmillTest from "../src/effect/test";
-import { Decision, fxOrder, Receipt } from "./fixtures/effect";
+import { Decision, fxLeaf, fxOrder, Receipt } from "./fixtures/effect";
+import { unhandledRejectionsDuring } from "./fixtures/unhandled";
 
 const fresh = () => crypto.randomUUID().slice(0, 8);
 
@@ -49,6 +50,24 @@ describe("runmill/effect/test", () => {
         expect(run.step("load-order").output).toMatchObject({ id: key, placedAt: "2026-05-01T00:00:00.000Z" });
       })
     ));
+
+  it("tracks a delayed run as queued until it starts, with no unhandled rejection", async () => {
+    const rejections = await unhandledRejectionsDuring("not initialized", () =>
+      runTest(
+        Effect.gen(function* () {
+          const run = yield* RunmillTest.track(yield* fxLeaf.trigger({ n: 7 }, { delay: "30 minutes" }));
+          yield* RunmillTest.settle();
+          expect(run.status).toBe("queued");
+
+          yield* RunmillTest.advance("30 minutes");
+          yield* RunmillTest.settle();
+          expect(run.status).toBe("completed");
+          expect(yield* run.result()).toBe(7);
+        })
+      )
+    );
+    expect(rejections).toEqual([]);
+  });
 
   it("forgets injected step failures when the layer's scope closes", async () => {
     const engine = await runTest(

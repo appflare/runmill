@@ -64,6 +64,21 @@ dashboard would notice. Internal fixes that change no answer are left out.
   schema now, in both forms, and a value the schema does not encode fails the
   run when the step stores it.
 
+### Testing
+
+- **Reading a run that is still delayed or queued no longer logs
+  `engine object is not initialized`.** In `runmill/test` and
+  `runmill/effect/test`, every `settle()` logged it as an unhandled rejection
+  until the run started, and `RunHandle.result()` called in the Worker
+  logged it on every 25 ms poll, in tests and in production. Reading a run
+  object that does not exist yet threw inside the object, and workerd
+  reports such a throw where the object runs even when the caller catches
+  it. A new `RunHandle.peek()` answers `undefined` instead, for a run that has not started or has no
+  object at all; `result()` and the test helpers read through it, so a
+  tracked run reads as `"queued"` until it starts. `settle()` and
+  `refresh()` now fail on any other error from that read, where they used
+  to swallow it.
+
 ### Dashboard
 
 - **The handler sends security headers on every response under the mount.**
