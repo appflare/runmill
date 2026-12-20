@@ -96,11 +96,16 @@ The engine learns about an app three ways, and any one is enough:
   app register itself. Put it in a deploy hook when a task should be reachable
   before anything triggers it, such as a schedule.
 - **`PUT /api/apps` on the engine** with the manifest from the route's `GET`.
+  Send `x-runmill-env: <engine environment>` with that `GET` when a schedule
+  has an `enabled` predicate, so it is evaluated for the engine's environment.
 
 The manifest carries task ids, queues and their limits, retry settings, and
 schedules. Queue limits an app declares are pushed to the queues when it
 registers; a manifest whose queue concurrency is not a whole number of at least
-1 is refused whole. Schedules it declares start ticking.
+1 is refused whole. Schedules it declares start ticking, except one whose
+`enabled` predicate refuses the engine's environment: the app evaluates the
+predicate and the engine stores that schedule inactive. A later registration
+the predicate allows arms it again.
 
 ### What changes inside a task
 
@@ -119,8 +124,11 @@ registers; a manifest whose queue concurrency is not a whole number of at least
   idempotency key when a repeat would matter, as you would for any step.
 - Cancel closes the request. `ctx.signal` fires inside the task; on Vercel, set
   `supportsCancellation: true` for the route so the handler observes it.
-- Set `RUNMILL_ENV` on the app to the engine's environment name so `enabled`
-  predicates and tokens minted by `wait.createToken` agree with the engine.
+- A schedule's `enabled` predicate sees the engine's environment name: the app
+  asks the engine for it when it registers, and the engine names it when it
+  fetches the manifest. A task's `enabled` predicate and tokens minted by
+  `wait.createToken` read the app's own, so set `RUNMILL_ENV` on the app to the
+  engine's environment name for them to agree with the engine.
 
 ### Deployment protection
 
@@ -326,7 +334,8 @@ from running a step twice.
 
 - One engine deployment serves one environment. A Vercel preview registers into
   the environment of the engine it points at; per-branch environments are not
-  derived yet.
+  derived yet. Its registration replaces production's, including what a
+  schedule's `enabled` predicate decided from the preview's own variables.
 - `batch.trigger` from inside an app pass is supported; `batch.trigger` from
   app code outside a task is not yet.
 - An app pass carries its memo snapshot in the request. Keep step results

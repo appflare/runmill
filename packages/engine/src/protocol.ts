@@ -50,7 +50,18 @@ export interface AppTaskManifest {
   queueConfig?: QueueConfig;
   retry?: RetryOptions;
   hasSchema: boolean;
-  schedule?: { cron?: string; everyMs?: number; timezone?: string };
+  schedule?: {
+    cron?: string;
+    everyMs?: number;
+    timezone?: string;
+    /**
+     * What the schedule's `enabled` predicate answered for the engine's
+     * environment: the predicate is app code, so the app runs it and sends
+     * the answer. `false` stores the schedule inactive. Absent when the
+     * schedule has no predicate, which arms it.
+     */
+    active?: boolean;
+  };
 }
 
 /** What an app tells the engine about itself. Contains no secrets. */

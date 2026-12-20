@@ -5,6 +5,7 @@
  */
 import {
   appsDOName,
+  HEADERS,
   poolDOName,
   queueShardDOName,
   queueShardKey,
@@ -115,6 +116,17 @@ export async function registerApp(
       });
     }
   }
+  // A schedule is armed unless its `enabled` predicate refused this
+  // environment: the app ran the predicate against the engine's environment
+  // name and sent the answer as `active`. A registration that flips the
+  // answer changes the manifest, so it owes this step and is applied here.
+  //
+  // No `version` is sent. The same-version rule keeps two Worker versions
+  // from undoing each other's specification of a schedule their own code
+  // defines. Here the specification comes from the app's manifest, so every
+  // Worker version applies the same one, and a refusal from an object on the
+  // other version would only leave the app's schedules unarmed once this
+  // registration settles.
   for (const task of manifest.tasks) {
     if (task.kind !== "schedule" || !task.schedule) continue;
     await retryDOCall(() => {
@@ -127,7 +139,7 @@ export async function registerApp(
         cron: task.schedule!.cron,
         everyMs: task.schedule!.everyMs,
         timezone: task.schedule!.timezone,
-        active: true,
+        active: task.schedule!.active !== false,
       });
     });
   }
@@ -215,13 +227,18 @@ export async function removeApp(env: unknown, app: string): Promise<boolean> {
   return retryDOCall(() => hub(ns, envName).removeApp({ env: envName, app }));
 }
 
-/** Fetch an app's manifest from its route and register it. */
+/**
+ * Fetch an app's manifest from its route and register it. The request names
+ * this environment, which the app evaluates its schedules' `enabled`
+ * predicates against.
+ */
 export async function refreshApp(
   env: unknown,
   appUrl: string,
   bypass?: string
 ): Promise<{ changed: boolean } | undefined> {
-  const headers: Record<string, string> = { accept: "application/json" };
+  const { envName } = resolveTarget(env, "refreshApp");
+  const headers: Record<string, string> = { accept: "application/json", [HEADERS.env]: envName };
   if (bypass) headers[VERCEL_BYPASS_HEADER] = bypass;
   let res: Response;
   try {
