@@ -190,6 +190,16 @@ describe("runmill/effect steps", () => {
     expect(fx.of(key)).toEqual([seen, seen]);
   });
 
+  it("fails the run when an effect of unknown success yields a value its schema does not encode", async () => {
+    const engine = await createTestEngine();
+    const run = await engine.trigger(fxValues.handle, { key: fresh(), mode: "unknown" });
+    await engine.settle();
+    const snap = await run.refresh();
+    expect(snap!.status).toBe("failed");
+    expect(snap!.error?.name).toBe("EngineError");
+    expect(snap!.error?.message).toContain("does not encode with its schema");
+  });
+
   it("fails the run naming the step and constructor of a value SuperJSON would mangle", async () => {
     const engine = await createTestEngine();
     const cases = [

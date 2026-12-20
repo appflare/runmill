@@ -270,7 +270,7 @@ export const fxValues = Runmill.task({
   id: "fx-values",
   run: Effect.fn("fx-values")(function* (payload: {
     key: string;
-    mode: "schema" | "plain" | "option" | "datetime" | "chunk" | "data" | "class";
+    mode: "schema" | "plain" | "unknown" | "option" | "datetime" | "chunk" | "data" | "class";
   }) {
     const when = DateTime.makeUnsafe(Date.UTC(2026, 0, 2));
     if (payload.mode === "schema") {
@@ -292,6 +292,11 @@ export const fxValues = Runmill.task({
       });
       yield* Runmill.sleep("1 minute");
       return "ok";
+    }
+    if (payload.mode === "unknown") {
+      // Compiles: an effect of unknown success is not checked against its schema.
+      yield* Runmill.step("raw", Effect.succeed(JSON.parse('"not a number"') as unknown), { success: Schema.Number });
+      return "unreachable";
     }
     if (payload.mode === "plain") {
       const plain = yield* Runmill.step("plain", Effect.succeed({ d: new Date(7), m: new Map([["k", 1n]]), s: new Set([1]), b: OrderId.make("o-2") }));
