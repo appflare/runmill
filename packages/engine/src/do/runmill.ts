@@ -4769,6 +4769,21 @@ export function defineRunmill<Env = unknown>(
     }
 
     /**
+     * `getState` for a reader that may arrive before the run's first start:
+     * `undefined` while nothing has named this object, which for a run the
+     * queue admitted means it is delayed or queued. Every other failure
+     * throws as it does from `getState`. The test harness reads tracked runs
+     * this way, because a throw out of an RPC method is reported as an
+     * unhandled rejection where the object runs, even when the caller
+     * catches it.
+     */
+    async peekState(): Promise<RunSnapshot | undefined> {
+      this.#ensure("run");
+      if (!this.#named()) return undefined;
+      return this.getState();
+    }
+
+    /**
      * The run as `getState` reports it. With `unreadable`, a spilled value
      * that cannot be read is left as its reference and its key added there
      * (see `#resolve`), which is what the archive takes.
