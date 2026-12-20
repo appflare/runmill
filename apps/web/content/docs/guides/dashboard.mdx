@@ -441,7 +441,7 @@ Press `⌘K` on macOS or `Ctrl+K` elsewhere. The palette does three things:
 pasting a run id opens that run, typing part of a task id opens the runs list
 filtered to it, and every nav destination is reachable without the mouse.
 Matching is fuzzy, so `brec` finds `billing.reconcile`. It also toggles the
-theme.
+theme, and **Sign out** forgets a stored API key.
 
 ## Sharing a view
 
@@ -474,9 +474,13 @@ mount path with your middleware or [Cloudflare
 Access](https://developers.cloudflare.com/cloudflare-one/policies/access/).
 
 When the Worker has a `RUNMILL_API_KEY` secret, every admin API route requires
-it as a Bearer token. After a `401`, the dashboard asks for the key, stores it
-in that browser's `localStorage`, and retries. It prompts again if the server
-later rejects the stored key.
+it as a Bearer token. After a `401`, the dashboard asks for the key and retries
+with it. It keeps the key in `sessionStorage`, so the key lasts until the tab
+closes. Ticking **Remember on this device** keeps it in `localStorage`
+instead, until you sign out. A key an earlier version stored in `localStorage`
+counts as remembered. When the server rejects the key, the dashboard forgets
+it in both places and asks again. **Sign out** in the command palette forgets
+it as well.
 
 A WebSocket upgrade carries its credential in the query string, where the admin
 key does not belong. Before opening the run live tail, the dashboard exchanges
@@ -498,6 +502,45 @@ npx wrangler secret put RUNMILL_API_KEY
 
 A `cf` Worker's first deploy has to bring its declared secrets along with
 `cf deploy --secrets-file`; see [Secrets](/docs/guides/deploy#secrets).
+
+## Security headers
+
+Apps usually mount Runmill outside their own middleware, so the handler sends
+these itself, and an app does not need to add any. Every response under the
+mount carries:
+
+| Header | Value |
+| --- | --- |
+| `X-Content-Type-Options` | `nosniff` |
+| `X-Frame-Options` | `DENY` |
+| `Referrer-Policy` | `no-referrer` |
+| `X-Robots-Tag` | `noindex` |
+| `Content-Security-Policy` | the dashboard's policy on its HTML, `default-src 'none'; frame-ancestors 'none'` on everything else |
+
+The dashboard HTML gets this policy:
+
+```text
+default-src 'self'; script-src 'self'; style-src 'self' 'nonce-<per response>';
+connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none';
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+```
+
+The dashboard loads nothing from another origin and has no inline script or
+style. `connect-src 'self'` covers the API and the run WebSocket, which use the
+page's own origin. The nonce is for the `<style>` elements Radix components
+create at runtime to lock scrolling and hide scrollbars. The handler puts a
+fresh nonce in the page on every load. Run payloads, outputs, errors and logs
+are rendered as text, never as HTML.
+
+A `101` WebSocket upgrade gets none of these. A header that a response already
+carries is not replaced. To send a stricter policy, set it on the response
+after the handler returns it.
+
+The policy also blocks scripts that something in front of the Worker injects
+into the dashboard page, such as Cloudflare Web Analytics' automatic beacon or
+Zaraz. The dashboard does not need them. Rocket Loader rewrites the page's own
+scripts, so it would keep the dashboard from loading at all: turn it off for
+the mount path.
 
 ## Configuration
 

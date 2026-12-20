@@ -3,6 +3,33 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Dashboard
+
+- **The handler sends security headers on every response under the mount.**
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`, plus a
+  `Content-Security-Policy`: a strict one on the dashboard HTML (scripts,
+  styles, fonts, images and connections from its own origin only, with a
+  per-response nonce for the `<style>` elements Radix creates at runtime,
+  `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`), and
+  `default-src 'none'; frame-ancestors 'none'` on API responses and assets.
+  A header a response already carries is left alone, and a `101` WebSocket
+  upgrade gets none. Apps that added these around `mount` can drop that.
+- **The dashboard keeps the API key in `sessionStorage`,** so it goes when
+  the tab closes. A **Remember on this device** checkbox in the key prompt
+  keeps it in `localStorage` instead, and a key an earlier version left in
+  `localStorage` still works as a remembered one. A rejected key is forgotten
+  in both, and **Sign out** in the command palette forgets it too.
+- `index.html` has no inline script or style left, and the handler marks the
+  mount with `<meta name="runmill-base">` rather than `<base href>`, which
+  `base-uri 'none'` forbids. Asset URLs in the page are absolute and carry the
+  build's id, so a browser never pairs a new page with an older bundle it
+  cached.
+- A `401` no longer sets every poller on the page refetching in a loop while
+  the key prompt is open.
+
 ## 0.1.0-alpha.1
 
 A second preview under the `next` tag.
