@@ -37,7 +37,7 @@ import {
   settle,
   typedFailureError,
 } from "./pass";
-import { Bindings, CurrentRun, currentRunOf, PassStateKey, type PassState } from "./services";
+import { Bindings, CurrentRun, currentRunOf, PassStateKey, readyBindings, type PassState } from "./services";
 import { stepRetry, type RetryOptions } from "./retry";
 import { defined, span } from "./tracing";
 
@@ -581,7 +581,7 @@ export const createToken = (
       }
       return settle(call()).pipe(Effect.mapError(runmillError));
     }
-    return Effect.flatMap(Bindings, (bindings) =>
+    return Effect.flatMap(readyBindings, (bindings) =>
       settle(coreWait.createToken({ ...opts, env: bindings.env })).pipe(Effect.mapError(runmillError))
     );
   });
@@ -597,7 +597,7 @@ export const completeToken = <A>(
   payload: A,
   options: { readonly schema?: Schema<A> | undefined } = {}
 ): Effect.Effect<boolean, RunmillError, Bindings> =>
-  Effect.flatMap(Bindings, (bindings) => {
+  Effect.flatMap(readyBindings, (bindings) => {
     let body: unknown = payload;
     if (options.schema !== undefined) {
       const encoded = encodeJson(options.schema, payload);

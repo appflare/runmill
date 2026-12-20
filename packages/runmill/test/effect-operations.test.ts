@@ -167,6 +167,31 @@ describe("runmill/effect operations", () => {
     expect((err as Runmill.RunmillError).message).toContain("layerApp");
   });
 
+  it("waits for the bindings' ready before reaching the engine, and fails typed when it rejects", async () => {
+    // What runmill/alchemy's bindings give: the engine loads on the first call.
+    const engine = await createTestEngine();
+    let loads = 0;
+    let fail = true;
+    const ready = async () => {
+      loads++;
+      if (fail) throw new Error("conflicting queue settings");
+    };
+    const lazy = <A, E>(effect: Effect.Effect<A, E, Runmill.Bindings>) =>
+      Effect.runPromiseExit(effect.pipe(Effect.provideService(Runmill.Bindings, { env: engine.bindings, ready })));
+
+    for (const call of [fxLeaf.trigger({ n: 1 }), Runmill.runs.list(), Runmill.createToken({ id: `t-${fresh()}` })]) {
+      const err = failure(await lazy(call as Effect.Effect<unknown, unknown, Runmill.Bindings>));
+      expect(err).toBeInstanceOf(Runmill.RunmillError);
+      expect((err as Runmill.RunmillError).message).toBe("the Runmill engine failed to load: conflicting queue settings");
+    }
+    expect(loads).toBe(3);
+
+    fail = false;
+    const started = success(await lazy(fxLeaf.trigger({ n: 2 })));
+    expect(started.runId).toBeDefined();
+    expect(loads).toBe(4);
+  });
+
   it("keeps trigger refusals typed over HTTP", async () => {
     const queue = failure(await overHttp(fxLeaf.trigger({ n: 1 }, { queue: "no-such-queue" })));
     expect(queue).toBeInstanceOf(Runmill.QueueUnknown);
