@@ -261,7 +261,9 @@ A branch environment keeps its runs, queues, and schedules after the branch is
 merged. See [Environments](/docs/guides/environments) for how to retire one.
 
 Runmill does not arm static schedules until `reconcileSchedules()` runs. Call
-it once when a Worker isolate starts. The call is idempotent.
+it once when a Worker isolate starts. The call is idempotent. A Worker built
+with `runmill/alchemy`'s `engine()` does this in its `mount` (see the
+[Alchemy guide](/docs/guides/alchemy#schedules)).
 
 ```ts
 let reconciled = false;

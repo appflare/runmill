@@ -7,6 +7,7 @@ import {
   type RetryOptions,
   type ScheduleState,
   type TaskContext,
+  workerCodeVersion,
 } from "@runmill/engine";
 import { ambientContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
@@ -44,6 +45,7 @@ interface ScheduleStub {
     everyMs?: number;
     timezone?: string;
     active: boolean;
+    version?: string;
   }): Promise<ScheduleState>;
 }
 
@@ -79,7 +81,11 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
     return (this.scheduleDef.enabled ?? (() => true))(env);
   }
 
-  async reconcile(vars: Record<string, unknown>, infoOverride?: EnvInfo): Promise<ScheduleState> {
+  /**
+   * `version`, a Worker version id, makes the schedule object refuse the
+   * specification unless it runs that version itself.
+   */
+  async reconcile(vars: Record<string, unknown>, infoOverride?: EnvInfo, version?: string): Promise<ScheduleState> {
     // Tests may present "test" to predicates while isolating Durable Object
     // names under a unique environment prefix.
     const envInfo = infoOverride ?? resolveEnvInfo(vars);
@@ -100,6 +106,7 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
         everyMs: this.scheduleDef.every !== undefined ? parseDuration(this.scheduleDef.every) : undefined,
         timezone: this.scheduleDef.timezone,
         active: this.isEnabledIn(envInfo),
+        version,
       });
     });
   }
@@ -132,4 +139,20 @@ export async function reconcileSchedules(env?: unknown): Promise<ScheduleState[]
   const vars = (env ?? ambientContext()?.env) as Record<string, unknown> | undefined;
   if (!vars) throw new Error("reconcileSchedules: no ambient context and no env argument");
   return Promise.all(registered.map((s) => s.reconcile(vars)));
+}
+
+/**
+ * `reconcileSchedules` for code that runs it without being asked
+ * (`runmill/alchemy`'s mount), not part of the public API. Each schedule
+ * object takes its specification only if it runs the Worker version this
+ * isolate runs, so during a gradual deployment an isolate on one version
+ * cannot undo what the other version set. Without version metadata, every
+ * object takes it, as from `reconcileSchedules`.
+ */
+export async function reconcileSchedulesOnOwnVersion(
+  env: Record<string, unknown>,
+  versionBinding?: string
+): Promise<ScheduleState[]> {
+  const version = workerCodeVersion(env, versionBinding)?.id;
+  return Promise.all(registered.map((s) => s.reconcile(env, undefined, version)));
 }

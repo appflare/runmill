@@ -15,6 +15,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
   (`CF_VERSION_METADATA`, `RUNMILL_ENV`, `RUNMILL_API_KEY`, ...) without the
   `RUNMILL` binding, for a Worker that reads its props before any engine
   exists. Before, they were reachable only through an engine's `env()`.
+- **`engine().mount` arms code-defined schedules.** Before, nothing called
+  `reconcileSchedules()` for an engine made with `engine()`, so its
+  schedules stayed inactive and never ticked on a deployed Worker. The
+  first request an isolate serves now reconciles them in its `waitUntil`; a
+  failure is logged and tried again on a later request, after a second and
+  then twice as long after each failure, up to ten minutes; a success is not
+  repeated in that isolate. A schedule object takes these settings only
+  from an isolate on the Worker version it runs, so during a gradual
+  deployment the old version cannot undo what the new one set. Schedules
+  are still armed by a request, not by the deploy.
 - **`createRunmillHandler()` without `basePath` no longer resets the base
   path a token's completion URL uses.** Before, a handler created without
   options put it back to `/admin/runmill`, even after another handler had

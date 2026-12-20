@@ -4,8 +4,9 @@
  */
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { retryDOCall } from "@runmill/engine";
+import { retryDOCall, setTestEnvOverride } from "@runmill/engine";
 import { reconcileSchedules, schedule } from "../src/index";
+import { reconcileSchedulesOnOwnVersion } from "../src/schedule";
 import { heartbeat, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -49,6 +50,21 @@ describe("schedules", () => {
     // The production-only schedule stays inactive in "sdktest".
     const nightly = await scheduleStub("nightly-cleanup").scheduleState();
     expect(nightly.active).toBe(false);
+  });
+
+  it("an automatic reconcile is refused by schedule objects on another Worker version", async () => {
+    const version = (id: string) => ({ id, tag: "", timestamp: "2026-12-01T00:00:00.000Z" });
+    // The schedule objects run v2, as during a gradual deployment.
+    setTestEnvOverride("sdktest", { ...testVars(), CF_VERSION_METADATA: version("v2") });
+    try {
+      await expect(
+        reconcileSchedulesOnOwnVersion({ ...testVars(), CF_VERSION_METADATA: version("v1") })
+      ).rejects.toThrow(/runs on Worker version v2, not v1/);
+      const states = await reconcileSchedulesOnOwnVersion({ ...testVars(), CF_VERSION_METADATA: version("v2") });
+      expect(states).toHaveLength(4);
+    } finally {
+      setTestEnvOverride("sdktest", undefined);
+    }
   });
 
   it("fires on schedule with a real Date scheduledAt", async () => {

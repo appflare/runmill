@@ -54,3 +54,13 @@ export const approveOrder = Runmill.task({
     return { ...reserved, approved: decision.approved };
   }),
 });
+
+/**
+ * A schedule defined in code. `runmill.mount` arms it on the Worker's first
+ * request: the Worker calls nothing for it.
+ */
+export const stockCheck = Runmill.schedule({
+  id: "stock-check",
+  cron: "0 6 * * *",
+  run: ({ scheduledAt }) => Effect.log(`stock check for ${scheduledAt.toISOString()}`),
+});

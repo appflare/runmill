@@ -201,6 +201,13 @@ export interface RunmillEngine {
    * its handlers can trigger tasks). Wrap the whole app
    * (`http.pipe(runmill.mount)`), so its middleware never sees Runmill's
    * requests: Runmill checks its own API key.
+   *
+   * The first request an isolate serves also arms the code-defined
+   * schedules (`reconcileSchedules`), in the request's `waitUntil`. A
+   * failure is tried again on a later request, a second after it, then
+   * twice as long after each failure up to ten minutes; a success is not
+   * repeated in that isolate. Each schedule object takes the specification
+   * only from code on the Worker version it runs itself.
    */
   readonly mount: <E, R>(
     app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
@@ -215,7 +222,12 @@ interface Loaded {
   readonly Engine: new (state: unknown, env: unknown) => EngineInstance;
   readonly methods: readonly string[];
   readonly handler: RunmillHttpHandler;
+  readonly reconcile: (env: Record<string, unknown>) => Promise<unknown>;
 }
+
+/** Wait after the first failed reconcile, doubled after each further one up to {@link RECONCILE_MAX_BACKOFF_MS}. */
+const RECONCILE_BACKOFF_MS = 1_000;
+const RECONCILE_MAX_BACKOFF_MS = 600_000;
 
 /**
  * Host Runmill in an Effect-native Worker. `config` is what `createRunmill`
@@ -227,10 +239,17 @@ export function engine(config: EngineConfig): RunmillEngine {
   const { basePath, ...runmillConfig } = config;
   let loading: Promise<Loaded> | undefined;
   const load = (): Promise<Loaded> =>
-    (loading ??= import("./worker").then(({ createRunmill, createRunmillHandler }) => {
-      const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
-      return { Engine, methods: rpcMethods(Engine), handler: createRunmillHandler({ basePath }) };
-    }));
+    (loading ??= Promise.all([import("./worker"), import("./schedule")]).then(
+      ([{ createRunmill, createRunmillHandler }, { reconcileSchedulesOnOwnVersion }]) => {
+        const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
+        return {
+          Engine,
+          methods: rpcMethods(Engine),
+          handler: createRunmillHandler({ basePath }),
+          reconcile: (env) => reconcileSchedulesOnOwnVersion(env, runmillConfig.versionBinding),
+        };
+      }
+    ));
 
   const durableObject = Cloudflare.DurableObject(
     "RUNMILL",
@@ -268,10 +287,37 @@ export function engine(config: EngineConfig): RunmillEngine {
 
   const handler: RunmillHttpHandler = (request, workerEnv) => load().then((l) => l.handler(request, workerEnv));
 
+  // Code-defined schedules, armed once per isolate from the first request
+  // that can wait for it. Nothing else calls reconcileSchedules for this engine.
+  const arming = { done: false, running: false, failures: 0, retryAt: 0 };
+  const armSchedules = Effect.gen(function* () {
+    const { env: workerEnv, waitUntil } = yield* Bindings;
+    if (arming.done || arming.running || waitUntil === undefined || Date.now() < arming.retryAt) return;
+    arming.running = true;
+    waitUntil(
+      load()
+        .then((l) => l.reconcile(workerEnv as Record<string, unknown>))
+        .then(
+          () => {
+            arming.done = true;
+          },
+          (err: unknown) => {
+            const wait = Math.min(RECONCILE_BACKOFF_MS * 2 ** arming.failures, RECONCILE_MAX_BACKOFF_MS);
+            arming.failures++;
+            arming.retryAt = Date.now() + wait;
+            console.error(`[runmill] arming schedules failed; trying again on a request in ${wait / 1000}s`, err);
+          }
+        )
+        .finally(() => {
+          arming.running = false;
+        })
+    );
+  });
+
   return {
     durableObject,
     env: variables,
     bindings,
-    mount: (app) => Effect.provide(mountHandler(handler)(app), bindings),
+    mount: (app) => Effect.provide(Effect.andThen(armSchedules, mountHandler(handler)(app)), bindings),
   };
 }
