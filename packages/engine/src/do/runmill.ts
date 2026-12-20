@@ -889,6 +889,13 @@ interface ConfigureScheduleArgs {
   externalId?: string;
   tags?: string[];
   concurrencyKey?: string;
+  /**
+   * The Worker version id of the code this specification comes from. Given,
+   * the object refuses it, changing nothing, unless it runs that version
+   * itself: during a gradual deployment each object runs one version, and
+   * code on the other one must not undo what its own version set.
+   */
+  version?: string;
 }
 
 /** What `updateSchedule` changes. Left out, a field is kept; `null` clears it. */
@@ -13367,6 +13374,16 @@ export function defineRunmill<Env = unknown>(
      * was, so a paused schedule stays paused.
      */
     async configureSchedule(args: ConfigureScheduleArgs): Promise<ScheduleState> {
+      // Refused before anything is stored, so a refused call leaves no trace.
+      if (args.version !== undefined) {
+        const own = workerCodeVersion(testEnvOverride(args.env) ?? this.env, opts.versionBinding)?.id;
+        if (own !== undefined && own !== args.version) {
+          throw new EngineError(
+            `schedule "${args.key}" runs on Worker version ${own}, not ${args.version}: ` +
+              `only code on ${own} configures it`
+          );
+        }
+      }
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");
