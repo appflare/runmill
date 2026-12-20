@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
 import type { EnvironmentInfo, RunInfo, ScheduleInfo, TaskContext } from "@runmill/engine";
+import { RunmillError } from "./errors";
 
 /**
  * Where a pass keeps what its operations share. A symbol, so it stays off
@@ -172,6 +173,13 @@ export interface BindingsShape {
    */
   readonly env: unknown;
   readonly waitUntil?: ((promise: Promise<unknown>) => void) | undefined;
+  /**
+   * Resolves once this isolate can reach the engine. `runmill/alchemy`'s
+   * `bindings` sets it, because it loads the engine's settings only when a
+   * call needs them. A call that reaches the engine waits for it first, and
+   * fails with `RunmillError` if it rejects.
+   */
+  readonly ready?: (() => Promise<void>) | undefined;
 }
 
 /**
@@ -181,6 +189,22 @@ export interface BindingsShape {
  * provides it from the run's own bindings.
  */
 export class Bindings extends Context.Service<Bindings, BindingsShape>()("runmill/effect/Bindings") {}
+
+/** `Bindings`, after its `ready` resolves: for a call that reaches the engine. */
+export const readyBindings: Effect.Effect<BindingsShape, RunmillError, Bindings> = Effect.flatMap(
+  Bindings,
+  (bindings) =>
+    bindings.ready === undefined
+      ? Effect.succeed(bindings)
+      : Effect.tryPromise({
+          try: bindings.ready,
+          catch: (cause) =>
+            new RunmillError({
+              message: `the Runmill engine failed to load: ${cause instanceof Error ? cause.message : String(cause)}`,
+              cause,
+            }),
+        }).pipe(Effect.as(bindings))
+);
 
 /**
  * `Bindings` from a Worker's `env` and, for a trigger that is not awaited,

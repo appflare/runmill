@@ -46,7 +46,7 @@ import {
 import { runmillError, waitSpan, wrapWaitUntil, type Schema } from "./ops";
 import { changes as runChanges, namedStream } from "./realtime";
 import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
-import { Bindings, CurrentRun, PassStateKey } from "./services";
+import { Bindings, CurrentRun, PassStateKey, readyBindings } from "./services";
 import { bodyRetry, type RetryOptions } from "./retry";
 import { span } from "./tracing";
 import type { ClientForm } from "./wire";
@@ -201,7 +201,7 @@ export class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
     const [payload, opts = {}] = args as [P, TriggerOptions?];
     return Effect.flatMap(encodePayload(this.body, payload), (encoded) =>
       Effect.flatMap(Effect.serviceOption(CurrentRun), (current) =>
-        Effect.flatMap(Bindings, (bindings) => {
+        Effect.flatMap(readyBindings, (bindings) => {
           const ctx = Option.isSome(current) ? current.value[PassStateKey].ctx : undefined;
           const coreOpts: CoreTriggerOptions = {
             ...opts,
@@ -544,7 +544,7 @@ export const batch = {
   ): Effect.Effect<BatchTriggerResult, TriggerError, Bindings> =>
     Effect.flatMap(coreMembers(items), (members) =>
       Effect.flatMap(Effect.serviceOption(CurrentRun), (current) =>
-        Effect.flatMap(Bindings, (bindings) => {
+        Effect.flatMap(readyBindings, (bindings) => {
           if (Option.isNone(current)) {
             return settle(
               withRunmill(bindings.env, wrapWaitUntil(bindings.waitUntil), () =>

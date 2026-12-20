@@ -21,7 +21,7 @@ import { decodeJson, type AnySchema } from "./codec";
 import { RunmillError } from "./errors";
 import { runmillError } from "./ops";
 import { settle } from "./pass";
-import { Bindings } from "./services";
+import { Bindings, readyBindings } from "./services";
 
 /** What a watch of one run needs from the `Run` it is made from. */
 export interface Watched {
@@ -71,7 +71,7 @@ const subscribe = (
   Effect.gen(function* () {
     const { handle, ctx } = watched;
     const runIn = <T>(fn: () => T): T => (ctx ? withTaskContext(ctx, fn) : fn());
-    const bindings = yield* Bindings;
+    const bindings = yield* readyBindings;
     // Only "not started yet" is worth waiting out; any other error (a bad
     // key, an outage) fails the stream. The wait backs off to every 10 s, so
     // a run delayed by a day costs a few thousand reads, not 345,000.
