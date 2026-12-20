@@ -2267,14 +2267,20 @@ API request returns `401`. Set `dashboard: false` in
 Serving rules:
 
 - `GET <basePath>/` and unknown non-API paths serve `index.html`. The handler
-  injects `<base href="<basePath>/">` so client routes such as `/runs/:id`
-  resolve under the mount. The response uses `Cache-Control: no-cache`.
+  marks the mount with `<meta name="runmill-base" content="<basePath>/">` and
+  makes the page's asset URLs absolute, so client routes such as `/runs/:id`
+  resolve under the mount, and adds the build's id to them as `?v=`. The
+  response uses `Cache-Control: no-cache` and carries the dashboard's CSP
+  (see [Security headers](/docs/guides/dashboard#security-headers)).
 - Known static assets use their registered content type. Paths under `assets/`
   get `Cache-Control: public, max-age=3600`. Other assets get `no-cache`.
 - `/api` paths never fall back to the SPA.
 
 All other requests return `404 { "error": "not found" }`. This includes
 non-GET requests outside the API.
+
+Every response under the mount except a `101` WebSocket upgrade carries the
+headers listed in [Security headers](/docs/guides/dashboard#security-headers).
 
 ## WebSocket protocols
 
