@@ -27,6 +27,17 @@ dashboard would notice. Internal fixes that change no answer are left out.
   a warning once instead of arming nothing silently. Schedules are still
   armed by a request, not by the deploy, and the Worker that mounts must be
   the one that hosts the `Runmill` class.
+- **A failed engine load no longer takes the whole Worker down.** Before,
+  `engine().mount` and `bindings` waited for the engine to load on every
+  request and kept a failed load for the isolate's life, so after one
+  failure every route of the app answered 500, including routes that never
+  touch Runmill. Now a request outside `basePath` never waits for the load,
+  one inside it answers 503 while the engine cannot load, and a call
+  through the bindings (`trigger`, `createToken`, ...) fails with
+  `RunmillError`. A failed load is logged once and kept for the isolate's
+  life, since the same code and settings would fail again; a deploy with the
+  fix starts fresh isolates. The Durable Object fails the call whose
+  construction needed the load.
 - **`createRunmillHandler()` without `basePath` no longer resets the base
   path a token's completion URL uses.** Before, a handler created without
   options put it back to `/admin/runmill`, even after another handler had
@@ -89,6 +100,21 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `unknown` (untyped JSON, say): that one compiles against any `success`
   schema now, in both forms, and a value the schema does not encode fails the
   run when the step stores it.
+
+### Testing
+
+- **Reading a run that is still delayed or queued no longer logs
+  `engine object is not initialized`.** In `runmill/test` and
+  `runmill/effect/test`, every `settle()` logged it as an unhandled rejection
+  until the run started, and `RunHandle.result()` called in the Worker
+  logged it on every 25 ms poll, in tests and in production. Reading a run
+  object that does not exist yet threw inside the object, and workerd
+  reports such a throw where the object runs even when the caller catches
+  it. A new `RunHandle.peek()` answers `undefined` instead, for a run that has not started or has no
+  object at all; `result()` and the test helpers read through it, so a
+  tracked run reads as `"queued"` until it starts. `settle()` and
+  `refresh()` now fail on any other error from that read, where they used
+  to swallow it.
 
 ### Dashboard
 

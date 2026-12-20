@@ -130,6 +130,15 @@ top-level import of `cloudflare:workers` in a task module therefore breaks
 import the engine only inside the Worker, on the first request or Durable
 Object that needs it.
 
+A request outside `basePath` never waits for that load. If the engine
+fails to load (an error in its settings, say), the rest of the app keeps
+answering: a request under `basePath` gets a `503`, and a call through
+`Bindings` (`trigger`, `createToken`, `Runmill.runs.get`, ...) fails with
+`RunmillError`. The error is logged once, and the isolate keeps the failure:
+the engine's code and settings would fail the same way again, so the fix is
+a deploy, which starts fresh isolates. With `basePath: "/"`, every route is
+Runmill's, so every route answers `503`.
+
 ### Schedules
 
 `mount` arms the engine's code-defined schedules with
