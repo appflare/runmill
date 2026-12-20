@@ -17,6 +17,80 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `createRunmill` throw, naming the task. A task an app serves cannot set it:
   the app's manifest refuses it.
 
+### Alchemy
+
+- **`engine()` takes `basePath`**, where `mount` answers the dashboard and
+  the API (`/admin/runmill` by default), so a Worker routed at part of its
+  host, such as `example.com/api/*`, can mount Runmill under it. A token's
+  completion URL points at it too.
+- **`variables(options)`** returns a Worker's Runmill variables
+  (`CF_VERSION_METADATA`, `RUNMILL_ENV`, `RUNMILL_API_KEY`, ...) without the
+  `RUNMILL` binding, for a Worker that reads its props before any engine
+  exists. Before, they were reachable only through an engine's `env()`.
+- **`engine().mount` arms code-defined schedules.** Before, nothing called
+  `reconcileSchedules()` for an engine made with `engine()`, so its
+  schedules stayed inactive and never ticked on a deployed Worker. The
+  first request an isolate serves now reconciles them in its `waitUntil`.
+  A failure, or a schedule whose object runs another Worker version, is
+  tried again on a later request, after a second and then twice as long
+  each time, up to ten minutes; once every schedule has taken its settings,
+  that isolate does not reconcile again. A reconcile still running after a
+  minute is taken as lost and replaced. A request with no `waitUntil` logs
+  a warning once instead of arming nothing silently. Schedules are still
+  armed by a request, not by the deploy, and the Worker that mounts must be
+  the one that hosts the `Runmill` class.
+- **`createRunmillHandler()` without `basePath` no longer resets the base
+  path a token's completion URL uses.** Before, a handler created without
+  options put it back to `/admin/runmill`, even after another handler had
+  named its own.
+
+### Schedules
+
+- **A schedule object takes settings only from code on the Worker version
+  it runs.** `reconcileSchedules()` sends the Worker's version id when it
+  has `CF_VERSION_METADATA` (or the binding `versionBinding` names), and an
+  object running another version changes nothing. During a gradual
+  deployment the old version can no longer undo what the new one set. A
+  schedule follows the version Cloudflare assigned its object, so one the
+  new version adds is armed once its object moves to it; deferred Durable
+  Object code updates can delay that by minutes after any deploy. Without
+  version metadata, as in local tests, every schedule is applied as before.
+- **`reconcileSchedules()` returns `{ applied, refused }`** instead of an
+  array of states (breaking). `refused` lists each schedule whose object
+  runs another version (`{ refused: true, key, runs }`), logged at info
+  level, not as an error. `ScheduleHandle.reconcile` takes an optional
+  `version` and can answer a `ScheduleRefusal`. The engine's
+  `configureSchedule` takes an optional `version` and answers a
+  `ScheduleRefusal` when it refuses.
+
+### Effect
+
+- **`Runmill.step` infers a function of the attempt given with a `success` or
+  `error` schema.** `Runmill.step(id, ({ attempt }) => effect, { success,
+  error })` used to fail to compile: the effect's types came out as `unknown`
+  and `never` unless the parameter was annotated
+  (`({ attempt }: { readonly attempt: number }) => …`). The annotation is no
+  longer needed. A schema that does not cover the effect still fails to
+  compile, as with a plain effect, except for an effect whose success type is
+  `unknown` (untyped JSON, say): that one compiles against any `success`
+  schema now, in both forms, and a value the schema does not encode fails the
+  run when the step stores it.
+
+### Testing
+
+- **Reading a run that is still delayed or queued no longer logs
+  `engine object is not initialized`.** In `runmill/test` and
+  `runmill/effect/test`, every `settle()` logged it as an unhandled rejection
+  until the run started, and `RunHandle.result()` called in the Worker
+  logged it on every 25 ms poll, in tests and in production. Reading a run
+  object that does not exist yet threw inside the object, and workerd
+  reports such a throw where the object runs even when the caller catches
+  it. A new `RunHandle.peek()` answers `undefined` instead, for a run that has not started or has no
+  object at all; `result()` and the test helpers read through it, so a
+  tracked run reads as `"queued"` until it starts. `settle()` and
+  `refresh()` now fail on any other error from that read, where they used
+  to swallow it.
+
 ### Dashboard
 
 - **The handler sends security headers on every response under the mount.**

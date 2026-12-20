@@ -64,7 +64,9 @@ export interface StepOptions<A = unknown, E = unknown> {
    * which keeps plain data, `Date`, `Map`, `Set` and `bigint`; a result
    * holding anything else (a class instance) fails the run with a message
    * that asks for a schema. It must describe every value the effect can
-   * succeed with.
+   * succeed with. An effect whose success type is `unknown` is not checked
+   * against it when compiling; storing a value it does not encode fails the
+   * run.
    */
   readonly success?: Schema<A> | undefined;
   /**
@@ -90,6 +92,21 @@ export type StepEffect<A, E, R> = Effect.Effect<A, E, R> | ((info: { readonly at
 type Covers<V, S, K extends string> = [V] extends [S]
   ? unknown
   : { readonly [P in K]: { readonly "Runmill.step: the schema does not cover every value of the effect": V } };
+
+/**
+ * The effect's success type, or `never` while TypeScript has not inferred it.
+ * With an attempt function, TypeScript first checks the options before it
+ * reads the function, while `A` is still `unknown`. A failed check there
+ * would discard the call before `A` is inferred, so that check passes, and
+ * `Covers` holds when the call is checked again with `A` inferred. `E`
+ * needs no guard: it is `never` until inferred.
+ *
+ * The cost: this cannot tell "not inferred yet" from an effect whose success
+ * type really is `unknown` (untyped JSON, say), which is therefore not
+ * checked against `success` when compiling. The runtime encode still rejects
+ * a value the schema does not describe.
+ */
+type UnknownAsNever<A> = unknown extends A ? never : A;
 
 /**
  * How a step's attempt failed, carried on the error the engine stores for
@@ -147,7 +164,7 @@ class StepTimeoutError extends Error {
 export const step = <A, E = never, R = never, SA = A, SE = E>(
   id: string,
   effect: StepEffect<A, E, R>,
-  options: StepOptions<SA, SE> & Covers<A, SA, "success"> & Covers<E, SE, "error"> = {} as never
+  options: StepOptions<SA, SE> & Covers<UnknownAsNever<A>, SA, "success"> & Covers<E, SE, "error"> = {} as never
 ): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
   Effect.suspend(() => {
     // Whether an attempt ran on this pass: without one, the result came from storage.

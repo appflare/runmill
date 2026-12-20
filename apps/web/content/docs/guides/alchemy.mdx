@@ -75,7 +75,9 @@ export const runmill = RunmillAlchemy.engine({
 ```
 
 `engine` takes what `createRunmill` takes, except the binding and class
-name. Then, in the Worker:
+name, plus `basePath`: where `mount` answers, `/admin/runmill` by default.
+A Worker routed at part of its host, such as `example.com/api/*`, sets
+`basePath: "/api/runmill"`. Then, in the Worker:
 
 ```ts
 // src/worker.ts
@@ -102,13 +104,14 @@ export default class Api extends Cloudflare.Worker<Api>()(
   variables (see [Local and deployed](#local-and-deployed)).
 - **`yield* runmill.durableObject`** binds the Runmill Durable Object as
   `RUNMILL`, with SQLite storage, and exports it as `Runmill`.
-- **`runmill.mount`** answers `/admin/runmill` (the dashboard and the HTTP
+- **`runmill.mount`** answers `basePath` (the dashboard and the HTTP
   API) and hands every other request to the app. Wrap the whole app with
   it, outside your middleware: Runmill checks its own API key, so session
   middleware, origin checks on writes and request logs should not see its
   requests. The app's handlers get `Bindings` from it, with the request's
   `waitUntil`, so a route can call `helloRunmill.trigger(payload)` directly,
-  and a trigger it does not wait for still completes.
+  and a trigger it does not wait for still completes. It also arms the
+  code-defined schedules: see [Schedules](#schedules).
 - **Outside `mount`**, provide `runmill.bindings`, a `Layer` of `Bindings`
   that needs Alchemy's `WorkerEnvironment`. Built outside a request it has
   no `waitUntil`, so wait for the trigger there:
@@ -127,6 +130,55 @@ top-level import of `cloudflare:workers` in a task module therefore breaks
 import the engine only inside the Worker, on the first request or Durable
 Object that needs it.
 
+### Schedules
+
+`mount` arms the engine's code-defined schedules with
+[`reconcileSchedules()`](/docs/concepts/schedules#reconciling-on-boot), so
+the app calls nothing itself. The first request an isolate serves starts it
+in that request's `waitUntil`; the request does not wait for it. A failure
+is logged and tried again on a later request, a second after it and then
+twice as long each time, up to ten minutes apart. A run still going after a
+minute is taken as lost (a reconcile that outlives the request's `waitUntil`
+window is dropped) and the next request starts another. Once every schedule
+has taken its settings, the isolate does not reconcile again.
+
+The Worker that calls `mount` must be the one that hosts the `Runmill`
+class, as `engine()` sets it up. Each schedule object takes settings only
+from code on the Worker version it runs itself, which it can tell only when
+both sides are the same Worker.
+
+What follows from this:
+
+- **Nothing is armed before the first request after a deploy.** A Worker
+  that gets no traffic does not arm a new or changed schedule until
+  something calls it. A request to any path does, including the dashboard
+  and `runmill preflight`.
+- **A schedule object refuses settings from another version, and `mount`
+  tries again.** Cloudflare runs each Durable Object on one version at a
+  time. A refusal changes nothing on the object and is logged at info
+  level, not as an error. The isolate tries again with the same backoff
+  until every schedule has taken its settings, so an isolate on the old
+  version cannot undo what the new one set, and the new version arms an
+  object once that object runs it.
+- **During a gradual deployment, a schedule follows the version Cloudflare
+  assigned its object.** A schedule the new version adds or changes is
+  armed once its object moves to the new version, which may be when the
+  deployment reaches 100%.
+- **Arming can lag any deploy by a few minutes.** Cloudflare
+  [defers Durable Object code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/):
+  an active object keeps its old code until it hibernates or `max_delay`
+  passes (300 seconds by default, up to 24 hours if you raise it). Until
+  then it refuses the new version's settings, and the retry after it moves
+  arms it. With the backoff, that retry can come up to ten minutes later.
+- **After a rollback, isolates that already reconciled do not run it
+  again; fresh isolates do.** The objects move back to the older version,
+  and the first isolate on that version to reconcile gives them its
+  settings.
+
+The check needs the `CF_VERSION_METADATA` binding, which `runmill.env()` and
+`variables()` add (or the binding `versionBinding` names). Without it, as in
+local tests, every object takes the settings.
+
 ## An async Worker
 
 ```ts
@@ -143,7 +195,9 @@ const jobs = yield* Cloudflare.Worker("Jobs", {
 `RunmillAlchemy.env()` adds the `RUNMILL` Durable Object binding as well. The
 `main` module is the one in the [quickstart](/docs/quickstart#wire-your-worker-entry):
 export `Runmill` from `createRunmill`, mount `createRunmillHandler`, and wrap
-`fetch` in `withRunmill`.
+`fetch` in `withRunmill`. Nothing arms its schedules for it: call
+`reconcileSchedules()` as [Schedules](/docs/concepts/schedules#reconciling-on-boot)
+shows.
 
 ## Local and deployed
 

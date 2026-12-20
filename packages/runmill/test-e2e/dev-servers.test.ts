@@ -58,6 +58,8 @@ interface DevServerSpec {
   runner?: boolean;
   /** The Worker binds RUNMILL_OPEN=loopback: its keyless API answers localhost only. */
   loopbackOnly?: boolean;
+  /** A code-defined schedule the Worker arms with no code of its own (runmill/alchemy's mount). */
+  armsSchedule?: string;
 }
 
 /** The stage the Alchemy examples run under, apart from any a contributor deployed. */
@@ -145,7 +147,7 @@ const DEV_SERVERS: DevServerSpec[] = [
     defaultPort: 8787,
     command: (port, state) => [bin("wrangler"), "dev", "--port", String(port), "--persist-to", state],
   },
-  { ...alchemyDev("alchemy dev, Effect-native Worker", "alchemy", "Api"), runner: true },
+  { ...alchemyDev("alchemy dev, Effect-native Worker", "alchemy", "Api"), runner: true, armsSchedule: "stock-check" },
   alchemyDev("alchemy dev, async Worker", "alchemy-async", "Jobs"),
 ];
 
@@ -346,6 +348,19 @@ for (const spec of DEV_SERVERS) {
       expect(trace.stdout).toMatch(/step reserve-stock\s+\S+\s+failed/);
       expect(trace.stdout).toMatch(/step reserve-stock\s+\S+\s+completed/);
       expect(trace.stdout).toContain(`wait $token:approve-${orderId}`);
+    });
+
+    it("arms its code-defined schedule with no code of its own", async () => {
+      if (!spec.armsSchedule) return;
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const res = await fetch(`${url}/api/schedules?kind=code`);
+        const { schedules } = (await res.json()) as { schedules: { id: string; active: boolean }[] };
+        const row = schedules.find((s) => s.id === spec.armsSchedule);
+        if (row?.active) break;
+        if (Date.now() > deadline) throw new Error(`schedule never armed: ${JSON.stringify(row)}`);
+        await Bun.sleep(250);
+      }
     });
 
     it("serves the dashboard at the mount path", async () => {

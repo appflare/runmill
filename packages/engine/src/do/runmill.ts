@@ -895,6 +895,27 @@ interface ConfigureScheduleArgs {
   externalId?: string;
   tags?: string[];
   concurrencyKey?: string;
+  /**
+   * The Worker version id of the code this specification comes from. Given,
+   * the object refuses it, changing nothing and answering a
+   * {@link ScheduleRefusal}, unless it runs that version itself: during a
+   * gradual deployment each object runs one version, and code on the other
+   * one must not undo what its own version set.
+   */
+  version?: string;
+}
+
+/**
+ * What `configureSchedule` answers instead of a state when it refused a
+ * specification from code on another Worker version. Nothing was stored.
+ * Expected during a gradual deployment, not an error.
+ */
+export interface ScheduleRefusal {
+  refused: true;
+  /** The schedule's key. */
+  key: string;
+  /** The Worker version the object runs: only code on it configures the schedule. */
+  runs: string;
 }
 
 /** What `updateSchedule` changes. Left out, a field is kept; `null` clears it. */
@@ -4788,6 +4809,24 @@ export function defineRunmill<Env = unknown>(
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       return this.#snapshot(run);
+    }
+
+    /**
+     * `getState` for a reader that may arrive before the run's first start.
+     * It answers `undefined` for any object nothing has named: a run that is
+     * still delayed or queued, one that never existed, one retention or
+     * `destroy()` deleted, a cancel that arrived before the first start, or
+     * a cold object of another role. So `undefined` says only that there is
+     * no run here to read, not why. A named object reads as `getState` does,
+     * so storage errors and format refusals still throw. `RunHandle.peek()`
+     * reads runs this way, because a throw out of an RPC method is reported
+     * as an unhandled rejection where the object runs, even when the caller
+     * catches it.
+     */
+    async peekState(): Promise<RunSnapshot | undefined> {
+      this.#ensure("run");
+      if (!this.#named()) return undefined;
+      return this.getState();
     }
 
     /**
@@ -13396,7 +13435,12 @@ export function defineRunmill<Env = unknown>(
      * each call, except that leaving `active` unset keeps the schedule as it
      * was, so a paused schedule stays paused.
      */
-    async configureSchedule(args: ConfigureScheduleArgs): Promise<ScheduleState> {
+    async configureSchedule(args: ConfigureScheduleArgs): Promise<ScheduleState | ScheduleRefusal> {
+      // Refused before anything is stored, so a refused call leaves no trace.
+      if (args.version !== undefined) {
+        const own = workerCodeVersion(testEnvOverride(args.env) ?? this.env, opts.versionBinding)?.id;
+        if (own !== undefined && own !== args.version) return { refused: true, key: args.key, runs: own };
+      }
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");

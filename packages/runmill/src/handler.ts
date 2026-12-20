@@ -99,7 +99,10 @@ import {
 import { queueNameOf } from "./queue";
 
 export interface HandlerOptions {
-  /** Mount path. Defaults to `"/admin/runmill"`. */
+  /**
+   * Mount path. Defaults to `"/admin/runmill"`. Given, it is also the path a
+   * token's completion URL points at; left out, that stays as it was.
+   */
   basePath?: string;
   /**
    * Serve the embedded dashboard SPA at the mount path (default true).
@@ -112,6 +115,7 @@ export interface HandlerOptions {
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
+  peekState(): Promise<RunSnapshot | undefined>;
   logs(opts?: { limit?: number }): Promise<LogLine[]>;
   fetch(req: Request): Promise<Response>;
 }
@@ -331,8 +335,9 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
 
 export function createRunmillHandler(opts: HandlerOptions = {}) {
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
-  // Waitpoint URL builders use the registered mount path.
-  configureSdk({ basePath });
+  // Waitpoint URL builders use the registered mount path. A handler that
+  // names none keeps the one another handler (or the default) registered.
+  if (opts.basePath !== undefined) configureSdk({ basePath });
 
   const route = async (req: Request, env: unknown): Promise<Response | undefined> => {
     const url = new URL(req.url);
@@ -754,7 +759,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       ) as unknown as RunStub;
       if (m[2]) return stub.fetch(req); // Forward the WebSocket upgrade.
       try {
-        const run = await stub.getState();
+        // peekState, not getState: a run polled before it starts (delayed or
+        // queued) has no object yet, and getState's throw would be logged as
+        // an unhandled rejection in the engine Worker on every poll.
+        const run = await stub.peekState();
+        if (run === undefined) return json({ error: "run not found" }, 404);
         const logs =
           url.searchParams.get("logs") === "1" ? await stub.logs() : undefined;
         return json({ run, logs });
