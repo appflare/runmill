@@ -5,6 +5,18 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Retention
+
+- **A task or schedule can set its own retention.** `retention: {
+  completedRuns?, failedRuns? }` on `task()` and `schedule()` overrides
+  `createRunmill({ retention })` for that task's runs, one period at a time;
+  canceled runs use `completedRuns`, and `archiveTo` stays global. A
+  one-minute dispatcher schedule can keep its ticks for an hour instead of 14
+  days. The period is taken when the run finishes, so it applies to runs that
+  finish after the deploy that sets it. An invalid duration makes
+  `createRunmill` throw, naming the task. A task an app serves cannot set it:
+  the app's manifest refuses it.
+
 ### Dashboard
 
 - **The handler sends security headers on every response under the mount.**

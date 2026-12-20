@@ -19,6 +19,41 @@ export const Runmill = createRunmill({
 });
 ```
 
+## Per-task retention
+
+A task can set its own periods with `retention` on `task()` or `schedule()`.
+Each period it gives overrides the one in `createRunmill` for that task's
+runs; a period it leaves out falls back to it. As with the global setting,
+`completedRuns` also covers canceled runs. `archiveTo` stays global.
+
+A frequent dispatcher schedule is the usual case. One that ticks every minute
+starts 1,440 runs a day, and when most of them find nothing to do, keeping
+each for 14 days means about 20,000 runs per schedule:
+
+```ts
+export const dispatchOwed = schedule({
+  id: "dispatch-owed",
+  every: "1m",
+  // Keep ticks for an hour, failed ones for a week.
+  retention: { completedRuns: "1h", failedRuns: "7d" },
+  run: async () => {
+    for (const row of await owedRows()) {
+      await sendReminder.trigger(row, { idempotencyKey: row.id });
+    }
+  },
+});
+```
+
+The tasks it triggers keep their own periods, the global ones unless they set
+`retention` too.
+
+A period is read when the run finishes, from the code that finishes it. A run
+already finished keeps its deletion time, so a change applies to runs that
+finish after its deploy, including ones that started before it. A run of a
+task the current deploy no longer registers uses the global periods. A task an
+[app](/docs/guides/apps) serves cannot set `retention`, since its runs finish
+in the engine Worker; the app's manifest refuses it.
+
 ## Deletion and archiving
 
 When a run reaches a terminal status, its Durable Object schedules a deletion
