@@ -273,6 +273,7 @@ export type {
   QueueDepthSample,
   ScheduleSpec,
   ScheduleState,
+  RetiredSchedule,
   ScheduleKick,
   ScheduleRefusal,
   ScheduleChanges,

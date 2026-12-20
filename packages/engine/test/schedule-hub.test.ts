@@ -346,6 +346,60 @@ describe("retiring a schedule the code no longer defines", () => {
     expect((await registry()).map((r) => r.key)).toContain("tick-log");
   });
 
+  const retiredList = () =>
+    (
+      hubStub() as unknown as {
+        listRetiredSchedules(a: { env: string }): Promise<Array<Record<string, unknown>>>;
+      }
+    ).listRetiredSchedules({ env: testEnv });
+
+  it("is remembered by the hub until the schedule holds a lease again", async () => {
+    await code();
+    expect(await retiredList()).toEqual([]);
+    await retire("tick-log");
+    const { removedAt } = await scheduleStub("tick-log").scheduleState();
+    expect(await retiredList()).toEqual([
+      { key: "tick-log", taskId: "tick-log", everyMs: parseDuration("1h"), removedAt },
+    ]);
+    await code();
+    expect(await retiredList()).toEqual([]);
+  });
+
+  it("is remembered when a later retire sends the lease removal a first one lost", async () => {
+    await code();
+    await retire("tick-log");
+    // As if the hub never heard: its row is back and it remembers nothing.
+    await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(
+        `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at, version) VALUES ('tick-log', 'tick-log', 1, ?, 1, 1)`,
+        Date.now() + 3_600_000
+      );
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'schedules_retired'`);
+    });
+    expect(await retire("tick-log")).toBe(false);
+    expect((await registry()).map((r) => r.key)).not.toContain("tick-log");
+    expect((await retiredList()).map((r) => r.key)).toEqual(["tick-log"]);
+  });
+
+  it("keeps the 100 most recent retirements on the hub", async () => {
+    await code();
+    const hub = hubStub() as unknown as {
+      unregisterSchedule(a: Record<string, unknown>): Promise<void>;
+    };
+    for (let i = 0; i < 101; i++) {
+      await hub.unregisterSchedule({
+        env: testEnv,
+        key: `gone-${String(i).padStart(3, "0")}`,
+        version: 1,
+        removed: { taskId: "x", removedAt: 1_000 + i },
+      });
+    }
+    const list = await retiredList();
+    expect(list).toHaveLength(100);
+    expect(list[0]!.key).toBe("gone-100");
+    expect(list.map((r) => r.key)).not.toContain("gone-000");
+  });
+
   it("is refused, storing nothing, by code on another Worker version than the object runs", async () => {
     runs("v2");
     await code("v2");
