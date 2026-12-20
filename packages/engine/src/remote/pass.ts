@@ -237,7 +237,7 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         let timer: ReturnType<typeof setTimeout> | undefined;
         const timedOut = new Promise<boolean>((r) => (timer = setTimeout(() => r(true), Math.max(0, limit))));
         void Promise.race([Promise.allSettled(holds).then(() => false), timedOut]).then((late) => {
-          clearTimeout(timer);
+          if (timer !== undefined) clearTimeout(timer);
           if (late) {
             emit({
               t: "log",
