@@ -18,17 +18,38 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **`engine().mount` arms code-defined schedules.** Before, nothing called
   `reconcileSchedules()` for an engine made with `engine()`, so its
   schedules stayed inactive and never ticked on a deployed Worker. The
-  first request an isolate serves now reconciles them in its `waitUntil`; a
-  failure is logged and tried again on a later request, after a second and
-  then twice as long after each failure, up to ten minutes; a success is not
-  repeated in that isolate. A schedule object takes these settings only
-  from an isolate on the Worker version it runs, so during a gradual
-  deployment the old version cannot undo what the new one set. Schedules
-  are still armed by a request, not by the deploy.
+  first request an isolate serves now reconciles them in its `waitUntil`.
+  A failure, or a schedule whose object runs another Worker version, is
+  tried again on a later request, after a second and then twice as long
+  each time, up to ten minutes; once every schedule has taken its settings,
+  that isolate does not reconcile again. A reconcile still running after a
+  minute is taken as lost and replaced. A request with no `waitUntil` logs
+  a warning once instead of arming nothing silently. Schedules are still
+  armed by a request, not by the deploy, and the Worker that mounts must be
+  the one that hosts the `Runmill` class.
 - **`createRunmillHandler()` without `basePath` no longer resets the base
   path a token's completion URL uses.** Before, a handler created without
   options put it back to `/admin/runmill`, even after another handler had
   named its own.
+
+### Schedules
+
+- **A schedule object takes settings only from code on the Worker version
+  it runs.** `reconcileSchedules()` sends the Worker's version id when it
+  has `CF_VERSION_METADATA` (or the binding `versionBinding` names), and an
+  object running another version changes nothing. During a gradual
+  deployment the old version can no longer undo what the new one set. A
+  schedule follows the version Cloudflare assigned its object, so one the
+  new version adds is armed once its object moves to it; deferred Durable
+  Object code updates can delay that by minutes after any deploy. Without
+  version metadata, as in local tests, every schedule is applied as before.
+- **`reconcileSchedules()` returns `{ applied, refused }`** instead of an
+  array of states (breaking). `refused` lists each schedule whose object
+  runs another version (`{ refused: true, key, runs }`), logged at info
+  level, not as an error. `ScheduleHandle.reconcile` takes an optional
+  `version` and can answer a `ScheduleRefusal`. The engine's
+  `configureSchedule` takes an optional `version` and answers a
+  `ScheduleRefusal` when it refuses.
 
 ## 0.1.0-alpha.1
 

@@ -113,16 +113,37 @@ export default {
 };
 ```
 
+`reconcileSchedules()` returns `{ applied, refused }`. When the Worker has
+the `CF_VERSION_METADATA` binding (or the one `createRunmill`'s
+`versionBinding` names), each schedule object takes the settings only if it
+runs that same Worker version, so code on one version cannot undo what
+another set. A schedule whose object runs another version is listed in
+`refused`, keeps its settings, and is logged at info level. It is not an
+error: during a gradual deployment, a schedule follows the version
+Cloudflare assigned its object, and that version's code configures it.
+Without version metadata, as in local tests, every schedule is applied. The
+Worker that calls it must be the one that hosts the `Runmill` class: a
+Worker binding the class from another script runs other version ids, and
+every object would refuse it.
+
+The snippet above reconciles once per isolate and skips refused schedules.
+A later isolate, such as one started after the next deploy or after traffic
+spreads to more isolates, reconciles again.
+
 An Effect-native Worker built with `runmill/alchemy`'s `engine()` skips
-this: its `mount` arms the schedules on an isolate's first request and tries
-again on later requests until that succeeds. During a gradual deployment a
-schedule object takes those settings only from an isolate on the Worker
-version the object runs. See the
-[Alchemy guide](/docs/guides/alchemy#schedules).
+this: its `mount` arms the schedules on an isolate's first request and,
+while anything failed or was refused, tries again on later requests with a
+backoff. See the [Alchemy guide](/docs/guides/alchemy#schedules).
 
 With either, schedules are armed by a request, not by the deploy: a Worker
 that gets no request after a deploy keeps the schedules the previous
-version armed.
+version armed. Cloudflare also
+[defers Durable Object code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/):
+an active schedule object keeps its old code until it hibernates or
+`max_delay` passes (300 seconds by default), and refuses the new version's
+settings until then. After a rollback, isolates that already reconciled do
+not run it again; fresh isolates do, and the objects, back on the older
+version, take their settings.
 
 ## Missed ticks
 

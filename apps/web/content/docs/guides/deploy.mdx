@@ -261,9 +261,21 @@ A branch environment keeps its runs, queues, and schedules after the branch is
 merged. See [Environments](/docs/guides/environments) for how to retire one.
 
 Runmill does not arm static schedules until `reconcileSchedules()` runs. Call
-it once when a Worker isolate starts. The call is idempotent. A Worker built
-with `runmill/alchemy`'s `engine()` does this in its `mount` (see the
-[Alchemy guide](/docs/guides/alchemy#schedules)).
+it once when a Worker isolate starts, from the Worker that hosts the
+`Runmill` class. The call is idempotent. A Worker built with
+`runmill/alchemy`'s `engine()` does this in its `mount`, and keeps trying
+while anything is refused (see the [Alchemy guide](/docs/guides/alchemy#schedules)).
+
+A schedule object takes the settings only from code on the Worker version it
+runs. The call below runs once per isolate and skips the objects that
+refuse, which it returns in `refused` and logs at info level. Expect
+refusals during a gradual deployment, and for a few minutes after any
+deploy: Cloudflare
+[defers Durable Object code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/),
+so an active object keeps its old code until it hibernates or `max_delay`
+passes (300 seconds by default). A later isolate reconciles again. To keep
+trying sooner, check `refused` and call it again later. After a rollback,
+isolates that already reconciled do not run it again; fresh isolates do.
 
 ```ts
 let reconciled = false;
