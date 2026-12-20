@@ -1,6 +1,7 @@
 /**
  * Typed client for the Runmill HTTP API. Requests include the admin API key
- * from localStorage. A 401 response updates the store used by the key prompt.
+ * from sessionStorage, or from localStorage when the user asked to remember
+ * it. A 401 response updates the store used by the key prompt.
  */
 import superjson from "superjson";
 import type {
@@ -445,27 +446,40 @@ const KEY_STORAGE = "runmill:apiKey";
 // Scoped WebSocket tokens, one promise per scope for the page session.
 const scopedTokens = new Map<string, Promise<string>>();
 
+/**
+ * The key lives in sessionStorage, so it goes when the tab closes, unless the
+ * user ticked "Remember on this device", which keeps it in localStorage. A key
+ * an earlier version left in localStorage counts as remembered.
+ */
 export function getApiKey(): string | undefined {
-  return localStorage.getItem(KEY_STORAGE) ?? undefined;
+  return sessionStorage.getItem(KEY_STORAGE) ?? localStorage.getItem(KEY_STORAGE) ?? undefined;
 }
 
-export function setApiKey(key: string): void {
-  if (key) localStorage.setItem(KEY_STORAGE, key);
-  else localStorage.removeItem(KEY_STORAGE);
+/** Store a key, or forget it everywhere with `""`. */
+export function setApiKey(key: string, opts: { remember?: boolean } = {}): void {
+  forgetKey();
+  if (key) (opts.remember === true ? localStorage : sessionStorage).setItem(KEY_STORAGE, key);
   // Tokens minted from the previous key no longer represent this session.
   scopedTokens.clear();
-  authState = { ...authState, unauthorized: false, version: authState.version + 1 };
+  authState = { unauthorized: false, rejected: false, version: authState.version + 1 };
   emitAuth();
+}
+
+function forgetKey(): void {
+  sessionStorage.removeItem(KEY_STORAGE);
+  localStorage.removeItem(KEY_STORAGE);
 }
 
 // Authentication state consumed through useSyncExternalStore.
 
 export interface AuthState {
   unauthorized: boolean;
+  /** The server turned down the key the dashboard had, which is now forgotten. */
+  rejected: boolean;
   version: number;
 }
 
-let authState: AuthState = { unauthorized: false, version: 0 };
+let authState: AuthState = { unauthorized: false, rejected: false, version: 0 };
 const authListeners = new Set<() => void>();
 const emitAuth = () => {
   for (const l of [...authListeners]) l();
@@ -521,8 +535,17 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (res.status === 401) {
-    authState = { ...authState, unauthorized: true, version: authState.version + 1 };
-    emitAuth();
+    // A 401 for a key entered since this request left says nothing about it.
+    if (key === getApiKey()) {
+      if (key !== undefined) forgetKey();
+      const rejected = key !== undefined || authState.rejected;
+      // Only a change is announced: every poller refetches on one, and each
+      // refetch would 401 again.
+      if (!authState.unauthorized || rejected !== authState.rejected) {
+        authState = { unauthorized: true, rejected, version: authState.version + 1 };
+        emitAuth();
+      }
+    }
     throw new ApiError(401, "unauthorized");
   }
   if (!res.ok) {
