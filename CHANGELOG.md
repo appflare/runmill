@@ -59,6 +59,23 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Schedules
 
+- **A schedule an app serves honors its `enabled` predicate.** Before, an
+  app's registration armed every schedule in its manifest, so a
+  production-only schedule served by an app or a connected runner
+  (`runmill/node` `connect`) ticked in a development environment. The app
+  now evaluates `enabled` against the engine's environment name, with its own
+  variables, and sends the answer as `schedule.active` in the manifest; the
+  engine stores a schedule it refused inactive, and a later registration the
+  predicate allows arms it again. `register()` and a runner ask the engine
+  for its name (`GET /api/environment`) only when some schedule has a
+  predicate, and the engine sends it as `x-runmill-env` when it fetches a
+  manifest. A schedule without `enabled` is armed as before, and its manifest
+  is unchanged. `ServeHandler.manifest` takes an optional engine environment
+  name. Upgrade the engine before the app: an engine from before this change
+  arms a refused schedule anyway, and after it upgrades, the same manifest
+  counts as unchanged and is not applied again. A new deployment of the app
+  applies it (for a connected runner, a restart with a new
+  `RUNMILL_DEPLOYMENT_ID`).
 - **A schedule object takes settings only from code on the Worker version
   it runs.** `reconcileSchedules()` sends the Worker's version id when it
   has `CF_VERSION_METADATA` (or the binding `versionBinding` names), and an
