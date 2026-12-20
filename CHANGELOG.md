@@ -5,6 +5,20 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Testing
+
+- **A tracked run that is still delayed or queued no longer logs
+  `engine object is not initialized`.** In `runmill/test` and
+  `runmill/effect/test`, every `settle()` used to log it as an unhandled
+  rejection until the run started, because reading a run object that does
+  not exist yet threw inside the object, and the Workers pool reports such a
+  throw even when the caller catches it. The engine now reads tracked runs
+  through a run-object method that answers `undefined` for that case
+  (`peekState`), and the run reads as `"queued"` until it starts. Any other
+  error from that read now fails `settle()` or `refresh()` instead of being
+  ignored. A `TestRun` constructed by hand from a handle still reads through
+  `handle.state()`.
+
 ### Dashboard
 
 - **The handler sends security headers on every response under the mount.**

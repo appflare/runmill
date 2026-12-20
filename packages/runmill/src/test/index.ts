@@ -49,7 +49,8 @@ interface QueueStub extends ClockStub {
   stats(): Promise<QueueStats>;
 }
 interface RunStub extends ClockStub {
-  getState(): Promise<RunSnapshot>;
+  /** The run's snapshot, or `undefined` while it is delayed or queued and has no object yet. */
+  peekState(): Promise<RunSnapshot | undefined>;
 }
 interface TokenDirStub {
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
@@ -91,7 +92,19 @@ export interface StepView {
 export class TestRun<O = unknown> {
   #snapshot: RunSnapshot | undefined;
 
-  constructor(private readonly handle: RunHandle<O>) {}
+  constructor(
+    private readonly handle: RunHandle<O>,
+    /**
+     * Reads the run, `undefined` while it has not started. The engine passes
+     * one that never makes the run object throw. Without it the handle reads
+     * the run, and a run that has not started logs a rejection on the way.
+     */
+    private readonly read: () => Promise<RunSnapshot | undefined> = () =>
+      handle.state().catch((err: unknown) => {
+        if (isUninitialized(err)) return undefined;
+        throw err;
+      })
+  ) {}
 
   get runId(): string {
     return this.handle.runId;
@@ -169,11 +182,8 @@ export class TestRun<O = unknown> {
   }
 
   async refresh(): Promise<RunSnapshot | undefined> {
-    try {
-      this.#snapshot = await this.handle.state();
-    } catch {
-      // Keep the previous snapshot while the run is still queued.
-    }
+    // A run that has not started has no snapshot yet, and reads as "queued".
+    this.#snapshot = (await this.read()) ?? this.#snapshot;
     return this.#snapshot;
   }
 }
@@ -291,7 +301,7 @@ export class TestEngine {
         [opts?: TriggerOptions]
       >)
     );
-    const testRun = new TestRun<O>(run);
+    const testRun = new TestRun<O>(run, () => this.#readRun(run.runId));
     this.#tracked.set(run.runId, testRun as TestRun<unknown>);
     this.#markUsed(opts.queue ?? handle.def.queue, handle.id);
     await testRun.refresh();
@@ -306,7 +316,7 @@ export class TestEngine {
    * `settle` then no longer refreshes.
    */
   async track<O>(handle: RunHandle<O>): Promise<TestRun<O>> {
-    const testRun = new TestRun<O>(handle);
+    const testRun = new TestRun<O>(handle, () => this.#readRun(handle.runId));
     this.#tracked.set(handle.runId as RunId, testRun as TestRun<unknown>);
     await testRun.refresh();
     return testRun;
@@ -332,7 +342,7 @@ export class TestEngine {
   async tick<O>(handle: ScheduleHandle<O>): Promise<TestRun<O>> {
     const payload: SchedulePayload = { scheduledAt: new Date(this.now()) };
     const run = await handle.trigger(payload, { env: this.vars, force: true });
-    const testRun = new TestRun<O>(run);
+    const testRun = new TestRun<O>(run, () => this.#readRun(run.runId));
     this.#tracked.set(run.runId, testRun as TestRun<unknown>);
     return testRun;
   }
@@ -504,6 +514,16 @@ export class TestEngine {
     await Promise.all([...this.#tokens].map((tokenId) => this.#nudge(tokenDOName(this.doEnv, tokenId))));
   }
 
+  /**
+   * A run's snapshot, or `undefined` while it is delayed or queued. The
+   * object answers that case without throwing: a throw out of a Durable
+   * Object's RPC method is an unhandled rejection where the object runs,
+   * even when this side catches it. Any other failure throws.
+   */
+  #readRun(runId: RunId): Promise<RunSnapshot | undefined> {
+    return retryDOCall(() => this.#stub<RunStub>(runDOName(this.doEnv, runId)).peekState());
+  }
+
   async #nudge(doName: string): Promise<void> {
     try {
       await retryDOCall(() => this.#stub<ClockStub>(doName).advanceClockTo(this.#offsetMs));
@@ -559,15 +579,7 @@ export class TestEngine {
    */
   async #nextStepRetryAt(refresh: boolean): Promise<number | undefined> {
     const runIds = await this.#allRunIds(refresh);
-    const snaps = await Promise.all(
-      [...runIds].map(async (runId) => {
-        try {
-          return await this.#stub<RunStub>(runDOName(this.doEnv, runId)).getState();
-        } catch {
-          return undefined;
-        }
-      })
-    );
+    const snaps = await Promise.all([...runIds].map((runId) => this.#readRun(runId)));
     let min: number | undefined;
     for (const snap of snaps) {
       if (snap?.status !== "running") continue;

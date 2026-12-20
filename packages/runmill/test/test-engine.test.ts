@@ -5,7 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { createTestEngine } from "../src/test";
 import { TaskDisabledError } from "../src/index";
-import { expense, heartbeat, onboardingDrip, prodOnly, ticks } from "./fixtures/worker";
+import { expense, heartbeat, onboardingDrip, prodOnly, sendReceipt, ticks } from "./fixtures/worker";
+import { unhandledRejectionsDuring } from "./fixtures/unhandled";
 
 describe("createTestEngine", () => {
   it("settles work before and after a timed wait", async () => {
@@ -64,6 +65,21 @@ describe("createTestEngine", () => {
     await engine.settle();
     expect(next.status).toBe("completed");
     expect(await next.result()).toBe("approved by b");
+  });
+
+  it("reports a delayed run as queued until it starts, with no unhandled rejection", async () => {
+    const engine = await createTestEngine();
+    const rejections = await unhandledRejectionsDuring(async () => {
+      const run = await engine.trigger(sendReceipt, { orderId: "delayed-1", to: "a@b.c" }, { delay: "30m" });
+      await engine.settle();
+      expect(run.status).toBe("queued");
+
+      await engine.advance("30m");
+      await engine.settle();
+      expect(run.status).toBe("completed");
+      expect(await run.result()).toEqual({ sent: true, to: "a@b.c" });
+    });
+    expect(rejections).toEqual([]);
   });
 
   it("honors enabled predicates under env name \"test\"", async () => {
