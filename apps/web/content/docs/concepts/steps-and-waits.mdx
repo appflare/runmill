@@ -23,7 +23,7 @@ run: async (payload, { step }) => {
   // the customer gets charged a second time.
   await chargeCustomer(payload.customerId);
 
-  // step.do runs once. Later passes return the stored result.
+  // step.do stores the result. Later passes return it instead of charging again.
   const receipt = await step.do("charge", () => chargeCustomer(payload.customerId));
 
   await wait.for("1 day");
@@ -55,7 +55,8 @@ export const importCsv = task({
 `step.do(id, fn)` runs `fn` once, stores the result, and returns that result on
 later replay passes. Put API calls, database writes, email delivery, and other
 side effects inside a step. A pass cut off before the result is stored runs
-`fn` again (see [A step runs at least once](#a-step-runs-at-least-once)). Results use
+`fn` again (see [A step runs at least once](#a-step-runs-at-least-once)).
+Results use
 SuperJSON, so `Date`, `Map`, `Set`, `BigInt`, `RegExp`, and `undefined`
 survive the round trip intact.
 
@@ -106,12 +107,16 @@ await step.do("upsert", ({ attempt }) => {
 });
 ```
 
+The task body gets the same budget. An error thrown outside a step counts as a
+body failure. A retry replays the function and reuses completed step results.
+
 ### A step runs at least once
 
 `maxAttempts` counts attempts whose failure was stored. A step's attempt is
 stored only when its callback settles. If the pass ends before that, because
-the isolate died, the object was evicted or reset, or the run suspended while
-the callback was still running, nothing is stored. The next pass runs the
+the isolate died, a deployment or eviction reset the object, the app's
+invocation ran out of time, or the run suspended while the callback was still
+running, nothing is stored. The next pass runs the
 callback again, with the same `attempt` number, and that rerun does not count
 against `maxAttempts`. There is no limit on how many times this can happen.
 
@@ -143,17 +148,16 @@ await step.do("refund", async () => {
   );
   if (claimed.rowsAffected === 0) {
     // An earlier execution got this far. Check with the processor before acting.
+    // reconcileRefund looks the refund up, and returns it or fails the step.
     return reconcileRefund(payload.orderId);
   }
   return psp.refund(payload.orderId, payload.amount);
 });
 ```
 
-The step id in a key must be unique in the run: a step id reused in a loop
-names one key for every iteration.
-
-The task body gets the same budget. An error thrown outside a step counts as a
-body failure. A retry replays the function and reuses completed step results.
+If the step runs in a loop, put what tells the iterations apart in the key
+(`${run.id}:refund:${item.id}`). The step id alone names one key for every
+iteration, and every refund after the first is skipped.
 
 ## Step failure with `StepError` and `AbortRunError`
 
@@ -542,10 +546,10 @@ deterministic.
 ```ts
 run: async (payload, { step }) => {
   console.log("this line runs on every replay pass");
-  const user = await step.do("load-user", () => db.getUser(payload.userId)); // runs once
+  const user = await step.do("load-user", () => db.getUser(payload.userId)); // result stored
   const name = user.name.trim(); // recomputed each pass from the stored result
   await wait.for("1 day");
-  await step.do("send", () => sendEmail(name)); // runs once
+  await step.do("send", () => sendEmail(name)); // result stored
 };
 ```
 

@@ -104,10 +104,12 @@ attempt, and the engine retries the body under the task's `retry`, unless its
 Runmill.step(id, effect, options?)
 ```
 
-A step runs its effect once, stores the result, and hands the stored result
-to every later pass. Put every side effect of a task in one: anything else
-between steps runs again on every pass. `effect` can also be a function of the
-attempt, `({ attempt }) => Effect`.
+A step runs its effect, stores the result, and hands the stored result to
+every later pass. Put every side effect of a task in one: anything else
+between steps runs again on every pass. A pass cut off before the result is
+stored runs the effect again (see
+[A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)).
+`effect` can also be a function of the attempt, `({ attempt }) => Effect`.
 
 | Option | Meaning |
 | --- | --- |
