@@ -13,7 +13,8 @@ import {
   destroyEnvironmentStatus, awaitEnvironmentDestroy,
   publicToken, verifyPublicToken,
   isRunId, isWaitpointId, isBatchId,
-  AbortRunError, NonRetryableError, RetryAfterError, EngineError, StepError, WaitpointTimeoutError,
+  AbortRunError, NonRetryableError, RetryAfterError, EngineError, StepError, StepOutcomeUnknown,
+  WaitpointTimeoutError,
   TaskDisabledError, RunFailedError, PayloadValidationError, PayloadTooLargeError,
   EngineQueueUnknownError,
 } from "runmill";
@@ -2471,6 +2472,26 @@ Runmill throws this error into the task body after a step exhausts its retries,
 or at once after a `NonRetryableError` or a failure its `retry.onError` refused. Catch it to run compensation code. If it remains uncaught, the run fails. The
 original error is available as `cause`.
 
+### StepOutcomeUnknown
+
+```ts
+class StepOutcomeUnknown extends StepError {
+  readonly name = "StepOutcomeUnknown";
+  readonly stepId: string;
+  /** The attempt whose outcome is unknown. */
+  readonly attempt: number;
+  constructor(stepId: string, attempt: number);
+}
+```
+
+Runmill throws this error into the task body from a `once` step whose attempt
+started and stored no outcome: the pass running it was cut off while the
+callback ran. The callback may or may not have taken effect, so it is not run
+again and no retry runs another attempt. Every later pass throws the same
+error. It is a `StepError`, so an uncaught one fails the run without a body
+retry; test for it before `StepError`. See
+[At most once: `once`](/docs/concepts/steps-and-waits#at-most-once-once).
+
 ### WaitpointTimeoutError
 
 ```ts
@@ -2723,7 +2744,7 @@ return decoded values.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. Counts stored failures only: a step cut off before its result is stored runs again without spending one, so `1` does not make a step at-most-once (see [A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)). |
+| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. Counts stored failures only: a step cut off before its result is stored runs again without spending one, so `1` does not make a step at-most-once; `once: true` does (see [A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)). |
 | `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
 | `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
 | `maxDelay` | `DurationInput` | engine default | Backoff cap. |
@@ -2772,11 +2793,27 @@ interface StepApi {
   do<T>(id: string, opts: StepOptions, fn: (step: StepContext) => T | Promise<T>): Promise<T>;
 }
 
+interface StepOptions {
+  retry?: RetryOptions;
+  /** Run each attempt at most once. */
+  once?: boolean;
+}
+
 interface StepContext {
   /** 1-indexed attempt number for the current step execution. */
   attempt: number;
 }
 ```
+
+`retry` overrides the task's budget for this step (see
+[RetryOptions](#retryoptions)). With `once: true`, Runmill stores that the
+attempt started before it calls `fn`, and `fn` starts only once that write is
+durable. A pass that finds an attempt started with no outcome stored throws
+[`StepOutcomeUnknown`](#stepoutcomeunknown) instead of calling `fn` again. An
+attempt whose `fn` threw is stored as usual, so `retry` may run the next one.
+It costs one more storage write per attempt; in an app pass, one request to
+the engine. See
+[At most once: `once`](/docs/concepts/steps-and-waits#at-most-once-once).
 
 Step callbacks receive a `StepContext` with the current step attempt:
 

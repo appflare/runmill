@@ -5,6 +5,23 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Steps
+
+- **`step.do(id, { once: true }, fn)` runs each attempt at most once.**
+  Before `fn` runs, the engine stores that the attempt started, and `fn`
+  starts only once that write is durable. A pass that finds an attempt
+  started with no outcome stored (its pass was cut off by an isolate death,
+  an eviction or a pass that ended) throws `StepOutcomeUnknown` (exported
+  from `runmill`, a `StepError` with `stepId` and `attempt`) instead of
+  running `fn` again, and every later pass throws the same. An attempt whose
+  `fn` threw is stored as usual, so `retry` may run the next attempt; an
+  outcome-unknown attempt is never retried. In `runmill/effect`,
+  `Runmill.step(id, effect, { once: true })` fails with the tagged
+  `StepOutcomeUnknown`, which an attempt past its `timeout` also fails with.
+  It costs one more storage write per attempt, and in an app pass one
+  request to the engine (`POST /api/runs/:id/passes/:pass/starts`) before
+  the callback runs. Steps without `once` cost what they did.
+
 ### Retention
 
 - **A task or schedule can set its own retention.** `retention: {

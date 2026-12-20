@@ -55,7 +55,8 @@ export const importCsv = task({
 `step.do(id, fn)` runs `fn` once, stores the result, and returns that result on
 later replay passes. Put API calls, database writes, email delivery, and other
 side effects inside a step. A pass cut off before the result is stored runs
-`fn` again (see [A step runs at least once](#a-step-runs-at-least-once)).
+`fn` again, unless the step is `once` (see
+[A step runs at least once](#a-step-runs-at-least-once)).
 Results use
 SuperJSON, so `Date`, `Map`, `Set`, `BigInt`, `RegExp`, and `undefined`
 survive the round trip intact.
@@ -136,28 +137,70 @@ run: async (payload: { orderId: string; amount: number }, { step, run }) => {
 };
 ```
 
-Where it takes none, record the effect in your own database and make the
-write conditional, so a second execution finds the first one's mark:
-
-```ts
-await step.do("refund", async () => {
-  // Claims the refund once. A rerun after a cut-off pass claims nothing.
-  const claimed = await db.execute(
-    "UPDATE orders SET refund_state = 'started' WHERE id = ? AND refund_state IS NULL",
-    [payload.orderId]
-  );
-  if (claimed.rowsAffected === 0) {
-    // An earlier execution got this far. Check with the processor before acting.
-    // reconcileRefund looks the refund up, and returns it or fails the step.
-    return reconcileRefund(payload.orderId);
-  }
-  return psp.refund(payload.orderId, payload.amount);
-});
-```
-
 If the step runs in a loop, put what tells the iterations apart in the key
 (`${run.id}:refund:${item.id}`). The step id alone names one key for every
 iteration, and every refund after the first is skipped.
+
+#### At most once: `once`
+
+Where the call cannot be made safe to repeat, pass `once: true`. Runmill then
+stores that the attempt started before it calls `fn`, and `fn` starts only
+once that write is durable. A pass that finds an attempt started with no
+outcome stored does not call `fn` again: the step fails with
+`StepOutcomeUnknown`, which carries `stepId` and `attempt`.
+
+```ts
+import { StepOutcomeUnknown } from "runmill";
+
+run: async (payload: { orderId: string; amount: number }, { step }) => {
+  try {
+    await step.do("refund", { once: true, retry: { maxAttempts: 1 } }, () =>
+      psp.refund(payload.orderId, payload.amount)
+    );
+  } catch (err) {
+    if (err instanceof StepOutcomeUnknown) {
+      // The refund may or may not have gone through. Find out before acting.
+      await step.do("flag-refund", () => flagForReview(payload.orderId, err.attempt));
+      return;
+    }
+    throw err;
+  }
+};
+```
+
+- **Unknown means "may have run".** The callback may have finished, failed,
+  or never started. A process that dies after the start is stored and before
+  the callback begins also reads as unknown. Every later pass gets the same
+  error.
+- **It is a `StepError`.** Left uncaught, it fails the run without a body
+  retry, as an exhausted step does. A `catch` for `StepError` sees it too, so
+  test for `StepOutcomeUnknown` first.
+- **Retries.** An attempt whose callback threw is stored like any other
+  failure, so `retry` may still run the next attempt. Each attempt runs at
+  most once. An attempt whose outcome is unknown is never retried. Set
+  `retry: { maxAttempts: 1 }` when a failure the call reported must not be
+  retried either, for example a timeout from a processor that may have
+  accepted the request.
+- **Cost.** One more storage write per attempt, and the callback waits until
+  that write commits. A pass in the Worker waits for its storage to commit.
+  An app pass (`runmill/next`, `runmill/node`'s `serve` and `connect`) sends
+  the start to the engine and waits for its answer, one request per attempt.
+  Steps without `once` pay nothing.
+- **Await it before you park.** A step whose callback is still running when
+  another branch of the body ends the pass (a wait in a `Promise.all`
+  parks the run) loses its result, as any step does. A `once` step then
+  fails with `StepOutcomeUnknown` on the next pass, though its callback
+  finished.
+- **Loops.** A step id repeated in a loop is told apart by its count: the
+  third `refund` of the pass is the third on every pass. If the list you loop
+  over can change between passes, put the item in the id
+  (`` `refund:${item.id}` ``), so a stored start never lands on another item.
+- **In the dashboard,** the step shows as failed, with `StepOutcomeUnknown`
+  as its error and its span starting when the attempt started.
+
+Without `once`, the same can be built in your own database: claim the work
+with a conditional write (`UPDATE ... WHERE refund_state IS NULL`) inside the
+step, and treat a claim that finds the row already taken as unknown.
 
 ## Step failure with `StepError` and `AbortRunError`
 

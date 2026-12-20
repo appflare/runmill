@@ -1011,7 +1011,9 @@ tasks. Admin key.
 
 `POST /api/runs/:id/passes/:n/children`, `POST /api/runs/:id/passes/:n/batches`,
 and `GET /api/runs/:id/passes/:n/batches/:batchId/outcomes` are what a pass
-running in an app calls for `triggerAndWait` and batches. They authenticate
+running in an app calls for `triggerAndWait` and batches, and
+`POST /api/runs/:id/passes/:n/starts` (`{ entry }`) stores a `once` step's
+start before the app runs its callback, answering once it is durable. They authenticate
 with the `x-runmill-ticket` header the engine issued for that pass, and answer
 `409` for a pass the engine has replaced.
 
