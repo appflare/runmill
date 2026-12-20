@@ -31,4 +31,4 @@ See `docs/verification.md`.
 
 ## Pull requests
 
-Merge with a merge commit. Do not squash and do not rebase away commits: the history of a pull request is kept.
+Merge with a merge commit, a squash or a rebase, whichever suits the pull request. A squash fits a pull request whose commits are work in progress; a merge commit keeps a history of commits that each say something on their own.

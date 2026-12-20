@@ -11,6 +11,8 @@ import {
   type RetryOptions,
   parseDuration,
 } from "@runmill/engine";
+import { engineError, engineFetch, type AppConfig } from "../app";
+import { resolveEnvInfo, type EnvInfo } from "../env";
 import { queueNameOf, queueSettingsOf, resolveQueueSettings, sameRateLimit } from "../queue";
 import { ScheduleHandle } from "../schedule";
 import { TaskHandle } from "../task";
@@ -39,9 +41,37 @@ function retryBudget(retry: RetryOptions | undefined): RetryOptions | undefined 
   return Object.keys(budget).length > 0 ? budget : undefined;
 }
 
+/** Whether the manifest of these handles depends on the engine's environment. */
+function hasGatedSchedule(handles: Array<TaskHandle<any, any>>): boolean {
+  return handles.some((h) => h instanceof ScheduleHandle && h.scheduleDef.enabled !== undefined);
+}
+
+/**
+ * The environment a schedule's `enabled` predicate sees in a manifest: the
+ * engine's name, as `reconcileSchedules` would present it to code in the
+ * Worker, with the app's own variables. Without `engineEnv` the app's own
+ * environment stands in.
+ */
+export function manifestEnv(vars: Record<string, unknown>, engineEnv?: string): EnvInfo {
+  return resolveEnvInfo(engineEnv === undefined ? vars : { ...vars, RUNMILL_ENV: engineEnv });
+}
+
+/**
+ * The environment to build a registration's manifest for. The engine is
+ * asked its name only when a schedule has an `enabled` predicate, so an app
+ * without one registers with the same single request as before.
+ */
+export async function registrationEnv(app: AppConfig, handles: Array<TaskHandle<any, any>>): Promise<EnvInfo> {
+  if (!hasGatedSchedule(handles)) return manifestEnv(app.vars);
+  const res = await engineFetch(app, "/api/environment");
+  if (!res.ok) throw await engineError(res, `reading the engine's environment for app "${app.app}"`);
+  return manifestEnv(app.vars, ((await res.json()) as { name: string }).name);
+}
+
 export function buildManifest(
   handles: Array<TaskHandle<any, any>>,
-  info: { app: string; url: string; deploymentId?: string; branch?: string; sdk?: string }
+  info: { app: string; url: string; deploymentId?: string; branch?: string; sdk?: string },
+  env: EnvInfo
 ): AppManifest {
   const queues: Record<string, QueueConfig> = {};
   const tasks: AppTaskManifest[] = [];
@@ -79,6 +109,7 @@ export function buildManifest(
         everyMs: def.every === undefined ? undefined : parseDuration(def.every),
         timezone: def.timezone,
       };
+      if (def.enabled) task.schedule.active = handle.isEnabledIn(env);
     }
     tasks.push(task);
   }

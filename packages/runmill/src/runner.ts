@@ -21,7 +21,7 @@ import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig 
 import { withRunmill, runTaskBody } from "./context";
 import { passLinks, residentBudget } from "./serve/host";
 import { SDK_VERSION, type ServeOptions } from "./serve/index";
-import { buildManifest, collectTasks } from "./serve/manifest";
+import { buildManifest, collectTasks, registrationEnv } from "./serve/manifest";
 
 /** The little a runner needs from a WebSocket, so a test can supply one. */
 export interface RunnerSocket {
@@ -115,13 +115,12 @@ export function connect<Env = Record<string, unknown>>(opts: ConnectOptions<Env>
   const ready = new Promise<void>((r) => (resolveReady = r));
 
   const register = async (app: AppConfig): Promise<void> => {
-    const manifest = buildManifest(handles, {
-      app: app.app,
-      url: `connect:${app.app}`,
-      deploymentId: app.deploymentId,
-      branch: app.branch,
-      sdk: SDK_VERSION,
-    });
+    const env = await registrationEnv(app, handles);
+    const manifest = buildManifest(
+      handles,
+      { app: app.app, url: `connect:${app.app}`, deploymentId: app.deploymentId, branch: app.branch, sdk: SDK_VERSION },
+      env
+    );
     const res = await engineFetch(app, "/api/apps", {
       method: "PUT",
       body: JSON.stringify({ manifest }),
