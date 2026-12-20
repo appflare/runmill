@@ -1,6 +1,7 @@
 /**
  * What a pass running in an app needs from the engine, over HTTP with the
- * pass ticket: children, batches, and the poll a resident wait makes. Shared
+ * pass ticket: a once step's start, children, batches, and the poll a
+ * resident wait makes. Shared
  * by the route handler and by connected runners.
  */
 import {
@@ -38,6 +39,9 @@ export function passLinks(app: AppConfig, begin: PassBegin, residentMs: number):
   };
   return {
     host: {
+      commitStart: async (entry) => {
+        await call("/starts", { method: "POST", body: JSON.stringify({ entry }) });
+      },
       spawnChildren: async (items) => {
         await call("/children", { method: "POST", body: JSON.stringify({ items }) });
       },

@@ -138,6 +138,7 @@ export {
   ReplayPayloadUnavailableError,
   RetryAfterError,
   StepError,
+  StepOutcomeUnknown,
   WaitpointTimeoutError,
   queryRuns,
   isRunId,

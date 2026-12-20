@@ -117,6 +117,7 @@ export {
   RunmillError,
   ScheduleNotFound,
   StepFailed,
+  StepOutcomeUnknown,
   TaskDisabled,
   WaitTimeout,
   type ErrorInfo,
