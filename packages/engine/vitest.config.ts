@@ -11,6 +11,10 @@ export default defineWorkersConfig({
     // assertion: a full sequential workerd run slows tests well past the 5s
     // default on a loaded machine. Real hangs still fail, just later.
     testTimeout: 60_000,
+    // On CI a failed test is retried up to twice and reported as flaky: a few
+    // count- and timing-based tests fail under a loaded full run and pass alone
+    // (issue #24). Locally a failure fails at once.
+    retry: process.env.CI ? 2 : 0,
     setupFiles: ["./test/setup-checks.ts"],
     poolOptions: {
       workers: {
