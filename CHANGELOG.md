@@ -3,6 +3,19 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Alchemy
+
+- **`engine()` takes `basePath`**, where `mount` answers the dashboard and
+  the API (`/admin/runmill` by default), so a Worker routed at part of its
+  host, such as `example.com/api/*`, can mount Runmill under it. A token's
+  completion URL points at it too.
+- **`createRunmillHandler()` without `basePath` no longer resets the base
+  path a token's completion URL uses.** Before, a handler created without
+  options put it back to `/admin/runmill`, even after another handler had
+  named its own.
+
 ## 0.1.0-alpha.1
 
 A second preview under the `next` tag.

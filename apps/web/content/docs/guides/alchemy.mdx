@@ -75,7 +75,9 @@ export const runmill = RunmillAlchemy.engine({
 ```
 
 `engine` takes what `createRunmill` takes, except the binding and class
-name. Then, in the Worker:
+name, plus `basePath`: where `mount` answers, `/admin/runmill` by default.
+A Worker routed at part of its host, such as `example.com/api/*`, sets
+`basePath: "/api/runmill"`. Then, in the Worker:
 
 ```ts
 // src/worker.ts
@@ -102,7 +104,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
   variables (see [Local and deployed](#local-and-deployed)).
 - **`yield* runmill.durableObject`** binds the Runmill Durable Object as
   `RUNMILL`, with SQLite storage, and exports it as `Runmill`.
-- **`runmill.mount`** answers `/admin/runmill` (the dashboard and the HTTP
+- **`runmill.mount`** answers `basePath` (the dashboard and the HTTP
   API) and hands every other request to the app. Wrap the whole app with
   it, outside your middleware: Runmill checks its own API key, so session
   middleware, origin checks on writes and request logs should not see its

@@ -31,7 +31,11 @@ Alchemy.Stack(
 );
 
 // An Effect-native Worker: the engine's env beside the Worker's own, and the mount.
-const runmill = RunmillAlchemy.engine({ tasks: [], payloads: { spillTo: "RUNMILL_BUCKET" } });
+const runmill = RunmillAlchemy.engine({
+  tasks: [],
+  payloads: { spillTo: "RUNMILL_BUCKET" },
+  basePath: "/api/runmill",
+});
 export class Api extends Cloudflare.Worker<Api>()(
   "Api",
   Effect.gen(function* () {

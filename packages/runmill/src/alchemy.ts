@@ -161,7 +161,13 @@ export const env = (options?: EnvOptions) =>
   );
 
 /** `createRunmill`'s settings, except the binding and class name, which {@link engine} decides. */
-export type EngineConfig = Omit<RunmillConfig, "binding" | "className">;
+export type EngineConfig = Omit<RunmillConfig, "binding" | "className"> & {
+  /**
+   * Where {@link RunmillEngine.mount} answers the dashboard and the API:
+   * `/admin/runmill` by default. A token's completion URL uses it too.
+   */
+  basePath?: string;
+};
 
 /** What {@link engine} returns. */
 export interface RunmillEngine {
@@ -184,7 +190,7 @@ export interface RunmillEngine {
    */
   readonly bindings: Layer.Layer<Bindings, never, WorkerEnvironment>;
   /**
-   * Answer Runmill's mount, `/admin/runmill` (the dashboard and the API),
+   * Answer Runmill's mount, `basePath` (the dashboard and the API),
    * then hand every other request to `app`, giving it {@link bindings} (so
    * its handlers can trigger tasks). Wrap the whole app
    * (`http.pipe(runmill.mount)`), so its middleware never sees Runmill's
@@ -212,11 +218,12 @@ interface Loaded {
  * request or Durable Object needs it.
  */
 export function engine(config: EngineConfig): RunmillEngine {
+  const { basePath, ...runmillConfig } = config;
   let loading: Promise<Loaded> | undefined;
   const load = (): Promise<Loaded> =>
     (loading ??= import("./worker").then(({ createRunmill, createRunmillHandler }) => {
-      const Engine = createRunmill(config) as unknown as Loaded["Engine"];
-      return { Engine, methods: rpcMethods(Engine), handler: createRunmillHandler() };
+      const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
+      return { Engine, methods: rpcMethods(Engine), handler: createRunmillHandler({ basePath }) };
     }));
 
   const durableObject = Cloudflare.DurableObject(
