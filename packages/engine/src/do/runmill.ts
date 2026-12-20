@@ -872,12 +872,6 @@ export interface ScheduleSpec {
    * so a directory can drop one that arrives after a newer one. Set with `id`.
    */
   version?: number;
-  /**
-   * Upload time of the Worker version whose reconcile last configured this
-   * code-defined schedule, when it reported one. `retireSchedule` compares
-   * against it.
-   */
-  versionAt?: number;
   /** When a reconcile deactivated this code-defined schedule because the code no longer defines it. */
   removedAt?: number;
 }
@@ -898,8 +892,6 @@ interface ConfigureScheduleArgs {
   externalId?: string;
   tags?: string[];
   concurrencyKey?: string;
-  /** Code-defined only: upload time of the reconciling Worker version (`workerVersionUploadedAt`). */
-  versionAt?: number;
   /**
    * The Worker version id of the code this specification comes from. Given,
    * the object refuses it, changing nothing and answering a
@@ -13406,10 +13398,8 @@ export function defineRunmill<Env = unknown>(
      */
     async configureSchedule(args: ConfigureScheduleArgs): Promise<ScheduleState | ScheduleRefusal> {
       // Refused before anything is stored, so a refused call leaves no trace.
-      if (args.version !== undefined) {
-        const own = workerCodeVersion(testEnvOverride(args.env) ?? this.env, opts.versionBinding)?.id;
-        if (own !== undefined && own !== args.version) return { refused: true, key: args.key, runs: own };
-      }
+      const refusal = this.#refuseOtherVersion(args);
+      if (refusal !== undefined) return refusal;
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");
@@ -13543,8 +13533,6 @@ export function defineRunmill<Env = unknown>(
         if (args.concurrencyKey !== undefined) spec.concurrencyKey = args.concurrencyKey;
         spec.createdAt = prev?.createdAt ?? now;
         spec.updatedAt = now;
-      } else if (args.versionAt !== undefined) {
-        spec.versionAt = args.versionAt;
       }
       // Worked out before anything is stored, so a cron with no future run is
       // refused rather than saved.
@@ -13738,30 +13726,27 @@ export function defineRunmill<Env = unknown>(
     /**
      * Deactivate a code-defined schedule that the reconciling Worker's code
      * no longer defines, keeping its specification, and mark it `removedAt`.
-     * A reconcile that defines it again reactivates it. Answers whether it
-     * was retired by this call.
+     * A reconcile that defines it again reactivates it. Answers whether this
+     * call retired it.
      *
-     * Two Worker versions run at once during a gradual deployment, and both
-     * reconcile, so the caller passes the upload time of its version
-     * (`versionAt`) and the schedule compares it with that of the version
-     * that last configured it. An older version does not define a schedule a
-     * newer one added, and must not take it away: it is refused. A caller
-     * with no version may retire only a schedule that was configured without
-     * one either. A dynamic schedule is never retired here; the caller skips
-     * them by key, and this refuses any that reach it.
+     * The same rule as `configureSchedule`: given a `version`, the object
+     * refuses, storing nothing, unless it runs that Worker version. During a
+     * gradual deployment an object on the new version is retired only by the
+     * new version's code, so the old version cannot take away a schedule the
+     * new one added; after a rollback the objects run the old version again,
+     * and its code retires what only the newer version defined. A dynamic
+     * schedule is never retired here: the caller lists only code-defined
+     * keys, and this refuses any dynamic one that reaches it.
      */
-    async retireSchedule(args: { versionAt?: number }): Promise<boolean> {
+    async retireSchedule(args: { env: string; key: string; version?: string }): Promise<boolean | ScheduleRefusal> {
+      const refusal = this.#refuseOtherVersion(args);
+      if (refusal !== undefined) return refusal;
       if (this.#neverStored()) return false;
       this.#ensure();
       if (!this.#named()) return false;
       this.#assertRole("schedule", "retireSchedule");
       const prev = this.#loadScheduleSpec();
       if (prev === undefined || prev.id !== undefined || !prev.active) return false;
-      const newer =
-        args.versionAt === undefined
-          ? prev.versionAt === undefined
-          : prev.versionAt === undefined || args.versionAt >= prev.versionAt;
-      if (!newer) return false;
       const spec: ScheduleSpec = { ...prev, active: false, removedAt: this.#now() };
       await this.#commitSchedule(() => {
         this.#setMeta("schedule_spec", JSON.stringify(spec));
@@ -13770,6 +13755,17 @@ export function defineRunmill<Env = unknown>(
         return "drop";
       });
       return true;
+    }
+
+    /**
+     * A refusal when the caller's code runs on another Worker version than
+     * this object, for the calls a reconcile makes. Either side without a
+     * version (local dev, tests) is never refused.
+     */
+    #refuseOtherVersion(args: { env: string; key: string; version?: string }): ScheduleRefusal | undefined {
+      if (args.version === undefined) return undefined;
+      const own = workerCodeVersion(testEnvOverride(args.env) ?? this.env, opts.versionBinding)?.id;
+      return own !== undefined && own !== args.version ? { refused: true, key: args.key, runs: own } : undefined;
     }
 
     async scheduleState(): Promise<ScheduleState> {
@@ -15275,10 +15271,12 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       // An older registration than the row holds is a retry or a straggler.
+      // A key's task id never changes (it is the key, or the key's part
+      // before `::`), so a renewal leaves task_id alone and does not rewrite
+      // the code-defined index row.
       this.#sql.exec(
         `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
-           task_id = excluded.task_id,
            next_tick = excluded.next_tick,
            due_at = excluded.due_at,
            updated_at = excluded.updated_at,
@@ -15306,10 +15304,11 @@ export function defineRunmill<Env = unknown>(
       after?: string;
       limit?: number;
       /**
-       * Only keys without `::`, which no dynamic schedule's key lacks
-       * (`<task id>::<id>`). A code-defined schedule's key is its id, which
-       * normally has none. Read through a partial index of those keys, so a
-       * page reads its own rows however many dynamic schedules there are.
+       * Only code-defined schedules, the ones whose key is their task id (an
+       * app's schedule is one too). A dynamic schedule's key is
+       * `<task id>::<id>`, never its task id. Read through a partial index
+       * of those keys, so a page reads its own rows however many dynamic
+       * schedules there are.
        */
       codeDefined?: boolean;
     }): Promise<HubSchedulePage> {
@@ -15323,7 +15322,7 @@ export function defineRunmill<Env = unknown>(
       if (args.codeDefined) this.#sql.exec(SCHEDULE_REGISTRY_CODE_INDEX);
       const keys = this.#sql
         .exec(
-          `SELECT key FROM schedule_registry WHERE key > ?${args.codeDefined ? ` AND instr(key, '::') = 0` : ""}
+          `SELECT key FROM schedule_registry WHERE key > ?${args.codeDefined ? ` AND key = task_id` : ""}
            ORDER BY key LIMIT ?`,
           args.after ?? "",
           limit + 1

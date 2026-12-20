@@ -108,13 +108,15 @@ interface TableDef {
  */
 
 /**
- * The hub's code-defined schedule keys (no `::`, which every dynamic key
- * has), for a reconcile's listing of them (`listSchedules` with
- * `codeDefined`). Partial, so a dynamic schedule's registration writes
- * nothing to it. A hub created before it has the index made by its first
- * such listing, which reads the registry once.
+ * The hub's code-defined schedule keys, for a reconcile's listing of them
+ * (`listSchedules` with `codeDefined`). A code-defined (or app) schedule's
+ * key is its task id; a dynamic one's is `<task id>::<id>`. Partial, so a
+ * dynamic schedule's registration writes nothing to it, and a lease renewal
+ * changes neither column, so only a schedule's first registration writes
+ * its row. A hub created before it has the index made by its first such
+ * listing, which reads the registry once.
  */
-export const SCHEDULE_REGISTRY_CODE_INDEX = `CREATE INDEX IF NOT EXISTS schedule_registry_code ON schedule_registry (key) WHERE instr(key, '::') = 0`;
+export const SCHEDULE_REGISTRY_CODE_INDEX = `CREATE INDEX IF NOT EXISTS schedule_registry_code ON schedule_registry (key) WHERE key = task_id`;
 
 export const TABLES = {
   // `object` is set on the format row only: see `StoredObject`.

@@ -408,7 +408,6 @@ export {
   appCodeVersion,
   sameCodeVersion,
   workerCodeVersion,
-  workerVersionUploadedAt,
   VERSION_METADATA_BINDING,
   type CodeVersion,
   type RunCodeVersions,

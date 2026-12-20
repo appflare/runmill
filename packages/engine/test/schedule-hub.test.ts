@@ -19,7 +19,9 @@ import {
   parseDuration,
   scheduleDOName,
   setChaosInjector,
+  setTestEnvOverride,
   type AlertDelivery,
+  type ScheduleRefusal,
   type ScheduleState,
 } from "../src/index";
 import { alertDeliveries } from "./fixtures/worker";
@@ -211,6 +213,23 @@ describe("the hub at 100,000 registered schedules", () => {
     expect(cost.read, cost.top).toBeLessThan(10);
   }, 300_000);
 
+  it("a lease renewal does not rewrite a code-defined schedule's index row", async () => {
+    await create("first");
+    const hub = hubStub();
+    const register = (key: string, version: number) =>
+      hub.registerSchedule({ env: testEnv, key, taskId: "tick-log", nextTick: 1, until: Date.now() + 3_600_000, version });
+    await register("tick-log", 1);
+    await register("tick-log::dyn", 1);
+    await instrument(hub);
+    await take(hub);
+    await register("tick-log::dyn", 2);
+    const dynamic = await take(hub);
+    await register("tick-log", 2);
+    const code = await take(hub);
+    // The same writes as a dynamic schedule's renewal, which the partial index never sees.
+    expect(code.written).toBe(dynamic.written);
+  });
+
   it("a registration reads a handful of rows, not the registry", async () => {
     // Give the hub its identity and tables with one real schedule.
     await create("first");
@@ -287,7 +306,7 @@ describe("the watchdog sweep with a backlog", () => {
 });
 
 describe("retiring a schedule the code no longer defines", () => {
-  const code = (versionAt?: number) =>
+  const code = (version?: string) =>
     scheduleStub("tick-log").configureSchedule({
       env: testEnv,
       key: "tick-log",
@@ -295,33 +314,52 @@ describe("retiring a schedule the code no longer defines", () => {
       queue: "tick-log",
       everyMs: parseDuration("1h"),
       active: true,
-      versionAt,
+      version,
     });
-  const retire = (key: string, versionAt?: number) =>
-    (scheduleStub(key) as unknown as { retireSchedule(a: { versionAt?: number }): Promise<boolean> }).retireSchedule({
-      versionAt,
-    });
+  const retire = (key: string, version?: string) =>
+    (
+      scheduleStub(key) as unknown as {
+        retireSchedule(a: { env: string; key: string; version?: string }): Promise<boolean | ScheduleRefusal>;
+      }
+    ).retireSchedule({ env: testEnv, key, version });
+  const runs = (id: string) =>
+    setTestEnvOverride(testEnv, { CF_VERSION_METADATA: { id, tag: "", timestamp: "2026-12-01T00:00:00.000Z" } });
+  afterEach(() => setTestEnvOverride(testEnv, undefined));
 
   it("refuses a dynamic schedule", async () => {
     await create("dyn");
-    expect(await retire("tick-log::dyn", Date.now())).toBe(false);
+    expect(await retire("tick-log::dyn")).toBe(false);
     expect((await scheduleStub("tick-log::dyn").scheduleState()).active).toBe(true);
   });
 
   it("takes the lease off the hub, keeps the specification, and a reconfigure brings it back", async () => {
-    await code(1_000);
-    expect(await retire("tick-log", 999)).toBe(false);
+    await code();
+    expect(await retire("tick-log")).toBe(true);
     expect(await retire("tick-log")).toBe(false);
-    expect(await retire("tick-log", 1_000)).toBe(true);
-    expect(await retire("tick-log", 1_000)).toBe(false);
     const state = await scheduleStub("tick-log").scheduleState();
     expect(state).toMatchObject({ active: false, everyMs: parseDuration("1h") });
     expect(state.removedAt).toBeTypeOf("number");
     expect((await registry()).map((r) => r.key)).not.toContain("tick-log");
-    const back = await code(1_000);
+    const back = await code();
     expect(back.active).toBe(true);
     expect(back.removedAt).toBeUndefined();
     expect((await registry()).map((r) => r.key)).toContain("tick-log");
+  });
+
+  it("is refused, storing nothing, by code on another Worker version than the object runs", async () => {
+    runs("v2");
+    await code("v2");
+    expect(await retire("tick-log", "v1")).toEqual({ refused: true, key: "tick-log", runs: "v2" });
+    expect((await scheduleStub("tick-log").scheduleState()).active).toBe(true);
+    expect((await registry()).map((r) => r.key)).toContain("tick-log");
+    // The object's own version retires it; so does a caller that names none.
+    expect(await retire("tick-log", "v2")).toBe(true);
+    await code("v2");
+    expect(await retire("tick-log")).toBe(true);
+    // An object with no version of its own takes any caller's.
+    setTestEnvOverride(testEnv, undefined);
+    await code("v1");
+    expect(await retire("tick-log", "v1")).toBe(true);
   });
 });
 
