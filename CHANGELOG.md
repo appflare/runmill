@@ -13,7 +13,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   and `never` unless the parameter was annotated
   (`({ attempt }: { readonly attempt: number }) => …`). The annotation is no
   longer needed. A schema that does not cover the effect still fails to
-  compile, as with a plain effect.
+  compile, as with a plain effect, except for an effect whose success type is
+  `unknown` (untyped JSON, say): that one compiles against any `success`
+  schema now, in both forms, and a value the schema does not encode fails the
+  run when the step stores it.
 
 ### Dashboard
 

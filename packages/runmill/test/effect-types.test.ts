@@ -100,6 +100,17 @@ describe("runmill/effect types", () => {
     });
   });
 
+  it("accepts an effect of unknown success with a success schema, and keeps its type unknown", () => {
+    // Checked when the step stores the value instead (see effect-steps.test.ts).
+    const raw = Effect.succeed(JSON.parse("1") as unknown);
+    expectTypeOf(Runmill.step("raw", raw, { success: Schema.Number })).toEqualTypeOf<
+      Effect.Effect<unknown, Runmill.StepFailed, Runmill.CurrentRun>
+    >();
+    expectTypeOf(Runmill.step("raw-fn", () => raw, { success: Schema.Number })).toEqualTypeOf<
+      Effect.Effect<unknown, Runmill.StepFailed, Runmill.CurrentRun>
+    >();
+  });
+
   it("gives the typed client Effect tasks, in the form the run stores", () => {
     const client = createClient<typeof EffectTasks>({ url: "https://example.com/runmill", apiKey: "k" });
     expectTypeOf(client.trigger<"fx-leaf">).parameter(1).toEqualTypeOf<{ readonly n: number }>();
