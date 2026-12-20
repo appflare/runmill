@@ -5,16 +5,29 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Effect
+
+- **`Runmill.step` infers a function of the attempt given with a `success` or
+  `error` schema.** `Runmill.step(id, ({ attempt }) => effect, { success,
+  error })` used to fail to compile: the effect's types came out as `unknown`
+  and `never` unless the parameter was annotated
+  (`({ attempt }: { readonly attempt: number }) => …`). The annotation is no
+  longer needed. A schema that does not cover the effect still fails to
+  compile, as with a plain effect, except for an effect whose success type is
+  `unknown` (untyped JSON, say): that one compiles against any `success`
+  schema now, in both forms, and a value the schema does not encode fails the
+  run when the step stores it.
+
 ### Testing
 
 - **Reading a run that is still delayed or queued no longer logs
   `engine object is not initialized`.** In `runmill/test` and
   `runmill/effect/test`, every `settle()` logged it as an unhandled rejection
   until the run started, and `RunHandle.result()` called in the Worker
-  logged it on every 25 ms poll, in tests and in production. Reading a run object that does not exist
-  yet threw inside the object, and workerd reports such a throw where the
-  object runs even when the caller catches it. A new `RunHandle.peek()`
-  answers `undefined` instead, for a run that has not started or has no
+  logged it on every 25 ms poll, in tests and in production. Reading a run
+  object that does not exist yet threw inside the object, and workerd
+  reports such a throw where the object runs even when the caller catches
+  it. A new `RunHandle.peek()` answers `undefined` instead, for a run that has not started or has no
   object at all; `result()` and the test helpers read through it, so a
   tracked run reads as `"queued"` until it starts. `settle()` and
   `refresh()` now fail on any other error from that read, where they used
