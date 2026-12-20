@@ -27,6 +27,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
   a warning once instead of arming nothing silently. Schedules are still
   armed by a request, not by the deploy, and the Worker that mounts must be
   the one that hosts the `Runmill` class.
+- **A failed engine load no longer takes the whole Worker down.** Before,
+  `engine().mount` and `bindings` waited for the engine to load on every
+  request and kept a failed load for the isolate's life, so after one
+  failure every route of the app answered 500, including routes that never
+  touch Runmill. Now a request outside `basePath` never waits for the load,
+  one inside it answers 503 while the engine cannot load, and a call
+  through the bindings (`trigger`, `createToken`, ...) fails with
+  `RunmillError`. A failed load is logged once and tried again on the next
+  call five seconds later. The Durable Object fails the call whose
+  construction needed the load, and loads again on the next one.
 - **`createRunmillHandler()` without `basePath` no longer resets the base
   path a token's completion URL uses.** Before, a handler created without
   options put it back to `/admin/runmill`, even after another handler had

@@ -190,9 +190,11 @@ export interface RunmillEngine {
   /**
    * `Bindings` from the Worker's environment and, inside a request, the
    * event's `waitUntil`, for `task.trigger(...)` and the token calls in the
-   * Worker's own handlers. At runtime it also loads
-   * the engine's settings into the isolate, as `createRunmill` does at the
-   * top of a plain Worker module.
+   * Worker's own handlers. The first such call loads the engine's
+   * settings into the isolate, as `createRunmill` does at the top of a plain
+   * Worker module; building the layer does not wait for that. While the
+   * engine cannot load, the call fails with `RunmillError`, and a call five
+   * seconds after the failure loads it again.
    */
   readonly bindings: Layer.Layer<Bindings, never, WorkerEnvironment>;
   /**
@@ -201,6 +203,11 @@ export interface RunmillEngine {
    * its handlers can trigger tasks). Wrap the whole app
    * (`http.pipe(runmill.mount)`), so its middleware never sees Runmill's
    * requests: Runmill checks its own API key.
+   *
+   * A request outside `basePath` never waits for the engine to load. One
+   * inside it answers 503 while the engine cannot load (the error is
+   * logged, at most once per five seconds), and loads it again five seconds
+   * after a failure.
    *
    * The first request an isolate serves also arms the code-defined
    * schedules (`reconcileSchedules`), in the request's `waitUntil`. Each
@@ -226,6 +233,12 @@ interface Loaded {
   readonly reconcile: (env: Record<string, unknown>) => Promise<{ refused: readonly unknown[] }>;
 }
 
+/**
+ * After a failed engine load, calls fail with that error for this long
+ * before a call loads it again. An error in the engine's settings fails the
+ * same way every time; this keeps it from being retried on every request.
+ */
+const LOAD_RETRY_MS = 5_000;
 /** Wait after the first failed reconcile, doubled after each further one up to {@link RECONCILE_MAX_BACKOFF_MS}. */
 const RECONCILE_BACKOFF_MS = 1_000;
 const RECONCILE_MAX_BACKOFF_MS = 600_000;
@@ -240,13 +253,23 @@ const RECONCILE_ABANDONED_MS = 60_000;
  * Host Runmill in an Effect-native Worker. `config` is what `createRunmill`
  * takes, `tasks` first: Effect tasks passed through `Runmill.provide`, and
  * core task handles. The engine is built once per isolate, when the first
- * request or Durable Object needs it.
+ * request or Durable Object needs it. A failed build fails the calls that
+ * needed it and is tried again on a call five seconds later.
  */
 export function engine(config: EngineConfig): RunmillEngine {
   const { basePath, ...runmillConfig } = config;
+  // The handler's own rule: the mount path itself, and everything below it.
+  const mountPath = (basePath ?? "/admin/runmill").replace(/\/+$/, "");
+  const isMounted = (pathname: string) => pathname === mountPath || pathname.startsWith(`${mountPath}/`);
+
+  // The load in flight or done. A failed one is dropped, so a call after
+  // LOAD_RETRY_MS loads again; until then calls fail with its error.
   let loading: Promise<Loaded> | undefined;
-  const load = (): Promise<Loaded> =>
-    (loading ??= Promise.all([import("./worker"), import("./schedule")]).then(
+  let failed: { error: unknown; retryAt: number } | undefined;
+  const load = (): Promise<Loaded> => {
+    if (loading !== undefined) return loading;
+    if (failed !== undefined && Date.now() < failed.retryAt) return Promise.reject(failed.error);
+    const attempt = Promise.all([import("./worker"), import("./schedule")]).then(
       ([{ createRunmill, createRunmillHandler }, { reconcileSchedules }]) => {
         const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
         return {
@@ -256,7 +279,18 @@ export function engine(config: EngineConfig): RunmillEngine {
           reconcile: reconcileSchedules,
         };
       }
-    ));
+    );
+    loading = attempt;
+    attempt.then(
+      () => (failed = undefined),
+      (error: unknown) => {
+        loading = undefined;
+        failed = { error, retryAt: Date.now() + LOAD_RETRY_MS };
+        console.error(`[runmill] loading the engine failed; trying again on a request in ${LOAD_RETRY_MS / 1000}s`, error);
+      }
+    );
+    return attempt;
+  };
 
   const durableObject = Cloudflare.DurableObject(
     "RUNMILL",
@@ -275,9 +309,12 @@ export function engine(config: EngineConfig): RunmillEngine {
     Bindings,
     Effect.gen(function* () {
       const workerEnv = yield* WorkerEnvironment;
-      // Alchemy's bundler folds the flag to `true` in the Worker. At plan
-      // time (Bun) it is unset: there is no engine to load, and nothing triggers.
-      if (globalThis.__ALCHEMY_RUNTIME__) yield* Effect.promise(load);
+      // A call that reaches the engine loads it first (see `readyBindings`),
+      // so a request that never triggers never waits for the load, and a
+      // failed load fails the call, not the request. Alchemy's bundler
+      // folds the flag to `true` in the Worker. At plan time (Bun) it is
+      // unset: there is no engine to load, and nothing triggers.
+      const ready = globalThis.__ALCHEMY_RUNTIME__ ? () => load().then(() => undefined) : undefined;
       // The event's waitUntil, so a trigger a handler does not await still
       // finishes. Built outside an event (no request), there is none.
       const exec = yield* Cloudflare.WorkerExecutionContext;
@@ -288,11 +325,23 @@ export function engine(config: EngineConfig): RunmillEngine {
       } catch {
         waitUntil = undefined;
       }
-      return { env: workerEnv, waitUntil };
+      return { env: workerEnv, waitUntil, ready };
     })
   );
 
-  const handler: RunmillHttpHandler = (request, workerEnv) => load().then((l) => l.handler(request, workerEnv));
+  // A request outside the mount goes to the app without waiting for the
+  // engine. One inside it answers 503 while the engine cannot load; the
+  // error itself is in the log, not in a response anyone can read.
+  const handler: RunmillHttpHandler = async (request, workerEnv) => {
+    if (!isMounted(new URL(request.url).pathname)) return undefined;
+    let loaded: Loaded;
+    try {
+      loaded = await load();
+    } catch {
+      return Response.json({ error: "Runmill is not available: its engine failed to load" }, { status: 503 });
+    }
+    return loaded.handler(request, workerEnv);
+  };
 
   // Code-defined schedules, armed once per isolate from the first request
   // that can wait for it. Nothing else calls reconcileSchedules for this engine.
@@ -327,9 +376,16 @@ export function engine(config: EngineConfig): RunmillEngine {
       arming.retryAt = Date.now() + wait;
       return wait;
     };
+    let loadFailed = false;
     waitUntil(
       load()
-        .then((l) => l.reconcile(workerEnv as Record<string, unknown>))
+        .then(
+          (l) => l.reconcile(workerEnv as Record<string, unknown>),
+          (err: unknown) => {
+            loadFailed = true;
+            throw err;
+          }
+        )
         .then(
           ({ refused }) => {
             if (refused.length === 0) {
@@ -352,7 +408,9 @@ export function engine(config: EngineConfig): RunmillEngine {
           },
           (err: unknown) => {
             if (run !== arming.run) return;
-            console.error(`[runmill] arming schedules failed; trying again on a request in ${retryLater() / 1000}s`, err);
+            const wait = retryLater();
+            // `load` logs its own failure.
+            if (!loadFailed) console.error(`[runmill] arming schedules failed; trying again on a request in ${wait / 1000}s`, err);
           }
         )
         .finally(() => {

@@ -71,7 +71,7 @@ import {
   ScheduleNotFound,
 } from "./errors";
 import { decodeStored, settle } from "./pass";
-import { Bindings, CurrentRun, PassStateKey } from "./services";
+import { Bindings, type BindingsShape, CurrentRun, PassStateKey, readyBindings } from "./services";
 import { encodePayload, EffectTask } from "./task";
 
 /** A core option bag without its `env`, which comes from `Bindings`. */
@@ -99,7 +99,8 @@ function operation<A, E extends OperationError = RunmillError>(
   call: (env: unknown) => Promise<A>
 ): Effect.Effect<A, E, Bindings> {
   return Effect.flatMap(Effect.serviceOption(CurrentRun), (current) =>
-    Effect.flatMap(Bindings, (bindings): Effect.Effect<A, E> => {
+    // Every E holds RunmillError, as the refusal below assumes too.
+    Effect.flatMap(readyBindings as Effect.Effect<BindingsShape, E, Bindings>, (bindings): Effect.Effect<A, E> => {
       const env = bindings.env;
       if (!hasBinding(env) && appOf(env) !== undefined) {
         return Effect.fail(

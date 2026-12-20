@@ -14,10 +14,13 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 const loaded = { config: [] as unknown[], handlerOptions: [] as unknown[] };
+/** What `createRunmill` throws, as an error in the engine's settings would. */
+let loadError: Error | undefined;
 
 mock.module("../src/worker", () => ({
   createRunmill: (config: unknown) => {
     loaded.config.push(config);
+    if (loadError) throw loadError;
     return class {};
   },
   createRunmillHandler: (opts: { basePath?: string } = {}) => {
@@ -41,6 +44,10 @@ mock.module("../src/schedule", () => ({
 }));
 
 const RunmillAlchemy = await import("../src/alchemy");
+// What every engine call outside a task body goes through (`trigger`,
+// `createToken`, `runs.get`, ...). The whole of runmill/effect needs the
+// real schedule module, which this file replaces.
+const { readyBindings } = await import("../src/effect/services");
 // What Alchemy's bundler folds to `true` in the Worker.
 (globalThis as { __ALCHEMY_RUNTIME__?: boolean }).__ALCHEMY_RUNTIME__ = true;
 
@@ -53,7 +60,11 @@ const workerEnv = { CF_VERSION_METADATA: { id: "v1", tag: "", timestamp: "2026-1
 async function request(
   runmill: ReturnType<typeof RunmillAlchemy.engine>,
   url = "https://example.com/",
-  { waitUntil = true, settle = true } = {}
+  {
+    waitUntil = true,
+    settle = true,
+    app = Effect.succeed(HttpServerResponse.text("app")) as Effect.Effect<HttpServerResponse.HttpServerResponse, never, any>,
+  } = {}
 ) {
   const background: Promise<unknown>[] = [];
   const raw = waitUntil
@@ -64,7 +75,7 @@ async function request(
         },
       };
   const response = await Effect.runPromise(
-    runmill.mount(Effect.succeed(HttpServerResponse.text("app"))).pipe(
+    runmill.mount(app).pipe(
       Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(new Request(url))),
       Effect.provideService(WorkerEnvironment, workerEnv),
       Effect.provideService(Cloudflare.WorkerExecutionContext, { raw } as never)
@@ -72,6 +83,23 @@ async function request(
   );
   if (settle) await Promise.all(background);
   return HttpServerResponse.toWeb(response).text();
+}
+
+/** The status and body of one request, as `request` makes it. */
+async function respond(runmill: ReturnType<typeof RunmillAlchemy.engine>, url: string) {
+  const background: Promise<unknown>[] = [];
+  const response = await Effect.runPromise(
+    runmill.mount(Effect.succeed(HttpServerResponse.text("app"))).pipe(
+      Effect.provideService(HttpServerRequest.HttpServerRequest, HttpServerRequest.fromWeb(new Request(url))),
+      Effect.provideService(WorkerEnvironment, workerEnv),
+      Effect.provideService(Cloudflare.WorkerExecutionContext, {
+        raw: { waitUntil: (p: Promise<unknown>) => background.push(p) },
+      } as never)
+    ) as Effect.Effect<HttpServerResponse.HttpServerResponse>
+  );
+  await Promise.all(background);
+  const web = HttpServerResponse.toWeb(response);
+  return { status: web.status, body: await web.text() };
 }
 
 /** Replaces `console[level]` for one test, collecting what it was given. */
@@ -85,6 +113,8 @@ function capture(level: "error" | "info" | "warn") {
 const restores: Array<() => void> = [];
 
 afterEach(() => {
+  loadError = undefined;
+  loaded.config.length = 0;
   reconciles.length = 0;
   reconcileOutcome = applied;
   setSystemTime();
@@ -203,6 +233,8 @@ describe("engine().mount arms code-defined schedules", () => {
     setSystemTime(new Date(t));
     reconcileOutcome = () => new Promise<Outcome>(() => {});
     await request(runmill, undefined, { settle: false });
+    // The engine loads in the background, before the reconcile starts.
+    await new Promise((r) => setTimeout(r, 10));
     expect(reconciles).toHaveLength(1);
 
     setSystemTime(new Date((t += 59_999)));
@@ -228,5 +260,59 @@ describe("engine().mount arms code-defined schedules", () => {
     // A later request that has one arms the schedules.
     await request(runmill);
     expect(reconciles).toHaveLength(1);
+  });
+});
+
+describe("engine() when the engine fails to load", () => {
+  it("answers other routes, answers 503 on Runmill's, and loads again five seconds after the failure", async () => {
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
+    const errors = capture("error");
+    let t = Date.parse("2026-12-20T00:00:00.000Z");
+    setSystemTime(new Date(t));
+    loadError = new Error("conflicting queue settings");
+
+    expect(await respond(runmill, "https://example.com/health")).toEqual({ status: 200, body: "app" });
+    expect(await respond(runmill, "https://example.com/admin/runmill")).toMatchObject({ status: 503 });
+    expect(await respond(runmill, "https://example.com/admin/runmillish")).toEqual({ status: 200, body: "app" });
+    // One load, from the first request's schedule arming; the others are
+    // inside the five seconds and reuse its failure. Logged once.
+    expect(loaded.config).toHaveLength(1);
+    expect(errors).toHaveLength(1);
+    expect(reconciles).toEqual([]);
+
+    // The cause cleared (a deploy would bring a fixed version; here the
+    // stand-in stops throwing): within five seconds still the old failure.
+    loadError = undefined;
+    setSystemTime(new Date((t += 4_999)));
+    expect(await respond(runmill, "https://example.com/admin/runmill/api/environment")).toMatchObject({ status: 503 });
+    expect(loaded.config).toHaveLength(1);
+
+    setSystemTime(new Date((t += 1)));
+    expect(await respond(runmill, "https://example.com/admin/runmill/api/environment")).toEqual({
+      status: 200,
+      body: "runmill",
+    });
+    expect(loaded.config).toHaveLength(2);
+    // Schedule arming backs off on a failed load as on a failed reconcile:
+    // its second try (at 4.999s) met the cached failure and waits two seconds.
+    expect(reconciles).toEqual([]);
+    setSystemTime(new Date((t += 1_999)));
+    await respond(runmill, "https://example.com/health");
+    expect(reconciles).toEqual([workerEnv]);
+    // Only the load logged, once.
+    expect(errors).toHaveLength(1);
+  });
+
+  it("fails a call through the bindings with RunmillError, not the request", async () => {
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
+    capture("error");
+    loadError = new Error("conflicting queue settings");
+    const app = Effect.gen(function* () {
+      const failure = yield* Effect.flip(readyBindings);
+      return HttpServerResponse.text(`${failure._tag}: ${failure.message}`);
+    });
+    expect(await request(runmill, "https://example.com/approve", { app })).toBe(
+      "RunmillError: the Runmill engine failed to load: conflicting queue settings"
+    );
   });
 });
