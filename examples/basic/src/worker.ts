@@ -210,7 +210,7 @@ export default {
       nextReconcile = Infinity;
       ctx.waitUntil(
         reconcileSchedules(env).then(
-          (r) => { nextReconcile = r.refused.length > 0 ? Date.now() + 60_000 : Infinity; },
+          (r) => { nextReconcile = r.refused.length + r.failed.length > 0 ? Date.now() + 60_000 : Infinity; },
           () => { nextReconcile = Date.now() + 60_000; }
         )
       );

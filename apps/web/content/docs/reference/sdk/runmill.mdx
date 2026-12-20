@@ -459,6 +459,7 @@ function reconcileSchedules(env?: unknown): Promise<ReconcileResult>
 interface ReconcileResult {
   applied: ScheduleState[];
   refused: ScheduleRefusal[];
+  failed: ReconcileFailure[];
 }
 
 interface ScheduleRefusal {
@@ -466,19 +467,34 @@ interface ScheduleRefusal {
   key: string; // the schedule's id
   runs: string; // the Worker version its object runs
 }
+
+interface ReconcileFailure {
+  key?: string; // the removed schedule it could not deactivate; absent when the search failed
+  error: unknown;
+}
 ```
 
 Reconciles every registered schedule in the current environment. Enabled
-schedules arm their next recurrence and disabled schedules deactivate. The
-operation is idempotent. It reads the environment from `withRunmill` or the
+schedules arm their next recurrence and disabled schedules deactivate. Then
+every code-defined schedule still active in the environment that the code no
+longer registers is deactivated, keeping its specification; its
+`ScheduleState` reports `removedAt`, cleared when the code registers it
+again. Dynamic schedules and schedules a registered app declares are left
+alone. The operation is idempotent. It reads the environment from `withRunmill` or the
 explicit `env` argument and throws if neither exists. Registered schedules do
 not recur in an environment until this function runs there.
 
 When the Worker has version metadata (`CF_VERSION_METADATA`, or the binding
 `createRunmill`'s `versionBinding` names), it sends that version id, and a
 schedule object running another version keeps its settings: the schedule is
-listed in `refused` and logged at info level. Without version metadata
-every schedule is applied. See
+listed in `refused` and logged at info level. A removed schedule whose
+object runs another version is listed there too. Without version metadata
+every schedule is applied.
+
+Deactivating removed schedules is best-effort: a failure is logged and listed
+in `failed`, and never rejects a reconcile whose schedules were applied.
+Called before `createRunmill` has registered the schedules, it deactivates
+nothing and logs a warning. See
 [Reconciling on boot](/docs/concepts/schedules#reconciling-on-boot).
 
 ## Engine setup
