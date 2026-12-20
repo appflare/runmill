@@ -99,6 +99,30 @@ export function workerCodeVersion(
   }
 }
 
+/**
+ * When the Worker version this isolate runs was uploaded, in epoch ms, from
+ * the version metadata binding's `timestamp`. Undefined without the binding
+ * or with a timestamp that does not parse. Unlike the id, this orders
+ * versions: of two versions live at once in a gradual deployment, the one
+ * uploaded later is the newer code. A rollback redeploys an older upload, so
+ * it reads as older; see `retireSchedule`.
+ */
+export function workerVersionUploadedAt(
+  env: unknown,
+  bindingName: string = VERSION_METADATA_BINDING
+): number | undefined {
+  try {
+    if (typeof env !== "object" || env === null) return undefined;
+    const binding = (env as Record<string, unknown>)[bindingName];
+    if (typeof binding !== "object" || binding === null) return undefined;
+    const raw = nonEmpty((binding as { timestamp?: unknown }).timestamp);
+    const at = raw === undefined ? NaN : Date.parse(raw);
+    return Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** The version an app pass reports in its first frame, if it reported one. */
 export function appCodeVersion(app: string, deploymentId: string | undefined): CodeVersion | undefined {
   const id = nonEmpty(deploymentId);

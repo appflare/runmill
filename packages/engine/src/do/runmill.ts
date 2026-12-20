@@ -286,6 +286,7 @@ import {
 } from "./run-store";
 import {
   ROLE_TABLES,
+  SCHEDULE_REGISTRY_CODE_INDEX,
   createLayout,
   createTable,
   createStoredObject,
@@ -871,6 +872,14 @@ export interface ScheduleSpec {
    * so a directory can drop one that arrives after a newer one. Set with `id`.
    */
   version?: number;
+  /**
+   * Upload time of the Worker version whose reconcile last configured this
+   * code-defined schedule, when it reported one. `retireSchedule` compares
+   * against it.
+   */
+  versionAt?: number;
+  /** When a reconcile deactivated this code-defined schedule because the code no longer defines it. */
+  removedAt?: number;
 }
 
 /** What `configureSchedule` takes. */
@@ -889,6 +898,8 @@ interface ConfigureScheduleArgs {
   externalId?: string;
   tags?: string[];
   concurrencyKey?: string;
+  /** Code-defined only: upload time of the reconciling Worker version (`workerVersionUploadedAt`). */
+  versionAt?: number;
 }
 
 /** What `updateSchedule` changes. Left out, a field is kept; `null` clears it. */
@@ -926,6 +937,12 @@ export interface ScheduleState {
   updatedAt?: number;
   /** The last tick that fired. */
   lastTick?: number;
+  /**
+   * When a reconcile deactivated this code-defined schedule because the
+   * deployed code no longer defines it. Cleared when the code defines it
+   * again.
+   */
+  removedAt?: number;
   /**
    * True while the schedule still owes one of its directories a write: the
    * listing may not show its latest state yet. The schedule retries on its
@@ -13500,6 +13517,8 @@ export function defineRunmill<Env = unknown>(
         if (args.concurrencyKey !== undefined) spec.concurrencyKey = args.concurrencyKey;
         spec.createdAt = prev?.createdAt ?? now;
         spec.updatedAt = now;
+      } else if (args.versionAt !== undefined) {
+        spec.versionAt = args.versionAt;
       }
       // Worked out before anything is stored, so a cron with no future run is
       // refused rather than saved.
@@ -13690,6 +13709,43 @@ export function defineRunmill<Env = unknown>(
       return this.#scheduleStateRead();
     }
 
+    /**
+     * Deactivate a code-defined schedule that the reconciling Worker's code
+     * no longer defines, keeping its specification, and mark it `removedAt`.
+     * A reconcile that defines it again reactivates it. Answers whether it
+     * was retired by this call.
+     *
+     * Two Worker versions run at once during a gradual deployment, and both
+     * reconcile, so the caller passes the upload time of its version
+     * (`versionAt`) and the schedule compares it with that of the version
+     * that last configured it. An older version does not define a schedule a
+     * newer one added, and must not take it away: it is refused. A caller
+     * with no version may retire only a schedule that was configured without
+     * one either. A dynamic schedule is never retired here; the caller skips
+     * them by key, and this refuses any that reach it.
+     */
+    async retireSchedule(args: { versionAt?: number }): Promise<boolean> {
+      if (this.#neverStored()) return false;
+      this.#ensure();
+      if (!this.#named()) return false;
+      this.#assertRole("schedule", "retireSchedule");
+      const prev = this.#loadScheduleSpec();
+      if (prev === undefined || prev.id !== undefined || !prev.active) return false;
+      const newer =
+        args.versionAt === undefined
+          ? prev.versionAt === undefined
+          : prev.versionAt === undefined || args.versionAt >= prev.versionAt;
+      if (!newer) return false;
+      const spec: ScheduleSpec = { ...prev, active: false, removedAt: this.#now() };
+      await this.#commitSchedule(() => {
+        this.#setMeta("schedule_spec", JSON.stringify(spec));
+        this.#setTicks({ next: null });
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+        return "drop";
+      });
+      return true;
+    }
+
     async scheduleState(): Promise<ScheduleState> {
       // A schedule absent from this environment has no stored state or ticks,
       // and reading it must not store any.
@@ -13721,6 +13777,7 @@ export function defineRunmill<Env = unknown>(
         createdAt: spec.createdAt,
         updatedAt: spec.updatedAt,
         lastTick: lastRaw === undefined ? undefined : Number(lastRaw),
+        removedAt: spec.removedAt,
         ...(pending ? { directoryPending: true } : {}),
       };
     }
@@ -15218,16 +15275,30 @@ export function defineRunmill<Env = unknown>(
      * an environment created. `next` is the `after` of the following page,
      * absent on the last.
      */
-    async listSchedules(args: { env: string; after?: string; limit?: number }): Promise<HubSchedulePage> {
+    async listSchedules(args: {
+      env: string;
+      after?: string;
+      limit?: number;
+      /**
+       * Only keys without `::`, which no dynamic schedule's key lacks
+       * (`<task id>::<id>`). A code-defined schedule's key is its id, which
+       * normally has none. Read through a partial index of those keys, so a
+       * page reads its own rows however many dynamic schedules there are.
+       */
+      codeDefined?: boolean;
+    }): Promise<HubSchedulePage> {
       // A hub that never saw an alert or a schedule holds no registry.
       if (this.#neverStored()) return { keys: [] };
       this.#ensure();
       if (!this.#named()) return { keys: [] };
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       const limit = Math.min(Math.max(1, Math.floor(args.limit ?? HUB_SCHEDULE_PAGE)), HUB_SCHEDULE_PAGE);
+      // A hub created before the index has it made here, once.
+      if (args.codeDefined) this.#sql.exec(SCHEDULE_REGISTRY_CODE_INDEX);
       const keys = this.#sql
         .exec(
-          `SELECT key FROM schedule_registry WHERE key > ? ORDER BY key LIMIT ?`,
+          `SELECT key FROM schedule_registry WHERE key > ?${args.codeDefined ? ` AND instr(key, '::') = 0` : ""}
+           ORDER BY key LIMIT ?`,
           args.after ?? "",
           limit + 1
         )

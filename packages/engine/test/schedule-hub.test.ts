@@ -185,6 +185,32 @@ describe("the hub at 100,000 registered schedules", () => {
     expect(pages).toBe(101);
   }, 300_000);
 
+  it("lists the code-defined keys without reading the dynamic ones, also on a hub from before the index", async () => {
+    await create("first");
+    await seedRegistry(REGISTRY, (i) => Date.now() + 30 * 86_400_000 + i);
+    // A hub created before the index had none.
+    await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`DROP INDEX IF EXISTS schedule_registry_code`);
+    });
+    await scheduleStub("tick-log").configureSchedule({
+      env: testEnv,
+      key: "tick-log",
+      taskId: "tick-log",
+      queue: "tick-log",
+      everyMs: parseDuration("1h"),
+      active: true,
+    });
+    const hub = hubStub() as unknown as {
+      listSchedules(args: { env: string; codeDefined?: boolean }): Promise<{ keys: string[]; next?: string }>;
+    };
+    expect(await hub.listSchedules({ env: testEnv, codeDefined: true })).toEqual({ keys: ["tick-log"] });
+    await instrument(hubStub());
+    await take(hubStub());
+    expect(await hub.listSchedules({ env: testEnv, codeDefined: true })).toEqual({ keys: ["tick-log"] });
+    const cost = await take(hubStub());
+    expect(cost.read, cost.top).toBeLessThan(10);
+  }, 300_000);
+
   it("a registration reads a handful of rows, not the registry", async () => {
     // Give the hub its identity and tables with one real schedule.
     await create("first");
@@ -258,6 +284,45 @@ describe("the watchdog sweep with a backlog", () => {
     const hung = left.find((r) => r.key !== "tick-log::first")!;
     expect(hung.dueAt).toBeGreaterThan(await hubNow());
   }, 60_000);
+});
+
+describe("retiring a schedule the code no longer defines", () => {
+  const code = (versionAt?: number) =>
+    scheduleStub("tick-log").configureSchedule({
+      env: testEnv,
+      key: "tick-log",
+      taskId: "tick-log",
+      queue: "tick-log",
+      everyMs: parseDuration("1h"),
+      active: true,
+      versionAt,
+    });
+  const retire = (key: string, versionAt?: number) =>
+    (scheduleStub(key) as unknown as { retireSchedule(a: { versionAt?: number }): Promise<boolean> }).retireSchedule({
+      versionAt,
+    });
+
+  it("refuses a dynamic schedule", async () => {
+    await create("dyn");
+    expect(await retire("tick-log::dyn", Date.now())).toBe(false);
+    expect((await scheduleStub("tick-log::dyn").scheduleState()).active).toBe(true);
+  });
+
+  it("takes the lease off the hub, keeps the specification, and a reconfigure brings it back", async () => {
+    await code(1_000);
+    expect(await retire("tick-log", 999)).toBe(false);
+    expect(await retire("tick-log")).toBe(false);
+    expect(await retire("tick-log", 1_000)).toBe(true);
+    expect(await retire("tick-log", 1_000)).toBe(false);
+    const state = await scheduleStub("tick-log").scheduleState();
+    expect(state).toMatchObject({ active: false, everyMs: parseDuration("1h") });
+    expect(state.removedAt).toBeTypeOf("number");
+    expect((await registry()).map((r) => r.key)).not.toContain("tick-log");
+    const back = await code(1_000);
+    expect(back.active).toBe(true);
+    expect(back.removedAt).toBeUndefined();
+    expect((await registry()).map((r) => r.key)).toContain("tick-log");
+  });
 });
 
 describe("the lease each schedule holds on the hub", () => {

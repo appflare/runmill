@@ -234,7 +234,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   schedshard: { tables: ["_rm_meta", "sched_dir", "sched_dir_gone"], indexes: ["sched_dir_gone_at"] },
   alert: {
     tables: ["_rm_meta", "alert_activity", "alert_group", "alert_outbox", "schedule_registry"],
-    indexes: ["schedule_registry_due"],
+    indexes: ["schedule_registry_code", "schedule_registry_due"],
   },
   batch: { tables: ["_rm_meta", "batch_member", "batch_meta"], indexes: ["batch_member_run", "batch_member_state"] },
   batchdir: { tables: ["_rm_meta", "batch_directory"], indexes: ["batch_directory_created"] },
