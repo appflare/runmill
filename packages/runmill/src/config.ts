@@ -37,6 +37,12 @@ export interface SdkConfig {
    * process.
    */
   appsFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  /**
+   * The Worker's version metadata binding name, when `createRunmill` named
+   * one other than `CF_VERSION_METADATA`. A schedule reconcile reads the
+   * version's upload time from it.
+   */
+  versionBinding?: string;
   /** Shortest `every` that `schedules.create` accepts, in milliseconds. */
   scheduleMinIntervalMs: number;
   /**

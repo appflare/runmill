@@ -1,13 +1,17 @@
 import {
+  alertDOName,
+  appsDOName,
   parseDuration,
   retryDOCall,
   scheduleDOName,
   validateRecurrence,
+  workerVersionUploadedAt,
   type DurationInput,
   type RetryOptions,
   type ScheduleState,
   type TaskContext,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { ambientContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { TaskHandle } from "./task";
@@ -44,8 +48,26 @@ interface ScheduleStub {
     everyMs?: number;
     timezone?: string;
     active: boolean;
+    versionAt?: number;
   }): Promise<ScheduleState>;
+  retireSchedule(args: { versionAt?: number }): Promise<boolean>;
 }
+
+interface AlertHubStub {
+  listSchedules(args: {
+    env: string;
+    after?: string;
+    codeDefined?: boolean;
+  }): Promise<{ keys: string[]; next?: string }>;
+}
+
+interface AppsHubStub {
+  appTasksServed(args: { env: string; taskIds: string[] }): Promise<string[]>;
+}
+
+/** Upload time of the Worker version `vars` belong to, which orders reconciles; see `retireSchedule`. */
+const versionAtOf = (vars: Record<string, unknown>) =>
+  workerVersionUploadedAt(vars, sdkConfig().versionBinding);
 
 /**
  * A task handle with a recurrence. It remains manually triggerable even when
@@ -100,6 +122,7 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
         everyMs: this.scheduleDef.every !== undefined ? parseDuration(this.scheduleDef.every) : undefined,
         timezone: this.scheduleDef.timezone,
         active: this.isEnabledIn(envInfo),
+        versionAt: versionAtOf(vars),
       });
     });
   }
@@ -123,13 +146,87 @@ export function registerSchedules(handles: Array<ScheduleHandle<any>>): void {
   }
 }
 
+/** Forget registered schedules, as a deploy that removed them would. For tests. */
+export function unregisterSchedules(ids: string[]): void {
+  for (const id of ids) {
+    const at = registered.findIndex((r) => r.id === id);
+    if (at >= 0) registered.splice(at, 1);
+  }
+}
+
 /**
  * Apply every registered schedule to the current environment. Enabled
- * schedules arm their recurrence, and disabled schedules deactivate.
+ * schedules arm their recurrence, and disabled schedules deactivate. A
+ * code-defined schedule still active in the environment that the code no
+ * longer registers is deactivated too (see `reconcileScheduleSet`).
  * Repeated calls update the same schedule state.
  */
 export async function reconcileSchedules(env?: unknown): Promise<ScheduleState[]> {
   const vars = (env ?? ambientContext()?.env) as Record<string, unknown> | undefined;
   if (!vars) throw new Error("reconcileSchedules: no ambient context and no env argument");
-  return Promise.all(registered.map((s) => s.reconcile(vars)));
+  return reconcileScheduleSet(vars, registered);
+}
+
+/**
+ * Configure `handles`, then retire every code-defined schedule still active
+ * in the environment that `handles` does not include: one a deploy removed
+ * from the code, which would otherwise enqueue a run on every tick that no
+ * deployed code can run.
+ *
+ * The alert hub's registry is where they are found: every active schedule
+ * holds a lease there, including ones removed before this existed. A dynamic
+ * schedule's key is `<task id>::<id>`, so keys with `::` are skipped (and the
+ * schedule object refuses to retire a dynamic schedule regardless). A
+ * code-defined schedule whose own id contains `::` is therefore never
+ * retired automatically. A schedule an app's manifest declares is armed the
+ * same way as one in the Worker's code, so a key some registered app serves
+ * is kept. The app registry is read after the schedule registry: an app
+ * stores its manifest before it arms its schedules, so a schedule listed is
+ * one whose manifest that read sees. Whether an older Worker version may
+ * retire a schedule is the schedule object's call: see `retireSchedule`.
+ */
+export async function reconcileScheduleSet(
+  vars: Record<string, unknown>,
+  handles: Array<ScheduleHandle<any>>,
+  infoOverride?: EnvInfo
+): Promise<ScheduleState[]> {
+  const states = await Promise.all(handles.map((s) => s.reconcile(vars, infoOverride)));
+  const ns = runmillNamespace(vars);
+  if (!ns) throw new Error(missingNamespaceMessage());
+  const envName = resolveEnvInfo(vars).name;
+  const keep = new Set(handles.map((h) => h.id));
+  const removed: string[] = [];
+  let after: string | undefined;
+  do {
+    const page = await retryDOCall(() =>
+      (ns.get(ns.idFromName(alertDOName(envName))) as unknown as AlertHubStub).listSchedules({
+        env: envName,
+        after,
+        codeDefined: true,
+      })
+    );
+    removed.push(...page.keys.filter((key) => !keep.has(key)));
+    after = page.next;
+  } while (after !== undefined);
+  if (removed.length === 0) return states;
+  const served = new Set(
+    await retryDOCall(() =>
+      (ns.get(ns.idFromName(appsDOName(envName))) as unknown as AppsHubStub).appTasksServed({
+        env: envName,
+        taskIds: removed,
+      })
+    )
+  );
+  const versionAt = versionAtOf(vars);
+  await Promise.all(
+    removed.filter((key) => !served.has(key)).map(async (key) => {
+      const retired = await retryDOCall(() =>
+        (ns.get(ns.idFromName(scheduleDOName(envName, key))) as unknown as ScheduleStub).retireSchedule({
+          versionAt,
+        })
+      );
+      if (retired) console.log(`[runmill] schedule "${key}" is no longer in the code; deactivated it`);
+    })
+  );
+  return states;
 }

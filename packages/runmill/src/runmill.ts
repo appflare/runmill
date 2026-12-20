@@ -211,6 +211,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
     queues: [...queueNames],
     queueConfigs: queues,
     index: config.index,
+    versionBinding: config.versionBinding,
     scheduleMinIntervalMs,
     payloadSpill: payloads !== undefined,
     appsFetch: config.apps?.fetch,

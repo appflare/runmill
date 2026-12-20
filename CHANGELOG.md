@@ -3,6 +3,35 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Schedules
+
+- **A schedule removed from the code stops ticking at the next reconcile.**
+  Before, a schedule taken out of `createRunmill({ tasks })` kept its alarm
+  and enqueued a run on every tick, and each run parked as `pending-version`
+  for good. `reconcileSchedules()` (and the test engine's
+  `engine.reconcileSchedules()`) now also deactivates every code-defined
+  schedule active in the environment that the code no longer registers. It
+  finds them in the alert hub's registry of active schedules, so one removed
+  before this release is caught too. It deactivates rather than deletes: the
+  specification and the runs stay, the state reports `removedAt`, and adding
+  the schedule back reactivates it. Dynamic schedules (keys `<task id>::<id>`)
+  are never touched, and the schedule object refuses to retire one; nor is a
+  schedule a registered app serves. During a
+  gradual deployment, a reconcile may retire a schedule only when its Worker
+  version was uploaded no earlier than the one that last configured the
+  schedule, read from `CF_VERSION_METADATA`'s `timestamp` (or the binding
+  `versionBinding` names), so an older version cannot remove a schedule a
+  newer one added. A Worker without the binding retires only schedules
+  configured without one. After a rollback, a schedule only the newer
+  version defined stays active until a later upload reconciles. Runs already
+  parked as `pending-version` stay parked. Engine: `retireSchedule` on the
+  schedule object, `versionAt` on `configureSchedule`, `removedAt` on
+  `ScheduleState`, `codeDefined` on the hub's `listSchedules` (read through
+  a new partial index of code-defined keys, which an existing hub builds on
+  its first such listing), and `workerVersionUploadedAt`.
+
 ## 0.1.0-alpha.1
 
 A second preview under the `next` tag.
