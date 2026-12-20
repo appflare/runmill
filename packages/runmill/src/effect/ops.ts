@@ -92,6 +92,16 @@ type Covers<V, S, K extends string> = [V] extends [S]
   : { readonly [P in K]: { readonly "Runmill.step: the schema does not cover every value of the effect": V } };
 
 /**
+ * The effect's success type, or `never` while TypeScript has not inferred it.
+ * With an attempt function, TypeScript first checks the options before it
+ * reads the function, while `A` is still `unknown`. A failed check there
+ * would discard the call before `A` is inferred, so that check passes, and
+ * `Covers` holds when the call is checked again with `A` inferred. `E`
+ * needs no guard: it is `never` until inferred.
+ */
+type Inferred<A> = unknown extends A ? never : A;
+
+/**
  * How a step's attempt failed, carried on the error the engine stores for
  * it (`withErrorDetail`), so the failure comes back as itself when the step
  * is exhausted, on that pass and on every replay. SuperJSON text.
@@ -147,7 +157,7 @@ class StepTimeoutError extends Error {
 export const step = <A, E = never, R = never, SA = A, SE = E>(
   id: string,
   effect: StepEffect<A, E, R>,
-  options: StepOptions<SA, SE> & Covers<A, SA, "success"> & Covers<E, SE, "error"> = {} as never
+  options: StepOptions<SA, SE> & Covers<Inferred<A>, SA, "success"> & Covers<E, SE, "error"> = {} as never
 ): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
   Effect.suspend(() => {
     // Whether an attempt ran on this pass: without one, the result came from storage.

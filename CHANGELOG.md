@@ -5,6 +5,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Effect
+
+- **`Runmill.step` infers a function of the attempt given with a `success` or
+  `error` schema.** `Runmill.step(id, ({ attempt }) => effect, { success,
+  error })` used to fail to compile: the effect's types came out as `unknown`
+  and `never` unless the parameter was annotated
+  (`({ attempt }: { readonly attempt: number }) => …`). The annotation is no
+  longer needed. A schema that does not cover the effect still fails to
+  compile, as with a plain effect.
+
 ### Dashboard
 
 - **The handler sends security headers on every response under the mount.**
