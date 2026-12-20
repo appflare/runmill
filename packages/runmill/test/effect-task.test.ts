@@ -29,6 +29,7 @@ import {
   Receipt,
 } from "./fixtures/effect";
 import { appControl, ENGINE_URL, inProcessEngineFetch } from "./fixtures/worker";
+import { isAbout, keptFor } from "./fixtures/retention";
 
 const fresh = () => crypto.randomUUID().slice(0, 8);
 
@@ -198,6 +199,17 @@ describe("runmill/effect task", () => {
     const tick = await engine.tick(fxSchedule.handle);
     await engine.settle();
     expect(await tick.result()).toBe("a date");
+  });
+
+  it("keeps a provided schedule's ticks and a provided task's runs for their own retention", async () => {
+    const engine = await createTestEngine();
+    const tick = await engine.tick(fxSchedule.handle);
+    const leaf = success(await run(engine, fxLeaf.trigger({ n: 1 })));
+    await engine.settle();
+    const tickKept = await keptFor(tick.runId, engine.internalEnv);
+    expect(isAbout(tickKept, 3_600_000), `tick kept for ${tickKept} ms`).toBe(true);
+    const leafKept = await keptFor(leaf.runId, engine.internalEnv);
+    expect(isAbout(leafKept, 2 * 3_600_000), `leaf kept for ${leafKept} ms`).toBe(true);
   });
 
   it("triggers over HTTP from an app, storing the payload's JSON form", async () => {

@@ -17,6 +17,7 @@ import {
   type BatchTriggerResult,
   type RunSnapshot,
   type TaskContext,
+  type TaskRetention,
 } from "@runmill/engine";
 import { batch as coreBatch } from "../ambient";
 import { withRunmill, withTaskContext } from "../context";
@@ -88,6 +89,12 @@ export interface TaskDef<Id extends string, P, A, E, R, PI = P, AI = A> {
    * `ChildRunFailed` is never retried.
    */
   readonly retry?: RetryOptions<E> | undefined;
+  /**
+   * How long this task's finished runs are kept, overriding
+   * `createRunmill({ retention })` for each period given (see the core
+   * `task`). Each period is at least 10 minutes.
+   */
+  readonly retention?: Retention | undefined;
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   /**
    * The body. It runs from the top on every pass; `Runmill.step` results
@@ -95,6 +102,30 @@ export interface TaskDef<Id extends string, P, A, E, R, PI = P, AI = A> {
    * are retried under the task's `retry`.
    */
   readonly run: (payload: P) => Effect.Effect<A, E, R>;
+}
+
+/** A task's own retention periods, in any duration `Runmill.sleep` takes. */
+export interface Retention {
+  readonly completedRuns?: DurationLike | undefined;
+  readonly failedRuns?: DurationLike | undefined;
+}
+
+/**
+ * The periods in milliseconds, for the core handle, which checks them. A
+ * value that is not an object is passed on as it is, for the engine to refuse.
+ */
+function retentionMillis(id: string, retention: Retention | undefined): TaskRetention | undefined {
+  if (typeof retention !== "object" || retention === null) return retention;
+  const ms = (key: "completedRuns" | "failedRuns"): number | undefined => {
+    const input = retention[key];
+    if (input === undefined) return undefined;
+    try {
+      return toMillis(input);
+    } catch (err) {
+      throw new EngineError(`task "${id}": retention.${key}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  return { completedRuns: ms("completedRuns"), failedRuns: ms("failedRuns") };
 }
 
 /** A schedule's definition: a task whose payload is the tick. */
@@ -106,6 +137,8 @@ export interface ScheduleDef<Id extends string, A, E, R> {
   readonly timezone?: string | undefined;
   readonly queue?: string | undefined;
   readonly retry?: RetryOptions<E> | undefined;
+  /** How long the schedule's runs are kept, as on `task`. */
+  readonly retention?: Retention | undefined;
   /** Schedules recur in every environment unless this says otherwise. */
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   readonly success?: Schema<A> | undefined;
@@ -287,6 +320,7 @@ export function task<const Id extends string, P = void, A = unknown, E = unknown
     id: def.id,
     queue: def.queue,
     retry: bodyRetry(def.retry),
+    retention: retentionMillis(def.id, def.retention),
     enabled: def.enabled,
     schema: def.payload === undefined ? undefined : payloadStandardSchema(def.payload),
     run: unprovided(def.id),
@@ -306,6 +340,7 @@ export function schedule<const Id extends string, A = unknown, E = unknown, R = 
     timezone: def.timezone,
     queue: def.queue,
     retry: bodyRetry(def.retry),
+    retention: retentionMillis(def.id, def.retention),
     enabled: def.enabled,
     run: unprovided(def.id),
   });

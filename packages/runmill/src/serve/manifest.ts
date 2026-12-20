@@ -39,6 +39,23 @@ function retryBudget(retry: RetryOptions | undefined): RetryOptions | undefined 
   return Object.keys(budget).length > 0 ? budget : undefined;
 }
 
+/**
+ * Refuse a task that sets its own `retention`. An app's runs settle in the
+ * engine Worker, whose registry does not hold the app's tasks, so the period
+ * would be silently ignored. Called once where an app's tasks are collected
+ * (`createServeHandler`, `connect`), so the module fails as it loads.
+ */
+export function refuseAppRetention(handles: Array<TaskHandle<any, any>>): void {
+  for (const handle of handles) {
+    if (handle.def.retention !== undefined) {
+      throw new EngineError(
+        `task "${handle.id}": retention is not supported on a task an app serves; ` +
+          `its runs use the engine Worker's createRunmill({ retention })`
+      );
+    }
+  }
+}
+
 export function buildManifest(
   handles: Array<TaskHandle<any, any>>,
   info: { app: string; url: string; deploymentId?: string; branch?: string; sdk?: string }
@@ -46,14 +63,6 @@ export function buildManifest(
   const queues: Record<string, QueueConfig> = {};
   const tasks: AppTaskManifest[] = [];
   for (const handle of handles) {
-    // An app's runs settle in the engine Worker, whose registry does not
-    // hold the app's tasks, so a period set here would be silently ignored.
-    if (handle.def.retention !== undefined) {
-      throw new EngineError(
-        `task "${handle.id}": retention is not supported on a task an app serves; ` +
-          `its runs use the engine Worker's createRunmill({ retention })`
-      );
-    }
     const queue = queueNameOf(handle.def.queue, handle.id);
     const declared = resolveQueueSettings(queue, queueSettingsOf(handle.def.queue));
     const existing = queues[queue];

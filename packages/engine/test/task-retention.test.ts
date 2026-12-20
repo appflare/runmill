@@ -89,4 +89,20 @@ describe("task retention", () => {
       defineRunmill({ bad: { id: "bad", retention: { failedRuns: -1 }, run: () => null } })
     ).toThrow(/task "bad": retention\.failedRuns: invalid duration/);
   });
+
+  it("refuses a task retention period under the 10 minute floor, naming the task", () => {
+    expect(() =>
+      defineRunmill({ brief: { id: "brief", retention: { completedRuns: "5m" }, run: () => null } })
+    ).toThrow(/task "brief": retention\.completedRuns is "5m", below the 10 minute floor/);
+    expect(() =>
+      defineRunmill({ brief: { id: "brief", retention: { completedRuns: "10m", failedRuns: 0 }, run: () => null } })
+    ).toThrow(/task "brief": retention\.failedRuns is 0, below the 10 minute floor/);
+    expect(() => defineRunmill({ ok: { id: "ok", retention: { completedRuns: "10m" }, run: () => null } })).not.toThrow();
+  });
+
+  it("refuses a task retention that is not an object, as untyped code might pass", () => {
+    expect(() =>
+      defineRunmill({ bad: { id: "bad", retention: "1h" as never, run: () => null } })
+    ).toThrow(/task "bad": retention must be an object/);
+  });
 });

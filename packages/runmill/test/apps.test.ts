@@ -28,7 +28,8 @@ import {
 import { appControl, appEcho, appHandler, appParent, digests, receipts, trigSeen } from "./fixtures/worker";
 import { fx } from "./fixtures/effect";
 import { task } from "../src/index";
-import { buildManifest } from "../src/serve/manifest";
+import { createServeHandler } from "../src/serve/index";
+import { connect } from "../src/runner";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -439,11 +440,11 @@ describe("an app registered with the engine", () => {
   });
 });
 
-describe("an app's manifest", () => {
-  it("refuses a task with its own retention, which the engine Worker would not apply", () => {
+describe("an app's tasks", () => {
+  it("refuse their own retention, which the engine Worker would not apply, as the app is set up", () => {
     const t = task({ id: "app-retained", retention: { completedRuns: "1h" }, run: () => null });
-    expect(() => buildManifest([t], { app: "bots", url: "https://bots.example/runmill" })).toThrow(
-      /task "app-retained": retention is not supported on a task an app serves/
-    );
+    const refused = /task "app-retained": retention is not supported on a task an app serves/;
+    expect(() => createServeHandler({ tasks: [t] })).toThrow(refused);
+    expect(() => connect({ tasks: [t] })).toThrow(refused);
   });
 });

@@ -99,6 +99,8 @@ export const sharedRuntime = ManagedRuntime.make(
 
 export const fxLeaf = Runmill.task({
   id: "fx-leaf",
+  // An Effect duration, converted where the task is defined.
+  retention: { completedRuns: "2 hours" },
   payload: Schema.Struct({ n: Schema.Number }),
   run: (payload) => Effect.succeed(payload.n),
 });
@@ -516,6 +518,7 @@ export const fxDisabled = Runmill.task({
 export const fxSchedule = Runmill.schedule({
   id: "fx-schedule",
   every: "1 hour",
+  retention: { completedRuns: "1h" },
   run: ({ scheduledAt }) => Effect.succeed(scheduledAt instanceof Date ? "a date" : "not a date"),
 });
 

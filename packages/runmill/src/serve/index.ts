@@ -26,7 +26,7 @@ import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig 
 import { withRunmill, runTaskBody } from "../context";
 import type { TaskHandle } from "../task";
 import { passLinks, residentBudget } from "./host";
-import { buildManifest, collectTasks } from "./manifest";
+import { buildManifest, collectTasks, refuseAppRetention } from "./manifest";
 
 export const SDK_VERSION = "runmill@0.1.0-alpha.1";
 
@@ -106,6 +106,7 @@ export function createServeHandler<Env = Record<string, unknown>>(
   opts: ServeOptions<Env>
 ): ServeHandler {
   const handles = collectTasks(opts.tasks);
+  refuseAppRetention(handles);
   const byId = new Map(handles.map((h) => [h.id, h]));
   let seenUrl: string | undefined;
 

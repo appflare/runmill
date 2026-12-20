@@ -13,9 +13,11 @@ dashboard would notice. Internal fixes that change no answer are left out.
   canceled runs use `completedRuns`, and `archiveTo` stays global. A
   one-minute dispatcher schedule can keep its ticks for an hour instead of 14
   days. The period is taken when the run finishes, so it applies to runs that
-  finish after the deploy that sets it. An invalid duration makes
-  `createRunmill` throw, naming the task. A task an app serves cannot set it:
-  the app's manifest refuses it.
+  finish after the deploy that sets it. Each period is at least 10 minutes; an
+  invalid or shorter one, or a `retention` that is not an object, makes
+  `createRunmill` throw, naming the task. `runmill/effect`'s `task` and
+  `schedule` take it too, with any Effect duration. A task an app serves
+  cannot set it: `serve` and `connect` throw when the module loads.
 
 ### Alchemy
 

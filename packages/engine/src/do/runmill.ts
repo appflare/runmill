@@ -335,9 +335,29 @@ export interface TaskDefinition<P = never, Env = unknown> {
    * `retention` for each period it gives. Canceled runs use `completedRuns`.
    * Read when a run settles, from the registry of the code that settles it.
    */
-  retention?: { completedRuns?: DurationInput; failedRuns?: DurationInput };
+  retention?: TaskRetention;
   run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;
 }
+
+/**
+ * A task's own retention periods (see `TaskDefinition.retention`). Each is at
+ * least `MIN_TASK_RETENTION_MS`.
+ */
+export interface TaskRetention {
+  completedRuns?: DurationInput;
+  failedRuns?: DurationInput;
+}
+
+/**
+ * The shortest period a task may keep its runs for: ten minutes. Deletion
+ * checks only the deletion time, not whether the run still owes a terminal
+ * duty, and a duty that keeps failing is retried on `RUN_RETRY_BACKOFF_MS`,
+ * whose top rung is five minutes. A replay repeated after a reset also relies
+ * on the run still existing (see `deriveBulkReplayRunId`). Ten minutes keeps a
+ * run through two top-rung retries. The engine-wide `retention` has no floor,
+ * as before.
+ */
+const MIN_TASK_RETENTION_MS = 10 * 60_000;
 
 // Registry lookups cannot preserve each task's narrower payload type, so this
 // internal map accepts any task definition.
@@ -2808,15 +2828,28 @@ export function defineRunmill<Env = unknown>(
   // as a bad global one does. Sized by the registry, not by load.
   const taskRetention = new Map<string, { completedMs?: number; failedMs?: number }>();
   for (const [taskId, task] of Object.entries(registry)) {
-    if (task.retention === undefined) continue;
+    const own = task.retention;
+    if (own === undefined) continue;
+    if (typeof own !== "object" || own === null || Array.isArray(own)) {
+      throw new EngineError(
+        `task "${taskId}": retention must be an object such as { completedRuns: "1h" } (got ${JSON.stringify(own)})`
+      );
+    }
     const period = (key: "completedRuns" | "failedRuns"): number | undefined => {
-      const input = task.retention![key];
+      const input = own[key];
       if (input === undefined) return undefined;
+      let ms: number;
       try {
-        return parseDuration(input);
+        ms = parseDuration(input);
       } catch (err) {
         throw new EngineError(`task "${taskId}": retention.${key}: ${err instanceof Error ? err.message : String(err)}`);
       }
+      if (ms < MIN_TASK_RETENTION_MS) {
+        throw new EngineError(
+          `task "${taskId}": retention.${key} is ${JSON.stringify(input)}, below the 10 minute floor for a task's own retention`
+        );
+      }
+      return ms;
     };
     taskRetention.set(taskId, { completedMs: period("completedRuns"), failedMs: period("failedRuns") });
   }

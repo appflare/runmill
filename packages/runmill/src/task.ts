@@ -16,6 +16,7 @@ import { type RunId,
   type RetryOptions,
   type RunSnapshot,
   type TaskContext,
+  type TaskRetention,
   type TriggeredChild,
   engineWorkOf,
   engineLinkOf,
@@ -57,8 +58,8 @@ export interface TaskDef<P, O, Id extends string = string> {
    * How long this task's finished runs are kept, overriding
    * `createRunmill({ retention })` for each period given. Canceled runs use
    * `completedRuns`. A run takes the period when it finishes, so a change
-   * applies to runs that finish after its deploy. Not supported on a task an
-   * app serves.
+   * applies to runs that finish after its deploy. Each period is at least 10
+   * minutes. Not supported on a task an app serves.
    */
   retention?: TaskRetention;
   /**
@@ -74,11 +75,7 @@ export interface TaskDef<P, O, Id extends string = string> {
   run: (payload: P, ctx: TaskContext) => O | Promise<O>;
 }
 
-/** A task's own retention periods (see `TaskDef.retention`). */
-export interface TaskRetention {
-  completedRuns?: DurationInput;
-  failedRuns?: DurationInput;
-}
+export type { TaskRetention };
 
 export class PayloadValidationError extends Error {
   override readonly name = "PayloadValidationError";

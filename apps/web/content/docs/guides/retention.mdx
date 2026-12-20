@@ -26,6 +26,12 @@ Each period it gives overrides the one in `createRunmill` for that task's
 runs; a period it leaves out falls back to it. As with the global setting,
 `completedRuns` also covers canceled runs. `archiveTo` stays global.
 
+A task's own period is at least 10 minutes, and `createRunmill` throws, naming
+the task, on a shorter one. A run is deleted when its time comes even if it
+still owes the engine some bookkeeping, such as telling its queue or a waiting
+parent that it finished, and those are retried for up to five minutes apart.
+The global periods have no such floor.
+
 A frequent dispatcher schedule is the usual case. One that ticks every minute
 starts 1,440 runs a day, and when most of them find nothing to do, keeping
 each for 14 days means about 20,000 runs per schedule:
@@ -52,7 +58,13 @@ already finished keeps its deletion time, so a change applies to runs that
 finish after its deploy, including ones that started before it. A run of a
 task the current deploy no longer registers uses the global periods. A task an
 [app](/docs/guides/apps) serves cannot set `retention`, since its runs finish
-in the engine Worker; the app's manifest refuses it.
+in the engine Worker; `serve` and `connect` refuse it when the app's module
+loads.
+
+A run canceled before it ever started is the exception. Its record is kept as
+long as the cancellation itself, `cancelRecords` (30 days by default), so a
+start that arrives late still finds it canceled. The task's own period does not
+shorten that.
 
 ## Deletion and archiving
 

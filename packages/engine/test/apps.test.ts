@@ -26,7 +26,7 @@ import {
   type RunTrace,
 } from "../src/index";
 import { appControl, appCounters, appHold, appRegistry, counters } from "./fixtures/worker";
-import { editRun } from "./fixtures/run-record";
+import { editRun, readRun } from "./fixtures/run-record";
 import { MAX_ERROR_MESSAGE, MAX_ERROR_NAME } from "../src/serialize";
 
 declare module "cloudflare:test" {
@@ -611,5 +611,23 @@ describe("a pass the app does not finish", () => {
     await expect(
       run(runId).passSpawnChildren({ pass: 99, ticket: "nope", items: [] })
     ).rejects.toThrow(/stale pass ticket/);
+  });
+});
+
+describe("retention of a run the engine Worker does not register", () => {
+  it("uses the engine's global period for a task an app serves", async () => {
+    await registerApp();
+    const runId = await trigger("app-n-steps", { n: 1 });
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+    const deadline = Date.now() + 15_000;
+    let pruneAt: number | undefined;
+    while ((pruneAt = (await runInDurableObject(run(runId) as never, async (_i, state) => readRun(state)))?.pruneAt) === undefined) {
+      if (Date.now() > deadline) throw new Error("run never got a deletion time");
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    // TestRunmillApps sets no retention: completed runs are kept 14 days.
+    const keptFor = Number(pruneAt) - Date.now();
+    expect(keptFor).toBeGreaterThan(14 * 86_400_000 - 60_000);
+    expect(keptFor).toBeLessThanOrEqual(14 * 86_400_000);
   });
 });
