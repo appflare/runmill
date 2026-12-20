@@ -88,6 +88,12 @@ as non-production, pass `environment` to `runmill/cf` under `cf` (see the
 [quickstart](/docs/quickstart#run-it)), or set `RUNMILL_ENV=development` in
 `.dev.vars` under Wrangler.
 
+A schedule an [app](/docs/guides/apps) serves is gated by the engine's
+environment, not the app's: the app evaluates `enabled` with the engine's
+environment name when it registers, and the engine stores the schedule
+inactive when the predicate refuses. A later registration it allows arms it
+again.
+
 `enabled` controls only the recurrence. A disabled schedule remains manually
 triggerable through the dashboard or its task handle.
 

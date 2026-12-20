@@ -24,9 +24,10 @@ import {
 } from "@runmill/engine";
 import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig } from "../app";
 import { withRunmill, runTaskBody } from "../context";
+import type { EnvInfo } from "../env";
 import type { TaskHandle } from "../task";
 import { passLinks, residentBudget } from "./host";
-import { buildManifest, collectTasks } from "./manifest";
+import { buildManifest, collectTasks, manifestEnv, registrationEnv } from "./manifest";
 
 export const SDK_VERSION = "runmill@0.1.0-alpha.1";
 
@@ -78,8 +79,12 @@ export interface RegisterResult {
 export interface ServeHandler {
   /** Answer one request to the app's Runmill route. */
   fetch(req: Request): Promise<Response>;
-  /** The manifest the engine sees. */
-  manifest(): AppManifest;
+  /**
+   * The manifest the engine sees. `engineEnv` names the engine's environment,
+   * which a schedule's `enabled` predicate is evaluated against; without it,
+   * the app's own environment stands in.
+   */
+  manifest(engineEnv?: string): AppManifest;
   /** Tell the engine about this app. Safe to call on every start. */
   register(): Promise<RegisterResult>;
 }
@@ -130,8 +135,7 @@ export function createServeHandler<Env = Record<string, unknown>>(
     return app;
   };
 
-  const manifest = (): AppManifest => {
-    const app = config();
+  const buildFor = (app: AppConfig, env: EnvInfo): AppManifest => {
     const url = app.appUrl ?? seenUrl;
     if (!url) {
       throw new Error(
@@ -139,18 +143,21 @@ export function createServeHandler<Env = Record<string, unknown>>(
           "receive one request first."
       );
     }
-    return buildManifest(handles, {
-      app: app.app,
-      url,
-      deploymentId: app.deploymentId,
-      branch: app.branch,
-      sdk: SDK_VERSION,
-    });
+    return buildManifest(
+      handles,
+      { app: app.app, url, deploymentId: app.deploymentId, branch: app.branch, sdk: SDK_VERSION },
+      env
+    );
+  };
+
+  const manifest = (engineEnv?: string): AppManifest => {
+    const app = config();
+    return buildFor(app, manifestEnv(app.vars, engineEnv));
   };
 
   const register = async (): Promise<RegisterResult> => {
     const app = config();
-    const m = manifest();
+    const m = buildFor(app, await registrationEnv(app, handles));
     const res = await engineFetch(app, "/api/apps", {
       method: "PUT",
       body: JSON.stringify({ manifest: m, bypassSecret: app.bypassSecret }),
@@ -167,7 +174,8 @@ export function createServeHandler<Env = Record<string, unknown>>(
     if (seenUrl === undefined) seenUrl = `${url.origin}${url.pathname}`;
 
     if (req.method === "GET") {
-      const m = manifest();
+      // The engine names its environment when it fetches the manifest.
+      const m = manifest(req.headers.get(HEADERS.env) ?? undefined);
       return json({ ...m, hash: await manifestHash(m) }, 200);
     }
     if (req.method === "PUT") {
