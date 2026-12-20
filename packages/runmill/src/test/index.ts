@@ -31,7 +31,12 @@ import {
 } from "@runmill/engine";
 import { sdkConfig } from "../config";
 import { allRegisteredTasks } from "../registry";
-import { allRegisteredSchedules, type ScheduleHandle, type SchedulePayload } from "../schedule";
+import {
+  allRegisteredSchedules,
+  reconcileScheduleSet,
+  type ScheduleHandle,
+  type SchedulePayload,
+} from "../schedule";
 import {
   TaskDisabledError,
   type PayloadArgs,
@@ -336,13 +341,13 @@ export class TestEngine {
   }
 
   /**
-   * Reconcile registered schedules. `enabled` predicates receive the public
+   * Reconcile registered schedules, and deactivate code-defined schedules
+   * in this engine's environment that are no longer registered, as
+   * `reconcileSchedules` does. `enabled` predicates receive the public
    * environment name.
    */
   async reconcileSchedules(): Promise<void> {
-    for (const s of allRegisteredSchedules()) {
-      await s.reconcile(this.vars, this.#envInfo());
-    }
+    await reconcileScheduleSet(this.vars, { infoOverride: this.#envInfo() });
   }
 
   /**

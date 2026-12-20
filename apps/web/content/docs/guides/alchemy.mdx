@@ -148,8 +148,11 @@ in that request's `waitUntil`; the request does not wait for it. A failure
 is logged and tried again on a later request, a second after it and then
 twice as long each time, up to ten minutes apart. A run still going after a
 minute is taken as lost (a reconcile that outlives the request's `waitUntil`
-window is dropped) and the next request starts another. Once every schedule
-has taken its settings, the isolate does not reconcile again.
+window is dropped) and the next request starts another. The same reconcile
+deactivates a schedule removed from the code (see
+[Removing a schedule from the code](/docs/concepts/schedules#removing-a-schedule-from-the-code)),
+and one it could not deactivate is tried again the same way. Once every
+schedule has taken its settings, the isolate does not reconcile again.
 
 The Worker that calls `mount` must be the one that hosts the `Runmill`
 class, as `engine()` sets it up. Each schedule object takes settings only

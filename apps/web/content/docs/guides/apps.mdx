@@ -334,8 +334,15 @@ from running a step twice.
 
 - One engine deployment serves one environment. A Vercel preview registers into
   the environment of the engine it points at; per-branch environments are not
-  derived yet. Its registration replaces production's, including what a
-  schedule's `enabled` predicate decided from the preview's own variables.
+  derived yet. A preview registers under the same app name as production, so
+  its manifest replaces production's, including what a schedule's `enabled`
+  predicate decided from the preview's own variables. If the preview's code no
+  longer declares a schedule that production does, the engine Worker's next
+  reconcile
+  [deactivates it as removed](/docs/concepts/schedules#removing-a-schedule-from-the-code),
+  and it stays off until production registers again: a `PUT` to production's
+  route does it at once (see [Registration](#registration)).
+  Point previews at a separate engine deployment when they change schedules.
 - `batch.trigger` from inside an app pass is supported; `batch.trigger` from
   app code outside a task is not yet.
 - A task an app serves cannot set its own `retention`: its runs settle in the

@@ -108,7 +108,8 @@ triggerable through the dashboard or its task handle.
 
 ## Reconciling on boot
 
-`reconcileSchedules()` arms enabled schedules and deactivates disabled ones.
+`reconcileSchedules()` arms enabled schedules and deactivates disabled ones,
+and those [removed from the code](#removing-a-schedule-from-the-code).
 Without this call, a registered schedule remains inactive in that environment.
 The operation is idempotent, so call it once when a Worker isolate starts:
 
@@ -124,7 +125,7 @@ export default {
       nextReconcile = Infinity; // one try at a time; idempotent
       ctx.waitUntil(
         reconcileSchedules(env).then(
-          (r) => { nextReconcile = r.refused.length > 0 ? Date.now() + 60_000 : Infinity; },
+          (r) => { nextReconcile = r.refused.length + r.failed.length > 0 ? Date.now() + 60_000 : Infinity; },
           () => { nextReconcile = Date.now() + 60_000; }
         )
       );
@@ -134,10 +135,11 @@ export default {
 };
 ```
 
-`reconcileSchedules()` returns `{ applied, refused }`. When the Worker has
-the `CF_VERSION_METADATA` binding (or the one `createRunmill`'s
-`versionBinding` names), each schedule object takes the settings only if it
-runs that same Worker version, so code on one version cannot undo what
+`reconcileSchedules()` returns `{ applied, refused, failed }`. When the
+Worker has the `CF_VERSION_METADATA` binding (or the one `createRunmill`'s
+`versionBinding` names), each schedule object takes the settings, or is
+[deactivated as removed](#removing-a-schedule-from-the-code), only by code
+on that same Worker version, so code on one version cannot undo what
 another set. A schedule whose object runs another version is listed in
 `refused`, keeps its settings, and is logged at info level. It is not an
 error: during a gradual deployment, a schedule follows the version
@@ -147,9 +149,8 @@ Worker that calls it must be the one that hosts the `Runmill` class: a
 Worker binding the class from another script runs other version ids, and
 every object would refuse it.
 
-The snippet above reconciles once per isolate and skips refused schedules.
-A later isolate, such as one started after the next deploy or after traffic
-spreads to more isolates, reconciles again.
+The snippet above tries again a minute after a refusal, a failure, or an
+entry in `failed`, until everything is applied.
 
 An Effect-native Worker built with `runmill/alchemy`'s `engine()` skips
 this: its `mount` arms the schedules on an isolate's first request and,
@@ -165,6 +166,45 @@ an active schedule object keeps its old code until it hibernates or
 settings until then. After a rollback, isolates that already reconciled do
 not run it again; fresh isolates do, and the objects, back on the older
 version, take their settings.
+
+### Removing a schedule from the code
+
+When you delete a schedule from `createRunmill({ tasks })` and deploy, the
+next reconcile deactivates it: the schedule stops ticking and keeps its
+specification, and its earlier runs stay where they were. Its state reports
+`removedAt`, the time it was deactivated for that reason. Adding it back to
+the code and reconciling makes it active again, with its recurrence starting
+over from that moment. A schedule still in the code with
+`enabled: () => false` is only disabled, not removed.
+
+A reconcile finds these schedules among the active schedules of its
+environment, so this also catches a schedule that was removed before Runmill
+did this and has been ticking since. Dynamic schedules are never touched:
+they are deleted only with `schedules.delete`. Neither is a schedule a
+registered [app](/docs/guides/apps) declares in its manifest. Once the app
+is removed, or registers a manifest without it, the next reconcile
+deactivates it like any other.
+
+Deactivating follows the same version rule as configuring. During a
+[gradual deployment](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/gradual-deployments/),
+code on the old version cannot take away a schedule the new version added,
+because the schedule's object runs the new version and refuses it; the
+refusal is listed in `refused`, and the snippet above tries again. A
+schedule the new version removed is deactivated once its object runs the new
+version. After a rollback the objects run the older version again, and its
+code deactivates any schedule only the newer version defined.
+
+This part of a reconcile is best-effort. If the environment's schedule list,
+its app list or one schedule cannot be reached, the reconcile logs it, lists
+it in `failed`, and still resolves with the schedules the code defines
+applied; the next reconcile tries again. It does nothing, with a warning,
+when it runs before `createRunmill` has registered the Worker's schedules, so
+a reconcile that runs too early never takes every schedule for removed.
+
+Runs the schedule already enqueued and that are parked as `pending-version`
+(no deployed code runs the task) stay parked. They run if the task comes back
+in a later deploy; otherwise cancel them from the dashboard or with
+`runs.cancel`.
 
 ## Missed ticks
 

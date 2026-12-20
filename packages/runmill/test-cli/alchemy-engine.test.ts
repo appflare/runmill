@@ -33,8 +33,8 @@ mock.module("../src/worker", () => ({
 
 /** Each reconcile call's env; `reconcileOutcome` decides how it ends. */
 const reconciles: unknown[] = [];
-type Outcome = { applied: unknown[]; refused: unknown[] };
-const applied = async (): Promise<Outcome> => ({ applied: [], refused: [] });
+type Outcome = { applied: unknown[]; refused: unknown[]; failed: unknown[] };
+const applied = async (): Promise<Outcome> => ({ applied: [], refused: [], failed: [] });
 let reconcileOutcome: () => Promise<Outcome> = applied;
 mock.module("../src/schedule", () => ({
   reconcileSchedules: (env: unknown) => {
@@ -186,7 +186,7 @@ describe("engine().mount arms code-defined schedules", () => {
     let t = Date.parse("2026-12-20T00:00:00.000Z");
     setSystemTime(new Date(t));
     // During a gradual deployment one object still runs the other version.
-    reconcileOutcome = async () => ({ applied: [{}], refused: [{ refused: true, key: "b", runs: "v0" }] });
+    reconcileOutcome = async () => ({ applied: [{}], refused: [{ refused: true, key: "b", runs: "v0" }], failed: [] });
     await request(runmill);
     expect(reconciles).toHaveLength(1);
 
@@ -211,10 +211,32 @@ describe("engine().mount arms code-defined schedules", () => {
     expect(infos).toHaveLength(2);
   });
 
+  it("tries again while a schedule removed from the code could not be deactivated", async () => {
+    const runmill = RunmillAlchemy.engine({ tasks: [] });
+    const warns = capture("warn");
+    let t = Date.parse("2026-12-20T00:00:00.000Z");
+    setSystemTime(new Date(t));
+    reconcileOutcome = async () => ({ applied: [{}], refused: [], failed: [{ key: "gone", error: new Error("down") }] });
+    await request(runmill);
+    expect(reconciles).toHaveLength(1);
+    setSystemTime(new Date((t += 1_000)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(2);
+    reconcileOutcome = applied;
+    setSystemTime(new Date((t += 2_000)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(3);
+    setSystemTime(new Date((t += 3_600_000)));
+    await request(runmill);
+    expect(reconciles).toHaveLength(3);
+    // Not the warning about objects refusing this version.
+    expect(warns).toEqual([]);
+  });
+
   it("starts no second reconcile while one is running", async () => {
     const runmill = RunmillAlchemy.engine({ tasks: [] });
     let finish!: () => void;
-    reconcileOutcome = () => new Promise<Outcome>((resolve) => (finish = () => resolve({ applied: [], refused: [] })));
+    reconcileOutcome = () => new Promise<Outcome>((resolve) => (finish = () => resolve({ applied: [], refused: [], failed: [] })));
     const first = request(runmill);
     await new Promise((r) => setTimeout(r, 10));
     const second = request(runmill);

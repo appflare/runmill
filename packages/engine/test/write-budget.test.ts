@@ -199,7 +199,7 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   tokendir: 5,
   tag: 6,
   schedule: 3,
-  alert: 14,
+  alert: 15,
   schedowner: 8,
   schedshard: 8,
 };

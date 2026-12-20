@@ -92,6 +92,32 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `version` and can answer a `ScheduleRefusal`. The engine's
   `configureSchedule` takes an optional `version` and answers a
   `ScheduleRefusal` when it refuses.
+- **A schedule removed from the code stops ticking at the next reconcile.**
+  Before, a schedule taken out of `createRunmill({ tasks })` kept its alarm
+  and enqueued a run on every tick, and each run parked as `pending-version`
+  for good. `reconcileSchedules()` (and with it `mount`, and the test
+  engine's `engine.reconcileSchedules()`) now also deactivates every
+  code-defined schedule active in the environment that the code no longer
+  registers, including one removed before this release. It deactivates
+  rather than deletes: the specification and the runs stay, the state
+  reports `removedAt`, and adding the schedule back reactivates it. Dynamic
+  schedules are never touched, nor is a schedule a registered app declares
+  (`kind: "schedule"`); a Vercel preview whose manifest replaced
+  production's without it does not protect it (see the apps guide's
+  limits). Deactivating follows the same version rule as
+  configuring: an object on another Worker version refuses and is listed in
+  `refused`, so an old version cannot take away what a new one added, and
+  after a rollback the older code deactivates what only the newer version
+  defined. It is best-effort: a failure is logged and listed in a new
+  `failed` field of the result (`ReconcileFailure`), never a rejection, and
+  `mount` and the documented snippet retry while `failed` is non-empty. A
+  reconcile that runs before `createRunmill` registered the schedules
+  deactivates nothing and warns. Runs already parked as `pending-version`
+  stay parked. Engine: `retireSchedule` on the schedule object (taking
+  `version`, answering a `ScheduleRefusal`), `removedAt` on `ScheduleState`,
+  and `codeDefined` on the hub's `listSchedules`, read through a partial
+  index of keys equal to their task id that an existing hub builds on its
+  first such listing.
 
 ### Effect
 

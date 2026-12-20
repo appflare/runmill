@@ -264,7 +264,10 @@ Runmill does not arm static schedules until `reconcileSchedules()` runs. Call
 it once when a Worker isolate starts, from the Worker that hosts the
 `Runmill` class. The call is idempotent. A Worker built with
 `runmill/alchemy`'s `engine()` does this in its `mount`, and keeps trying
-while anything is refused (see the [Alchemy guide](/docs/guides/alchemy#schedules)).
+while anything is refused or failed (see the [Alchemy guide](/docs/guides/alchemy#schedules)).
+The same call deactivates a schedule you removed from the code (see
+[Removing a schedule from the code](/docs/concepts/schedules#removing-a-schedule-from-the-code)),
+so deploy the removal and let the Worker take a request.
 
 A schedule object takes the settings only from code on the Worker version it
 runs. The call below runs once per isolate and skips the objects that
@@ -274,7 +277,8 @@ deploy: Cloudflare
 [defers Durable Object code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/),
 so an active object keeps its old code until it hibernates or `max_delay`
 passes (300 seconds by default). The call below tries again a minute after a
-refusal or a failure, until every schedule is applied. After a rollback,
+refusal or a failure, until every schedule is applied and every removed one
+deactivated. After a rollback,
 isolates that already reconciled do not run it again; fresh isolates do.
 
 ```ts
@@ -287,7 +291,7 @@ export default {
       nextReconcile = Infinity; // one try at a time
       ctx.waitUntil(
         reconcileSchedules(env).then(
-          (r) => { nextReconcile = r.refused.length > 0 ? Date.now() + 60_000 : Infinity; },
+          (r) => { nextReconcile = r.refused.length + r.failed.length > 0 ? Date.now() + 60_000 : Infinity; },
           () => { nextReconcile = Date.now() + 60_000; }
         )
       );

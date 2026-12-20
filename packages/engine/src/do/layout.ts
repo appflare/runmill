@@ -106,6 +106,18 @@ interface TableDef {
  *
  * Each secondary index serves a query of the role that owns its table.
  */
+
+/**
+ * The hub's code-defined schedule keys, for a reconcile's listing of them
+ * (`listSchedules` with `codeDefined`). A code-defined (or app) schedule's
+ * key is its task id; a dynamic one's is `<task id>::<id>`. Partial, so a
+ * dynamic schedule's registration writes nothing to it, and a lease renewal
+ * changes neither column, so only a schedule's first registration writes
+ * its row. A hub created before it has the index made by its first such
+ * listing, which reads the registry once.
+ */
+export const SCHEDULE_REGISTRY_CODE_INDEX = `CREATE INDEX IF NOT EXISTS schedule_registry_code ON schedule_registry (key) WHERE key = task_id`;
+
 export const TABLES = {
   // `object` is set on the format row only: see `StoredObject`.
   _rm_meta: {
@@ -454,7 +466,10 @@ export const TABLES = {
       due_at INTEGER NOT NULL,
       version INTEGER NOT NULL
     ) WITHOUT ROWID`,
-    indexes: [`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`],
+    indexes: [
+      `CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`,
+      SCHEDULE_REGISTRY_CODE_INDEX,
+    ],
   },
 
   // Dynamic schedule directories.
