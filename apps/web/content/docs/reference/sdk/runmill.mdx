@@ -435,20 +435,37 @@ A scheduled run receives this payload.
 class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
   readonly scheduleDef: ScheduleDef<O>;
   isEnabledIn(env: EnvInfo): boolean;
-  reconcile(vars: Record<string, unknown>, infoOverride?: EnvInfo): Promise<ScheduleState>;
+  reconcile(
+    vars: Record<string, unknown>,
+    infoOverride?: EnvInfo,
+    version?: string,
+  ): Promise<ScheduleState | ScheduleRefusal>;
 }
 ```
 
 `ScheduleHandle` extends `TaskHandle`, so manual triggers work regardless of
 the recurrence's `enabled` predicate. `isEnabledIn` evaluates that predicate.
 `reconcile` configures this schedule in one environment. Pass `infoOverride`
-to use an explicit environment name, such as in a test. Call
+to use an explicit environment name, such as in a test. Pass `version`, a
+Worker version id, and the schedule object refuses the settings unless it
+runs that version, answering a `ScheduleRefusal`. Call
 `reconcileSchedules()` to configure every registered schedule.
 
 ### reconcileSchedules
 
 ```ts
-function reconcileSchedules(env?: unknown): Promise<ScheduleState[]>
+function reconcileSchedules(env?: unknown): Promise<ReconcileResult>
+
+interface ReconcileResult {
+  applied: ScheduleState[];
+  refused: ScheduleRefusal[];
+}
+
+interface ScheduleRefusal {
+  refused: true;
+  key: string; // the schedule's id
+  runs: string; // the Worker version its object runs
+}
 ```
 
 Reconciles every registered schedule in the current environment. Enabled
@@ -456,6 +473,13 @@ schedules arm their next recurrence and disabled schedules deactivate. The
 operation is idempotent. It reads the environment from `withRunmill` or the
 explicit `env` argument and throws if neither exists. Registered schedules do
 not recur in an environment until this function runs there.
+
+When the Worker has version metadata (`CF_VERSION_METADATA`, or the binding
+`createRunmill`'s `versionBinding` names), it sends that version id, and a
+schedule object running another version keeps its settings: the schedule is
+listed in `refused` and logged at info level. Without version metadata
+every schedule is applied. See
+[Reconciling on boot](/docs/concepts/schedules#reconciling-on-boot).
 
 ## Engine setup
 
@@ -2681,7 +2705,7 @@ return decoded values.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. |
+| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. Counts stored failures only: a step cut off before its result is stored runs again without spending one, so `1` does not make a step at-most-once (see [A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)). |
 | `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
 | `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
 | `maxDelay` | `DurationInput` | engine default | Backoff cap. |

@@ -457,7 +457,7 @@ itself).
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry. Its `while`, `until` and `delay` judge the step's typed failures; the task's never do. |
+| `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry a failure, but a step cut off before its result is stored still runs again ([at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)). Its `while`, `until` and `delay` judge the step's typed failures; the task's never do. |
 | `timeout` | `DurationLike` | none | Time each attempt may take. A longer attempt is interrupted and counts as a defect named `TimeoutError`. |
 | `success` | `Schema<A>` | none | Schema of the result, stored through `Schema.toCodecJson`. It must cover every value the effect can succeed with; one that does not is a compile error. |
 | `error` | `Schema<E>` | none | Schema of the typed failure, stored when the step is exhausted and restored on every later pass. It must cover every failure the effect can fail with. A failure the schema does not encode is restored without it, with a warning in the run log. |

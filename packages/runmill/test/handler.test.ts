@@ -19,6 +19,8 @@ import {
   type RunTrace,
   type WaitpointRow,
 } from "@runmill/engine";
+import { configureSdk } from "../src/config";
+import { createRunmillHandler } from "../src/handler";
 import { publicToken, reconcileSchedules, wait, withRunmill } from "../src/index";
 import { awaitToken, batchEcho, batchImport } from "./fixtures/worker";
 
@@ -778,6 +780,23 @@ describe("batches over HTTP", () => {
   it("requires the API key", async () => {
     expect((await SELF.fetch(`${BASE}/api/batches`)).status).toBe(401);
     expect((await SELF.fetch(`${BASE}/api/batches/${newBatchId()}`)).status).toBe(401);
+  });
+});
+
+describe("handler base path", () => {
+  it("a handler that names no base path leaves the one a token's completion URL uses", async () => {
+    try {
+      createRunmillHandler({ basePath: "/api/jobs/" });
+      createRunmillHandler();
+      const token = await withRunmill(env as unknown as Record<string, unknown>, undefined, () =>
+        wait.createToken({ timeout: "1h" })
+      );
+      expect(new URL(token.url, "https://app").pathname).toBe(
+        `/api/jobs/api/waitpoints/${encodeURIComponent(token.id)}/complete`
+      );
+    } finally {
+      configureSdk({ basePath: "/admin/runmill" });
+    }
   });
 });
 

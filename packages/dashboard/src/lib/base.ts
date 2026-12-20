@@ -1,11 +1,13 @@
 /**
- * Mount-path detection: the runmill handler injects `<base href=".../">`
- * when serving index.html, so the SPA works from any basePath. In `vite dev`
- * there is no base tag and everything resolves from "/".
+ * Mount-path detection: the runmill handler puts the mount path in
+ * `<meta name="runmill-base">` when serving index.html, so the SPA works from
+ * any basePath. It is a meta tag, not `<base>`, because the dashboard's CSP
+ * sets `base-uri 'none'`. In `vite dev` there is no tag and everything
+ * resolves from "/".
  */
 export function baseHref(): string {
-  const base = document.querySelector("base")?.href;
-  return base ?? `${window.location.origin}/`;
+  const mount = document.querySelector('meta[name="runmill-base"]')?.getAttribute("content");
+  return new URL(mount ?? "/", window.location.origin).href;
 }
 
 /** Absolute mount URL without a trailing slash. For example, https://host/admin/runmill. */

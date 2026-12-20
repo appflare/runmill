@@ -37,12 +37,6 @@ export interface SdkConfig {
    * process.
    */
   appsFetch?: (url: string, init: RequestInit) => Promise<Response>;
-  /**
-   * The Worker's version metadata binding name, when `createRunmill` named
-   * one other than `CF_VERSION_METADATA`. A schedule reconcile reads the
-   * version's upload time from it.
-   */
-  versionBinding?: string;
   /** Shortest `every` that `schedules.create` accepts, in milliseconds. */
   scheduleMinIntervalMs: number;
   /**
@@ -50,6 +44,11 @@ export interface SdkConfig {
    * Without one a stored payload is capped at `MAX_INLINE_BYTES`.
    */
   payloadSpill?: boolean;
+  /**
+   * The version metadata binding `createRunmill` was told to read, if not
+   * the default. `reconcileSchedules` reads the Worker's version from it.
+   */
+  versionBinding?: string;
 }
 
 /** Default floor on a dynamic schedule's interval: one minute. */

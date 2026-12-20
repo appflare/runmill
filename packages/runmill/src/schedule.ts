@@ -8,8 +8,10 @@ import {
   workerVersionUploadedAt,
   type DurationInput,
   type RetryOptions,
+  type ScheduleRefusal,
   type ScheduleState,
   type TaskContext,
+  workerCodeVersion,
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
 import { ambientContext } from "./context";
@@ -49,7 +51,8 @@ interface ScheduleStub {
     timezone?: string;
     active: boolean;
     versionAt?: number;
-  }): Promise<ScheduleState>;
+    version?: string;
+  }): Promise<ScheduleState | ScheduleRefusal>;
   retireSchedule(args: { versionAt?: number }): Promise<boolean>;
 }
 
@@ -101,7 +104,16 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
     return (this.scheduleDef.enabled ?? (() => true))(env);
   }
 
-  async reconcile(vars: Record<string, unknown>, infoOverride?: EnvInfo): Promise<ScheduleState> {
+  /**
+   * `version`, a Worker version id, makes the schedule object refuse the
+   * specification, answering a {@link ScheduleRefusal}, unless it runs that
+   * version itself. Without `version` it is always applied.
+   */
+  async reconcile(
+    vars: Record<string, unknown>,
+    infoOverride?: EnvInfo,
+    version?: string
+  ): Promise<ScheduleState | ScheduleRefusal> {
     // Tests may present "test" to predicates while isolating Durable Object
     // names under a unique environment prefix.
     const envInfo = infoOverride ?? resolveEnvInfo(vars);
@@ -123,6 +135,7 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
         timezone: this.scheduleDef.timezone,
         active: this.isEnabledIn(envInfo),
         versionAt: versionAtOf(vars),
+        version,
       });
     });
   }
@@ -154,17 +167,45 @@ export function unregisterSchedules(ids: string[]): void {
   }
 }
 
+/** What {@link reconcileSchedules} did. */
+export interface ReconcileResult {
+  /** The state of each schedule that took its specification. */
+  applied: ScheduleState[];
+  /**
+   * The schedules whose objects run another Worker version and kept their
+   * specification. Expected during a gradual deployment: code on that version
+   * configures them.
+   */
+  refused: ScheduleRefusal[];
+}
+
 /**
  * Apply every registered schedule to the current environment. Enabled
  * schedules arm their recurrence, and disabled schedules deactivate. A
  * code-defined schedule still active in the environment that the code no
  * longer registers is deactivated too (see `reconcileScheduleSet`).
  * Repeated calls update the same schedule state.
+ *
+ * When the Worker has version metadata (`CF_VERSION_METADATA`, or the
+ * binding `createRunmill`'s `versionBinding` names), each schedule object
+ * takes the specification only if it runs that same Worker version, so
+ * during a gradual deployment code on one version cannot undo what the other
+ * set. The rest are listed in `refused`, changed in nothing. Without version
+ * metadata (local tests) every schedule takes it.
  */
-export async function reconcileSchedules(env?: unknown): Promise<ScheduleState[]> {
+export async function reconcileSchedules(env?: unknown): Promise<ReconcileResult> {
   const vars = (env ?? ambientContext()?.env) as Record<string, unknown> | undefined;
   if (!vars) throw new Error("reconcileSchedules: no ambient context and no env argument");
-  return reconcileScheduleSet(vars, registered);
+  const version = workerCodeVersion(vars, sdkConfig().versionBinding)?.id;
+  const result = await reconcileScheduleSet(vars, registered, undefined, version);
+  if (result.refused.length > 0) {
+    // Expected while a gradual deployment is in progress, so not an error.
+    console.info(
+      `[runmill] ${result.refused.length} schedule(s) run on another Worker version than ${version} ` +
+        `and kept their specification: ${result.refused.map((r) => `${r.key} (${r.runs})`).join(", ")}`
+    );
+  }
+  return result;
 }
 
 /**
@@ -188,9 +229,14 @@ export async function reconcileSchedules(env?: unknown): Promise<ScheduleState[]
 export async function reconcileScheduleSet(
   vars: Record<string, unknown>,
   handles: Array<ScheduleHandle<any>>,
-  infoOverride?: EnvInfo
-): Promise<ScheduleState[]> {
-  const states = await Promise.all(handles.map((s) => s.reconcile(vars, infoOverride)));
+  infoOverride?: EnvInfo,
+  version?: string
+): Promise<ReconcileResult> {
+  const states: ReconcileResult = { applied: [], refused: [] };
+  for (const outcome of await Promise.all(handles.map((s) => s.reconcile(vars, infoOverride, version)))) {
+    if ("refused" in outcome) states.refused.push(outcome);
+    else states.applied.push(outcome);
+  }
   const ns = runmillNamespace(vars);
   if (!ns) throw new Error(missingNamespaceMessage());
   const envName = resolveEnvInfo(vars).name;

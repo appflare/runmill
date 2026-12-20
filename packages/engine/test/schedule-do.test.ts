@@ -5,7 +5,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
-import { parseDuration, queryRuns, scheduleDOName, type ScheduleState } from "../src/index";
+import { parseDuration, queryRuns, scheduleDOName, setTestEnvOverride, type ScheduleState } from "../src/index";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -23,7 +23,8 @@ interface ScheduleStub {
     everyMs?: number;
     timezone?: string;
     active: boolean;
-  }): Promise<ScheduleState>;
+    version?: string;
+  }): Promise<ScheduleState>; // or a ScheduleRefusal, when it names another version
   scheduleState(): Promise<ScheduleState>;
   advanceClock(ms: number): Promise<void>;
 }
@@ -55,6 +56,36 @@ async function pollRuns(
 }
 
 describe("schedule DO", () => {
+  it("takes a spec that names a Worker version only from the version the object runs", async () => {
+    // The object runs v2; code on v1 is the other side of a gradual deployment.
+    setTestEnvOverride(testEnv, { CF_VERSION_METADATA: { id: "v2", tag: "", timestamp: "2026-12-01T00:00:00.000Z" } });
+    try {
+      const s = scheduleStub("versioned");
+      const spec = {
+        env: testEnv,
+        key: "versioned",
+        taskId: "tick-log",
+        queue: "tick-log",
+        everyMs: parseDuration("15m"),
+        active: true,
+      };
+      expect(await s.configureSchedule({ ...spec, version: "v1" })).toEqual({
+        refused: true,
+        key: "versioned",
+        runs: "v2",
+      });
+      expect((await s.scheduleState()).active).toBe(false);
+      expect(await s.configureSchedule({ ...spec, version: "v2" })).toMatchObject({ active: true });
+      // v1 cannot switch it off again.
+      expect(await s.configureSchedule({ ...spec, active: false, version: "v1" })).toMatchObject({ refused: true });
+      expect((await s.scheduleState()).active).toBe(true);
+      // A call that names no version is applied, as before.
+      expect(await s.configureSchedule({ ...spec, active: false })).toMatchObject({ active: false });
+    } finally {
+      setTestEnvOverride(testEnv, undefined);
+    }
+  });
+
   it("an advance retried after one that deleted the alarm and was cut off still fires the tick", async () => {
     const s = scheduleStub("retried");
     await s.configureSchedule({

@@ -12,19 +12,8 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <title>Runmill</title>
-    <!-- Prevent flash of wrong theme by setting dark class immediately -->
-    <script>
-      (() => {
-        var stored = localStorage.getItem('runmill:theme');
-        var isDark = stored ? stored === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
-        if (isDark) document.documentElement.classList.add('dark');
-      })();
-    </script>
-    <style>
-      /* Match the page background before the stylesheet loads. */
-      html { background-color: hsl(0 0% 98%); }
-      html.dark { background-color: hsl(0 0% 4%); }
-    </style>
+    <!-- Sets the dark class before the first paint. See public/theme.js. -->
+    <script src="/theme.js"></script>
   </head>
   <body>
     <div id="root"></div>

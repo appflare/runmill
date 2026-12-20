@@ -6,8 +6,8 @@
 import * as Layer from "effect/Layer";
 import * as RunmillAlchemy from "runmill/alchemy";
 import * as Runmill from "runmill/effect";
-import { approveOrder, Inventory, InventoryLive, notifyWarehouse } from "./tasks.ts";
+import { approveOrder, Inventory, InventoryLive, notifyWarehouse, stockCheck } from "./tasks.ts";
 
 export const runmill = RunmillAlchemy.engine({
-  tasks: Runmill.provide([approveOrder, notifyWarehouse], Layer.succeed(Inventory, InventoryLive)),
+  tasks: Runmill.provide([approveOrder, notifyWarehouse, stockCheck], Layer.succeed(Inventory, InventoryLive)),
 });

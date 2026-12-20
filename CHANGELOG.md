@@ -5,8 +5,93 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Alchemy
+
+- **`engine()` takes `basePath`**, where `mount` answers the dashboard and
+  the API (`/admin/runmill` by default), so a Worker routed at part of its
+  host, such as `example.com/api/*`, can mount Runmill under it. A token's
+  completion URL points at it too.
+- **`variables(options)`** returns a Worker's Runmill variables
+  (`CF_VERSION_METADATA`, `RUNMILL_ENV`, `RUNMILL_API_KEY`, ...) without the
+  `RUNMILL` binding, for a Worker that reads its props before any engine
+  exists. Before, they were reachable only through an engine's `env()`.
+- **`engine().mount` arms code-defined schedules.** Before, nothing called
+  `reconcileSchedules()` for an engine made with `engine()`, so its
+  schedules stayed inactive and never ticked on a deployed Worker. The
+  first request an isolate serves now reconciles them in its `waitUntil`.
+  A failure, or a schedule whose object runs another Worker version, is
+  tried again on a later request, after a second and then twice as long
+  each time, up to ten minutes; once every schedule has taken its settings,
+  that isolate does not reconcile again. A reconcile still running after a
+  minute is taken as lost and replaced. A request with no `waitUntil` logs
+  a warning once instead of arming nothing silently. Schedules are still
+  armed by a request, not by the deploy, and the Worker that mounts must be
+  the one that hosts the `Runmill` class.
+- **`createRunmillHandler()` without `basePath` no longer resets the base
+  path a token's completion URL uses.** Before, a handler created without
+  options put it back to `/admin/runmill`, even after another handler had
+  named its own.
+
 ### Schedules
 
+- **A schedule object takes settings only from code on the Worker version
+  it runs.** `reconcileSchedules()` sends the Worker's version id when it
+  has `CF_VERSION_METADATA` (or the binding `versionBinding` names), and an
+  object running another version changes nothing. During a gradual
+  deployment the old version can no longer undo what the new one set. A
+  schedule follows the version Cloudflare assigned its object, so one the
+  new version adds is armed once its object moves to it; deferred Durable
+  Object code updates can delay that by minutes after any deploy. Without
+  version metadata, as in local tests, every schedule is applied as before.
+- **`reconcileSchedules()` returns `{ applied, refused }`** instead of an
+  array of states (breaking). `refused` lists each schedule whose object
+  runs another version (`{ refused: true, key, runs }`), logged at info
+  level, not as an error. `ScheduleHandle.reconcile` takes an optional
+  `version` and can answer a `ScheduleRefusal`. The engine's
+  `configureSchedule` takes an optional `version` and answers a
+  `ScheduleRefusal` when it refuses.
+
+### Effect
+
+- **`Runmill.step` infers a function of the attempt given with a `success` or
+  `error` schema.** `Runmill.step(id, ({ attempt }) => effect, { success,
+  error })` used to fail to compile: the effect's types came out as `unknown`
+  and `never` unless the parameter was annotated
+  (`({ attempt }: { readonly attempt: number }) => …`). The annotation is no
+  longer needed. A schema that does not cover the effect still fails to
+  compile, as with a plain effect, except for an effect whose success type is
+  `unknown` (untyped JSON, say): that one compiles against any `success`
+  schema now, in both forms, and a value the schema does not encode fails the
+  run when the step stores it.
+
+### Dashboard
+
+- **The handler sends security headers on every response under the mount.**
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer` and `X-Robots-Tag: noindex`, plus a
+  `Content-Security-Policy`: a strict one on the dashboard HTML (scripts,
+  styles, fonts, images and connections from its own origin only, with a
+  per-response nonce for the `<style>` elements Radix creates at runtime,
+  `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`), and
+  `default-src 'none'; frame-ancestors 'none'` on API responses and assets.
+  A header a response already carries is left alone, and a `101` WebSocket
+  upgrade gets none. Apps that added these around `mount` can drop that.
+- **The dashboard keeps the API key in `sessionStorage`,** so it goes when
+  the tab closes. A **Remember on this device** checkbox in the key prompt
+  keeps it in `localStorage` instead, and a key an earlier version left in
+  `localStorage` still works as a remembered one. A key Runmill rejects is
+  forgotten in both (a `401` from middleware in front of the mount keeps it),
+  and **Sign out** in the command palette forgets it too.
+- `index.html` has no inline script or style left, and the handler marks the
+  mount with `<meta name="runmill-base">` rather than `<base href>`, which
+  `base-uri 'none'` forbids. Asset URLs in the page are absolute and carry the
+  build's id, so a browser never pairs a new page with an older bundle it
+  cached. An asset fetched under its build's id is cached for a year; one
+  fetched under another build's id (a page from a newer version reaching an
+  older isolate mid-rollout) is not cached at all. The page itself is
+  `private, no-cache`.
+- A `401` no longer sets every poller on the page refetching in a loop while
+  the key prompt is open.
 - **A schedule removed from the code stops ticking at the next reconcile.**
   Before, a schedule taken out of `createRunmill({ tasks })` kept its alarm
   and enqueued a run on every tick, and each run parked as `pending-version`

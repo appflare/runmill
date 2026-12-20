@@ -104,6 +104,8 @@
   }
 
   html {
+    /* Paints the page background with the first frame, before the body exists. */
+    background-color: hsl(var(--background));
     font-family:
       -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen,
       Ubuntu, sans-serif;

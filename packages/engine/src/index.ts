@@ -273,6 +273,7 @@ export type {
   ScheduleSpec,
   ScheduleState,
   ScheduleKick,
+  ScheduleRefusal,
   ScheduleChanges,
   ParentRef,
   LogLine,

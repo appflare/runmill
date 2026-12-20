@@ -99,7 +99,10 @@ import {
 import { queueNameOf } from "./queue";
 
 export interface HandlerOptions {
-  /** Mount path. Defaults to `"/admin/runmill"`. */
+  /**
+   * Mount path. Defaults to `"/admin/runmill"`. Given, it is also the path a
+   * token's completion URL points at; left out, that stays as it was.
+   */
   basePath?: string;
   /**
    * Serve the embedded dashboard SPA at the mount path (default true).
@@ -331,8 +334,9 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
 
 export function createRunmillHandler(opts: HandlerOptions = {}) {
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
-  // Waitpoint URL builders use the registered mount path.
-  configureSdk({ basePath });
+  // Waitpoint URL builders use the registered mount path. A handler that
+  // names none keeps the one another handler (or the default) registered.
+  if (opts.basePath !== undefined) configureSdk({ basePath });
 
   const route = async (req: Request, env: unknown): Promise<Response | undefined> => {
     const url = new URL(req.url);
@@ -1745,7 +1749,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     // Everything else under the mount is the dashboard SPA (GET only).
     if (opts.dashboard !== false && req.method === "GET") {
-      const page = serveDashboard(rest, basePath);
+      const page = serveDashboard(rest, basePath, url.searchParams.get("v"));
       if (page) return page;
     }
 
@@ -1771,7 +1775,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
    * Everything else is a 500 with its message, which is the convention the
    * routes above already follow for the failures they catch by hand.
    */
-  return async (req: Request, env: unknown): Promise<Response | undefined> => {
+  const answer = async (req: Request, env: unknown): Promise<Response | undefined> => {
     try {
       return await route(req, env);
     } catch (err) {
@@ -1794,4 +1798,34 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }
   };
+
+  return async (req: Request, env: unknown): Promise<Response | undefined> => {
+    const res = await answer(req, env);
+    return res && withSecurityHeaders(res);
+  };
+}
+
+/**
+ * Headers on every response under the mount. Apps mount Runmill outside their
+ * own middleware, so the handler sends them itself. The dashboard HTML sets
+ * its own CSP; everything else, JSON and assets alike, gets one that lets it
+ * run nothing if a browser ever renders it as a page.
+ */
+const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+  "X-Robots-Tag": "noindex",
+};
+
+function withSecurityHeaders(res: Response): Response {
+  // A 101 hands the socket over; its headers are not the handler's to change.
+  if (res.status === 101) return res;
+  // Responses forwarded from a Durable Object have immutable headers.
+  const out = new Response(res.body, res);
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    if (!out.headers.has(name)) out.headers.set(name, value);
+  }
+  return out;
 }

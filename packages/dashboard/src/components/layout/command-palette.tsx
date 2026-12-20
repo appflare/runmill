@@ -6,7 +6,7 @@
  * destinations of the nav rail are reachable without the mouse. Matching is
  * fuzzy because it is cmdk's, so "brec" finds "billing.reconcile".
  */
-import { Moon, Play, Search, Sun } from "lucide-react";
+import { LogOut, Moon, Play, Search, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { isRunId } from "runmill/client";
@@ -19,7 +19,7 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
-import { api, type TaskInfo } from "@/lib/api";
+import { api, getApiKey, setApiKey, type TaskInfo } from "@/lib/api";
 import { isDark, toggleTheme } from "@/lib/theme";
 
 interface CommandPaletteProps {
@@ -125,6 +125,22 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             Toggle theme
           </CommandItem>
         </CommandGroup>
+        {getApiKey() !== undefined && (
+          <CommandGroup heading="Session">
+            <CommandItem
+              value="sign out forget api key"
+              onSelect={() => {
+                // Forgets the key in this tab and on this device. The next
+                // request asks for it again.
+                setApiKey("");
+                onOpenChange(false);
+              }}
+            >
+              <LogOut className="h-4 w-4 mr-2" />
+              Sign out
+            </CommandItem>
+          </CommandGroup>
+        )}
       </CommandList>
     </CommandDialog>
   );

@@ -73,6 +73,44 @@ describe("runmill/effect types", () => {
     Runmill.step("one", either, { error: Declined });
   });
 
+  it("infers a function of the attempt alongside success and error schemas", () => {
+    class Outcome extends Schema.Class<Outcome>("Outcome")({ id: Schema.String }) {}
+    class NotSent extends Schema.TaggedError<NotSent>()("NotSent", { reason: Schema.String }) {}
+    const send = (_attempt: number) => Effect.fail(new NotSent({ reason: "busy" })) as Effect.Effect<Outcome, NotSent>;
+    type Sent = Effect.Effect<Outcome, NotSent | Runmill.StepFailed, Runmill.CurrentRun>;
+
+    expectTypeOf(
+      Runmill.step("both", ({ attempt }) => send(attempt), {
+        success: Outcome,
+        error: NotSent,
+        retry: { maxAttempts: 12, while: (err) => err.reason !== "gone" },
+      })
+    ).toEqualTypeOf<Sent>();
+    expectTypeOf(Runmill.step("success", ({ attempt }) => send(attempt), { success: Outcome })).toEqualTypeOf<Sent>();
+    expectTypeOf(Runmill.step("none", ({ attempt }) => send(attempt), { retry: { maxAttempts: 2 } })).toEqualTypeOf<Sent>();
+    expectTypeOf(Runmill.step("bare", ({ attempt }) => send(attempt))).toEqualTypeOf<Sent>();
+    expectTypeOf(Runmill.step("effect", send(1), { success: Outcome, error: NotSent })).toEqualTypeOf<Sent>();
+
+    const sendLoose = (attempt: number) => send(attempt) as Effect.Effect<Outcome | string, NotSent | Error>;
+    Runmill.step("loose", ({ attempt }) => sendLoose(attempt), {
+      // @ts-expect-error the effect can succeed with a string too
+      success: Outcome,
+      // @ts-expect-error the effect can fail with an Error too
+      error: NotSent,
+    });
+  });
+
+  it("accepts an effect of unknown success with a success schema, and keeps its type unknown", () => {
+    // Checked when the step stores the value instead (see effect-steps.test.ts).
+    const raw = Effect.succeed(JSON.parse("1") as unknown);
+    expectTypeOf(Runmill.step("raw", raw, { success: Schema.Number })).toEqualTypeOf<
+      Effect.Effect<unknown, Runmill.StepFailed, Runmill.CurrentRun>
+    >();
+    expectTypeOf(Runmill.step("raw-fn", () => raw, { success: Schema.Number })).toEqualTypeOf<
+      Effect.Effect<unknown, Runmill.StepFailed, Runmill.CurrentRun>
+    >();
+  });
+
   it("gives the typed client Effect tasks, in the form the run stores", () => {
     const client = createClient<typeof EffectTasks>({ url: "https://example.com/runmill", apiKey: "k" });
     expectTypeOf(client.trigger<"fx-leaf">).parameter(1).toEqualTypeOf<{ readonly n: number }>();
