@@ -352,10 +352,12 @@ describe("retiring a schedule the code no longer defines", () => {
     expect(await retire("tick-log", "v1")).toEqual({ refused: true, key: "tick-log", runs: "v2" });
     expect((await scheduleStub("tick-log").scheduleState()).active).toBe(true);
     expect((await registry()).map((r) => r.key)).toContain("tick-log");
-    // The object's own version retires it; so does a caller that names none.
-    expect(await retire("tick-log", "v2")).toBe(true);
+    // The object's own version retires it. A caller that names none is
+    // another Worker binding the class, and is refused.
     await code("v2");
-    expect(await retire("tick-log")).toBe(true);
+    expect(await retire("tick-log")).toEqual({ refused: true, key: "tick-log", runs: "v2" });
+    expect((await scheduleStub("tick-log").scheduleState()).active).toBe(true);
+    expect(await retire("tick-log", "v2")).toBe(true);
     // An object with no version of its own takes any caller's.
     setTestEnvOverride(testEnv, undefined);
     await code("v1");

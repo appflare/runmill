@@ -13755,10 +13755,20 @@ export function defineRunmill<Env = unknown>(
      * and its code retires what only the newer version defined. A dynamic
      * schedule is never retired here: the caller lists only code-defined
      * keys, and this refuses any dynamic one that reaches it.
+     *
+     * Stricter than configuring in one way: an object that knows its version
+     * refuses a caller that names none. Code on this Worker always has the
+     * same version binding as the object, so such a caller is another Worker
+     * binding the class, whose registry says nothing about this one's
+     * schedules, and retiring is the direction that takes one away.
      */
     async retireSchedule(args: { env: string; key: string; version?: string }): Promise<boolean | ScheduleRefusal> {
       const refusal = this.#refuseOtherVersion(args);
       if (refusal !== undefined) return refusal;
+      if (args.version === undefined) {
+        const own = workerCodeVersion(testEnvOverride(args.env) ?? this.env, opts.versionBinding)?.id;
+        if (own !== undefined) return { refused: true, key: args.key, runs: own };
+      }
       if (this.#neverStored()) return false;
       this.#ensure();
       if (!this.#named()) return false;

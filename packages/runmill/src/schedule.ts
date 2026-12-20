@@ -261,6 +261,9 @@ export async function reconcileScheduleSet(
   return result;
 }
 
+/** How many schedule objects the retire phase asks at once. */
+const RETIRE_CONCURRENCY = 8;
+
 /** The second phase of {@link reconcileScheduleSet}. Never rejects. */
 async function retireRemoved(
   vars: Record<string, unknown>,
@@ -269,7 +272,11 @@ async function retireRemoved(
 ): Promise<Pick<ReconcileResult, "refused" | "failed">> {
   const out: Pick<ReconcileResult, "refused" | "failed"> = { refused: [], failed: [] };
   const ns = runmillNamespace(vars);
-  if (!ns) throw new Error(missingNamespaceMessage()); // unreachable: the configure phase checked
+  // With no schedules registered, the configure phase checked nothing.
+  if (!ns) {
+    out.failed.push({ error: new Error(missingNamespaceMessage()) });
+    return out;
+  }
   const envName = resolveEnvInfo(vars).name;
   let removed: string[] = [];
   try {
@@ -282,7 +289,10 @@ async function retireRemoved(
           codeDefined: true,
         })
       );
-      removed.push(...page.keys.filter((key) => !keep.has(key)));
+      // A hub still on an engine from before `codeDefined` lists dynamic
+      // schedules too (`<task>::<id>`); they are never retired, so asking
+      // their objects would only spend requests.
+      removed.push(...page.keys.filter((key) => !keep.has(key) && !key.includes("::")));
       after = page.next;
     } while (after !== undefined);
     if (removed.length === 0) return out;
@@ -298,17 +308,23 @@ async function retireRemoved(
     out.failed.push({ error });
     return out;
   }
-  const outcomes = await Promise.allSettled(
-    removed.map((key) =>
-      retryDOCall(() =>
-        (ns.get(ns.idFromName(scheduleDOName(envName, key))) as unknown as ScheduleStub).retireSchedule({
-          env: envName,
-          key,
-          version,
-        })
-      )
-    )
-  );
+  // A few at a time, so a long list stays within the request's subrequests.
+  const outcomes: PromiseSettledResult<boolean | ScheduleRefusal>[] = [];
+  for (let i = 0; i < removed.length; i += RETIRE_CONCURRENCY) {
+    outcomes.push(
+      ...(await Promise.allSettled(
+        removed.slice(i, i + RETIRE_CONCURRENCY).map((key) =>
+          retryDOCall(() =>
+            (ns.get(ns.idFromName(scheduleDOName(envName, key))) as unknown as ScheduleStub).retireSchedule({
+              env: envName,
+              key,
+              version,
+            })
+          )
+        )
+      ))
+    );
+  }
   outcomes.forEach((o, i) => {
     const key = removed[i]!;
     if (o.status === "rejected") out.failed.push({ key, error: o.reason });
