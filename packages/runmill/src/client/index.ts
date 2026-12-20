@@ -243,6 +243,8 @@ export interface ClientSchedule {
   /** Dynamic schedules only. */
   createdAt?: number;
   updatedAt?: number;
+  /** Rows of `removed` only: when a reconcile deactivated it because the code no longer defines it. */
+  removedAt?: number;
 }
 
 /** One dynamic schedule with its payload, from the single-schedule routes. */
@@ -454,17 +456,20 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
       /**
        * Schedules defined in code and created at runtime, a page at a time.
        * Pass the returned `cursor` for the next page. With `externalId`, only
-       * that owner's dynamic schedules. Requires the API key.
+       * that owner's dynamic schedules. The first page of a listing that
+       * includes code-defined ones also has `removed`: the code-defined
+       * schedules the code no longer defines, which a reconcile deactivated,
+       * most recent first. Requires the API key.
        */
       async list(
         listOpts: ClientSchedulesListOptions = {}
-      ): Promise<{ schedules: ClientSchedule[]; cursor?: string }> {
+      ): Promise<{ schedules: ClientSchedule[]; removed?: ClientSchedule[]; cursor?: string }> {
         const params = new URLSearchParams();
         for (const [k, v] of Object.entries(listOpts)) {
           if (v !== undefined) params.set(k, String(v));
         }
         const qs = params.size > 0 ? `?${params}` : "";
-        return expectOk<{ schedules: ClientSchedule[]; cursor?: string }>(
+        return expectOk<{ schedules: ClientSchedule[]; removed?: ClientSchedule[]; cursor?: string }>(
           await call(`/api/schedules${qs}`)
         );
       },

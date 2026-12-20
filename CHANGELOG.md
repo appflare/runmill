@@ -175,6 +175,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `private, no-cache`.
 - A `401` no longer sets every poller on the page refetching in a loop while
   the key prompt is open.
+- **The Schedules page shows schedules removed from the code.** A schedule a
+  reconcile deactivated because the code no longer defines it used to vanish
+  from the list. It now sits in a collapsed **Removed** group below the list
+  with its id, task, last recurrence and when it was removed. The first page
+  of `GET /api/schedules` carries them in a new `removed` array, rows with
+  `removedAt`. The alert hub remembers the 100 most recent; one the code
+  defines again leaves the group. Schedules retired before this release are
+  not in it.
 
 ## 0.1.0-alpha.1
 

@@ -1992,6 +1992,27 @@ Response `200`:
 
 `cursor` is absent on the last page.
 
+The first page of a listing that includes code-defined schedules (no
+`cursor`, no `externalId`, `kind` not `dynamic`) also carries `removed`: the
+code-defined schedules a reconcile
+[deactivated because the code no longer defines them](/docs/concepts/schedules#removing-a-schedule-from-the-code),
+most recent first. They are not in `schedules`. Each is a row as below with
+`kind: "code"`, `active: false`, the recurrence it had, and `removedAt`. The
+`task` filter applies to them. The environment's alert hub keeps the 100 most
+recent; a schedule the code defines again is left out. Reading them costs one
+call to the alert hub; when it cannot answer, `removed` is absent and the
+rest of the page is unchanged.
+
+```json
+"removed": [
+  {
+    "kind": "code", "id": "nightly-cleanup", "key": "nightly-cleanup",
+    "taskId": "nightly-cleanup", "cron": "0 3 * * *", "active": false,
+    "removedAt": 1756177200000
+  }
+]
+```
+
 | Field | Type | Description |
 |---|---|---|
 | `kind` | `"code"` \| `"dynamic"` | Defined in code with `schedule()`, or created with `schedules.create` |
@@ -2007,6 +2028,7 @@ Response `200`:
 | `nextTick` | number? | Epoch ms of the next fire. For dynamic rows it is worked out from the recurrence when the page is read |
 | `nextRunAt` | number? | Same as `nextTick` |
 | `createdAt`, `updatedAt` | number? | Epoch ms, dynamic only |
+| `removedAt` | number? | Epoch ms the schedule was deactivated because the code no longer defines it. Rows of `removed` only |
 
 An out-of-range `limit`, an empty `externalId` or a cursor this route did not
 return answers `400`.

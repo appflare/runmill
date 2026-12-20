@@ -312,6 +312,13 @@ through `schedules.create`.
 A code-defined schedule reads as inactive until your Worker reconciles it in
 that environment.
 
+A code-defined schedule that a reconcile
+[deactivated because the code no longer defines it](/docs/concepts/schedules#removing-a-schedule-from-the-code)
+leaves the list and goes to a collapsed **Removed** group below it, on the
+first page, with its id, task, the recurrence it had, and when it was removed.
+It no longer fires. The group holds the 100 most recent removals; adding a
+schedule back to the code takes it out of the group and back into the list.
+
 ## Batches
 
 One row per batch, newest first, with a status filter of Creating, Running,

@@ -36,6 +36,7 @@ import {
   type BulkKind,
   type LogLine,
   type MetricsRange,
+  type RetiredSchedule,
   type RunId,
   type RunSnapshot,
   type RunStatus,
@@ -130,6 +131,7 @@ interface AlertHubStub {
     key: string;
     until: number;
   }): Promise<{ ok: boolean; group?: AlertGroupRow }>;
+  listRetiredSchedules(args: { env: string }): Promise<RetiredSchedule[]>;
 }
 
 const alertHub = (ns: DurableObjectNamespace, envName: string): AlertHubStub =>
@@ -295,6 +297,25 @@ async function codeScheduleRow(
     // A schedule is inactive until this environment reconciles it.
     return { ...base, every: every(base.everyMs), active: false };
   }
+}
+
+/**
+ * A code-defined schedule a reconcile retired because the code no longer
+ * defines it, as `GET /api/schedules` lists it under `removed`.
+ */
+function retiredScheduleRow(r: RetiredSchedule): Record<string, unknown> {
+  return {
+    kind: "code",
+    id: r.key,
+    key: r.key,
+    taskId: r.taskId,
+    cron: r.cron,
+    every: r.everyMs === undefined ? undefined : formatDuration(r.everyMs),
+    everyMs: r.everyMs,
+    timezone: r.timezone,
+    active: false,
+    removedAt: r.removedAt,
+  };
 }
 
 /**
@@ -1546,6 +1567,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // `externalId` filter returns dynamic schedules only, because a schedule
     // defined in code has no owner. `nextTick` and `nextRunAt` are the same
     // instant: the dashboard reads the first, the typed client the second.
+    // The first page of a listing that includes code-defined schedules also
+    // carries `removed`: the code-defined schedules a reconcile retired
+    // because the deployed code no longer defines them, most recent first
+    // (at most 100, which the alert hub remembers).
     if (rest === "/api/schedules" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const limitParam = url.searchParams.get("limit");
@@ -1567,6 +1592,21 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const wantCode = kind !== "dynamic" && externalId === undefined;
       const wantDynamic = kind !== "code";
       const rows: Array<Record<string, unknown>> = [];
+      // Every response below spreads this in. A hub that cannot answer (one
+      // still on an older engine during a gradual deployment) leaves
+      // `removed` out rather than failing the listing.
+      const first: { removed?: Array<Record<string, unknown>> } = {};
+      if (wantCode && cursor === undefined) {
+        const defined = new Set(allRegisteredSchedules().map((h) => h.id));
+        try {
+          const retired = await alertHub(ns, envInfo.name).listRetiredSchedules({ env: envInfo.name });
+          first.removed = retired
+            .filter((r) => !defined.has(r.key) && (taskFilter === undefined || r.taskId === taskFilter))
+            .map(retiredScheduleRow);
+        } catch (err) {
+          console.error("[runmill] could not read the schedules removed from the code", err);
+        }
+      }
       // Code-defined schedules: the deployment's own list, so they are paged
       // here by id, and each one's state is read from its object.
       if (wantCode && (cursor === undefined || cursor.startsWith("c."))) {
@@ -1578,10 +1618,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         const page = code.slice(0, limit);
         rows.push(...(await Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name)))));
         if (code.length > limit) {
-          return json({ schedules: rows, cursor: `c.${page[page.length - 1]!.id}` });
+          return json({ schedules: rows, ...first, cursor: `c.${page[page.length - 1]!.id}` });
         }
       }
-      if (!wantDynamic) return json({ schedules: rows });
+      if (!wantDynamic) return json({ schedules: rows, ...first });
       const left = limit - rows.length;
       const dynamicCursor = cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined;
       let dynamic: Awaited<ReturnType<typeof schedules.list>>;
@@ -1596,7 +1636,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           cursor: dynamicCursor,
         });
         if (left === 0) {
-          return json({ schedules: rows, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
+          return json({ schedules: rows, ...first, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
         }
       } catch (err) {
         if (err instanceof EngineError) return json({ error: err.message }, 400);
@@ -1605,6 +1645,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       for (const row of dynamic.schedules) rows.push(dynamicScheduleRow(row));
       return json({
         schedules: rows,
+        ...first,
         cursor: dynamic.cursor === undefined ? undefined : `d.${dynamic.cursor}`,
       });
     }
