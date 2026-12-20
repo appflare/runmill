@@ -234,7 +234,7 @@ describe("engine().mount arms code-defined schedules", () => {
     reconcileOutcome = () => new Promise<Outcome>(() => {});
     await request(runmill, undefined, { settle: false });
     // The engine loads in the background, before the reconcile starts.
-    await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 100 && reconciles.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
     expect(reconciles).toHaveLength(1);
 
     setSystemTime(new Date((t += 59_999)));
@@ -264,7 +264,7 @@ describe("engine().mount arms code-defined schedules", () => {
 });
 
 describe("engine() when the engine fails to load", () => {
-  it("answers other routes, answers 503 on Runmill's, and loads again five seconds after the failure", async () => {
+  it("answers other routes, answers 503 on Runmill's, and keeps the failure for the isolate", async () => {
     const runmill = RunmillAlchemy.engine({ tasks: [] });
     const errors = capture("error");
     let t = Date.parse("2026-12-20T00:00:00.000Z");
@@ -274,32 +274,20 @@ describe("engine() when the engine fails to load", () => {
     expect(await respond(runmill, "https://example.com/health")).toEqual({ status: 200, body: "app" });
     expect(await respond(runmill, "https://example.com/admin/runmill")).toMatchObject({ status: 503 });
     expect(await respond(runmill, "https://example.com/admin/runmillish")).toEqual({ status: 200, body: "app" });
-    // One load, from the first request's schedule arming; the others are
-    // inside the five seconds and reuse its failure. Logged once.
+    // One load, from the first request's schedule arming; the others reuse
+    // its failure. Logged once.
     expect(loaded.config).toHaveLength(1);
     expect(errors).toHaveLength(1);
     expect(reconciles).toEqual([]);
 
-    // The cause cleared (a deploy would bring a fixed version; here the
-    // stand-in stops throwing): within five seconds still the old failure.
+    // Even if the stand-in stops throwing, the isolate keeps the failure: a
+    // deploy brings the fix in fresh isolates. Schedule arming stops trying.
     loadError = undefined;
-    setSystemTime(new Date((t += 4_999)));
+    setSystemTime(new Date((t += 3_600_000)));
     expect(await respond(runmill, "https://example.com/admin/runmill/api/environment")).toMatchObject({ status: 503 });
+    expect(await respond(runmill, "https://example.com/health")).toEqual({ status: 200, body: "app" });
     expect(loaded.config).toHaveLength(1);
-
-    setSystemTime(new Date((t += 1)));
-    expect(await respond(runmill, "https://example.com/admin/runmill/api/environment")).toEqual({
-      status: 200,
-      body: "runmill",
-    });
-    expect(loaded.config).toHaveLength(2);
-    // Schedule arming backs off on a failed load as on a failed reconcile:
-    // its second try (at 4.999s) met the cached failure and waits two seconds.
     expect(reconciles).toEqual([]);
-    setSystemTime(new Date((t += 1_999)));
-    await respond(runmill, "https://example.com/health");
-    expect(reconciles).toEqual([workerEnv]);
-    // Only the load logged, once.
     expect(errors).toHaveLength(1);
   });
 

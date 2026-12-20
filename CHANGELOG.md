@@ -34,9 +34,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   touch Runmill. Now a request outside `basePath` never waits for the load,
   one inside it answers 503 while the engine cannot load, and a call
   through the bindings (`trigger`, `createToken`, ...) fails with
-  `RunmillError`. A failed load is logged once and tried again on the next
-  call five seconds later. The Durable Object fails the call whose
-  construction needed the load, and loads again on the next one.
+  `RunmillError`. A failed load is logged once and kept for the isolate's
+  life, since the same code and settings would fail again; a deploy with the
+  fix starts fresh isolates. The Durable Object fails the call whose
+  construction needed the load.
 - **`createRunmillHandler()` without `basePath` no longer resets the base
   path a token's completion URL uses.** Before, a handler created without
   options put it back to `/admin/runmill`, even after another handler had

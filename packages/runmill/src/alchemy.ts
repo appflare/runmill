@@ -233,12 +233,6 @@ interface Loaded {
   readonly reconcile: (env: Record<string, unknown>) => Promise<{ refused: readonly unknown[] }>;
 }
 
-/**
- * After a failed engine load, calls fail with that error for this long
- * before a call loads it again. An error in the engine's settings fails the
- * same way every time; this keeps it from being retried on every request.
- */
-const LOAD_RETRY_MS = 5_000;
 /** Wait after the first failed reconcile, doubled after each further one up to {@link RECONCILE_MAX_BACKOFF_MS}. */
 const RECONCILE_BACKOFF_MS = 1_000;
 const RECONCILE_MAX_BACKOFF_MS = 600_000;
@@ -254,7 +248,7 @@ const RECONCILE_ABANDONED_MS = 60_000;
  * takes, `tasks` first: Effect tasks passed through `Runmill.provide`, and
  * core task handles. The engine is built once per isolate, when the first
  * request or Durable Object needs it. A failed build fails the calls that
- * needed it and is tried again on a call five seconds later.
+ * need it, and only those, for the isolate's life.
  */
 export function engine(config: EngineConfig): RunmillEngine {
   const { basePath, ...runmillConfig } = config;
@@ -262,13 +256,14 @@ export function engine(config: EngineConfig): RunmillEngine {
   const mountPath = (basePath ?? "/admin/runmill").replace(/\/+$/, "");
   const isMounted = (pathname: string) => pathname === mountPath || pathname.startsWith(`${mountPath}/`);
 
-  // The load in flight or done. A failed one is dropped, so a call after
-  // LOAD_RETRY_MS loads again; until then calls fail with its error.
+  // The load in flight or done, kept for the isolate's life, failed or not.
+  // It is bundled code and `createRunmill`'s check of pure settings, so a
+  // failure would fail again: retrying would only log it again, and a module
+  // whose evaluation threw is not safe to import twice. A deploy with the fix
+  // starts fresh isolates.
   let loading: Promise<Loaded> | undefined;
-  let failed: { error: unknown; retryAt: number } | undefined;
   const load = (): Promise<Loaded> => {
     if (loading !== undefined) return loading;
-    if (failed !== undefined && Date.now() < failed.retryAt) return Promise.reject(failed.error);
     const attempt = Promise.all([import("./worker"), import("./schedule")]).then(
       ([{ createRunmill, createRunmillHandler }, { reconcileSchedules }]) => {
         const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
@@ -281,14 +276,9 @@ export function engine(config: EngineConfig): RunmillEngine {
       }
     );
     loading = attempt;
-    attempt.then(
-      () => (failed = undefined),
-      (error: unknown) => {
-        loading = undefined;
-        failed = { error, retryAt: Date.now() + LOAD_RETRY_MS };
-        console.error(`[runmill] loading the engine failed; trying again on a request in ${LOAD_RETRY_MS / 1000}s`, error);
-      }
-    );
+    attempt.catch((error: unknown) => {
+      console.error("[runmill] loading the engine failed; Runmill stays unavailable in this isolate until a deploy", error);
+    });
     return attempt;
   };
 
@@ -408,9 +398,13 @@ export function engine(config: EngineConfig): RunmillEngine {
           },
           (err: unknown) => {
             if (run !== arming.run) return;
+            // A failed load stays failed in this isolate, and logs itself.
+            if (loadFailed) {
+              arming.done = true;
+              return;
+            }
             const wait = retryLater();
-            // `load` logs its own failure.
-            if (!loadFailed) console.error(`[runmill] arming schedules failed; trying again on a request in ${wait / 1000}s`, err);
+            console.error(`[runmill] arming schedules failed; trying again on a request in ${wait / 1000}s`, err);
           }
         )
         .finally(() => {
