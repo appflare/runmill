@@ -93,7 +93,8 @@ triggerable through the dashboard or its task handle.
 
 ## Reconciling on boot
 
-`reconcileSchedules()` arms enabled schedules and deactivates disabled ones.
+`reconcileSchedules()` arms enabled schedules and deactivates disabled ones,
+and those [removed from the code](#removing-a-schedule-from-the-code).
 Without this call, a registered schedule remains inactive in that environment.
 The operation is idempotent, so call it once when a Worker isolate starts:
 
@@ -112,6 +113,46 @@ export default {
   },
 };
 ```
+
+### Removing a schedule from the code
+
+When you delete a schedule from `createRunmill({ tasks })` and deploy, the
+next reconcile deactivates it: the schedule stops ticking and keeps its
+specification, and its earlier runs stay where they were. Its state reports
+`removedAt`, the time it was deactivated for that reason. Adding it back to
+the code and reconciling makes it active again, with its recurrence starting
+over from that moment.
+
+A reconcile finds these schedules among the active schedules of its
+environment, so this also catches a schedule that was removed before Runmill
+did this and has been ticking since. Dynamic schedules are never touched:
+they are deleted only with `schedules.delete`. Neither is a schedule that a
+registered [app](/docs/guides/apps) serves. A code-defined schedule whose
+`id` contains `::`, which is how a dynamic schedule's key looks, is not
+deactivated this way; set `enabled: () => false` for one deploy instead.
+
+Runs the schedule already enqueued and that are parked as `pending-version`
+(no deployed code runs the task) stay parked. They run if the task comes back
+in a later deploy; otherwise cancel them from the dashboard or with
+`runs.cancel`.
+
+During a [gradual deployment](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/gradual-deployments/)
+two Worker versions run at once and both reconcile. Runmill orders them by
+the time each version was uploaded, which it reads from the version metadata
+binding (`CF_VERSION_METADATA`, or the name in `createRunmill({ versionBinding })`).
+A reconcile may deactivate a schedule only if its version was uploaded no
+earlier than the version that last configured the schedule. So a version
+still serving part of the traffic cannot take away a schedule a newer version
+added. A schedule the new version removed can be turned back on by an older
+version's reconcile while the older version still serves traffic, and is
+deactivated again by the next reconcile of the newer one. A Worker without
+the binding can only deactivate schedules that were also configured without
+one.
+
+A rollback deploys an older upload. A schedule that only the newer version
+defined then stays active until a version uploaded later than that one
+reconciles: deploy the code again (a new upload) rather than rolling back if
+you need it gone at once.
 
 ## Missed ticks
 
