@@ -38,6 +38,18 @@ When no key is bound, the entries also set `RUNMILL_OPEN=loopback`, so the
 keyless API answers only requests to `localhost`. See
 [Local and deployed](/docs/guides/alchemy#local-and-deployed).
 
+## variables
+
+```ts
+const vars = yield* RunmillAlchemy.variables(options);
+```
+
+What [`env`](#env) returns without the `RUNMILL` binding:
+`CF_VERSION_METADATA` and the variables `EnvOptions` describes. It is what
+an engine's `env()` returns, for a Worker that reads its props before any
+engine exists, such as one that builds its engine inside its construction
+effect because the tasks need services made from the Worker's bindings.
+
 ## engine
 
 ```ts

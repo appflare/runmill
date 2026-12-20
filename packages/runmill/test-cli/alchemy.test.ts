@@ -215,3 +215,10 @@ describe("the engine's Durable Object, through Alchemy's bridge", () => {
     expect(await res.text()).toBe("engine saw /admin/runmill/api/environment");
   });
 });
+
+describe("variables()", () => {
+  it("gives the variables env() gives, without the RUNMILL binding and without an engine", async () => {
+    const { env } = await plan(RunmillAlchemy.variables(), { dev: false });
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL_API_KEY"]);
+  });
+});

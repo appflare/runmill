@@ -51,6 +51,13 @@ export class Api extends Cloudflare.Worker<Api>()(
   })
 ) {}
 
+// The variables alone, before any engine exists: no RUNMILL binding.
+Effect.gen(function* () {
+  const vars: RunmillAlchemy.RunmillVariables = yield* RunmillAlchemy.variables({ environment: "staging" });
+  // @ts-expect-error variables() adds no Durable Object binding
+  vars.RUNMILL;
+});
+
 // @ts-expect-error a signing key is `true` or a secret, not a plain string
 RunmillAlchemy.env({ signingKey: "plain" });
 

@@ -118,7 +118,13 @@ export interface RunmillEnv extends RunmillVariables {
   RUNMILL: Cloudflare.DurableObjectLike;
 }
 
-const variables = (options: EnvOptions = {}) =>
+/**
+ * A Worker's Runmill variables, `CF_VERSION_METADATA` and what
+ * {@link EnvOptions} describes, without the `RUNMILL` binding: what an
+ * engine's `env()` returns, for a Worker that reads its props before any
+ * engine exists (one that builds its engine in its construction effect).
+ */
+export const variables = (options: EnvOptions = {}) =>
   Effect.gen(function* () {
     // Local when Alchemy will run the Worker locally: `alchemy dev`, and no
     // `remote()` around the stack or the scope this is called in. Not the
