@@ -20,13 +20,17 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **The dashboard keeps the API key in `sessionStorage`,** so it goes when
   the tab closes. A **Remember on this device** checkbox in the key prompt
   keeps it in `localStorage` instead, and a key an earlier version left in
-  `localStorage` still works as a remembered one. A rejected key is forgotten
-  in both, and **Sign out** in the command palette forgets it too.
+  `localStorage` still works as a remembered one. A key Runmill rejects is
+  forgotten in both (a `401` from middleware in front of the mount keeps it),
+  and **Sign out** in the command palette forgets it too.
 - `index.html` has no inline script or style left, and the handler marks the
   mount with `<meta name="runmill-base">` rather than `<base href>`, which
   `base-uri 'none'` forbids. Asset URLs in the page are absolute and carry the
   build's id, so a browser never pairs a new page with an older bundle it
-  cached.
+  cached. An asset fetched under its build's id is cached for a year; one
+  fetched under another build's id (a page from a newer version reaching an
+  older isolate mid-rollout) is not cached at all. The page itself is
+  `private, no-cache`.
 - A `401` no longer sets every poller on the page refetching in a loop while
   the key prompt is open.
 

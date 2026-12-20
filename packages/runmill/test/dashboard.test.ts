@@ -6,6 +6,7 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { DASHBOARD_ASSETS, DASHBOARD_BUILD } from "../src/dashboard/assets.gen";
+import { serveDashboard } from "../src/dashboard/serve";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -108,6 +109,35 @@ describe("security headers", () => {
     }
     res.webSocket!.accept();
     res.webSocket!.close();
+  });
+});
+
+describe("dashboard mount and caching", () => {
+  it("writes a custom basePath into the meta tag and asset URLs, escaped", async () => {
+    const page = serveDashboard("/runs/x", "/ops/run\"mill");
+    const html = await page!.text();
+    expect(html).toContain('<meta name="runmill-base" content="/ops/run&quot;mill/">');
+    expect(html).toContain(`src="/ops/run&quot;mill/assets/index.js?v=${DASHBOARD_BUILD}"`);
+    expect(html).toContain(`src="/ops/run&quot;mill/theme.js?v=${DASHBOARD_BUILD}"`);
+    expect(page!.headers.get("Cache-Control")).toBe("private, no-cache");
+  });
+
+  it("caches an asset for long only under the URL of this build", () => {
+    const cache = (v?: string | null) => serveDashboard("/assets/index.js", "/admin/runmill", v)!.headers.get("Cache-Control");
+    expect(cache(DASHBOARD_BUILD)).toBe("public, max-age=31536000, immutable");
+    expect(serveDashboard("/theme.js", "/admin/runmill", DASHBOARD_BUILD)!.headers.get("Cache-Control")).toBe(
+      "public, max-age=31536000, immutable"
+    );
+    // A page from another build reached this isolate: never cache that answer.
+    expect(cache("some-other-build")).toBe("no-store");
+    expect(cache(null)).toBe("no-cache");
+  });
+
+  it("sends the security headers on a 404", async () => {
+    const res = await SELF.fetch("https://app/admin/runmill/api/definitely-not-a-route", { headers: admin });
+    expect(res.status).toBe(404);
+    expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(res.headers.get("X-Frame-Options")).toBe("DENY");
   });
 });
 

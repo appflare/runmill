@@ -1745,7 +1745,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     // Everything else under the mount is the dashboard SPA (GET only).
     if (opts.dashboard !== false && req.method === "GET") {
-      const page = serveDashboard(rest, basePath);
+      const page = serveDashboard(rest, basePath, url.searchParams.get("v"));
       if (page) return page;
     }
 

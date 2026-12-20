@@ -468,6 +468,7 @@ export function setApiKey(key: string, opts: { remember?: boolean } = {}): void 
 function forgetKey(): void {
   sessionStorage.removeItem(KEY_STORAGE);
   localStorage.removeItem(KEY_STORAGE);
+  scopedTokens.clear();
 }
 
 // Authentication state consumed through useSyncExternalStore.
@@ -535,9 +536,13 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (res.status === 401) {
+    // Only Runmill's own 401 rejects the key. Middleware in front of the
+    // mount (an expired app session, say) can answer 401 too, and that says
+    // nothing about the key.
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
     // A 401 for a key entered since this request left says nothing about it.
     if (key === getApiKey()) {
-      if (key !== undefined) forgetKey();
+      if (key !== undefined && body.error === "unauthorized") forgetKey();
       const rejected = key !== undefined || authState.rejected;
       // Only a change is announced: every poller refetches on one, and each
       // refetch would 401 again.

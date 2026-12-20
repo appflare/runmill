@@ -478,8 +478,9 @@ it as a Bearer token. After a `401`, the dashboard asks for the key and retries
 with it. It keeps the key in `sessionStorage`, so the key lasts until the tab
 closes. Ticking **Remember on this device** keeps it in `localStorage`
 instead, until you sign out. A key an earlier version stored in `localStorage`
-counts as remembered. When the server rejects the key, the dashboard forgets
-it in both places and asks again. **Sign out** in the command palette forgets
+counts as remembered. When Runmill rejects the key, the dashboard forgets it
+in both places and asks again. A `401` from middleware in front of the mount
+asks again but keeps the key. **Sign out** in the command palette forgets
 it as well.
 
 A WebSocket upgrade carries its credential in the query string, where the admin
