@@ -27,6 +27,9 @@ import {
 } from "@runmill/engine";
 import { appControl, appEcho, appHandler, appParent, digests, receipts, trigSeen } from "./fixtures/worker";
 import { fx } from "./fixtures/effect";
+import { task } from "../src/index";
+import { createServeHandler } from "../src/serve/index";
+import { connect } from "../src/runner";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -434,5 +437,14 @@ describe("an app registered with the engine", () => {
     const res = await api("/api/tasks/no-such-task/trigger", { method: "POST", body: "{}" });
     expect(res.status).toBe(404);
     void appParent;
+  });
+});
+
+describe("an app's tasks", () => {
+  it("refuse their own retention, which the engine Worker would not apply, as the app is set up", () => {
+    const t = task({ id: "app-retained", retention: { completedRuns: "1h" }, run: () => null });
+    const refused = /task "app-retained": retention is not supported on a task an app serves/;
+    expect(() => createServeHandler({ tasks: [t] })).toThrow(refused);
+    expect(() => connect({ tasks: [t] })).toThrow(refused);
   });
 });

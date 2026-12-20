@@ -168,6 +168,7 @@ export {
   type Bound,
   type ProvidableTask,
   type Provided,
+  type Retention,
   type ScheduleDef,
   type ServicesOf,
   type TaskDef,

@@ -37,6 +37,8 @@ export const sendReceipt = task({
 
 export const doomed = task({
   id: "doomed",
+  // Its own failed-run period; its completed runs (it has none) would use the global one.
+  retention: { failedRuns: "2h" },
   run: async (_payload: { key: string }) => {
     throw new AbortRunError("always fails");
   },
@@ -166,6 +168,8 @@ export const heartbeatSchedules = new Map<string, ScheduleInfo | undefined>();
 export const heartbeat = schedule({
   id: "heartbeat",
   every: "15m",
+  // A frequent schedule's ticks need not be kept the default 14 days.
+  retention: { completedRuns: "1h" },
   // Without `enabled`, recurrence runs in every environment.
   run: async ({ scheduledAt }, ctx) => {
     ticks.push(scheduledAt.toISOString());

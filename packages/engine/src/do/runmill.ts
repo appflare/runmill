@@ -330,8 +330,34 @@ export interface TaskDefinition<P = never, Env = unknown> {
   /** Queue this task dispatches through; defaults to a per-task queue. */
   queue?: string;
   retry?: RetryOptions;
+  /**
+   * How long this task's finished runs are kept, overriding the engine's
+   * `retention` for each period it gives. Canceled runs use `completedRuns`.
+   * Read when a run settles, from the registry of the code that settles it.
+   */
+  retention?: TaskRetention;
   run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;
 }
+
+/**
+ * A task's own retention periods (see `TaskDefinition.retention`). Each is at
+ * least `MIN_TASK_RETENTION_MS`.
+ */
+export interface TaskRetention {
+  completedRuns?: DurationInput;
+  failedRuns?: DurationInput;
+}
+
+/**
+ * The shortest period a task may keep its runs for: ten minutes. Deletion
+ * checks only the deletion time, not whether the run still owes a terminal
+ * duty, and a duty that keeps failing is retried on `RUN_RETRY_BACKOFF_MS`,
+ * whose top rung is five minutes. A replay repeated after a reset also relies
+ * on the run still existing (see `deriveBulkReplayRunId`). Ten minutes keeps a
+ * run through two top-rung retries. The engine-wide `retention` has no floor,
+ * as before.
+ */
+const MIN_TASK_RETENTION_MS = 10 * 60_000;
 
 // Registry lookups cannot preserve each task's narrower payload type, so this
 // internal map accepts any task definition.
@@ -2798,6 +2824,35 @@ export function defineRunmill<Env = unknown>(
     failedMs: parseDuration(opts.retention?.failedRuns ?? "60d"),
     archiveTo: opts.retention?.archiveTo,
   };
+  // Each task's own periods, parsed once here so a bad one fails at startup
+  // as a bad global one does. Sized by the registry, not by load.
+  const taskRetention = new Map<string, { completedMs?: number; failedMs?: number }>();
+  for (const [taskId, task] of Object.entries(registry)) {
+    const own = task.retention;
+    if (own === undefined) continue;
+    if (typeof own !== "object" || own === null || Array.isArray(own)) {
+      throw new EngineError(
+        `task "${taskId}": retention must be an object such as { completedRuns: "1h" } (got ${JSON.stringify(own)})`
+      );
+    }
+    const period = (key: "completedRuns" | "failedRuns"): number | undefined => {
+      const input = own[key];
+      if (input === undefined) return undefined;
+      let ms: number;
+      try {
+        ms = parseDuration(input);
+      } catch (err) {
+        throw new EngineError(`task "${taskId}": retention.${key}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (ms < MIN_TASK_RETENTION_MS) {
+        throw new EngineError(
+          `task "${taskId}": retention.${key} is ${JSON.stringify(input)}, below the 10 minute floor for a task's own retention`
+        );
+      }
+      return ms;
+    };
+    taskRetention.set(taskId, { completedMs: period("completedRuns"), failedMs: period("failedRuns") });
+  }
   const cancelRecordTtlMs =
     opts.retention?.cancelRecords === undefined
       ? DEFAULT_CANCEL_RECORD_TTL_MS
@@ -4297,7 +4352,7 @@ export function defineRunmill<Env = unknown>(
               a: 0,
             }
           : undefined,
-        pruneAt: canceled ? (cancelRecord.pruneAt ?? Date.now() + this.#retentionMs("canceled")) : undefined,
+        pruneAt: canceled ? (cancelRecord.pruneAt ?? Date.now() + this.#retentionMs("canceled", startOpts.taskId)) : undefined,
         canceledBy: cancelRecord?.by,
         indexState,
         ...first?.fields,
@@ -6047,7 +6102,8 @@ export function defineRunmill<Env = unknown>(
         rawDuties !== undefined ? { p: inlineOnlyIndex || inlineIndexAndFinish ? [] : rawDuties, a: 0 } : undefined;
       const pruneAt =
         terminal && before
-          ? (before.pruneAt ?? Date.now() + this.#retentionMs(fields.status as "completed" | "failed" | "canceled"))
+          ? (before.pruneAt ??
+              Date.now() + this.#retentionMs(fields.status as "completed" | "failed" | "canceled", before.taskId))
           : before?.pruneAt;
       // The pass this settles, as the latest settled. Read with the row
       // above and written in the same synchronous step, so nothing can have
@@ -6502,7 +6558,7 @@ export function defineRunmill<Env = unknown>(
       if (record.p.length === 0) return false;
       const status = run.status as "completed" | "failed" | "canceled";
       // Retention starts with the first pass; a later one keeps its time.
-      const pruneAt = run.pruneAt ?? Date.now() + this.#retentionMs(status);
+      const pruneAt = run.pruneAt ?? Date.now() + this.#retentionMs(status, run.taskId);
       const piggybackIndex =
         record.p.includes("finish") && record.p.includes("index") && this.#queueStub() !== undefined && !this.#wiping;
       // Arm the retry alarm before running duties unless this is the first pass
@@ -6641,17 +6697,24 @@ export function defineRunmill<Env = unknown>(
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return;
       if (run.pruneAt === undefined) {
-        const at = Date.now() + this.#retentionMs(run.status as "completed" | "failed" | "canceled");
+        const at = Date.now() + this.#retentionMs(run.status as "completed" | "failed" | "canceled", run.taskId);
         this.#patchRun({ pruneAt: at });
       }
       // Retention is driven by the index shard's single hourly alarm rather
       // than one alarm per run DO.
     }
 
-    /** How long a run that settled as `status` is kept. */
-    #retentionMs(status: "completed" | "failed" | "canceled"): number {
+    /**
+     * How long a run of `taskId` that settled as `status` is kept: the task's
+     * own period when this Worker registers the task and gives one, else the
+     * engine's. A task served by an app, or one a deploy removed, uses the
+     * engine's.
+     */
+    #retentionMs(status: "completed" | "failed" | "canceled", taskId: string): number {
+      const own = taskRetention.get(taskId);
       // Canceled runs expire on the completed-run period.
-      return status === "failed" ? retention.failedMs : retention.completedMs;
+      if (status === "failed") return own?.failedMs ?? retention.failedMs;
+      return own?.completedMs ?? retention.completedMs;
     }
 
     /**

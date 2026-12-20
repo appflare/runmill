@@ -231,6 +231,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
       id: handle.id,
       queue: handle.def.queue !== undefined ? queueNameOf(handle.def.queue, handle.id) : undefined,
       retry: handle.def.retry,
+      retention: handle.def.retention,
       // Task handles read this context when `triggerAndWait` omits a context argument.
       run: (payload, ctx) => runTaskBody(ctx, payload, run),
     };

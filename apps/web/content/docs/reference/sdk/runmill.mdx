@@ -93,6 +93,7 @@ await signup.trigger({ email: "a@b.c" }); // plan optional at the trigger
 | `id` | `Id extends string` | required | Unique task id. `createRunmill` throws `EngineError` on duplicates. |
 | `queue` | `QueueInput` | the task id | Queue used to dispatch the task. Pass a `queue()` handle, a name, or an inline `{ concurrency }` object for the task's own queue. |
 | `retry` | `RetryOptions` | engine default | Task-level retry settings. Each step and the task body receive separate retry budgets. |
+| `retention` | `TaskRetention`: `{ completedRuns?: DurationInput; failedRuns?: DurationInput }` | `createRunmill`'s `retention` | How long this task's finished runs are kept. Each period given overrides the global one for this task; canceled runs use `completedRuns`. Each period is at least 10 minutes; an invalid or shorter one makes `createRunmill` throw. Not supported on a task an app serves: `serve` and `connect` throw. See [Retention](/docs/guides/retention#per-task-retention). |
 | `schema` | `StandardSchemaV1<any, P>` | none | Standard Schema v1 payload schema. Runmill validates every trigger and passes the parsed value to the task body. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | Function that decides whether the task accepts triggers in an environment. A disabled task remains registered. Triggering it throws `TaskDisabledError` unless the caller passes `{ force: true }`. |
 | `run` | `(payload: P, ctx: TaskContext) => O \| Promise<O>` | required | The task body. |
@@ -416,6 +417,7 @@ export const heartbeat = schedule({
 | `timezone` | `string` | UTC | Timezone for cron evaluation. |
 | `queue` | `string` | the id | Queue for the scheduled runs. |
 | `retry` | `RetryOptions` | engine default | Retry config for scheduled runs. |
+| `retention` | `TaskRetention` | `createRunmill`'s `retention` | How long the schedule's runs are kept, as on [`TaskDef`](#taskdef). |
 | `enabled` | `(env: EnvInfo) => boolean` | `() => true` | Controls recurrence during reconciliation. It does not block manual triggers. Use `(env) => env.isProduction` to restrict a schedule to production. |
 | `run` | `(payload: SchedulePayload, ctx: TaskContext) => O \| Promise<O>` | required | Task body. Each tick receives `{ scheduledAt }`, and `ctx.schedule` carries the tick and the one before it. |
 

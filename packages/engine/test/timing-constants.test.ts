@@ -28,6 +28,7 @@ const EXEMPT: Record<string, string> = {
   PRUNE_RETRY_MIN_MS: "retention, hours to days",
   PRUNE_RETRY_MAX_MS: "retention, hours to days",
   ARCHIVE_UNCONFIGURED_GRACE_MS: "retention grace, days",
+  MIN_TASK_RETENTION_MS: "validation floor on a task's retention, a data lifetime checked once at startup",
   ALERT_RETRY_BASE_MS: "alert delivery windows are user-facing",
   ALERT_RETRY_MAX_MS: "alert delivery windows are user-facing",
   ALERT_CONTROL_WINDOW_MS: "alert delivery windows are user-facing",

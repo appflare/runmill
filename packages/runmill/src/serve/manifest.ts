@@ -41,6 +41,23 @@ function retryBudget(retry: RetryOptions | undefined): RetryOptions | undefined 
   return Object.keys(budget).length > 0 ? budget : undefined;
 }
 
+/**
+ * Refuse a task that sets its own `retention`. An app's runs settle in the
+ * engine Worker, whose registry does not hold the app's tasks, so the period
+ * would be silently ignored. Called once where an app's tasks are collected
+ * (`createServeHandler`, `connect`), so the module fails as it loads.
+ */
+export function refuseAppRetention(handles: Array<TaskHandle<any, any>>): void {
+  for (const handle of handles) {
+    if (handle.def.retention !== undefined) {
+      throw new EngineError(
+        `task "${handle.id}": retention is not supported on a task an app serves; ` +
+          `its runs use the engine Worker's createRunmill({ retention })`
+      );
+    }
+  }
+}
+
 /** Whether the manifest of these handles depends on the engine's environment. */
 function hasGatedSchedule(handles: Array<TaskHandle<any, any>>): boolean {
   return handles.some((h) => h instanceof ScheduleHandle && h.scheduleDef.enabled !== undefined);

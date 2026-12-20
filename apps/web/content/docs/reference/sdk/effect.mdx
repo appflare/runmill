@@ -64,6 +64,7 @@ runs as soon as it is defined; to run its body, pass it through
 | `success` | `Schema<A>` | none | Output schema. The run stores the output's JSON form; `triggerAndWait`, `Run.result`, and batch outcomes decode it. |
 | `queue` | `QueueInput` | the task id | As in the core [`TaskDef`](/docs/reference/sdk/runmill#taskdef). |
 | `retry` | `RetryOptions<E>` | engine default | Task-level retry settings. A typed failure of the body is retried under it unless `while` or `until` refuses it, after the delay `delay` gives or the backoff. |
+| `retention` | `Retention`: `{ completedRuns?: DurationLike; failedRuns?: DurationLike }` | `createRunmill`'s `retention` | How long the task's finished runs are kept, as in the core `TaskDef`. Each period is at least 10 minutes. See [Retention](/docs/guides/retention#per-task-retention). |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | As in the core `TaskDef`. A refused trigger fails with `TaskDisabled`. |
 | `run` | `(payload: P) => Effect.Effect<A, E, R>` | required | The body. It runs from the top on every pass. |
 
@@ -168,6 +169,7 @@ Defines a schedule whose body is an Effect. `EffectSchedule` is an
 | `timezone` | `string` | UTC | IANA timezone for `cron`. |
 | `queue` | `string` | the schedule id | Queue the ticks run on. |
 | `retry` | `RetryOptions<E>` | engine default | Retry settings for each tick's run, as on `TaskDef`. |
+| `retention` | `Retention` | `createRunmill`'s `retention` | How long each tick's run is kept, as on `TaskDef`. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | Whether the schedule recurs in an environment. |
 | `success` | `Schema<A>` | none | Output schema. |
 | `run` | `(payload: SchedulePayload) => Effect.Effect<A, E, R>` | required | The body. It gets `{ scheduledAt: Date }`. |

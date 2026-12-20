@@ -28,8 +28,13 @@ export const heartbeat = schedule({
 
 Choose either `cron` or `every`. Runmill throws when a schedule has neither.
 `every` accepts values such as `"15m"`, `"2 hours"`, or
-`"1 day"`, as well as milliseconds. The `queue`, `retry`, and `enabled`
-options work as they do for tasks.
+`"1 day"`, as well as milliseconds. The `queue`, `retry`, `retention`, and
+`enabled` options work as they do for tasks.
+
+A frequent schedule adds up: one that ticks every minute starts 1,440 runs a
+day, kept 14 days by default. If most ticks have nothing to do, give the
+schedule a shorter `retention`, such as `{ completedRuns: "1h" }` (see
+[per-task retention](/docs/guides/retention#per-task-retention)).
 
 Register schedule handles in `createRunmill({ tasks: [...] })` with the task
 handles.

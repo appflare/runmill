@@ -10,6 +10,7 @@ export {
 export { ReservedIdempotencyKeyError } from "@runmill/engine";
 export type {
   TaskDef,
+  TaskRetention,
   TriggerOptions,
   TriggerAndWaitOptions,
   ChildOutcome,

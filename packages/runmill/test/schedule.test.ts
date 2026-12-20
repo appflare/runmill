@@ -6,7 +6,8 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { retryDOCall, setTestEnvOverride } from "@runmill/engine";
 import { reconcileSchedules, schedule } from "../src/index";
-import { heartbeat, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
+import { doomed, heartbeatSchedules, nightlyCleanup, spreadTicks, ticks } from "./fixtures/worker";
+import { isAbout, keptFor } from "./fixtures/retention";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -106,6 +107,30 @@ describe("schedules", () => {
       { env: testVars() }
     );
     expect(await run.result()).toBe("cleaned");
+  });
+});
+
+const HOUR = 3_600_000;
+
+describe("per-task retention", () => {
+  it("keeps a schedule's ticks for the schedule's own completedRuns", async () => {
+    await reconcileSchedules(testVars());
+    const before = new Set(heartbeatSchedules.keys());
+    await scheduleStub("heartbeat").advanceClock(16 * 60_000);
+    const deadline = Date.now() + 20_000;
+    let runId: string | undefined;
+    while ((runId = [...heartbeatSchedules.keys()].find((id) => !before.has(id))) === undefined) {
+      if (Date.now() > deadline) throw new Error("schedule never fired");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const kept = await keptFor(runId);
+    expect(isAbout(kept, HOUR), `kept for ${kept} ms`).toBe(true);
+  });
+
+  it("keeps a task's failed run for the task's own failedRuns", async () => {
+    const run = await doomed.trigger({ key: "retention" }, { env: testVars() });
+    const kept = await keptFor(run.runId);
+    expect(isAbout(kept, 2 * HOUR), `kept for ${kept} ms`).toBe(true);
   });
 });
 

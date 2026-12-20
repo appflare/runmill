@@ -21,7 +21,7 @@ import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig 
 import { withRunmill, runTaskBody } from "./context";
 import { passLinks, residentBudget } from "./serve/host";
 import { SDK_VERSION, type ServeOptions } from "./serve/index";
-import { buildManifest, collectTasks, registrationEnv } from "./serve/manifest";
+import { buildManifest, collectTasks, refuseAppRetention, registrationEnv } from "./serve/manifest";
 
 /** The little a runner needs from a WebSocket, so a test can supply one. */
 export interface RunnerSocket {
@@ -82,6 +82,7 @@ const RECONNECT_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 
 export function connect<Env = Record<string, unknown>>(opts: ConnectOptions<Env>): Runner {
   const handles = collectTasks(opts.tasks);
+  refuseAppRetention(handles);
   const byId = new Map(handles.map((h) => [h.id, h]));
   const instance = opts.instance ?? `runner-${crypto.randomUUID().slice(0, 8)}`;
   const capacity = Math.max(1, Math.floor(opts.capacity ?? 1));

@@ -773,6 +773,26 @@ export const registry: TaskRegistry = {
     run: async (payload: { scheduledAt: Date }) => payload.scheduledAt.toISOString(),
   },
 
+  /** Keeps its completed and canceled runs for an hour, its failed ones on the global period. */
+  "retain-short": {
+    id: "retain-short",
+    retention: { completedRuns: "1h" },
+    run: async (payload: { fail?: boolean; park?: boolean }, { wait }: TaskContext) => {
+      if (payload.park) await wait.for("1h");
+      if (payload.fail) throw new AbortRunError("retain-short failed");
+      return "ok";
+    },
+  },
+
+  /** Keeps its failed runs for two hours, its completed ones on the global period. */
+  "retain-failed": {
+    id: "retain-failed",
+    retention: { failedRuns: "2h" },
+    run: async () => {
+      throw new AbortRunError("retain-failed failed");
+    },
+  },
+
   /** Fail immediately to add a row to failed-run listings. */
   boom: {
     id: "boom",

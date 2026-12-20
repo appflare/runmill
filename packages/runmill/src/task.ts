@@ -16,6 +16,7 @@ import { type RunId,
   type RetryOptions,
   type RunSnapshot,
   type TaskContext,
+  type TaskRetention,
   type TriggeredChild,
   engineWorkOf,
   engineLinkOf,
@@ -54,6 +55,14 @@ export interface TaskDef<P, O, Id extends string = string> {
   queue?: QueueInput;
   retry?: RetryOptions;
   /**
+   * How long this task's finished runs are kept, overriding
+   * `createRunmill({ retention })` for each period given. Canceled runs use
+   * `completedRuns`. A run takes the period when it finishes, so a change
+   * applies to runs that finish after its deploy. Each period is at least 10
+   * minutes. Not supported on a task an app serves.
+   */
+  retention?: TaskRetention;
+  /**
    * Standard Schema v1 payload validator, such as Zod, Valibot, or ArkType.
    * Runmill validates every trigger and passes the parsed output to `run`.
    */
@@ -65,6 +74,8 @@ export interface TaskDef<P, O, Id extends string = string> {
   enabled?: (env: EnvInfo) => boolean;
   run: (payload: P, ctx: TaskContext) => O | Promise<O>;
 }
+
+export type { TaskRetention };
 
 export class PayloadValidationError extends Error {
   override readonly name = "PayloadValidationError";

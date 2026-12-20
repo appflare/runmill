@@ -461,9 +461,28 @@ export const nightlyReport = Runmill.schedule({
 ```
 
 `Runmill.schedule` takes the core [schedule](/docs/concepts/schedules) options
-(`cron` or `every`, `timezone`, `queue`, `retry`, `enabled`) and an optional
-`success` schema. The body gets the tick, `{ scheduledAt: Date }`. Pass the
-schedule through `provide` like any task.
+(`cron` or `every`, `timezone`, `queue`, `retry`, `retention`, `enabled`) and
+an optional `success` schema. The body gets the tick, `{ scheduledAt: Date }`.
+Pass the schedule through `provide` like any task.
+
+Both take `retention: { completedRuns?, failedRuns? }`, which overrides
+`createRunmill`'s `retention` for that task's runs, as on the core
+[task](/docs/guides/retention#per-task-retention). A period is any duration
+`Runmill.sleep` takes, such as `"1 hour"` or `Duration.hours(1)`, and at least
+10 minutes. A minute-by-minute dispatcher can keep its ticks for an hour:
+
+```ts
+export const dispatchOwed = Runmill.schedule({
+  id: "dispatch-owed",
+  every: "1 minute",
+  retention: { completedRuns: "1 hour", failedRuns: "7 days" },
+  run: () => dispatchOwedRows,
+});
+```
+
+Under `RunmillAlchemy.engine` it applies as it does anywhere: the engine Worker
+runs `createRunmill` with the handles `provide` returns. A task an app serves
+(through `serve` or `connect`) cannot set it.
 
 ## Runs, schedules and the rest from your code
 

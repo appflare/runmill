@@ -338,5 +338,9 @@ from running a step twice.
   schedule's `enabled` predicate decided from the preview's own variables.
 - `batch.trigger` from inside an app pass is supported; `batch.trigger` from
   app code outside a task is not yet.
+- A task an app serves cannot set its own `retention`: its runs settle in the
+  engine Worker, which does not register the app's tasks and keeps them for
+  its own `createRunmill({ retention })`. `serve` and `connect` throw at module
+  load when a task sets it.
 - An app pass carries its memo snapshot in the request. Keep step results
   under a few hundred kilobytes each, which is the advice for any step.

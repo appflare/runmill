@@ -259,6 +259,7 @@ export {
 } from "./do/model";
 export type {
   TaskDefinition,
+  TaskRetention,
   TaskRegistry,
   QueueConfig,
   RunmillOptions,
