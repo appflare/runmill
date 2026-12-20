@@ -42,7 +42,7 @@ export class RetryAfterError extends Error {
  * the memo.
  */
 export class StepError extends Error {
-  override readonly name = "StepError";
+  override readonly name: string = "StepError";
   readonly stepId: string;
   readonly attempts: number;
 
@@ -51,6 +51,28 @@ export class StepError extends Error {
     super(`step "${stepId}" failed after ${attempts} attempt(s): ${msg}`, { cause });
     this.stepId = stepId;
     this.attempts = attempts;
+  }
+}
+
+/**
+ * Thrown into the task body by a `once` step whose attempt started but never
+ * stored an outcome: the pass running it was cut off (the isolate died, the
+ * object was evicted, the pass ended) while the callback ran. The callback
+ * may or may not have taken effect, so the engine does not run it again, and
+ * no retry runs another attempt. Every later pass gets the same error.
+ *
+ * A `StepError`, so an uncaught one fails the run without a body retry, and
+ * a `catch` for `StepError` sees it too; test for this class first to tell
+ * it apart. `attempt` is the attempt whose outcome is unknown.
+ */
+export class StepOutcomeUnknown extends StepError {
+  override readonly name: string = "StepOutcomeUnknown";
+  readonly attempt: number;
+
+  constructor(stepId: string, attempt: number) {
+    super(stepId, new Error(`attempt ${attempt} started and stored no outcome`), attempt);
+    this.message = `step "${stepId}" attempt ${attempt} started and stored no outcome, so it was not run again`;
+    this.attempt = attempt;
   }
 }
 

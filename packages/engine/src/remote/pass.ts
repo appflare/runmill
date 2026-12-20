@@ -8,6 +8,7 @@
  * code, so what the engine has recorded is always a prefix of what ran. The
  * outcome is the last frame; the stream closes after it.
  */
+import { EngineError } from "../errors";
 import { executeReplay } from "../replay/executor";
 import type {
   MemoEntry,
@@ -22,6 +23,12 @@ import { encodeFrame, type PassBegin, type PassFrame, type WaitPollResult } from
 import { appCodeVersion } from "../version";
 
 export interface PassHost {
+  /**
+   * Store a `once` step's start in the engine and resolve once it is
+   * committed there (see `ReplayOptions.commitStart`). A host without it
+   * fails a `once` step with an `EngineError` rather than run it unrecorded.
+   */
+  commitStart?: ReplayOptions["commitStart"];
   spawnChildren?: ReplayOptions["spawnChildren"];
   createBatch?: ReplayOptions["createBatch"];
   readBatchOutcomes?: ReplayOptions["readBatchOutcomes"];
@@ -111,6 +118,10 @@ class FrameMemoStore implements MemoStore {
   }
   put(entry: MemoEntry): void {
     this.#entries.set(entry.key, { ...entry });
+    // A `once` step's start goes to the engine by `commitStart`, which waits
+    // for it to be stored. As a frame too, it could land after an app died
+    // before the callback ran, and read as an attempt whose outcome is unknown.
+    if (entry.startedAt !== undefined && entry.status === "pending") return;
     this.emit({ t: "step", entry: { ...entry }, at: this.now() });
   }
 }
@@ -279,6 +290,9 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
           }
           return "run";
         },
+        commitStart:
+          opts.host?.commitStart ??
+          (() => Promise.reject(new EngineError("this app's host cannot store a step's start, so a once step cannot run"))),
         spawnChildren: opts.host?.spawnChildren,
         createBatch: opts.host?.createBatch,
         readBatchOutcomes: opts.host?.readBatchOutcomes,

@@ -7395,6 +7395,9 @@ export function defineRunmill<Env = unknown>(
         warn: (m) => console.warn(`[runmill] run ${run.id}: ${m}`),
         injectStepFailure: (stepId, attempt) =>
           stepFailureInjector()?.({ env: who.env, taskId: run.taskId, runId: run.id, stepId, attempt }),
+        // A `once` step's start is put synchronously; its callback waits
+        // until the write is committed.
+        commitStart: () => this.ctx.storage.sync(),
         emitLog: (level, message, dataJson) => this.#logSink(pass, level, message, dataJson),
         emitSpan: (span) => spans.log.event(spans, span),
         metadataOp: (op, key, valueJson) => this.#metadataSink(op, key, valueJson),
@@ -8810,6 +8813,28 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       const run = this.#checkTicket(args.pass, args.ticket);
       await this.#spawnChildren(run, args.items);
+    }
+
+    /**
+     * A `once` step's start from an app pass, which runs the callback only
+     * after this answers: the answer leaves once the write is committed. The
+     * entry also reaches this object in no frame (see `FrameMemoStore`). A
+     * start for an entry already settled here is dropped, as a stale pending
+     * frame is.
+     */
+    async passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void> {
+      this.#assertRole("run", "passStartStep");
+      this.#ensure();
+      this.#checkTicket(args.pass, args.ticket);
+      const entry = args.entry;
+      if (entry.kind !== "step" || entry.status !== "pending" || typeof entry.startedAt !== "number") {
+        throw new EngineError("passStartStep takes a pending step entry with its start");
+      }
+      const memo = this.#memo(this.#appSpans(args.pass, this.#sessionRow(args.pass)!.attempt));
+      const current = memo.status(entry.key);
+      if (current !== undefined && current !== "pending") return;
+      memo.put({ ...entry, result: undefined, error: entry.error === undefined ? undefined : boundError(entry.error) });
+      await this.ctx.storage.sync();
     }
 
     /** `batchTriggerAndWait` and `batchTrigger` from an app pass. */

@@ -1,5 +1,13 @@
 import superjson from "superjson";
-import { AbortRunError, EngineError, NonRetryableError, RetryAfterError, StepError, WaitpointTimeoutError } from "../errors";
+import {
+  AbortRunError,
+  EngineError,
+  NonRetryableError,
+  RetryAfterError,
+  StepError,
+  StepOutcomeUnknown,
+  WaitpointTimeoutError,
+} from "../errors";
 import { parseDuration, type DurationInput } from "../duration";
 import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
@@ -581,8 +589,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       status: "running",
       ...patch,
     });
-    emitSpan(stepSpan({}));
     try {
+      if (stepOpts.once) {
+        // The start is stored, and durable, before the callback runs. It is
+        // written before the span opens: a step's memo write closes the span
+        // of the execution it settles, and this one settles nothing.
+        entry.startedAt = startedAt;
+        persist(entry);
+        await opts.commitStart?.(entry);
+        // Another branch ended the pass meanwhile. The callback has not run,
+        // but the start is stored, so the next pass reads it as unknown.
+        if (closed || done) return never();
+      }
+      emitSpan(stepSpan({}));
       const injected = opts.injectStepFailure?.(entry.id, entry.attempts);
       if (injected) throw injected;
       const step: StepContext = { attempt: entry.attempts };
@@ -599,6 +618,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       entry.result = spilled === undefined ? result : await spilled;
       entry.error = undefined;
       entry.resumeAt = undefined;
+      entry.startedAt = undefined;
       persist(entry);
       emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
       // The body gets what every later pass gets, the value read back from
@@ -614,6 +634,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
         return never();
       }
+      entry.startedAt = undefined;
       if (err instanceof AbortRunError) {
         entry.status = "failed";
         entry.aborted = true;
@@ -625,6 +646,13 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       if (err instanceof EngineError) {
         emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
         throw err;
+      }
+      if (stepOpts.once && err instanceof StepOutcomeUnknown) {
+        // The callback says it cannot tell whether it took effect (the
+        // Effect adapter does for an attempt past its timeout): stored as a
+        // cut-off attempt is, and never retried.
+        entry.startedAt = startedAt;
+        return outcomeUnknown(entry);
       }
       const delay = retryDelay(
         resolveRetry(taskRetry, stepOpts.retry),
@@ -650,6 +678,33 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     } finally {
       executing = null;
     }
+  }
+
+  /**
+   * Fail a `once` step whose attempt `entry.attempts` started and stored no
+   * outcome, with `StepOutcomeUnknown`. A pending entry is settled as failed
+   * first, keeping `startedAt`, so every later pass reads the same outcome
+   * without writing; the span of the attempt closes here, from its start.
+   */
+  function outcomeUnknown(entry: MemoEntry): Promise<never> {
+    const err = new StepOutcomeUnknown(entry.id, entry.attempts);
+    if (entry.status === "pending") {
+      const span: SpanEvent = {
+        key: entry.key,
+        kind: "step",
+        name: entry.id,
+        execution: entry.attempts,
+        startedAt: entry.startedAt ?? now(),
+        status: "running",
+      };
+      emitSpan(span);
+      entry.status = "failed";
+      entry.error = serializeError(err);
+      entry.resumeAt = undefined;
+      persist(entry);
+      emitSpan({ ...span, endedAt: now(), status: "failed", error: entry.error });
+    }
+    return Promise.reject(err);
   }
 
   function stepDo(id: string, optsOrFn: unknown, maybeFn?: unknown): Promise<unknown> {
@@ -681,6 +736,11 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     const existing = entries.get(key);
     if (existing) {
       checkDrift(existing, mySeq);
+      // A `once` attempt started and stored no outcome. Read whatever the
+      // step's options are now: the start was stored by code that asked.
+      if (existing.startedAt !== undefined && existing.status !== "completed") {
+        return outcomeUnknown(existing);
+      }
       if (existing.status === "completed") {
         return Promise.resolve(superjson.parse(existing.result!));
       }

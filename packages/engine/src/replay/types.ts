@@ -47,6 +47,13 @@ export interface MemoEntry {
   tokenId?: string;
   /** Whether `AbortRunError` stopped retries for this entry. */
   aborted?: boolean;
+  /**
+   * Set only on a `once` step: when attempt `attempts` started. Stored before
+   * the callback runs and cleared when the attempt's outcome is stored, so a
+   * pending entry that still has it is an attempt that was cut off. A failed
+   * entry that has it ended that way (`StepOutcomeUnknown`).
+   */
+  startedAt?: number;
   createdAt: number;
   /**
    * The run's body attempt count when the entry was created: how many times
@@ -138,6 +145,18 @@ export interface ResolvedRetry {
 
 export interface StepOptions {
   retry?: RetryOptions;
+  /**
+   * Run each attempt at most once. Before the callback runs, the engine
+   * stores that the attempt started, and the callback begins only once that
+   * write is durable. A pass that finds an attempt started with no outcome
+   * stored (the pass running it was cut off) fails the step with
+   * `StepOutcomeUnknown` instead of running the callback again, and no retry
+   * runs another attempt. An attempt whose callback threw is stored as
+   * usual, so `retry` may still run the next attempt: set
+   * `retry: { maxAttempts: 1 }` for a call that must not run again even
+   * after a failure it reported. Costs one more storage write per attempt.
+   */
+  once?: boolean;
 }
 
 /** Attempt information passed to a step callback. */
@@ -618,6 +637,15 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
    * attempt as if the step callback threw it.
    */
   injectStepFailure?: (stepId: string, attempt: number) => Error | undefined;
+  /**
+   * Host hook awaited after a `once` step's start is put in the store and
+   * before its callback runs. It settles once that write is durable: a
+   * Durable Object waits for its storage to commit, and an app pass sends
+   * the entry to the engine and waits for the answer. Without it, `put` is
+   * taken to be durable when it returns. A rejection fails the attempt
+   * before its callback ran, like a thrown error (an `EngineError` as it is).
+   */
+  commitStart?: (entry: MemoEntry) => Promise<void>;
   /**
    * Host hook asked before a step that is about to execute. `detach` ends
    * the pass with a zero-length suspension instead of starting the step, for
