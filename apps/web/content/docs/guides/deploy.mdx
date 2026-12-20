@@ -273,18 +273,24 @@ refusals during a gradual deployment, and for a few minutes after any
 deploy: Cloudflare
 [defers Durable Object code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/),
 so an active object keeps its old code until it hibernates or `max_delay`
-passes (300 seconds by default). A later isolate reconciles again. To keep
-trying sooner, check `refused` and call it again later. After a rollback,
+passes (300 seconds by default). The call below tries again a minute after a
+refusal or a failure, until every schedule is applied. After a rollback,
 isolates that already reconciled do not run it again; fresh isolates do.
 
 ```ts
-let reconciled = false;
+// When this isolate may next try; Infinity once every schedule is applied.
+let nextReconcile = 0;
 
 export default {
   async fetch(req: Request, env: unknown, ctx: ExecutionContext) {
-    if (!reconciled) {
-      reconciled = true;
-      ctx.waitUntil(reconcileSchedules(env));
+    if (Date.now() >= nextReconcile) {
+      nextReconcile = Infinity; // one try at a time
+      ctx.waitUntil(
+        reconcileSchedules(env).then(
+          (r) => { nextReconcile = r.refused.length > 0 ? Date.now() + 60_000 : Infinity; },
+          () => { nextReconcile = Date.now() + 60_000; }
+        )
+      );
     }
     return withRunmill(env, ctx, () => /* ... */);
   },

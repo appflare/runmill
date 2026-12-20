@@ -298,11 +298,20 @@ export function engine(config: EngineConfig): RunmillEngine {
   // that can wait for it. Nothing else calls reconcileSchedules for this engine.
   // `run` numbers each reconcile, so one taken as abandoned that settles
   // after all cannot clear the flag of the one that replaced it.
-  const arming = { done: false, runningSince: 0, run: 0, failures: 0, retryAt: 0, warnedNoWaitUntil: false };
+  const arming = {
+    done: false,
+    runningSince: 0,
+    run: 0,
+    failures: 0,
+    retryAt: 0,
+    warnedNoWaitUntil: false,
+    warnedRefused: false,
+  };
   const armSchedules = Effect.gen(function* () {
     const { env: workerEnv, waitUntil } = yield* Bindings;
     const now = Date.now();
-    if (arming.done || now - arming.runningSince < RECONCILE_ABANDONED_MS || now < arming.retryAt) return;
+    const running = arming.runningSince !== 0 && now - arming.runningSince < RECONCILE_ABANDONED_MS;
+    if (arming.done || running || now < arming.retryAt) return;
     if (waitUntil === undefined) {
       if (!arming.warnedNoWaitUntil) {
         arming.warnedNoWaitUntil = true;
@@ -328,7 +337,17 @@ export function engine(config: EngineConfig): RunmillEngine {
             } else if (run === arming.run) {
               // Their objects run another Worker version. Once they move to
               // this one, a later try arms them.
-              console.info(`[runmill] trying the refused schedules again on a request in ${retryLater() / 1000}s`);
+              const wait = retryLater();
+              if (wait >= RECONCILE_MAX_BACKOFF_MS && !arming.warnedRefused) {
+                // Past any default deferred code update or rollout step.
+                arming.warnedRefused = true;
+                console.warn(
+                  `[runmill] schedule objects still refuse this Worker version (${refused.length}); ` +
+                    "the Worker that reconciles must host the Runmill class, and a raised max_delay delays this too"
+                );
+              } else {
+                console.info(`[runmill] trying the refused schedules again on a request in ${wait / 1000}s`);
+              }
             }
           },
           (err: unknown) => {

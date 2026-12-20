@@ -100,13 +100,19 @@ The operation is idempotent, so call it once when a Worker isolate starts:
 ```ts
 import { reconcileSchedules, withRunmill } from "runmill";
 
-let reconciled = false;
+// When this isolate may next try; Infinity once every schedule is applied.
+let nextReconcile = 0;
 
 export default {
   async fetch(req: Request, env: unknown, ctx: ExecutionContext) {
-    if (!reconciled) {
-      reconciled = true;
-      ctx.waitUntil(reconcileSchedules(env)); // once per isolate, idempotent
+    if (Date.now() >= nextReconcile) {
+      nextReconcile = Infinity; // one try at a time; idempotent
+      ctx.waitUntil(
+        reconcileSchedules(env).then(
+          (r) => { nextReconcile = r.refused.length > 0 ? Date.now() + 60_000 : Infinity; },
+          () => { nextReconcile = Date.now() + 60_000; }
+        )
+      );
     }
     return withRunmill(env, ctx, () => handle(req));
   },

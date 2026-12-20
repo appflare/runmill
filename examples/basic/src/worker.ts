@@ -199,15 +199,21 @@ export const Runmill = createRunmill({
 
 const runmillApi = createRunmillHandler();
 
-// The first request in each isolate reconciles schedules. Reconciliation is
-// idempotent.
-let reconciled = false;
+// The first request in each isolate reconciles schedules, and tries again a
+// minute after a refusal (an object still on another Worker version) or a
+// failure. Reconciliation is idempotent.
+let nextReconcile = 0;
 
 export default {
   async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
-    if (!reconciled) {
-      reconciled = true;
-      ctx.waitUntil(reconcileSchedules(env));
+    if (Date.now() >= nextReconcile) {
+      nextReconcile = Infinity;
+      ctx.waitUntil(
+        reconcileSchedules(env).then(
+          (r) => { nextReconcile = r.refused.length > 0 ? Date.now() + 60_000 : Infinity; },
+          () => { nextReconcile = Date.now() + 60_000; }
+        )
+      );
     }
     return withRunmill(env, ctx, async () => {
       const handled = await runmillApi(req, env);
