@@ -46,7 +46,11 @@ dashboard would notice. Internal fixes that change no answer are left out.
   predicate, and the engine sends it as `x-runmill-env` when it fetches a
   manifest. A schedule without `enabled` is armed as before, and its manifest
   is unchanged. `ServeHandler.manifest` takes an optional engine environment
-  name.
+  name. Upgrade the engine before the app: an engine from before this change
+  arms a refused schedule anyway, and after it upgrades, the same manifest
+  counts as unchanged and is not applied again. A new deployment of the app
+  applies it (for a connected runner, a restart with a new
+  `RUNMILL_DEPLOYMENT_ID`).
 - **A schedule object takes settings only from code on the Worker version
   it runs.** `reconcileSchedules()` sends the Worker's version id when it
   has `CF_VERSION_METADATA` (or the binding `versionBinding` names), and an

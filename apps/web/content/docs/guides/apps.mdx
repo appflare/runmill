@@ -334,7 +334,8 @@ from running a step twice.
 
 - One engine deployment serves one environment. A Vercel preview registers into
   the environment of the engine it points at; per-branch environments are not
-  derived yet.
+  derived yet. Its registration replaces production's, including what a
+  schedule's `enabled` predicate decided from the preview's own variables.
 - `batch.trigger` from inside an app pass is supported; `batch.trigger` from
   app code outside a task is not yet.
 - An app pass carries its memo snapshot in the request. Keep step results

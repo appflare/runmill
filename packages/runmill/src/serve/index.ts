@@ -175,8 +175,9 @@ export function createServeHandler<Env = Record<string, unknown>>(
 
     if (req.method === "GET") {
       // The engine names its environment when it fetches the manifest.
-      const m = manifest(req.headers.get(HEADERS.env) ?? undefined);
-      return json({ ...m, hash: await manifestHash(m) }, 200);
+      const m = manifest(req.headers.get(HEADERS.env) || undefined);
+      // The answer depends on that header, so no cache may keep it.
+      return Response.json({ ...m, hash: await manifestHash(m) }, { headers: { "cache-control": "no-store" } });
     }
     if (req.method === "PUT") {
       try {
