@@ -118,7 +118,13 @@ export interface RunmillEnv extends RunmillVariables {
   RUNMILL: Cloudflare.DurableObjectLike;
 }
 
-const variables = (options: EnvOptions = {}) =>
+/**
+ * A Worker's Runmill variables, `CF_VERSION_METADATA` and what
+ * {@link EnvOptions} describes, without the `RUNMILL` binding: what an
+ * engine's `env()` returns, for a Worker that reads its props before any
+ * engine exists (one that builds its engine in its construction effect).
+ */
+export const variables = (options: EnvOptions = {}) =>
   Effect.gen(function* () {
     // Local when Alchemy will run the Worker locally: `alchemy dev`, and no
     // `remote()` around the stack or the scope this is called in. Not the
@@ -161,7 +167,13 @@ export const env = (options?: EnvOptions) =>
   );
 
 /** `createRunmill`'s settings, except the binding and class name, which {@link engine} decides. */
-export type EngineConfig = Omit<RunmillConfig, "binding" | "className">;
+export type EngineConfig = Omit<RunmillConfig, "binding" | "className"> & {
+  /**
+   * Where {@link RunmillEngine.mount} answers the dashboard and the API:
+   * `/admin/runmill` by default. A token's completion URL uses it too.
+   */
+  basePath?: string;
+};
 
 /** What {@link engine} returns. */
 export interface RunmillEngine {
@@ -184,11 +196,19 @@ export interface RunmillEngine {
    */
   readonly bindings: Layer.Layer<Bindings, never, WorkerEnvironment>;
   /**
-   * Answer Runmill's mount, `/admin/runmill` (the dashboard and the API),
+   * Answer Runmill's mount, `basePath` (the dashboard and the API),
    * then hand every other request to `app`, giving it {@link bindings} (so
    * its handlers can trigger tasks). Wrap the whole app
    * (`http.pipe(runmill.mount)`), so its middleware never sees Runmill's
    * requests: Runmill checks its own API key.
+   *
+   * The first request an isolate serves also arms the code-defined
+   * schedules (`reconcileSchedules`), in the request's `waitUntil`. Each
+   * schedule object takes the specification only from code on the Worker
+   * version it runs itself. A failure, or a schedule whose object runs
+   * another version, is tried again on a later request, a second after it,
+   * then twice as long each time up to ten minutes; once every schedule took
+   * it, that isolate does not reconcile again.
    */
   readonly mount: <E, R>(
     app: Effect.Effect<HttpServerResponse.HttpServerResponse, E, R>
@@ -203,7 +223,18 @@ interface Loaded {
   readonly Engine: new (state: unknown, env: unknown) => EngineInstance;
   readonly methods: readonly string[];
   readonly handler: RunmillHttpHandler;
+  readonly reconcile: (env: Record<string, unknown>) => Promise<{ refused: readonly unknown[] }>;
 }
+
+/** Wait after the first failed reconcile, doubled after each further one up to {@link RECONCILE_MAX_BACKOFF_MS}. */
+const RECONCILE_BACKOFF_MS = 1_000;
+const RECONCILE_MAX_BACKOFF_MS = 600_000;
+/**
+ * A reconcile still running after this long is taken as abandoned: when it
+ * outlives the request's `waitUntil` window, workerd drops it without
+ * settling it, and the isolate would otherwise never try again.
+ */
+const RECONCILE_ABANDONED_MS = 60_000;
 
 /**
  * Host Runmill in an Effect-native Worker. `config` is what `createRunmill`
@@ -212,12 +243,20 @@ interface Loaded {
  * request or Durable Object needs it.
  */
 export function engine(config: EngineConfig): RunmillEngine {
+  const { basePath, ...runmillConfig } = config;
   let loading: Promise<Loaded> | undefined;
   const load = (): Promise<Loaded> =>
-    (loading ??= import("./worker").then(({ createRunmill, createRunmillHandler }) => {
-      const Engine = createRunmill(config) as unknown as Loaded["Engine"];
-      return { Engine, methods: rpcMethods(Engine), handler: createRunmillHandler() };
-    }));
+    (loading ??= Promise.all([import("./worker"), import("./schedule")]).then(
+      ([{ createRunmill, createRunmillHandler }, { reconcileSchedules }]) => {
+        const Engine = createRunmill(runmillConfig) as unknown as Loaded["Engine"];
+        return {
+          Engine,
+          methods: rpcMethods(Engine),
+          handler: createRunmillHandler({ basePath }),
+          reconcile: reconcileSchedules,
+        };
+      }
+    ));
 
   const durableObject = Cloudflare.DurableObject(
     "RUNMILL",
@@ -255,10 +294,77 @@ export function engine(config: EngineConfig): RunmillEngine {
 
   const handler: RunmillHttpHandler = (request, workerEnv) => load().then((l) => l.handler(request, workerEnv));
 
+  // Code-defined schedules, armed once per isolate from the first request
+  // that can wait for it. Nothing else calls reconcileSchedules for this engine.
+  // `run` numbers each reconcile, so one taken as abandoned that settles
+  // after all cannot clear the flag of the one that replaced it.
+  const arming = {
+    done: false,
+    runningSince: 0,
+    run: 0,
+    failures: 0,
+    retryAt: 0,
+    warnedNoWaitUntil: false,
+    warnedRefused: false,
+  };
+  const armSchedules = Effect.gen(function* () {
+    const { env: workerEnv, waitUntil } = yield* Bindings;
+    const now = Date.now();
+    const running = arming.runningSince !== 0 && now - arming.runningSince < RECONCILE_ABANDONED_MS;
+    if (arming.done || running || now < arming.retryAt) return;
+    if (waitUntil === undefined) {
+      if (!arming.warnedNoWaitUntil) {
+        arming.warnedNoWaitUntil = true;
+        console.warn("[runmill] mount has no waitUntil for this request, so it cannot arm code-defined schedules");
+      }
+      return;
+    }
+    const run = ++arming.run;
+    arming.runningSince = now;
+    const retryLater = () => {
+      const wait = Math.min(RECONCILE_BACKOFF_MS * 2 ** arming.failures, RECONCILE_MAX_BACKOFF_MS);
+      arming.failures++;
+      arming.retryAt = Date.now() + wait;
+      return wait;
+    };
+    waitUntil(
+      load()
+        .then((l) => l.reconcile(workerEnv as Record<string, unknown>))
+        .then(
+          ({ refused }) => {
+            if (refused.length === 0) {
+              arming.done = true;
+            } else if (run === arming.run) {
+              // Their objects run another Worker version. Once they move to
+              // this one, a later try arms them.
+              const wait = retryLater();
+              if (wait >= RECONCILE_MAX_BACKOFF_MS && !arming.warnedRefused) {
+                // Past any default deferred code update or rollout step.
+                arming.warnedRefused = true;
+                console.warn(
+                  `[runmill] schedule objects still refuse this Worker version (${refused.length}); ` +
+                    "the Worker that reconciles must host the Runmill class, and a raised max_delay delays this too"
+                );
+              } else {
+                console.info(`[runmill] trying the refused schedules again on a request in ${wait / 1000}s`);
+              }
+            }
+          },
+          (err: unknown) => {
+            if (run !== arming.run) return;
+            console.error(`[runmill] arming schedules failed; trying again on a request in ${retryLater() / 1000}s`, err);
+          }
+        )
+        .finally(() => {
+          if (run === arming.run) arming.runningSince = 0;
+        })
+    );
+  });
+
   return {
     durableObject,
     env: variables,
     bindings,
-    mount: (app) => Effect.provide(mountHandler(handler)(app), bindings),
+    mount: (app) => Effect.provide(Effect.andThen(armSchedules, mountHandler(handler)(app)), bindings),
   };
 }

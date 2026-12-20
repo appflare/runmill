@@ -99,7 +99,10 @@ import {
 import { queueNameOf } from "./queue";
 
 export interface HandlerOptions {
-  /** Mount path. Defaults to `"/admin/runmill"`. */
+  /**
+   * Mount path. Defaults to `"/admin/runmill"`. Given, it is also the path a
+   * token's completion URL points at; left out, that stays as it was.
+   */
   basePath?: string;
   /**
    * Serve the embedded dashboard SPA at the mount path (default true).
@@ -331,8 +334,9 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
 
 export function createRunmillHandler(opts: HandlerOptions = {}) {
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
-  // Waitpoint URL builders use the registered mount path.
-  configureSdk({ basePath });
+  // Waitpoint URL builders use the registered mount path. A handler that
+  // names none keeps the one another handler (or the default) registered.
+  if (opts.basePath !== undefined) configureSdk({ basePath });
 
   const route = async (req: Request, env: unknown): Promise<Response | undefined> => {
     const url = new URL(req.url);

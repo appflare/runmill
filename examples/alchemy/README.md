@@ -12,6 +12,8 @@ export the Runmill class itself: `RunmillAlchemy.engine(...)` in
   first attempt and retries, sleeps two seconds, waits on a token, then
   triggers `notify-warehouse` and waits for it. The `Inventory` service comes
   from the layer given to `Runmill.provide`.
+- `src/jobs/tasks.ts` also defines `stock-check`, a daily schedule, which
+  `runmill.mount` arms on the Worker's first request.
 - `src/jobs/runmill.ts`: the engine and its tasks.
 - `src/worker.ts`: the Worker. Its props spread `runmill.env()`, its
   construction yields `runmill.durableObject`, and `fetch` is the app's

@@ -31,7 +31,11 @@ Alchemy.Stack(
 );
 
 // An Effect-native Worker: the engine's env beside the Worker's own, and the mount.
-const runmill = RunmillAlchemy.engine({ tasks: [], payloads: { spillTo: "RUNMILL_BUCKET" } });
+const runmill = RunmillAlchemy.engine({
+  tasks: [],
+  payloads: { spillTo: "RUNMILL_BUCKET" },
+  basePath: "/api/runmill",
+});
 export class Api extends Cloudflare.Worker<Api>()(
   "Api",
   Effect.gen(function* () {
@@ -46,6 +50,13 @@ export class Api extends Cloudflare.Worker<Api>()(
     return { fetch: http.pipe(runmill.mount) };
   })
 ) {}
+
+// The variables alone, before any engine exists: no RUNMILL binding.
+Effect.gen(function* () {
+  const vars: RunmillAlchemy.RunmillVariables = yield* RunmillAlchemy.variables({ environment: "staging" });
+  // @ts-expect-error variables() adds no Durable Object binding
+  vars.RUNMILL;
+});
 
 // @ts-expect-error a signing key is `true` or a secret, not a plain string
 RunmillAlchemy.env({ signingKey: "plain" });

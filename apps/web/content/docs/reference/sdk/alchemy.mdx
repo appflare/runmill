@@ -38,6 +38,18 @@ When no key is bound, the entries also set `RUNMILL_OPEN=loopback`, so the
 keyless API answers only requests to `localhost`. See
 [Local and deployed](/docs/guides/alchemy#local-and-deployed).
 
+## variables
+
+```ts
+const vars = yield* RunmillAlchemy.variables(options);
+```
+
+What [`env`](#env) returns without the `RUNMILL` binding:
+`CF_VERSION_METADATA` and the variables `EnvOptions` describes. It is what
+an engine's `env()` returns, for a Worker that reads its props before any
+engine exists, such as one that builds its engine inside its construction
+effect because the tasks need services made from the Worker's bindings.
+
 ## engine
 
 ```ts
@@ -46,13 +58,15 @@ function engine(config: EngineConfig): RunmillEngine
 
 Runmill for an Effect-native Worker, whose generated entry cannot export a
 plain class. `config` is what `createRunmill` takes, without `binding` and
-`className`. The result has four parts:
+`className`, plus `basePath`, where `mount` answers the dashboard and the
+API (`/admin/runmill` by default; a token's completion URL points there
+too). The result has four parts:
 
 | Part | What it is |
 | --- | --- |
 | `durableObject` | the Runmill Durable Object, bound as `RUNMILL` and exported as `Runmill`. Yield it in the Worker's construction effect |
 | `env(options?)` | the Worker's `env` entries: what [`env`](#env) returns, without the Durable Object binding, which `durableObject` adds |
-| `mount` | answers `/admin/runmill` and hands every other request to the app it wraps, giving the app `Bindings`. Use it as `http.pipe(runmill.mount)` |
+| `mount` | answers `basePath` and hands every other request to the app it wraps, giving the app `Bindings`. Use it as `http.pipe(runmill.mount)` |
 | `bindings` | a `Layer` of `Bindings` from the Worker's environment, for triggering outside `mount`. Inside a request it carries the request's `waitUntil` |
 
 `durableObject` wraps the engine class in a Durable Object Alchemy can host:
