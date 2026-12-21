@@ -43,6 +43,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
   count used to start over at the app's hello, so such an app was retried
   every 200 ms forever. It now starts over at the first step or outcome.
 
+### Alchemy
+
+- **The 503 `runmill/alchemy` answers when its engine failed to load carries the
+  security headers** (`nosniff`, `X-Frame-Options: DENY`, `frame-ancestors
+  'none'`, `no-referrer`, `noindex`), like every other response under the
+  mount. The `bindings` and `mount` docs no longer say a failed load is retried
+  after five seconds: it is kept for the isolate's life, as `engine()` says.
+
 ## 0.1.0-alpha.2
 
 A third preview under the `next` tag.

@@ -68,6 +68,7 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { type EngineInstance, rpcMethods, shapeOf } from "./alchemy-bridge";
 import { mount as mountHandler, type RunmillHttpHandler } from "./effect/http";
+import { SECURITY_HEADERS } from "./security-headers";
 import { Bindings } from "./effect/services";
 import type { RunmillConfig } from "./runmill";
 
@@ -193,8 +194,9 @@ export interface RunmillEngine {
    * Worker's own handlers. The first such call loads the engine's
    * settings into the isolate, as `createRunmill` does at the top of a plain
    * Worker module; building the layer does not wait for that. While the
-   * engine cannot load, the call fails with `RunmillError`, and a call five
-   * seconds after the failure loads it again.
+   * engine cannot load, the call fails with `RunmillError`. A failed load is
+   * kept for the isolate's life (the same code fails the same way again); a
+   * deploy with the fix starts fresh isolates.
    */
   readonly bindings: Layer.Layer<Bindings, never, WorkerEnvironment>;
   /**
@@ -205,9 +207,10 @@ export interface RunmillEngine {
    * requests: Runmill checks its own API key.
    *
    * A request outside `basePath` never waits for the engine to load. One
-   * inside it answers 503 while the engine cannot load (the error is
-   * logged, at most once per five seconds), and loads it again five seconds
-   * after a failure.
+   * inside it answers 503, with the same security headers as the rest of the
+   * mount, while the engine cannot load. The error is logged once, and the
+   * failed load is kept for the isolate's life; a deploy with the fix starts
+   * fresh isolates.
    *
    * The first request an isolate serves also arms the code-defined
    * schedules (`reconcileSchedules`), in the request's `waitUntil`, and
@@ -331,7 +334,11 @@ export function engine(config: EngineConfig): RunmillEngine {
     try {
       loaded = await load();
     } catch {
-      return Response.json({ error: "Runmill is not available: its engine failed to load" }, { status: 503 });
+      // The handler that adds these never loaded, so send them here.
+      return Response.json(
+        { error: "Runmill is not available: its engine failed to load" },
+        { status: 503, headers: SECURITY_HEADERS }
+      );
     }
     return loaded.handler(request, workerEnv);
   };
