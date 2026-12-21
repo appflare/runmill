@@ -57,9 +57,13 @@ const hasAll = (want: RunId[], got: Array<{ runId: RunId }>) => {
   return want.every((id) => seen.has(id));
 };
 
-async function triggerCompleted(vars: Record<string, unknown>, label: string): Promise<RunId[]> {
+async function triggerCompleted(
+  vars: Record<string, unknown>,
+  label: string,
+  count = RUNS
+): Promise<RunId[]> {
   const handles = await Promise.all(
-    Array.from({ length: RUNS }, (_, i) =>
+    Array.from({ length: count }, (_, i) =>
       sendReceipt.trigger({ orderId: `${label}-${i}`, to: "a@b.c" }, { env: vars })
     )
   );
@@ -67,13 +71,29 @@ async function triggerCompleted(vars: Record<string, unknown>, label: string): P
   return handles.map((h) => h.runId);
 }
 
+/** Whether a run lands where the default layout does not look: a shard past the default four. */
+const pastDefaultShards = (id: RunId) => shardOf(id, LAYOUT.shards) >= 4;
+
+/**
+ * Runs the listing test triggered into this file's environment. Run ids are
+ * random, and all of a batch can land in the first four shards (about 1 in
+ * 1,500 for 18 runs), so the listing test triggers more until one lands past
+ * them, and the count varies.
+ */
+let listedRuns = RUNS;
+
 describe("readers of the run index use the configured layout", () => {
   it("runs.list returns every run, and a default-layout read finds none of them", async () => {
     const since = Date.now() - 1_000;
     const ids = await triggerCompleted(testVars(), "list");
     // The test only proves something if runs land where the default layout
-    // does not look: a shard past the default four.
-    expect(ids.some((id) => shardOf(id, LAYOUT.shards) >= 4)).toBe(true);
+    // does not look: a shard past the default four. Each extra run lands
+    // there with probability 1/3.
+    while (!ids.some(pastDefaultShards) && ids.length < 10 * RUNS) {
+      ids.push(...(await triggerCompleted(testVars(), `list-extra-${ids.length}`, 1)));
+    }
+    expect(ids.some(pastDefaultShards)).toBe(true);
+    listedRuns = ids.length;
 
     const listed = await until(
       () => runs.list({ env: testVars(), since: new Date(since), limit: 1_000 }).then((p) => p.runs),
@@ -81,13 +101,13 @@ describe("readers of the run index use the configured layout", () => {
         hasAll(ids, rows) &&
         rows.filter((r) => ids.includes(r.runId)).every((r) => r.status === "completed")
     );
-    expect(listed.filter((r) => ids.includes(r.runId))).toHaveLength(RUNS);
+    expect(listed.filter((r) => ids.includes(r.runId))).toHaveLength(ids.length);
 
     // The same window read by the default layout names other bucket numbers
     // and only four shards, so it reaches none of these rows.
     const window = { env: envName, since, until: Date.now() + 1_000, limit: 1_000 };
     expect(await queryRuns(env.RUNMILL, window)).toEqual([]);
-    expect(await queryRuns(env.RUNMILL, window, LAYOUT)).toHaveLength(RUNS);
+    expect(await queryRuns(env.RUNMILL, window, LAYOUT)).toHaveLength(ids.length);
   });
 
   it("GET /api/runs returns every run", async () => {
@@ -112,10 +132,10 @@ describe("readers of the run index use the configured layout", () => {
     await triggerCompleted(testVars(), "metrics");
     const m = await until(
       () => metrics.runs({ env: testVars(), range: "6h" }),
-      (r) => r.totals.completed >= RUNS
+      (r) => r.totals.completed >= listedRuns + RUNS
     );
     // This environment holds the runs of the listing test too.
-    expect(m.totals.completed).toBe(2 * RUNS);
+    expect(m.totals.completed).toBe(listedRuns + RUNS);
     const control = await queryRunsMetrics(env.RUNMILL, { env: envName, range: "6h" });
     expect(control.totals.completed).toBe(0);
 
@@ -135,16 +155,24 @@ describe("readers of the run index use the configured layout", () => {
 
   it("batches.get lists every member run", async () => {
     const rows = Array.from({ length: 12 }, (_, i) => i);
-    const started = await batch.trigger(
-      rows.map((row) => batchLeaf.with({ row })),
-      { env: testVars() }
-    );
-    const detail = await until(
-      () => batches.get(started.batchId as BatchId, { env: testVars(), runs: 100 }),
-      (d) => !!d && d.runs.length === rows.length && d.runs.every((r) => r.status === "completed")
-    );
-    expect(detail!.runs).toHaveLength(rows.length);
-    expect(detail!.runs.some((r) => shardOf(r.runId, LAYOUT.shards) >= 4)).toBe(true);
+    // The test only proves something if a member lands past the default four
+    // shards. Member ids are random, and all 12 miss about 1 time in 130, so
+    // such a batch is listed in full and another one is triggered.
+    for (let attempt = 0; ; attempt++) {
+      const started = await batch.trigger(
+        rows.map((row) => batchLeaf.with({ row })),
+        { env: testVars() }
+      );
+      const detail = await until(
+        () => batches.get(started.batchId as BatchId, { env: testVars(), runs: 100 }),
+        (d) => !!d && d.runs.length === rows.length && d.runs.every((r) => r.status === "completed")
+      );
+      expect(detail!.runs).toHaveLength(rows.length);
+      if (detail!.runs.some((r) => pastDefaultShards(r.runId)) || attempt === 9) {
+        expect(detail!.runs.some((r) => pastDefaultShards(r.runId))).toBe(true);
+        return;
+      }
+    }
   });
 
   it("batches.get returns at most 1,000 member runs a call, as a run listing does", async () => {

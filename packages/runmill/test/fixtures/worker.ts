@@ -961,13 +961,15 @@ export const gpuTask = task({
 /**
  * Holds the pass numbered `holdPass` (counted per run) of `gpu-queued` at its
  * start until `release` settles; `reached` fires when that pass gets there.
+ * `step`, when set, also holds the "hold" step until it settles.
  */
 export const gpuHold: {
   holdPass: number;
   passes: Map<string, number>;
   release: Promise<void> | undefined;
   reached: (() => void) | undefined;
-} = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined };
+  step: Promise<void> | undefined;
+} = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined, step: undefined };
 
 /**
  * Served only by a connected runner, on a queue with one slot: holds a step,
@@ -985,7 +987,7 @@ export const gpuQueued = task({
       await gpuHold.release;
     }
     await step.do("hold", async () => {
-      await new Promise((r) => setTimeout(r, payload.holdMs));
+      await Promise.all([new Promise((r) => setTimeout(r, payload.holdMs)), gpuHold.step]);
       return "held";
     });
     if (payload.token) return await wait.forToken<{ ok: boolean }>({ id: payload.token, timeout: "1m" });

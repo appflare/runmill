@@ -511,12 +511,21 @@ describe("the queue's alarm", () => {
     // The firing for the first item kept nothing set; its pass armed the next.
     // A later firing (a lease or lane check) can be mid-pass when this reads,
     // its own alarm spent and the next not yet set, so the read waits for it.
+    // Such a check is set tens of milliseconds out, so it can also come due
+    // while the read's reply is on its way (issue #24). The read waits for
+    // an alarm still ahead of the clock when its reply lands: the check sets
+    // the next one when it fires, and an alarm that never fires fails here.
+    let readAt = 0;
     const armed = await waitFor(
-      () => runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm()),
-      (at) => at !== null,
+      () =>
+        runInDurableObject(raw(ns, name), async (_i, state) => state.storage.getAlarm()).then((at) => {
+          readAt = Date.now();
+          return at;
+        }),
+      (at) => at !== null && at > readAt,
       5_000
     );
-    expect(armed!).toBeGreaterThan(Date.now());
+    expect(armed!).toBeGreaterThan(readAt);
     expect(armed!).toBeLessThanOrEqual(laterDue + 1_000);
   });
 });

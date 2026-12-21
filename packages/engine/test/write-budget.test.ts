@@ -295,11 +295,13 @@ describe("row-write budget", () => {
     const waits = changes.findIndex((c) => c.includes("regs"));
     expect(records[waits]?.after?.status, report).toBe("waiting");
     expect(records[waits]?.before?.status, report).toBe("running");
-    // No record write is the wait's alone. Measured: 8 record writes in all
+    // No record write is the wait's alone. Measured: 7 record writes in all
     // (the start; the pass's opening and its version; the waiting status
-    // with the wait; the park; the next pass's opening; the settle; the duty
-    // list's last write), and 9 when the wait had a write of its own.
+    // with the wait; the wake, which ends the wait with the running status;
+    // the settle; the duty list's last write).
     expect(changes.filter((c) => c.length === 1 && c[0] === "regs"), report).toEqual([]);
+    // The resident pass took the token: no second pass opened.
+    expect(records.filter((r) => r.before?.pass !== undefined && r.after?.pass !== r.before?.pass), report).toEqual([]);
   });
 
   it("a token wait that ends without its token writes its step once", { timeout: 60_000 }, async () => {

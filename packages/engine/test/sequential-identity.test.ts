@@ -13,7 +13,7 @@
  * names one run or batch, the first call to name it creates it with its own
  * payload, and a later one gets what exists.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
@@ -643,14 +643,20 @@ describe("work outside the engine between calls", () => {
 /** What a run that failed says, for the assertions below. */
 const failure = (o: ReplayOutcome) => (o as { error?: { message: string } }).error?.message ?? "";
 
-/** A call to a Durable Object, made directly in the body rather than in a step. */
+/**
+ * A call to a Durable Object, made directly in the body rather than in a
+ * step. The object answers after a timer of its own, as a call that crosses
+ * the network takes time. The executor sees work outside the engine as a
+ * macrotask going by (see `opaque` in `executor.ts`), and an object in this
+ * isolate that answers at once can beat that macrotask when earlier test
+ * files leave other objects busy: a probe measured 112 of 300 such answers
+ * ahead of a `setTimeout(0)` set before the call under that load, and none
+ * on an idle isolate. That is the limit `executor.ts` documents for work
+ * that settles within the turn, not what these tests are about.
+ */
 const rpc = async (): Promise<void> => {
   const stub = env.RUNMILL.get(env.RUNMILL.idFromName("sequential-identity-probe"));
-  try {
-    await (await stub.fetch("https://probe/")).arrayBuffer();
-  } catch {
-    // What it answers does not matter, only that the body awaited it.
-  }
+  await runInDurableObject(stub, () => sleep(1));
 };
 
 describe("a sequential body that awaits work outside a step, then a call whose payload changes", () => {
