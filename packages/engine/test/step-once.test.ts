@@ -163,7 +163,8 @@ describe("a once step", () => {
 });
 
 describe("a once step in an app pass", () => {
-  it("stores its start in the engine before the callback runs, and a cut pass fails it", async () => {
+  /** Register the fake app and start `taskId` in it. */
+  async function appRun(taskId: string, key: string): Promise<RunId> {
     appControl.mode = "normal";
     appControl.deadlineOnce = undefined;
     appControl.deadlineAlways = false;
@@ -183,21 +184,41 @@ describe("a once step in an app pass", () => {
         registerApp(args: { env: string; manifest: AppManifest }): Promise<unknown>;
       }
     ).registerApp({ env: testEnv, manifest });
+    const { runId } = await (
+      object(queueDOName(testEnv, taskId), env.RUNMILL_APPS) as unknown as {
+        enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+      }
+    ).enqueue({ env: testEnv, queue: taskId, taskId, payload: superjson.stringify({ key }) });
+    return runId;
+  }
+
+  it("stores its start in the engine before the callback runs, and a cut pass fails it", async () => {
     let reached!: () => void;
     const atHold = new Promise<void>((r) => (reached = r));
     appHold.reached = () => reached();
     const key = `${testEnv}:app`;
-    const { runId } = await (
-      object(queueDOName(testEnv, "app-once"), env.RUNMILL_APPS) as unknown as {
-        enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
-      }
-    ).enqueue({ env: testEnv, queue: "app-once", taskId: "app-once", payload: superjson.stringify({ key }) });
+    const runId = await appRun("app-once", key);
     await atHold;
     appHold.reached = undefined;
     // The callback is running, and the engine already holds its start: the
     // app sent it by `commitStart` and waited for the answer.
     const held = await runStub(runId, env.RUNMILL_APPS).getState();
     expect(held.steps.map((e) => [e.id, e.status, typeof e.startedAt])).toEqual([["charge", "pending", "number"]]);
+    // The same pass on a second runner, starting the same attempt: refused,
+    // so that runner does not run the callback. The first runner's start,
+    // sent again as the route's retry sends it, is answered as taken.
+    const begin = appControl.calls[0]!;
+    const stub = runStub(runId, env.RUNMILL_APPS) as unknown as {
+      passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void>;
+    };
+    const stored = held.steps[0]!;
+    await expect(
+      stub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry: { ...stored, startedAt: stored.startedAt! + 1 } })
+    ).rejects.toThrow(/step start refused/);
+    await expect(
+      stub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry: { ...stored, attempts: 2, startedAt: stored.startedAt! + 1 } })
+    ).rejects.toThrow(/step start refused/);
+    await stub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry: stored });
     appControl.cut!();
     const done = await until(
       () => runStub(runId, env.RUNMILL_APPS).getState(),
@@ -209,5 +230,23 @@ describe("a once step in an app pass", () => {
     expect(appCounters[`app-once.${key}`]).toBe(1);
     expect(appControl.calls.length).toBe(2);
     expect(charge(done)!.error?.name).toBe("StepOutcomeUnknown");
+  });
+
+  it("whose start the engine did not answer spends no attempt, and runs on the next pass", async () => {
+    const key = `${testEnv}:quick`;
+    appControl.startFailOnce = true;
+    const runId = await appRun("app-once-quick", key);
+    const done = await until(
+      () => runStub(runId, env.RUNMILL_APPS).getState(),
+      (s) => s.status === "completed" || s.status === "failed",
+      "the app run never settled",
+      30_000
+    );
+    // One attempt is allowed: the start that failed was not one.
+    expect(done.status).toBe("completed");
+    expect(superjson.parse(done.output!)).toBe("charged:1");
+    expect(appCounters[`app-once-quick.${key}`]).toBe(1);
+    expect(appControl.calls.length).toBe(2);
+    expect(charge(done)).toMatchObject({ status: "completed", attempts: 1 });
   });
 });

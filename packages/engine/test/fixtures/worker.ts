@@ -1667,6 +1667,8 @@ export const appControl: {
   stepStamps: Array<{ key: string; status: string; at: number }>;
   /** Break the latest pass's response stream, as an app that died mid-pass would. */
   cut?: () => void;
+  /** Fail the next `once` step start the app sends, as a network error would. */
+  startFailOnce?: boolean;
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test", stepStamps: [] };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
@@ -1776,6 +1778,15 @@ export const appRegistry: TaskRegistry = {
         throw err;
       }
     },
+  },
+  /** A `once` step with one attempt, which returns at once. */
+  "app-once-quick": {
+    id: "app-once-quick",
+    run: async (payload: { key: string }, { step }: TaskContext) =>
+      step.do("charge", { once: true, retry: { maxAttempts: 1 } }, async ({ attempt }) => {
+        appBump(`app-once-quick.${payload.key}`);
+        return `charged:${attempt}`;
+      }),
   },
   "app-steps": {
     id: "app-steps",
@@ -1923,7 +1934,13 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
               runStub.passAwaitWait({ pass: begin.pass, ticket: begin.ticket, key, timeoutMs }),
           },
     host: {
-      commitStart: (entry) => runStub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry }),
+      commitStart: async (entry) => {
+        if (appControl.startFailOnce) {
+          appControl.startFailOnce = false;
+          throw new Error("engine call /starts failed (503): unavailable");
+        }
+        await runStub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry });
+      },
       spawnChildren: (items) =>
         runStub.passSpawnChildren({ pass: begin.pass, ticket: begin.ticket, items }),
       createBatch: (args) =>

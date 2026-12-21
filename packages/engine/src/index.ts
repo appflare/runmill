@@ -459,6 +459,7 @@ export {
   type RunnerMessage,
 } from "./protocol";
 export {
+  isStepStart,
   passHoldOf,
   runPass,
   type PassHost,

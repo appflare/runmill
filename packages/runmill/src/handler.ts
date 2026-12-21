@@ -51,6 +51,7 @@ import {
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
   validateRunLabels,
+  isStepStart,
   type AppManifest,
   type BatchMemberSpec,
   type MemoEntry,
@@ -1309,9 +1310,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           await retryDOCall(() => stub.passSpawnChildren({ pass, ticket, items: body.items ?? [] }));
         } else if (m[3] === "starts") {
           const entry = body.entry;
-          if (entry === undefined || entry === null || typeof entry !== "object") {
-            return json({ error: "missing step entry" }, 400);
-          }
+          if (!isStepStart(entry)) return json({ error: "malformed step start" }, 400);
           await retryDOCall(() => stub.passStartStep({ pass, ticket, entry }));
         } else {
           if (!isBatchId(body.batchId ?? "")) return json({ error: "malformed batch id" }, 400);
@@ -1328,7 +1327,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json({ ok: true });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (message.includes("stale pass ticket")) return json({ error: message }, 409);
+        // A start another runner of the same pass took (see `passStartStep`)
+        // is refused the way a stale ticket is: the app stops.
+        if (message.includes("stale pass ticket") || message.includes("step start refused")) {
+          return json({ error: message }, 409);
+        }
         throw err;
       }
     }

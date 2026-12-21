@@ -22,6 +22,25 @@ import type {
 import { encodeFrame, type PassBegin, type PassFrame, type WaitPollResult } from "../protocol";
 import { appCodeVersion } from "../version";
 
+/**
+ * Whether `entry` is what an app pass sends as a `once` step's start: a
+ * pending step entry, with its attempt and start time. Checked by the route
+ * the app calls and by the run object.
+ */
+export function isStepStart(entry: unknown): entry is MemoEntry & { startedAt: number } {
+  if (entry === null || typeof entry !== "object") return false;
+  const e = entry as Partial<MemoEntry>;
+  return (
+    e.kind === "step" &&
+    e.status === "pending" &&
+    typeof e.key === "string" &&
+    typeof e.id === "string" &&
+    Number.isInteger(e.attempts) &&
+    e.attempts! >= 1 &&
+    typeof e.startedAt === "number"
+  );
+}
+
 export interface PassHost {
   /**
    * Store a `once` step's start in the engine and resolve once it is
