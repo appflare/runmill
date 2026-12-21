@@ -11,6 +11,7 @@ import { dirname, join } from "node:path";
 import { harnessDiff, harnessNotice } from "./compare-tree";
 import type { SimResult, Summary } from "./sim/profile";
 import { compareResults, formatComparison, LIMITS_BANNER } from "./sim/report";
+import { compareLedgerRuns, formatComparison as formatLedgerComparison, PRICES, type Ledger, type ScenarioCost } from "./ledger/report";
 
 describe("harness differs from base", () => {
   let dir: string;
@@ -141,5 +142,50 @@ describe("a load-simulation comparison of nothing is never a pass", () => {
     test("and 0 on a whole comparison that passes", () => {
       expect(diff({ results: [result("flat")] }, { results: [result("flat")] })).toBe(0);
     }, 30_000);
+  });
+});
+
+describe("a ledger comparison over several measurements a side", () => {
+  const cost = (scenario: string, rowsRead: number, requests = 4): ScenarioCost => {
+    const total = { objects: 3, rowsWritten: 6, depthRowsWritten: 0, rowsRead, requests, alarmsSet: 0, alarmsDeleted: 0, kvOps: 0, callsOut: 2, workerRequests: 1 };
+    return { scenario, temp: "warm", unit: "run", units: 1, total, byRole: {}, dollarsPerMillion: { rowsWritten: 6, rowsRead: 0, requests: 0.6, workerRequests: 0.3, total: 6.9 } };
+  };
+  const ledger = (...scenarios: ScenarioCost[]): Ledger => ({ version: 1, generatedAt: "", prices: PRICES, scenarios });
+  const opts = { thresholdPct: 2 };
+
+  test("one that repeats exactly is held to every row read", () => {
+    const base = [ledger(cost("trivial run", 16)), ledger(cost("trivial run", 16))];
+    const cand = [ledger(cost("trivial run", 17)), ledger(cost("trivial run", 17))];
+    const r = compareLedgerRuns(base, cand, opts);
+    expect(r.regressions.map((x) => `${x.key}:${x.unit}`)).toEqual(["trivial run (warm):rowsRead"]);
+  });
+
+  test("one that varies passes against itself, and fails a rise past what it varies by", () => {
+    const base = [12, 16, 20, 16, 16].map((n) => ledger(cost("batch", n)));
+    const same = [16, 20, 12, 16, 20].map((n) => ledger(cost("batch", n)));
+    expect(compareLedgerRuns(base, same, opts).regressions).toEqual([]);
+    const worse = [24, 28, 24, 26, 25].map((n) => ledger(cost("batch", n)));
+    const r = compareLedgerRuns(base, worse, opts);
+    expect(r.regressions.map((x) => [x.unit, x.base, x.candidate])).toEqual([["rowsRead", 20, 24]]);
+    expect(formatLedgerComparison(r, base[0]!, worse[0]!)).toContain("12–20 → 24–28 (varies) **REGRESSION**");
+  });
+
+  test("measured once a side, it is the plain comparison", () => {
+    const r = compareLedgerRuns([ledger(cost("flood", 16))], [ledger(cost("flood", 20))], opts);
+    expect(r.regressions).toHaveLength(1);
+    expect(r.newlyVaried).toEqual([]);
+  });
+
+  test("a unit base measured the same every time and the candidate did not is noted, not failed", () => {
+    const base = [ledger(cost("trivial run", 16, 4)), ledger(cost("trivial run", 16, 4))];
+    const cand = [ledger(cost("trivial run", 16, 4)), ledger(cost("trivial run", 16, 5))];
+    const r = compareLedgerRuns(base, cand, opts);
+    expect(r.regressions).toEqual([]);
+    expect(r.newlyVaried.map((x) => x.unit)).toEqual(["requests"]);
+  });
+
+  test("a scenario on one side only is a regression", () => {
+    const r = compareLedgerRuns([ledger(cost("a", 1), cost("b", 1))], [ledger(cost("a", 1))], opts);
+    expect(r.regressions.map((x) => x.unit)).toEqual(["(missing in candidate)"]);
   });
 });

@@ -20,6 +20,7 @@ From `packages/engine`:
 bun run ledger                      # measure this checkout, print the ledger
 bun run ledger -- --only "5 steps"  # some scenarios, comma separated
 bun run ledger:compare              # base (merge-base with main) against this working tree
+bun run ledger:compare -- --self    # this tree against itself: must pass (see "Is the gate stable?")
 bun run ledger:budget               # rewrite budget.json from this checkout
 bun test/ledger/cli.ts diff --from a.json --to b.json   # compare two saved ledgers
 ```
@@ -38,6 +39,10 @@ minutes: each scenario waits, if need be, for a clock minute it fits in
   Dependencies are installed there with `bun install` if it has none.
 - `--threshold PCT`: how much a billed unit may rise before it is a
   regression. Default 2.
+- `--rounds N`: how many more times a scenario that rose is measured on each
+  side before it is judged (below). Default 4; `--no-confirm` is 0.
+- `--self`: measure this tree on both sides, no base checkout. See "Is the
+  gate stable?".
 - `--allow KEY,...`: regressions to let through. A key is a unit
   (`requests`), a scenario (`5 steps`, or `5 steps (warm)` for one
   temperature), or both (`5 steps (warm):requests`).
@@ -98,13 +103,61 @@ rows read: about 400 a run behind 1,000 pending items, none behind 10,000
 within the few seconds a scenario lasts. That is a cost per second of a busy
 shard, not per run.
 
-Two things vary a little anyway. A batch's 100 children finish in a
-different order each time, which moves its rows read by a few dozen in
-21,000. And a run arms an alarm 200 ms out while its duties are in flight;
-on a slow machine it can fire before the duties finish and cost a request.
-That only adds, so `compare` measures a regressed scenario again on both
-sides and keeps each side's cheaper measurement (`--no-confirm` skips it),
-and the budget test does the same before it fails.
+Every warm round starts on an idle queue: the uncounted warm-up before it
+ends by firing the queue shards' alarms (`warmIndexShards`). Before, the
+warm-up's alarm was still armed when the measured run was enqueued, and
+whether that enqueue could skip its dispatch depended on how the warm-up's
+four runs had happened to finish: a warm trivial run read 12, 16 or 20 rows
+on the same tree.
+
+The engine itself had a race in the same place, fixed with this: a queue
+shard buffered a finished run's `DELETE` to ride along with the next enqueue
+whenever the finish came within 20 ms of the last enqueue
+(`DIRECT_DELETE_WINDOW_MS`), the run's own included. A warm trivial run
+finishes locally in 10 to 30 ms, so it buffered about half the time and then
+paid a dispatch the direct delete skips. A shard now buffers only when
+another enqueue has arrived since the run was started, which a lone run
+never sees.
+
+With both, every single-run scenario (trivial, 5 steps, token wait, the
+warm parent and child, the schedule tick, the backlogs) measures the same
+row for row, run after run. Some still vary, by design or by chance:
+
+- `triggerAndWait (cold)`: the child's id is random, and one time in four it
+  lands on its parent's index shard, so the round makes one index object, not
+  two (6 rows written fewer). Sometimes, too, the child finishes before the
+  parent parks, and the parent never parks at all.
+- `batchTriggerAndWait 100`: how the children's finishes group into
+  coalesced index and batch writes depends on timing: 127 to 152 requests
+  warm, on one tree.
+- `flood`: which runs wait in line and which buffered deletes ride an enqueue
+  depends on timing; a mean over 200 runs moves its rows read by about 2%.
+- A run arms an alarm 200 ms out while its duties are in flight; on a slow
+  machine it can fire before the duties finish and cost a request.
+
+So `compare` does not call a rise on one measurement. A scenario that rose
+is measured again on both sides, `--rounds` times (4), alternating, and each
+unit is judged on every measurement: it regresses only when the candidate's
+lowest is above base's highest by more than the threshold. A scenario that
+repeats exactly is still held to one row read; one that varies is held to a
+rise past what it varies by, and `compare.md` shows it as a range (`127–152
+→ ...`, "varies"). With 5 measurements a side, two of the same code fail
+only if every candidate measurement lands above every base one: for a cost
+that takes its dearer path half the time, 1 in 1,024. A unit that base
+measured the same every time and the candidate did not is listed under its
+own heading, not failed: read the change for a new race. The budget test
+measures a scenario over budget once more and keeps the cheaper before it
+fails.
+
+### Is the gate stable?
+
+`bun run ledger:compare -- --self` measures this tree twice, as base and as
+candidate, through the same confirmation. It must pass. Run it after a
+change to the harness, the scenarios or anything timing-sensitive in the
+engine, a few times: one pass proves little about a 1-in-4 race. When it
+fails, a scenario varies by more than the rule absorbs, and no comparison
+against another tree can be trusted on that scenario until it is fixed (see
+`docs/verification.md`, "Checking that the gates are stable").
 
 ## Budget
 
