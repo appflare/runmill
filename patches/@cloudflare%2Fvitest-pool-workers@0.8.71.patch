@@ -1,8 +1,87 @@
+diff --git a/dist/worker/index.mjs b/dist/worker/index.mjs
+index bd3fbcc..18a0735 100644
+--- a/dist/worker/index.mjs
++++ b/dist/worker/index.mjs
+@@ -264,14 +264,36 @@ var WebSocketMessagePort = class extends events.EventEmitter {
+     socket.accept();
+   }
+   #chunkingSocket;
++  // Console lines logged from another I/O context (a Durable Object), held
++  // until the runner's own context next sends. Backported from
++  // vitest-pool-workers 0.20 (`pendingConsoleLogs`).
++  //
++  // Before, each such line was sent by a fetch to the runner object, made from
++  // the logging object's context and registered as a global `waitUntil`. When
++  // that object was aborted (`state.abort()`, or a reset) before the fetch
++  // came back, the fetch's promise never settled, and `onAfterRunFiles`, which
++  // awaits every global `waitUntil`, waited for it forever: the file passed,
++  // and the next one never started.
++  #pendingConsoleLogs = [];
++  #sendPendingConsoleLogs() {
++    while (this.#pendingConsoleLogs.length > 0) {
++      this.#chunkingSocket.post(this.#pendingConsoleLogs[0]);
++      this.#pendingConsoleLogs.shift();
++    }
++  }
+   postMessage(data) {
+     const stringified = structuredSerializableStringify(data);
+     try {
+       if (this.socket.readyState === WebSocket.READY_STATE_OPEN) {
++        this.#sendPendingConsoleLogs();
+         this.#chunkingSocket.post(stringified);
+       }
+     } catch (error) {
+       if (isDifferentIOContextError(error)) {
++        if (data?.m === "onUserConsoleLog") {
++          this.#pendingConsoleLogs.push(stringified);
++          return;
++        }
+         const promise = runInRunnerObject(internalEnv, () => {
+           this.#chunkingSocket.post(stringified);
+         }).catch((e) => {
 diff --git a/dist/worker/lib/cloudflare/test-internal.mjs b/dist/worker/lib/cloudflare/test-internal.mjs
-index 2d25bcbed8d79e80c0c979e32083365c773cf13f..2a037cfaebd72fe007cf27416224d306ebb4c5a9 100644
+index 2d25bcb..abd858a 100644
 --- a/dist/worker/lib/cloudflare/test-internal.mjs
 +++ b/dist/worker/lib/cloudflare/test-internal.mjs
-@@ -306,19 +306,35 @@ function importModule(env2, specifier) {
+@@ -249,10 +249,36 @@ import {
+ 
+ // src/worker/wait-until.ts
+ import { AsyncLocalStorage } from "node:async_hooks";
++// A `waitUntil` promise can belong to an I/O context that was aborted before
++// it settled, and then it never settles. Waiting on it without a bound stalls
++// `onAfterRunFiles` between two test files, where Vitest has no timeout of its
++// own, until the CI job's limit. Backported from vitest-pool-workers 0.14.
++var WAIT_UNTIL_TIMEOUT = 3e4;
++var kTimedOut = Symbol("kTimedOut");
+ async function waitForWaitUntil(waitUntil) {
+   const errors = [];
+   while (waitUntil.length > 0) {
+-    const results = await Promise.allSettled(waitUntil.splice(0));
++    const batch = waitUntil.splice(0);
++    const unsettled = new Set(batch);
++    for (const promise of batch) {
++      Promise.resolve(promise).then(() => unsettled.delete(promise), () => unsettled.delete(promise));
++    }
++    let timeoutId;
++    const settled = await Promise.race([
++      Promise.allSettled(batch),
++      new Promise((resolve) => {
++        timeoutId = setTimeout(() => resolve(kTimedOut), WAIT_UNTIL_TIMEOUT);
++      })
++    ]);
++    clearTimeout(timeoutId);
++    if (settled === kTimedOut) {
++      __console.warn(
++        `[vitest-pool-workers] ${unsettled.size} of ${batch.length} waitUntil promise(s) did not settle within ${WAIT_UNTIL_TIMEOUT / 1e3}s and are abandoned. A promise whose Durable Object was aborted before it settled never settles.`
++      );
++      waitUntil.length = 0;
++      break;
++    }
++    const results = settled;
+     for (const result of results) {
+       if (result.status === "rejected") {
+         errors.push(result.reason);
+@@ -306,19 +332,35 @@ function importModule(env2, specifier) {
  }
  var IGNORED_KEYS = ["self", "tailStream"];
  function createProxyPrototypeClass(superClass, getUnknownPrototypeKey) {

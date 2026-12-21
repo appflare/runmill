@@ -148,6 +148,12 @@ async function outcome(stub: DurableObjectStub) {
   });
 }
 
+/**
+ * Abort the shard's instance. A shard that has just logged can be aborted
+ * before its log line reached the runner; unpatched, vitest-pool-workers then
+ * waited for that send forever after the file (issue #24, and the pool patch
+ * in `patches/`).
+ */
 async function reset(stub: DurableObjectStub): Promise<void> {
   await runInDurableObject(stub, async (_i, state) => {
     try {
@@ -250,20 +256,25 @@ async function play(c: Case, e: string, off: boolean) {
     await expectQueueLanesInStep(name, ns);
     return out;
   } finally {
-    // Every case opens two shards; left with their rows, a few hundred of
-    // them ran the test process out of SQLite memory late in a full run.
-    await runInDurableObject(stub, async (_i, state) => {
-      await state.storage.deleteAlarm();
-      await state.storage.deleteAll();
-      await state.storage.sync();
-    });
-    // The instance outlives its storage, and a dispatch it still had going
-    // went on once chaos was off: it started runs for real, whose finish then
-    // found the shard empty and was retried, a few minutes apart, forever,
-    // into every later file. Reset it while chaos still fails every start.
-    await reset(stub);
-    setDirectStartOff(e, false);
-    setChaosInjector(e, undefined);
+    try {
+      // Every case opens two shards; left with their rows, a few hundred of
+      // them ran the test process out of SQLite memory late in a full run.
+      await runInDurableObject(stub, async (_i, state) => {
+        await state.storage.deleteAlarm();
+        await state.storage.deleteAll();
+        await state.storage.sync();
+      });
+      // The instance outlives its storage, and a dispatch it still had going
+      // went on once chaos was off: it started runs for real, whose finish then
+      // found the shard empty and was retried, a few minutes apart, forever,
+      // into every later file. Reset it while chaos still fails every start.
+      await reset(stub);
+    } finally {
+      // Disarmed even when the cleanup above throws, so a failed case cannot
+      // leave starts failing, or the decision off, for its environment.
+      setDirectStartOff(e, false);
+      setChaosInjector(e, undefined);
+    }
   }
 }
 

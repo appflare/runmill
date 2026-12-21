@@ -3,7 +3,24 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
-## Unreleased
+## 0.1.0-alpha.2
+
+A third preview under the `next` tag.
+
+### Upgrading
+
+- **`reconcileSchedules()` returns `{ applied, refused, failed }`** instead
+  of an array of states. A call whose result is ignored, as in the
+  documented `ctx.waitUntil(reconcileSchedules(env))`, needs no change. See
+  Schedules.
+- **The dashboard keeps the API key for the browser tab** (`sessionStorage`)
+  unless **Remember on this device** is ticked. A key an earlier version
+  stored is kept as remembered. See Dashboard.
+- **`settle()` and `refresh()` in `runmill/test` and `runmill/effect/test`
+  fail on a run read error** they used to swallow. See Testing.
+- **Upgrade the engine Worker before apps and runners.** An app on this
+  release sends schedule `enabled` results and `once` step starts that an
+  older engine ignores or refuses. See Schedules and Steps.
 
 ### Steps
 
@@ -135,8 +152,8 @@ dashboard would notice. Internal fixes that change no answer are left out.
   new version adds is armed once its object moves to it; deferred Durable
   Object code updates can delay that by minutes after any deploy. Without
   version metadata, as in local tests, every schedule is applied as before.
-- **`reconcileSchedules()` returns `{ applied, refused }`** instead of an
-  array of states (breaking). `refused` lists each schedule whose object
+- **`reconcileSchedules()` returns `{ applied, refused, failed }`** instead
+  of an array of states (breaking; `failed` is described in the next entry). `refused` lists each schedule whose object
   runs another version (`{ refused: true, key, runs }`), logged at info
   level, not as an error. `ScheduleHandle.reconcile` takes an optional
   `version` and can answer a `ScheduleRefusal`. The engine's
