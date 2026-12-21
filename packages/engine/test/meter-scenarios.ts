@@ -175,6 +175,14 @@ export async function coldWarm(
  * Make every index shard of the current bucket exist, with a trivial run on
  * each, uncounted. A warm run whose id the test cannot choose (a child, a
  * scheduled run) then finds its shard warm too.
+ *
+ * Then fire the queue shards' alarms, uncounted, so the round that follows
+ * starts on an idle queue: no alarm armed and no sweep due. Left armed, the
+ * warm-up's alarm decided how the measured run's enqueue went: inside the
+ * sweep window it skips the dispatch, past it (or after a dispatch that found
+ * nothing executing) it runs one. Which of those held depended on how the
+ * warm-up's four back-to-back runs happened to finish, so two runs of the same
+ * code read a different number of rows.
  */
 export async function warmIndexShards(e: string, ns: Ns): Promise<void> {
   meter.reset();
@@ -182,6 +190,7 @@ export async function warmIndexShards(e: string, ns: Ns): Promise<void> {
     await trigger(ns, e, "meter-trivial", null, { runId: runIdOnShard(shard) });
   }
   await settle(e, (rows) => retained(rows) >= DEFAULT_INDEX_SHARDS, "index warm-up");
+  await fireQueueAlarms(e, ns);
 }
 
 /**
