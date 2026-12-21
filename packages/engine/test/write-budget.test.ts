@@ -52,9 +52,11 @@ import { ROLE_TABLES } from "../src/do/layout";
 const WARM_BUDGET = 17;
 /**
  * The first run in an environment: every object it touches is created. Lower as cuts land.
- * Measured 55, or 56 when the clock opens a second queue depth bucket while it runs.
+ * Measured 58, or 59 when the clock opens a second queue depth bucket while it runs:
+ * 7 of them are the index directory's (its schema, when it opened, and the
+ * index object's entry), which a new index object joins once (issue #61).
  */
-const COLD_BUDGET = 56;
+const COLD_BUDGET = 59;
 
 /**
  * Rows the run object itself writes, alarms included. Lower as cuts land. A
@@ -200,6 +202,7 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   queue: 23,
   index: 6,
   queuedir: 5,
+  indexdir: 5,
   token: 3,
   tokendir: 5,
   tag: 6,

@@ -43,6 +43,7 @@ const EXEMPT: Record<string, string> = {
   SCHEDULE_DIR_GONE_MS: "data lifetime of a removed schedule's directory row",
   QUEUE_DEPTH_SAMPLE_MS: "metric bucket width, read back by the SDK",
   DEFAULT_INDEX_BUCKET_MS: "index layout (bucket width)",
+  INDEX_LEGACY_MARGIN_MS: "a bound on when an older engine created index objects, compared with stored times; nothing waits on it",
   MIN_METRICS_BUCKET_MS: "metric bucket width",
   LIST_LOOKAHEAD_MS: "listing read window",
   MAX_LIST_SPAN_MS: "listing read window",

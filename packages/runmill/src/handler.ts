@@ -1654,7 +1654,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // second acknowledgement.
     if (routeId === "POST /api/environments/:name/destroy") {
       const name = decodeURIComponent(m[1]!);
-      let body: { confirm?: unknown; since?: unknown; iKnowThisIsProduction?: unknown };
+      let body: { confirm?: unknown; since?: unknown; full?: unknown; iKnowThisIsProduction?: unknown };
       try {
         const text = await req.text();
         body = text.trim() === "" ? {} : JSON.parse(text);
@@ -1684,6 +1684,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ error: err instanceof Error ? err.message : String(err) }, 400);
         }
       }
+      if (body.full !== undefined && typeof body.full !== "boolean") {
+        return json({ error: "full must be true or false" }, 400);
+      }
       if (envInfo.isProduction && name === envInfo.name && body.iKnowThisIsProduction !== true) {
         return json(
           {
@@ -1700,6 +1703,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const handle = await destroyEnvironment(name, {
         confirm: name,
         since: body.since,
+        full: body.full,
         env: vars,
       });
       return json(handle, 202);

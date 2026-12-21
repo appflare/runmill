@@ -406,6 +406,17 @@ export const TABLES = {
       added_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
   },
+  // Every index object of the environment, by bucket and shard, in the order
+  // a destroy walks them, with when it last joined: an object joins again
+  // when it creates its storage again.
+  index_dir: {
+    table: `CREATE TABLE IF NOT EXISTS index_dir (
+      bucket INTEGER NOT NULL,
+      shard INTEGER NOT NULL,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY (bucket, shard)
+    ) WITHOUT ROWID`,
+  },
 
   // Waitpoint tokens and their directory. The directory has no index by
   // `created_at`: it holds at most
@@ -772,6 +783,7 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   index: { eager: ["index_run"], lazy: [] },
   tag: { eager: ["index_run"], lazy: [] },
   queuedir: { eager: ["queue_dir"], lazy: [] },
+  indexdir: { eager: ["index_dir"], lazy: [] },
   // A token object keeps its waiters and the completions no waiting run took
   // in `_rm_meta`.
   token: { eager: [], lazy: [] },

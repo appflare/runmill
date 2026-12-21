@@ -213,6 +213,22 @@ export function directStartIsOff(env: string): boolean {
   return directStartOff.size > 0 && directStartOff.has(env);
 }
 
+const indexDirOff = new Set<string>();
+
+/**
+ * Make one environment's index objects skip joining the index directory, as
+ * an engine from before the directory did, so a test can write the index an
+ * older engine left behind. Production never sets this.
+ */
+export function setIndexDirOff(env: string, off: boolean): void {
+  if (off) indexDirOff.add(env);
+  else indexDirOff.delete(env);
+}
+
+export function indexDirIsOff(env: string): boolean {
+  return indexDirOff.size > 0 && indexDirOff.has(env);
+}
+
 const deadAlarms = new Map<string, number>();
 const deadAlarmReplaced = new Set<string>();
 

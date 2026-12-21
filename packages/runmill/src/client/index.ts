@@ -750,6 +750,11 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
           confirm: string;
           /** A duration window ending now (`"90d"`), or an absolute start. */
           since?: string | Date;
+          /**
+           * Visit every index object of the window: slower, and certain to
+           * find runs an older Runmill indexed (see `DestroyEnvironmentOptions.full`).
+           */
+          full?: boolean;
           iKnowThisIsProduction?: boolean;
         }
       ): Promise<DestroyHandle> {
@@ -758,6 +763,7 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
           body: JSON.stringify({
             confirm: destroyOpts.confirm,
             since: destroyOpts.since,
+            full: destroyOpts.full,
             iKnowThisIsProduction: destroyOpts.iKnowThisIsProduction,
           }),
         });

@@ -24,6 +24,7 @@ export type DORole =
   | "apps"
   | "pool"
   | "queuedir"
+  | "indexdir"
   | "auth";
 
 export interface ParsedDOName {
@@ -59,6 +60,19 @@ export function baseQueueName(key: string): string {
 }
 export const indexDOName = (env: string, bucket: number, shard: number) =>
   `${env}:index:${bucket}:${shard}`;
+/**
+ * Name the environment's index directory: every index object (a bucket and a
+ * shard) that has storage. An index object joins it just before it creates its
+ * storage, and leaves it when retention reclaims that storage, so a walk over
+ * the directory reaches every index object that holds a row without waking
+ * the thousands of buckets that never held one (see the environment
+ * destroyer). An environment destroy forgets the objects it wiped. The
+ * directory also keeps when it opened and the legacy bounds the first destroy
+ * worked out (see `legacyIndexBounds`), which nothing deletes.
+ *
+ * `indexdir` starts with `index`, so the parse tries it first.
+ */
+export const indexDirDOName = (env: string) => `${env}:indexdir:hub`;
 export const scheduleDOName = (env: string, scheduleId: string) =>
   `${env}:schedule:${scheduleId}`;
 /**
@@ -211,13 +225,13 @@ export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
   // the end of the string, so a sharded queue key such as `emails#2` parses
   // whole and rebuilds the same name.
-  // `queuedir` precedes `queue`, `tokendir` precedes `token`, `batchdir`
-  // precedes `batch`, and `bulkdir` precedes `bulk` in the alternation, so in
-  // each pair the longer role wins without relying on backtracking. Those are
-  // the only four pairs where one role is a prefix of another, so the rest of
-  // the alternation may stay in any order.
+  // `queuedir` precedes `queue`, `indexdir` precedes `index`, `tokendir`
+  // precedes `token`, `batchdir` precedes `batch`, and `bulkdir` precedes
+  // `bulk` in the alternation, so in each pair the longer role wins without
+  // relying on backtracking. Those are the only five pairs where one role is a
+  // prefix of another, so the rest of the alternation may stay in any order.
   const m =
-    /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|auth):(.+)$/.exec(
+    /^(.+?):(run|queuedir|queue|indexdir|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|auth):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

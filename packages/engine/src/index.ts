@@ -327,6 +327,7 @@ export {
   queueShardKey,
   queueShardDOName,
   baseQueueName,
+  indexDirDOName,
   indexDOName,
   scheduleDOName,
   scheduleOwnerDOName,

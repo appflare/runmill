@@ -45,6 +45,7 @@ import { checkSignInLink, openInBrowser } from "./browser.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
+import { DESTROY_USAGE, destroyBody } from "./environments-destroy.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -744,6 +745,30 @@ async function queuesCommand(rest) {
   printTable(["queue", "pending", "executing", "parked", "concurrency", "rate", "state"], rows);
 }
 
+async function environmentsCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const [action, name] = positional;
+  if ((action !== "destroy" && action !== "status") || !name) fail(DESTROY_USAGE);
+  const path = `/api/environments/${encodeURIComponent(name)}/destroy`;
+  if (action === "status") {
+    const { destroy } = await api(connection(flags), path);
+    console.log(JSON.stringify(destroy, null, 2));
+    return;
+  }
+  let body;
+  try {
+    body = destroyBody(name, flags);
+  } catch (err) {
+    fail(`${err.message}\n${DESTROY_USAGE}`);
+  }
+  const handle = await api(connection(flags), path, { method: "POST", body: JSON.stringify(body) });
+  console.log(
+    `${handle.started ? "started" : "already running"}: ${handle.destroyId}` +
+      (body.full ? " (every index object of the window)" : "")
+  );
+  console.log(`follow it with: runmill environments status ${name}`);
+}
+
 async function cancelCommand(rest) {
   const { flags, positional } = parseFlags(rest);
   const runId = positional[0];
@@ -998,6 +1023,12 @@ Usage:
   runmill queues                            list queues with depth, limits, and paused state
   runmill queues pause <queue>              stop admitting new runs on a queue
   runmill queues resume <queue>             admit work again
+  runmill environments destroy <name> --confirm <name> [--since 90d] [--full]
+                               [--i-know-this-is-production]
+                                            start wiping an environment; --full visits every
+                                            index object of the window: slower, and certain (see
+                                            the environments guide for when you need it)
+  runmill environments status <name>        how far the destroy of that environment has got
   runmill preflight [--task id]... [--json] [--fail-on-runs]
                                             count runs in flight per task, by the code version
                                             they last ran on, before a deploy changes a task;
@@ -1052,6 +1083,9 @@ switch (command) {
     break;
   case "preflight":
     await preflightCommand(args.slice(1));
+    break;
+  case "environments":
+    await environmentsCommand(args.slice(1));
     break;
   case "login":
     await loginCommand(args.slice(1));

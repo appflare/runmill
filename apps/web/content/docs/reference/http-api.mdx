@@ -2406,6 +2406,7 @@ environment; another name returns `403`.
 |---|---|---|
 | `confirm` | string | Must equal `:name` exactly |
 | `since` | string? | How far back to walk the run index: a duration window like `"90d"` (the default), or an absolute start as a datetime like `2026-06-01T00:00:00Z` |
+| `full` | boolean? | Visit every index object of the window, not only those the index directory lists and its legacy range. Slower (about 17,000 calls for 90 days) and certain; see [The since window](/docs/guides/environments#the-since-window) for when you need it. Anything but `true` or `false` returns `400` |
 | `iKnowThisIsProduction` | boolean? | Required only when `:name` is this deployment's own production environment |
 
 Status `202`, with a handle rather than a result. The walk runs on an object of

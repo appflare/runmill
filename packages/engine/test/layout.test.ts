@@ -228,6 +228,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   index: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule"] },
   tag: { tables: ["_rm_meta", "index_run"], indexes: ["index_run_schedule"] },
   queuedir: { tables: ["_rm_meta", "queue_dir"] },
+  indexdir: { tables: ["_rm_meta", "index_dir"] },
   token: { tables: ["_rm_meta"], lazy: [] },
   tokendir: { tables: ["_rm_meta", "token_directory"] },
   schedule: { tables: ["_rm_meta"] },

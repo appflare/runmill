@@ -265,6 +265,18 @@ describe("destroyEnvironment", () => {
       tokens: 0,
     });
   }, 45_000);
+
+  it("visits every index object of the window with full", async () => {
+    const envName = freshEnv();
+    const vars = varsFor(envName);
+    const run = await sendReceipt.trigger({ orderId: `${envName}-full`, to: "a@b.c" }, { env: vars });
+    await run.result({ timeoutMs: 10_000 });
+
+    const final = await awaitEnvironmentDestroy(envName, { confirm: envName, env: vars, since: "6h", full: true });
+    expect(final.status).toBe("completed");
+    expect(final.destroyed.runs).toBe(1);
+    expect(await destroyEnvironmentStatus(envName, { env: vars })).toMatchObject({ status: "completed" });
+  }, 45_000);
 });
 
 describe("destroy progress", () => {
@@ -342,6 +354,12 @@ describe("POST /api/environments/:name/destroy", () => {
         }),
         prodVars
       ) as Promise<Response>;
+    const notBoolean = await fromProduction({
+      method: "POST",
+      body: JSON.stringify({ confirm: envName, full: "yes" }),
+    });
+    expect(notBoolean.status).toBe(400);
+    expect(((await notBoolean.json()) as { error: string }).error).toContain("full");
     const res = await fromProduction({
       method: "POST",
       body: JSON.stringify({ confirm: envName, since: "2h" }),

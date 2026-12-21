@@ -7,6 +7,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Upgrading
 
+- **`destroy.tickCalls` must be at least 2.** `defineRunmill` now throws
+  `EngineError` for `1`, which it used to accept: a destroy paced to one call
+  a tick could never both read an index page and destroy a run it lists, or
+  deactivate and wipe a schedule, so it ran forever. See the `defineRunmill`
+  reference.
+
 - **The CLI sends a configured key only to the URL configured beside it**
   (breaking). `RUNMILL_API_KEY` from the environment goes only to the
   environment's `RUNMILL_URL`, and from `.dev.vars` or a `.env` file only to
@@ -79,6 +85,39 @@ dashboard would notice. Internal fixes that change no answer are left out.
   or in open mode behave as before.
 - **An environment destroy ends its sessions**, except when a deployment
   destroys its own environment, which it goes on serving.
+
+### Environments
+
+- **Destroying an environment visits only the index objects that hold runs**
+  (#61). The walk used to read every hourly bucket of its window on every
+  index shard, about 8,600 Durable Objects for the default 90 days, twice,
+  even for an environment that ran a handful of runs: some 17,700 calls and a
+  minute of work locally, where it also ran workerd out of SQLite memory. Each
+  index object now joins an index directory before it is created, once per
+  hour per shard rather than once per run, and leaves it when retention
+  reclaims it; the walk reads the directory. A destroy of a few runs over 90
+  days now makes a few hundred calls.
+
+  Index objects that an earlier Runmill created never joined the directory.
+  The walk visits every bucket where those can be, from an hour before the
+  environment's first queued run to a day after the directory opened, and
+  every bucket of the window when the environment has neither an index nor a
+  queue directory to bound them. A finished destroy takes the span it walked
+  out of those bounds. They are inferred, not proven: an environment that ran
+  on a Runmill from before December 9 2026, one that an earlier release
+  destroyed over a window shorter than its age and that was then used again,
+  or an older Runmill still writing more than a day after the upgrade (a
+  gradual rollout, or a rollback and upgrade again), can leave index objects
+  outside them, and a destroy then misses their runs. **Pass `full: true`** to
+  `destroyEnvironment`, `"full": true` to `POST
+  /api/environments/:name/destroy`, or `--full` to the new `runmill
+  environments destroy` command, to visit every bucket of the window as
+  before. See Environments.
+
+  The first run listed in each hour on each index shard waits one more call,
+  the join, before its row appears in listings; a run's row was never written
+  before its trigger returned, so a listing read right after a trigger could
+  already miss it.
 
 ## 0.1.0-alpha.3
 
