@@ -135,6 +135,7 @@ environment; under `cf`, set it with `runmill/cf`'s `environment` option, since
 | `packages/engine` | Replay engine and Durable Object implementation |
 | `packages/dashboard` | Dashboard application source |
 | `apps/web` | Documentation site |
+| `docs` | [Verifying a performance change](docs/verification.md), and designs reviewed before code, such as [auth](docs/design/auth.md) |
 | `examples/basic` | Runnable Worker with tasks, a schedule, alerts, streams, and a waitpoint, run with Wrangler |
 | `examples/cf` | A Worker configured with `cloudflare.config.ts` and run with `cf dev` on the Vite plugin |
 | `examples/cf-wrangler` | The same Worker without the Vite plugin, run with `cf dev --mode development` on Wrangler's bundler |
