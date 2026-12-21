@@ -136,6 +136,19 @@ dashboard would notice. Internal fixes that change no answer are left out.
   count used to start over at the app's hello, so such an app was retried
   every 200 ms forever. It now starts over at the first step or outcome.
 
+### Queues
+
+- **A canceled run gives its queue slot back when the cancel answers.** Two
+  of a queue's calls to one run could overlap: a re-dispatch after a lease ran
+  out, say, running a pass while the first dispatch was still answering. If
+  the first ended first, the run went on believing a queue call would finish
+  its queue item. A later cancel left the item to that call, and nobody
+  finished it: the slot stayed held, or the parked item stayed listed, until
+  one of the queue's sweeps reached it. A run woken by a token or a timer
+  afterwards could also skip its own finish and its last index write, so the
+  run listed as waiting after it completed. Each call now keeps what it takes
+  on to itself.
+
 ### Alchemy
 
 - **The 503 `runmill/alchemy` answers when its engine failed to load carries the

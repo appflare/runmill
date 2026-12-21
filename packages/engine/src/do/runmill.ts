@@ -1515,6 +1515,35 @@ interface SettledReply {
   batchNotify?: BatchNotifySpec;
 }
 
+/**
+ * One `start` or `resume` in flight on a run object, and what its caller
+ * takes on of the run's terminal duties. A settle reads every call in flight
+ * (`#update`), whichever of them, or none, caused it.
+ *
+ * Kept per call, not as flags on the object, because calls on one run
+ * overlap without nesting: a lease-driven resume can run its own pass while
+ * the queue's start still waits on a write after its pass, and either can
+ * end first. Flags that each call saved when it began and put back when it
+ * ended left an idle object with whatever the other call had set (issue #50),
+ * so a later cancel skipped the finish no caller was left to do.
+ */
+interface CallerDuties {
+  /** The caller finishes the queue item from this call's reply. */
+  finishes: boolean;
+  /** The caller writes the index row and the batch notify from this call's reply. */
+  indexes: boolean;
+  /**
+   * The call will still flush a settle's index write (and finish) before it
+   * replies. Cleared before the call waits on its flush, so a settle that
+   * lands during or after it leaves its duties on the run's list.
+   */
+  takesInline: boolean;
+  /** A settle left the run's index write to this call. */
+  inlineIndex: boolean;
+  /** A settle left the queue finish to this call, after the index write. */
+  inlineFinish: boolean;
+}
+
 /** Who to notify when this run settles (triggerAndWait). */
 export interface ParentRef {
   env: string;
@@ -3181,14 +3210,14 @@ export function defineRunmill<Env = unknown>(
     #idemPurgeFrom = 0;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
-    /** True while serving a queue `start`/`resume` whose caller will finish the queue item directly from our reply. */
-    #callerFinishes = false;
-    #callerIndexes = false;
-    /** True when executing inside `start()` or `resume()` where `#flushInlineIndex`/`#flushInlineFinish` will run before returning. */
-    #allowInlineDuties = false;
-    /** True when the run settled with only an `"index"` (or `"index"` + `"finish"`) duty to flush inline before replying (avoids a 3rd KV write). */
-    #inlineIndexNeeded = false;
-    #inlineFinishNeeded = false;
+    /**
+     * The `start` and `resume` calls in flight on this object, oldest first
+     * (see `CallerDuties`). A call is in the set from its first line to its
+     * last: it reads the run for its reply as it ends, with nothing awaited
+     * after that read while the run is unsettled, so a settle that sees the
+     * call is one its reply reports.
+     */
+    readonly #callers = new Set<CallerDuties>();
     /** Consecutive `callerFinishes` kicks launched on this queue shard since its last incoming RPC/alarm (`IoContext` refresh counter). */
     #ioCtxKicks = 0;
     /** Completed direct-admit run ids buffered to piggyback their `DELETE` onto the next `enqueue` tx. */
@@ -4299,24 +4328,76 @@ export function defineRunmill<Env = unknown>(
       this.#adopt({ env: startOpts.env, role: "run", key: startOpts.runId });
       this.#assertRole("run", "start");
       this.#chain = startOpts.chain ?? 0;
-      const prevCallerFinishes = this.#callerFinishes;
-      const prevCallerIndexes = this.#callerIndexes;
-      const prevAllowInlineDuties = this.#allowInlineDuties;
-      const prevInlineIndexNeeded = this.#inlineIndexNeeded;
-      const prevInlineFinishNeeded = this.#inlineFinishNeeded;
-      this.#callerFinishes = startOpts.callerFinishes === true;
-      this.#callerIndexes = startOpts.callerIndexes === true;
-      this.#allowInlineDuties = true;
-      this.#inlineIndexNeeded = false;
-      this.#inlineFinishNeeded = false;
+      // A full (non-brief) reply awaits getState() after reading the run, so a
+      // settle in that gap could skip the finish this call would then not do:
+      // only a brief start takes the finish on.
+      return this.#asCaller(
+        { ...startOpts, callerFinishes: startOpts.callerFinishes === true && startOpts.brief === true },
+        (call) => this.#startBody(startOpts, call)
+      );
+    }
+
+    /**
+     * Run `body` as one `start` or `resume` in flight, with what its caller
+     * said it takes on (see `CallerDuties`).
+     */
+    async #asCaller<T>(
+      args: { callerFinishes?: boolean; callerIndexes?: boolean } | undefined,
+      body: (call: CallerDuties) => Promise<T>
+    ): Promise<T> {
+      const call: CallerDuties = {
+        finishes: args?.callerFinishes === true,
+        indexes: args?.callerIndexes === true,
+        takesInline: true,
+        inlineIndex: false,
+        inlineFinish: false,
+      };
+      this.#callers.add(call);
+      this.#gauge("callers", this.#callers.size);
       try {
-        return await this.#startBody(startOpts);
+        return await body(call);
       } finally {
-        this.#callerFinishes = prevCallerFinishes;
-        this.#callerIndexes = prevCallerIndexes;
-        this.#allowInlineDuties = prevAllowInlineDuties;
-        this.#inlineIndexNeeded = prevInlineIndexNeeded;
-        this.#inlineFinishNeeded = prevInlineFinishNeeded;
+        this.#callers.delete(call);
+      }
+    }
+
+    /** Whether a call in flight finishes the run's queue item from its reply. */
+    #replyFinishes(): boolean {
+      for (const call of this.#callers) if (call.finishes) return true;
+      return false;
+    }
+
+    /** Whether a call in flight writes the run's index row and batch notify from its reply. */
+    #replyIndexes(): boolean {
+      for (const call of this.#callers) if (call.indexes) return true;
+      return false;
+    }
+
+    /**
+     * The call a settle may leave its index write (and finish) to, flushed
+     * before that call replies: the one call in flight, while it has not yet
+     * begun its flush. Calls that overlap leave the duties on the run's list,
+     * which is always right and costs a write that overlap rarely needs.
+     */
+    #inlineTaker(): CallerDuties | undefined {
+      if (this.#callers.size !== 1) return undefined;
+      const [call] = this.#callers;
+      return call!.takesInline ? call : undefined;
+    }
+
+    /**
+     * Flush what settles left to `call`, before it replies. From here on the
+     * call takes nothing more inline (see `CallerDuties.takesInline`).
+     */
+    async #flushInline(call: CallerDuties): Promise<void> {
+      call.takesInline = false;
+      if (call.inlineIndex) {
+        call.inlineIndex = false;
+        await this.#flushInlineIndex();
+      }
+      if (call.inlineFinish) {
+        call.inlineFinish = false;
+        await this.#flushInlineFinish();
       }
     }
 
@@ -4343,7 +4424,7 @@ export function defineRunmill<Env = unknown>(
       chain?: number;
       brief?: boolean;
       callerFinishes?: boolean;
-    }): Promise<StartReply> {
+    }, call: CallerDuties): Promise<StartReply> {
       const existing = this.#loadRun();
       if (existing) {
         // Idempotent: the first start to land wins. A start whose row landed
@@ -4363,12 +4444,12 @@ export function defineRunmill<Env = unknown>(
           (existing.pass === undefined || this.#rescuesPass(existing, startOpts.lease))
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
-        } else if (isTerminalStatus(existing.status) && !this.#callerIndexes) {
+        } else if (isTerminalStatus(existing.status) && !call.indexes) {
           // A retried start reached a terminal run: ensure its index row landed
           // in case the previous attempt reset mid-`#indexWrite()`.
-          this.#inlineIndexNeeded = true;
+          call.inlineIndex = true;
         }
-        return this.#startReply(served, startOpts.lease, startOpts.brief);
+        return this.#startReply(call, served, startOpts.lease, startOpts.brief);
       }
       // Kept once the record is written: nothing comes before it (see `RUN_KEY`).
       const clockMoved = startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset;
@@ -4437,10 +4518,10 @@ export function defineRunmill<Env = unknown>(
         duties: canceled
           ? {
               p: DUTIES_CANCELED.filter((d) => {
-                if (d === "finish") return info.queue_name !== undefined && !this.#callerFinishes;
-                if (d === "index") return !this.#callerIndexes;
+                if (d === "finish") return info.queue_name !== undefined && !this.#replyFinishes();
+                if (d === "index") return !this.#replyIndexes();
                 if (d === "notify") {
-                  if (info.batch_id !== undefined) return !this.#callerIndexes;
+                  if (info.batch_id !== undefined) return !this.#replyIndexes();
                   return info.parent !== undefined;
                 }
                 return true;
@@ -4479,18 +4560,18 @@ export function defineRunmill<Env = unknown>(
           clearTimeout(indexTimer);
         }
         if (indexed !== undefined) await indexed;
-        return this.#startReply(true, startOpts.lease, startOpts.brief);
+        return this.#startReply(call, true, startOpts.lease, startOpts.brief);
       }
       await this.#indexWrite();
       if (canceled) {
         await this.#driveDuties("wait");
-        return this.#startReply(false, startOpts.lease, startOpts.brief);
+        return this.#startReply(call, false, startOpts.lease, startOpts.brief);
       }
       // A repeat of this start that arrived while the index write was out
       // has run the first pass already (see above), and a second one here
       // would only replay it.
-      if (this.#loadRun()?.pass !== undefined) return this.#startReply(false, startOpts.lease, startOpts.brief);
-      return this.#startReply(await this.#replayPass({ lease: startOpts.lease }), startOpts.lease, startOpts.brief);
+      if (this.#loadRun()?.pass !== undefined) return this.#startReply(call, false, startOpts.lease, startOpts.brief);
+      return this.#startReply(call, await this.#replayPass({ lease: startOpts.lease }), startOpts.lease, startOpts.brief);
     }
 
     /**
@@ -4502,15 +4583,22 @@ export function defineRunmill<Env = unknown>(
      * avoiding scanning memos or resolving R2 spills for a snapshot the queue
      * discards.
      */
-    async #startReply(served: boolean, lease: number | undefined, brief?: boolean): Promise<StartReply> {
-      await this.#flushInlineIndex();
-      await this.#flushInlineFinish();
+    async #startReply(
+      call: CallerDuties,
+      served: boolean,
+      lease: number | undefined,
+      brief?: boolean
+    ): Promise<StartReply> {
+      await this.#flushInline(call);
       if (brief) {
+        // Nothing may be awaited between this read and the reply while the run
+        // is unsettled: a settle in between would leave its finish to a reply
+        // that no longer says terminal (see #asCaller).
         const run = this.#loadRun();
         const status = run?.status ?? "running";
         const terminal = run !== undefined && isTerminalStatus(run.status);
-        const indexWrite = this.#callerIndexes && terminal ? this.#indexWriteSpec(run) : undefined;
-        const batchNotify = this.#callerIndexes && terminal ? await this.#batchNotifySpec(run) : undefined;
+        const indexWrite = call.indexes && terminal ? this.#indexWriteSpec(run) : undefined;
+        const batchNotify = call.indexes && terminal ? await this.#batchNotifySpec(run) : undefined;
         return {
           status,
           ...(served && lease !== undefined ? { dispatchServed: true as const } : {}),
@@ -4613,44 +4701,27 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("run", "resume");
       this.#ensure();
       this.#chain = args?.chain ?? 0;
-      const prevCallerFinishes = this.#callerFinishes;
-      const prevCallerIndexes = this.#callerIndexes;
-      const prevAllowInlineDuties = this.#allowInlineDuties;
-      const prevInlineIndexNeeded = this.#inlineIndexNeeded;
-      const prevInlineFinishNeeded = this.#inlineFinishNeeded;
-      this.#callerFinishes = args?.callerFinishes === true;
-      this.#callerIndexes = args?.callerIndexes === true;
-      this.#allowInlineDuties = true;
-      this.#inlineIndexNeeded = false;
-      this.#inlineFinishNeeded = false;
-      try {
+      return this.#asCaller(args, async (call) => {
         // The queue reached this run, so whatever the run's own resume retry was
         // waiting for has happened and its backoff starts over.
         this.#clearResumeRetry();
         const before = this.#loadRun();
         await this.#replayPass({ lease: args?.lease });
-        if (before && isTerminalStatus(before.status) && !this.#callerIndexes) {
-          this.#inlineIndexNeeded = true;
-        }
-        await this.#flushInlineIndex();
-        await this.#flushInlineFinish();
+        if (before && isTerminalStatus(before.status) && !call.indexes) call.inlineIndex = true;
+        await this.#flushInline(call);
+        // Read last, and await nothing after it while the run is unsettled
+        // (see #asCaller).
         const run = this.#loadRun();
         if (run && isTerminalStatus(run.status)) {
-          const indexWrite = this.#callerIndexes ? this.#indexWriteSpec(run) : undefined;
-          const batchNotify = this.#callerIndexes ? await this.#batchNotifySpec(run) : undefined;
+          const indexWrite = call.indexes ? this.#indexWriteSpec(run) : undefined;
+          const batchNotify = call.indexes ? await this.#batchNotifySpec(run) : undefined;
           return {
             status: run.status,
             ...(indexWrite !== undefined ? { indexWrite } : {}),
             ...(batchNotify !== undefined ? { batchNotify } : {}),
           };
         }
-      } finally {
-        this.#callerFinishes = prevCallerFinishes;
-        this.#callerIndexes = prevCallerIndexes;
-        this.#allowInlineDuties = prevAllowInlineDuties;
-        this.#inlineIndexNeeded = prevInlineIndexNeeded;
-        this.#inlineFinishNeeded = prevInlineFinishNeeded;
-      }
+      });
     }
 
     /**
@@ -6165,39 +6236,37 @@ export function defineRunmill<Env = unknown>(
       const terminal = isTerminalStatus(fields.status);
       const attempt =
         before && fields.closeAttempt ? this.#closedAttempt(before, fields.closeAttempt) : undefined;
-      const rawDuties =
-        terminal && fields.duties !== undefined
-          ? fields.duties.filter((d) => {
-              if (d === "finish") return before?.info.queue_name !== undefined && !this.#callerFinishes;
-              if (d === "index") return !this.#callerIndexes;
-              if (d === "notify") {
-                if (before?.info.batch_id !== undefined) return !this.#callerIndexes;
-                return before?.info.parent !== undefined;
-              }
-              if (d === "alert") return alertRules.some((r) => r.on === "run.failed");
-              return true;
-            })
-          : undefined;
+      // What the calls in flight take on (see `CallerDuties`): a duty one
+      // of their callers does from the reply is not the run's to drive.
+      const settling = terminal && fields.duties !== undefined;
+      const replyFinishes = settling && this.#replyFinishes();
+      const replyIndexes = settling && this.#replyIndexes();
+      const rawDuties = settling
+        ? fields.duties!.filter((d) => {
+            if (d === "finish") return before?.info.queue_name !== undefined && !replyFinishes;
+            if (d === "index") return !replyIndexes;
+            if (d === "notify") {
+              if (before?.info.batch_id !== undefined) return !replyIndexes;
+              return before?.info.parent !== undefined;
+            }
+            if (d === "alert") return alertRules.some((r) => r.on === "run.failed");
+            return true;
+          })
+        : undefined;
+      const taker = rawDuties !== undefined && !replyIndexes ? this.#inlineTaker() : undefined;
       const inlineOnlyIndex =
-        this.#allowInlineDuties &&
-        rawDuties !== undefined &&
-        this.#callerFinishes &&
-        !this.#callerIndexes &&
-        rawDuties.length === 1 &&
-        rawDuties[0] === "index";
+        taker !== undefined && replyFinishes && rawDuties!.length === 1 && rawDuties![0] === "index";
       const inlineIndexAndFinish =
-        this.#allowInlineDuties &&
-        rawDuties !== undefined &&
-        !this.#callerFinishes &&
-        !this.#callerIndexes &&
-        rawDuties.length === 2 &&
-        rawDuties[0] === "index" &&
-        rawDuties[1] === "finish" &&
+        taker !== undefined &&
+        !replyFinishes &&
+        rawDuties!.length === 2 &&
+        rawDuties![0] === "index" &&
+        rawDuties![1] === "finish" &&
         before?.info.queue_name !== undefined;
-      if (inlineOnlyIndex) this.#inlineIndexNeeded = true;
+      if (inlineOnlyIndex) taker.inlineIndex = true;
       if (inlineIndexAndFinish) {
-        this.#inlineIndexNeeded = true;
-        this.#inlineFinishNeeded = true;
+        taker.inlineIndex = true;
+        taker.inlineFinish = true;
       }
       const duties: DutyRecord | undefined =
         rawDuties !== undefined ? { p: inlineOnlyIndex || inlineIndexAndFinish ? [] : rawDuties, a: 0 } : undefined;
@@ -6481,13 +6550,12 @@ export function defineRunmill<Env = unknown>(
 
     /**
      * Flush a terminal run's index write inline on its own isolate when the
-     * queue holds the lease (`callerFinishes && !callerIndexes`). On the
+     * queue holds the lease (`callerFinishes && !callerIndexes`), for the
+     * call a settle left it to (`#flushInline`). On the
      * healthy path this avoids a 3rd run KV write and keeps Index DO RPCs off
      * the Queue DO; on failure it records the `"index"` duty and arms retry.
      */
     async #flushInlineIndex(): Promise<void> {
-      if (!this.#inlineIndexNeeded) return;
-      this.#inlineIndexNeeded = false;
       const landed = await this.#indexWrite();
       if (!landed && !this.#runGone()) {
         const cur = this.#loadRun();
@@ -6509,8 +6577,6 @@ export function defineRunmill<Env = unknown>(
      * 0 alarms; on failure records the `"finish"` duty and arms retry.
      */
     async #flushInlineFinish(): Promise<void> {
-      if (!this.#inlineFinishNeeded) return;
-      this.#inlineFinishNeeded = false;
       if (this.#runGone()) return;
       const cur = this.#loadRun();
       if (!cur || !isTerminalStatus(cur.status)) return;
@@ -8535,10 +8601,8 @@ export function defineRunmill<Env = unknown>(
       if (!requested && lease !== undefined) {
         const retryAt = this.#sessionRetryAt();
         if (retryAt !== undefined) {
-          // Not awaited: the queue waits on nothing from it, and a queue call
-          // held open across the release is one another queue call can
-          // interleave with, which leaves `#callerFinishes` set on an idle
-          // instance (each restores the flag it found when it began).
+          // Not awaited: the queue waits on nothing from it, so its call is
+          // not held open across the release.
           const app = this.#sessionRow()?.app ?? route.app;
           this.ctx.waitUntil(this.#releaseSlot(run, retryAt, lease, { app, again: true }));
           return true;
@@ -8736,9 +8800,9 @@ export function defineRunmill<Env = unknown>(
      * slot, has nothing of the run's to give back.
      *
      * The release is not awaited. A failure can be found inside a queue's
-     * own call (a start whose pool assignment failed), and a queue call held
-     * open across the release is one another queue call can interleave with
-     * (issue #50); the alarm armed first is the run's way back either way.
+     * own call (a start whose pool assignment failed), which waits on
+     * nothing from it; the alarm armed first is the run's way back either
+     * way.
      */
     async #sessionFailed(pass: number, error: string): Promise<void> {
       const session = this.#sessionRow(pass);

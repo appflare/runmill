@@ -248,7 +248,7 @@ late, on tmpfs 430. Deployed, a write is durable in a few milliseconds.
 in-memory collection where it grows; the simulation reports each
 collection's peak per object. On the base engine these note themselves:
 `spilled`, `spillInFlight`, `unreadable`, `restarted`, `passesHere`,
-`waiters` and `alertsInFlight` on the engine object class
+`waiters`, `alertsInFlight` and `callers` on the engine object class
 (`src/do/runmill.ts`). Not gauged: the run span log's maps in
 `src/do/run-store.ts`, bounded by one run's pass. **Any new in-memory
 collection on an engine object that can grow with load must note itself
