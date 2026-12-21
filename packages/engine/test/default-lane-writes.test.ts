@@ -81,3 +81,51 @@ describe("the default lane's executing count", () => {
     expect([...new Set(outside.map((w) => w.method))].sort()).toEqual(Object.keys(NOT_MOVING).sort());
   });
 });
+
+describe("the lanes admission remembers as held", () => {
+  /** The body of each method, by name, as `methodAt` finds them. */
+  function bodyOf(text: string, method: string): string {
+    const start = text.search(new RegExp(`^ {4}(?:async\\s+)?${method.replace("#", "\\#")}\\s*\\(`, "m"));
+    const next = text.slice(start + 1).search(/^ {4}(?:async\s+|static\s+|get\s+)*#?\w+\s*(?:<[^>\n]*>)?\(/m);
+    return text.slice(start, next < 0 ? undefined : start + 1 + next);
+  }
+
+  it("are forgotten by every write in runmill.ts that puts an item in line", () => {
+    // `HeldLanes` (admission.ts) remembers lanes whose due items a breaker
+    // all holds, and admission skips them. A write that puts an item of a
+    // task no breaker holds in line without forgetting its lane would leave
+    // that item waiting until the next probe of the lane's apps. So every
+    // statement that writes `state = 'pending'`, or inserts an item, is in a
+    // method that forgets the lane (`#lineJoined`, which drops it or adds a
+    // held task's app, or `#heldLanes.clear`).
+    const text = code(source);
+    const writes: Array<{ at: number }> = [];
+    for (const m of text.matchAll(/\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+queue_item\b/gi)) writes.push({ at: m.index! });
+    for (const m of text.matchAll(/\bUPDATE\s+(?:OR\s+\w+\s+)?queue_item\s+SET\b([\s\S]*?)(?:\bWHERE\b|`)/gi)) {
+      if (/(?:^|[\s,])state\s*=\s*'pending'/i.test(m[1]!)) writes.push({ at: m.index! });
+    }
+    const methods = [...new Set(writes.map((w) => methodAt(text, w.at)))].sort();
+    // The enqueue, a run put back in line, and `pending-version` items put back.
+    expect(methods).toEqual(["#admit", "#requeuePendingVersion", "#setPending"]);
+    for (const method of methods) {
+      expect(bodyOf(text, method), method).toMatch(/this\.#lineJoined\(|this\.#heldLanes\.(?:drop|clear)\(/);
+    }
+    expect(bodyOf(text, "#lineJoined")).toMatch(/this\.#heldLanes\.drop\(/);
+  });
+
+  it("are forgotten by every delete in runmill.ts that takes a waiting item out of line", () => {
+    // A held lane's read stops `BREAKER_SKIP_ROWS` held items in. Deleting
+    // held items (canceled runs) can bring a live one within that reach, so
+    // every `DELETE FROM queue_item` forgets the lanes of the waiting items
+    // it removed (`#lineLeft`, from its `RETURNING state, concurrency_key`).
+    const text = code(source);
+    const deletes = [...text.matchAll(/\bDELETE\s+FROM\s+queue_item\b([^`]*)`/gi)];
+    expect(deletes.length).toBeGreaterThanOrEqual(3);
+    for (const m of deletes) {
+      const method = methodAt(text, m.index!);
+      expect(m[1], method).toMatch(/RETURNING\s+state,\s*concurrency_key/i);
+      expect(bodyOf(text, method), method).toMatch(/this\.#lineLeft\(/);
+    }
+    expect(bodyOf(text, "#lineLeft")).toMatch(/this\.#heldLanes\.drop\(/);
+  });
+});
