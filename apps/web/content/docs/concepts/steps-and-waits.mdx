@@ -168,24 +168,36 @@ run: async (payload: { orderId: string; amount: number }, { step }) => {
 };
 ```
 
-- **Unknown means "may have run".** The callback may have finished, failed,
-  or never started. A process that dies after the start is stored and before
-  the callback begins also reads as unknown. Every later pass gets the same
-  error.
-- **It is a `StepError`.** Left uncaught, it fails the run without a body
-  retry, as an exhausted step does. A `catch` for `StepError` sees it too, so
-  test for `StepOutcomeUnknown` first.
+- **Unknown means "may have run, or may still be running".** The callback
+  may have finished, failed, or never started. A process that dies after the
+  start is stored and before the callback begins also reads as unknown. So
+  does a callback that returned a result Runmill could not store. When the
+  engine gives up on an app pass it has not heard from, the app may still be
+  inside the callback, so the call can land after the next pass has reported
+  it unknown: whatever reconciles it must expect a late arrival. Every later
+  pass gets the same error.
+- **It is not a `StepError`.** A `StepError` says the step failed, and a
+  `catch` that compensates for one (refunds, releases, rolls back) must not
+  run for a step that may have succeeded. Left uncaught, `StepOutcomeUnknown`
+  fails the run without a body retry, as an exhausted step does.
 - **Retries.** An attempt whose callback threw is stored like any other
   failure, so `retry` may still run the next attempt. Each attempt runs at
   most once. An attempt whose outcome is unknown is never retried. Set
   `retry: { maxAttempts: 1 }` when a failure the call reported must not be
   retried either, for example a timeout from a processor that may have
   accepted the request.
+- **A new step call is a new step.** `once` covers one step: one id at one
+  position in the body. A `catch` that calls `step.do("refund", ...)` again,
+  a retry around the whole step (`Effect.retry(Runmill.step(...))`), a deploy
+  that renames the step id, and replaying the run from the dashboard (a new
+  run) all call `fn` again.
 - **Cost.** One more storage write per attempt, and the callback waits until
   that write commits. A pass in the Worker waits for its storage to commit.
   An app pass (`runmill/next`, `runmill/node`'s `serve` and `connect`) sends
   the start to the engine and waits for its answer, one request per attempt.
-  Steps without `once` pay nothing.
+  If that request fails, the callback does not run, the pass ends, and the
+  next pass tries the same attempt again; the failed request spends no
+  attempt. Steps without `once` pay nothing.
 - **Await it before you park.** A step whose callback is still running when
   another branch of the body ends the pass (a wait in a `Promise.all`
   parks the run) loses its result, as any step does. A `once` step then

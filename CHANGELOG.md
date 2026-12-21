@@ -11,16 +11,23 @@ dashboard would notice. Internal fixes that change no answer are left out.
   Before `fn` runs, the engine stores that the attempt started, and `fn`
   starts only once that write is durable. A pass that finds an attempt
   started with no outcome stored (its pass was cut off by an isolate death,
-  an eviction or a pass that ended) throws `StepOutcomeUnknown` (exported
-  from `runmill`, a `StepError` with `stepId` and `attempt`) instead of
-  running `fn` again, and every later pass throws the same. An attempt whose
-  `fn` threw is stored as usual, so `retry` may run the next attempt; an
-  outcome-unknown attempt is never retried. In `runmill/effect`,
+  an eviction or a pass that ended), or whose `fn` returned a result that
+  could not be stored, throws `StepOutcomeUnknown` (exported from `runmill`,
+  with `stepId` and `attempt`) instead of running `fn` again, and every later
+  pass throws the same. It is not a `StepError`, so a `catch` that
+  compensates for a failed step does not run for one that may have
+  succeeded; uncaught, it fails the run without a body retry. An attempt
+  whose `fn` threw is stored as usual, so `retry` may run the next attempt;
+  an outcome-unknown attempt is never retried. In `runmill/effect`,
   `Runmill.step(id, effect, { once: true })` fails with the tagged
   `StepOutcomeUnknown`, which an attempt past its `timeout` also fails with.
   It costs one more storage write per attempt, and in an app pass one
   request to the engine (`POST /api/runs/:id/passes/:pass/starts`) before
-  the callback runs. Steps without `once` cost what they did.
+  the callback runs; if that request fails, `fn` does not run and the next
+  pass tries the attempt again without spending it. Steps without `once`
+  cost what they did. **Rolling back** to an engine without this change
+  loses the stored starts' meaning: a `once` step cut off before the
+  rollback runs `fn` again on the next pass.
 
 ### Retention
 

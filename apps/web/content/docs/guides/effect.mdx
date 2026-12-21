@@ -198,9 +198,13 @@ export const refund = Runmill.task({
 ```
 
 Left uncaught, `StepOutcomeUnknown` fails the run without a body retry, as
-an exhausted step does. The rules, the cost (one more storage write per
-attempt, waited for before the effect runs), and the edge cases are the core
-step's: see
+an exhausted step does. A `once` step covers its own attempts only: a new
+step call is a new step, so `Effect.retry(Runmill.step("refund", ..., { once:
+true }))`, or a `catchTag` that calls `Runmill.step("refund", ...)` again,
+runs the effect again, as do renaming the step id in a deploy and replaying
+the run from the dashboard. Put retries in the step's own `retry`. The rules,
+the cost (one more storage write per attempt, waited for before the effect
+runs), and the edge cases are the core step's: see
 [At most once: `once`](/docs/concepts/steps-and-waits#at-most-once-once).
 
 Inside a step's effect, `step`, the waits, `triggerAndWait`, and
