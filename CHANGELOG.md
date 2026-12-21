@@ -23,9 +23,16 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `StepOutcomeUnknown`, which an attempt past its `timeout` also fails with.
   It costs one more storage write per attempt, and in an app pass one
   request to the engine (`POST /api/runs/:id/passes/:pass/starts`) before
-  the callback runs; if that request fails, `fn` does not run and the next
-  pass tries the attempt again without spending it. Steps without `once`
-  cost what they did. **Rolling back** to an engine without this change
+  the callback runs. If that request fails, `fn` does not run, the pass
+  ends and no attempt is spent; the next pass makes the attempt again, or,
+  if the engine stored the start and its answer was lost (or it answered
+  `409` because another runner of the same pass started the step first),
+  throws `StepOutcomeUnknown`. A `4xx` other than `408`, `409` or `429` (an
+  engine without the route, a key it does not take) fails the run instead.
+  Each app pass sends a random start id with its starts, so two runners
+  handed the same pass are told apart even when they compute the same start
+  time. A connected runner ignores an assignment for a pass it is already
+  running. Steps without `once` cost what they did. **Rolling back** to an engine without this change
   loses the stored starts' meaning: a `once` step cut off before the
   rollback runs `fn` again on the next pass.
 
