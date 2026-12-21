@@ -367,7 +367,7 @@ for (const spec of DEV_SERVERS) {
       const res = await fetch(url);
       expect(res.status).toBe(200);
       expect(res.headers.get("content-type")).toContain("text/html");
-      expect(await res.text()).toContain(`<base href="${MOUNT}/">`);
+      expect(await res.text()).toContain(`<meta name="runmill-base" content="${MOUNT}/">`);
     });
 
     it("is reached by the CLI with no URL configured, at the URL it derives from the project", async () => {

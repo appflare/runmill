@@ -127,7 +127,7 @@ check(
   const page = await fetch(url);
   check(
     "the dashboard at the mount path",
-    page.status === 200 && (await page.text()).includes(`<base href="${mount}/">`),
+    page.status === 200 && (await page.text()).includes(`<meta name="runmill-base" content="${mount}/">`),
     `status ${page.status}`
   );
   const keyless = await cli(["runs"], false);
