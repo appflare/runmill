@@ -318,6 +318,35 @@ function retiredScheduleRow(r: RetiredSchedule): Record<string, unknown> {
   };
 }
 
+/** Whether this isolate has logged a failed read of the removed schedules. */
+let removedReadFailed = false;
+
+/**
+ * The `removed` of `GET /api/schedules`: what the alert hub remembers of
+ * retired schedules, minus what the deployed code defines. Undefined when
+ * the hub cannot answer, which a hub still on an older engine does on every
+ * poll during a gradual deployment, so that is logged once per isolate.
+ */
+async function removedScheduleRows(
+  ns: DurableObjectNamespace,
+  envName: string,
+  taskFilter: string | undefined
+): Promise<Array<Record<string, unknown>> | undefined> {
+  const defined = new Set(allRegisteredSchedules().map((h) => h.id));
+  try {
+    const retired = await alertHub(ns, envName).listRetiredSchedules({ env: envName });
+    return retired
+      .filter((r) => !defined.has(r.key) && (taskFilter === undefined || r.taskId === taskFilter))
+      .map(retiredScheduleRow);
+  } catch (err) {
+    if (!removedReadFailed) {
+      removedReadFailed = true;
+      console.warn("[runmill] could not read the schedules removed from the code; logged once", err);
+    }
+    return undefined;
+  }
+}
+
 /**
  * A dynamic schedule as `GET /api/schedules` lists it. `key` is the name its
  * object answers to, which is what `POST /api/schedules/:key/kick` takes.
@@ -1596,17 +1625,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // still on an older engine during a gradual deployment) leaves
       // `removed` out rather than failing the listing.
       const first: { removed?: Array<Record<string, unknown>> } = {};
-      if (wantCode && cursor === undefined) {
-        const defined = new Set(allRegisteredSchedules().map((h) => h.id));
-        try {
-          const retired = await alertHub(ns, envInfo.name).listRetiredSchedules({ env: envInfo.name });
-          first.removed = retired
-            .filter((r) => !defined.has(r.key) && (taskFilter === undefined || r.taskId === taskFilter))
-            .map(retiredScheduleRow);
-        } catch (err) {
-          console.error("[runmill] could not read the schedules removed from the code", err);
-        }
-      }
+      // Read alongside the code-defined rows below.
+      const removing = wantCode && cursor === undefined ? removedScheduleRows(ns, envInfo.name, taskFilter) : undefined;
       // Code-defined schedules: the deployment's own list, so they are paged
       // here by id, and each one's state is read from its object.
       if (wantCode && (cursor === undefined || cursor.startsWith("c."))) {
@@ -1616,7 +1636,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           .filter((h) => after === undefined || h.id > after)
           .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
         const page = code.slice(0, limit);
-        rows.push(...(await Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name)))));
+        const [pageRows, removed] = await Promise.all([
+          Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name))),
+          removing,
+        ]);
+        rows.push(...pageRows);
+        if (removed !== undefined) first.removed = removed;
         if (code.length > limit) {
           return json({ schedules: rows, ...first, cursor: `c.${page[page.length - 1]!.id}` });
         }
