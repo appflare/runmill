@@ -15,6 +15,7 @@ import { env } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  authDOName,
   bulkDirDOName,
   bulkDOName,
   destroyerDOName,
@@ -84,6 +85,7 @@ interface DestroyerStub {
     until: number;
     queueKeys: string[];
     scheduleKeys: string[];
+    keepAuth?: boolean;
   }): Promise<DestroyHandle>;
   destroyProgress(args: { env: string }): Promise<DestroyProgress | undefined>;
   kickDestroy(args: { env: string }): Promise<DestroyProgress | undefined>;
@@ -113,7 +115,7 @@ async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 45
 }
 
 /** Start a walk over the last hour of this environment. */
-function start(): Promise<DestroyHandle> {
+function start(opts: { keepAuth?: boolean } = {}): Promise<DestroyHandle> {
   const now = Date.now();
   return destroyer().startDestroy({
     env: testEnv,
@@ -121,6 +123,21 @@ function start(): Promise<DestroyHandle> {
     until: now + DEFAULT_INDEX_BUCKET_MS,
     queueKeys: ["solo"],
     scheduleKeys: [],
+    ...opts,
+  });
+}
+
+interface AuthStub {
+  authCreate(args: { env: string; now: number; rows: unknown[] }): Promise<{ ids: string[] }>;
+  authLookup(args: { env: string; now: number; hash: string }): Promise<unknown>;
+}
+
+/** Give the environment's sign-in hub one session, stored under `hash`. */
+async function signIn(hash: string): Promise<void> {
+  await stub<AuthStub>(authDOName(testEnv)).authCreate({
+    env: testEnv,
+    now: Date.now(),
+    rows: [{ hash, kind: "browser", principal: "{}", group: "env-key", basis: "{}", expiresAt: Date.now() + 60_000 }],
   });
 }
 
@@ -218,6 +235,24 @@ describe("an environment destroy", () => {
     expect(final.status).toBe("completed");
     expect(final.matched).toBe(0);
     expect(final.destroyed.runs).toBe(0);
+  });
+
+  it("wipes the sign-in hub, and keeps it when the deployment destroys its own environment", { timeout: 90_000 }, async () => {
+    const hub = stub<AuthStub>(authDOName(testEnv));
+    await signIn("h-other");
+    await start();
+    expect((await finished()).status).toBe("completed");
+    expect(await hub.authLookup({ env: testEnv, now: Date.now(), hash: "h-other" })).toBeUndefined();
+
+    await signIn("h-self");
+    await start({ keepAuth: true });
+    expect((await finished()).status).toBe("completed");
+    expect(await hub.authLookup({ env: testEnv, now: Date.now(), hash: "h-self" })).toMatchObject({ kind: "browser" });
+
+    // A later walk that does not keep it wipes it after all.
+    await start();
+    expect((await finished()).status).toBe("completed");
+    expect(await hub.authLookup({ env: testEnv, now: Date.now(), hash: "h-self" })).toBeUndefined();
   });
 
   it("joins a walk already running instead of forking a second one", { timeout: 90_000 }, async () => {

@@ -23,7 +23,8 @@ export type DORole =
   | "destroyer"
   | "apps"
   | "pool"
-  | "queuedir";
+  | "queuedir"
+  | "auth";
 
 export interface ParsedDOName {
   env: string;
@@ -197,6 +198,15 @@ export const poolDOName = (env: string) => `${env}:pool:hub`;
  */
 export const queueDirDOName = (env: string) => `${env}:queuedir:hub`;
 
+/**
+ * Name the environment's sign-in hub: browser sessions, CLI sessions and
+ * single-use sign-in links, each stored by the SHA-256 of its secret. One
+ * object per environment, because revoking every session of one principal
+ * has to see them all, and sign-in is human scale. `auth` shares no prefix
+ * with any other role.
+ */
+export const authDOName = (env: string) => `${env}:auth:hub`;
+
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
   // the end of the string, so a sharded queue key such as `emails#2` parses
@@ -207,7 +217,7 @@ export function parseDOName(name: string): ParsedDOName {
   // the only four pairs where one role is a prefix of another, so the rest of
   // the alternation may stay in any order.
   const m =
-    /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
+    /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|auth):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);
