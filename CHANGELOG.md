@@ -7,6 +7,12 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Upgrading
 
+- **`destroy.tickCalls` must be at least 2.** `defineRunmill` now throws
+  `EngineError` for `1`, which it used to accept: a destroy paced to one call
+  a tick could never both read an index page and destroy a run it lists, or
+  deactivate and wipe a schedule, so it ran forever. See the `defineRunmill`
+  reference.
+
 - **The CLI sends a configured key only to the URL configured beside it**
   (breaking). `RUNMILL_API_KEY` from the environment goes only to the
   environment's `RUNMILL_URL`, and from `.dev.vars` or a `.env` file only to
@@ -95,12 +101,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
   Index objects that an earlier Runmill created never joined the directory.
   The walk visits every bucket where those can be, from an hour before the
   environment's first queued run to a day after the directory opened, and
-  every bucket of the window when the environment has no index or queue
-  directory to bound them. Those bounds are inferred, not proven: an
-  environment that ran on a Runmill from before December 9 2026, or an older
-  Runmill still writing more than a day after the upgrade (a gradual rollout,
-  or a rollback and upgrade again), can leave index objects outside them, and
-  a destroy then misses their runs. **Pass `full: true`** to
+  every bucket of the window when the environment has neither an index nor a
+  queue directory to bound them. A finished destroy takes the span it walked
+  out of those bounds. They are inferred, not proven: an environment that ran
+  on a Runmill from before December 9 2026, one that an earlier release
+  destroyed over a window shorter than its age and that was then used again,
+  or an older Runmill still writing more than a day after the upgrade (a
+  gradual rollout, or a rollback and upgrade again), can leave index objects
+  outside them, and a destroy then misses their runs. **Pass `full: true`** to
   `destroyEnvironment`, `"full": true` to `POST
   /api/environments/:name/destroy`, or `--full` to the new `runmill
   environments destroy` command, to visit every bucket of the window as
