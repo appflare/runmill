@@ -19,6 +19,7 @@ import {
   TaskDisabledError,
   type ScheduleInfo,
 } from "../../src/worker";
+import { HEADERS } from "@runmill/engine";
 import { createServeHandler } from "../../src/serve/index";
 import type { AlertChannel, AlertDelivery } from "../../src/alerts";
 import { effectAppTasks, effectTasks } from "./effect";
@@ -1069,13 +1070,83 @@ export const appHandler = createServeHandler({
   env: { RUNMILL_URL: ENGINE_URL, RUNMILL_API_KEY: "rm_test_key", RUNMILL_APP_URL: APP_URL, RUNMILL_FETCH: inProcessEngineFetch },
 });
 
+/**
+ * A second app, `once-app`, with one `once` step that holds inside its
+ * callback until the test releases it. The engine reaches it through the
+ * `apps.fetch` below, which keeps each signed pass request it sends, so a
+ * test can deliver one pass to the app a second time, as a duplicate
+ * delivery or a second runner would. Its engine calls go through the real
+ * routes, and the `/starts` answers are recorded.
+ */
+const ONCE_APP_URL = "https://once.local/api/runmill";
+export const onceControl: {
+  /** Callback runs, by payload key. */
+  runs: Record<string, number>;
+  /** Called each time the callback starts. */
+  reached?: () => void;
+  /** Releases every callback held so far. */
+  releases: Array<() => void>;
+  /** Pass requests the engine sent to the app: body and signature. */
+  dispatched: Array<{ body: string; signature: string }>;
+  /** Status of each `/starts` answer. */
+  startStatuses: number[];
+  /** Set every start the app sends to this start time, so two starts collide. */
+  startAt?: number;
+} = { runs: {}, releases: [], dispatched: [], startStatuses: [] };
+
+export const onceCharge = task({
+  id: "once-charge",
+  run: async (payload: { key: string }, { step }) =>
+    step.do("charge", { once: true, retry: { maxAttempts: 1 } }, async () => {
+      onceControl.runs[payload.key] = (onceControl.runs[payload.key] ?? 0) + 1;
+      onceControl.reached?.();
+      await new Promise<void>((r) => onceControl.releases.push(r));
+      return "charged";
+    }),
+});
+
+const onceEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+  if (!new URL(url).pathname.endsWith("/starts")) return inProcessEngineFetch(url, init);
+  let body = init?.body;
+  if (onceControl.startAt !== undefined) {
+    const sent = JSON.parse(String(body)) as { entry: { startedAt: number } };
+    sent.entry.startedAt = onceControl.startAt;
+    body = JSON.stringify(sent);
+  }
+  const res = await inProcessEngineFetch(url, { ...init, body });
+  onceControl.startStatuses.push(res.status);
+  return res;
+};
+
+export const onceAppHandler = createServeHandler({
+  tasks: [onceCharge],
+  url: ENGINE_URL,
+  apiKey: "rm_test_key",
+  app: "once-app",
+  appUrl: ONCE_APP_URL,
+  region: "test",
+  residentWaits: false,
+  fetch: onceEngineFetch,
+  env: { RUNMILL_URL: ENGINE_URL, RUNMILL_API_KEY: "rm_test_key", RUNMILL_APP_URL: ONCE_APP_URL, RUNMILL_FETCH: onceEngineFetch },
+});
+
+/** The engine's fetch to its apps: `once-app` by its URL, `bots` otherwise. */
+async function appsFetch(url: string, init?: RequestInit): Promise<Response> {
+  if (!url.startsWith(ONCE_APP_URL)) return appHandler.fetch(new Request(url, init));
+  const req = new Request(url, init);
+  if (req.method === "POST") {
+    onceControl.dispatched.push({ body: await req.clone().text(), signature: req.headers.get(HEADERS.signature) ?? "" });
+  }
+  return onceAppHandler.fetch(req);
+}
+
 // Chains a body makes through the SDK, under an emulated depth limit.
 export { RunmillChain } from "./chain";
 
 export const Runmill = createRunmill({
   // Longer than the five second keepalive a pass sends while a step runs,
   // so a slow step is not mistaken for a dead pass.
-  apps: { fetch: (url, init) => appHandler.fetch(new Request(url, init)), sessionGraceMs: 8_000 },
+  apps: { fetch: appsFetch, sessionGraceMs: 8_000 },
   tasks: [
     sendReceipt,
     doomed,

@@ -272,6 +272,8 @@ export interface StoredMemo {
   aborted?: true;
   /** A `once` step's attempt start (see `MemoEntry.startedAt`). */
   startedAt?: number;
+  /** Who made that start (see `MemoEntry.startId`). */
+  startId?: string;
   createdAt: number;
   bodyAttempt?: number;
   span?: StoredSpan;
@@ -889,6 +891,7 @@ export class RunMemoStore implements MemoStore {
       row.resumeAt === e.resumeAt &&
       (row.aborted === true) === !!e.aborted &&
       row.startedAt === e.startedAt &&
+      row.startId === e.startId &&
       (span === undefined || JSON.stringify(row.span) === JSON.stringify(span))
     ) {
       return;
@@ -916,6 +919,7 @@ export class RunMemoStore implements MemoStore {
     setOrDrop(next, "resumeAt", e.resumeAt);
     setOrDrop(next, "aborted", e.aborted ? (true as const) : undefined);
     setOrDrop(next, "startedAt", e.startedAt);
+    setOrDrop(next, "startId", e.startId);
     if (span !== undefined) next.span = span;
     this.#rows.put(e.key, next);
     known?.add(e.key);
@@ -945,5 +949,6 @@ function toEntry(key: string, m: StoredMemo): MemoEntry {
     createdAt: m.createdAt,
     ...(m.bodyAttempt === undefined ? {} : { bodyAttempt: m.bodyAttempt }),
     ...(m.startedAt === undefined ? {} : { startedAt: m.startedAt }),
+    ...(m.startId === undefined ? {} : { startId: m.startId }),
   };
 }

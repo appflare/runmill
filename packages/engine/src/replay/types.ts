@@ -54,6 +54,13 @@ export interface MemoEntry {
    * entry that has it ended that way (`StepOutcomeUnknown`).
    */
   startedAt?: number;
+  /**
+   * Set with `startedAt` by an app pass: the id of the pass that made the
+   * start (`ReplayOptions.startId`). The engine takes a start it already
+   * holds as a resend only when the id matches, since two runners handed the
+   * same pass can compute the same `startedAt`. Cleared with `startedAt`.
+   */
+  startId?: string;
   createdAt: number;
   /**
    * The run's body attempt count when the entry was created: how many times
@@ -646,6 +653,12 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
    * before its callback ran, like a thrown error (an `EngineError` as it is).
    */
   commitStart?: (entry: MemoEntry) => Promise<void>;
+  /**
+   * Put on a `once` step's start as `MemoEntry.startId`. `runPass` sets a
+   * random one per pass. The run object's own passes set none: one run
+   * object runs one of its passes at a time, so no other start can share it.
+   */
+  startId?: string;
   /**
    * Host hook asked before a step that is about to execute. `detach` ends
    * the pass with a zero-length suspension instead of starting the step, for

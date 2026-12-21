@@ -3,11 +3,13 @@
  * an attempt when something fails around its callback. A failure after the
  * callback returned (encoding, spilling or storing its result) is not the
  * callback throwing: retrying it would run the callback a second time. A
- * failure to commit the start, before the callback ran, spends no attempt.
+ * failure to commit the start, before the callback ran, spends no attempt;
+ * one the engine says is permanent fails the run.
  */
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  EngineError,
   executeReplay,
   MemoryMemoStore,
   StepError,
@@ -131,4 +133,56 @@ describe("a once step whose start could not be committed", () => {
     expect(calls.n).toBe(1);
     expect(engine.all().map((e) => [e.status, e.attempts, e.startedAt])).toEqual([["completed", 1, undefined]]);
   });
+
+  it("that the engine refused for good fails the run, and the callback never runs", async () => {
+    // What `commitStart` throws in an app for a 4xx other than 409: an
+    // engine without the route (404), a key it does not take (401).
+    const { calls, run } = charging("ok");
+    const { engine, store } = appLike();
+    let commits = 0;
+    const outcome = await settle({
+      run,
+      store,
+      commitStart: async () => {
+        commits += 1;
+        throw new EngineError("engine call /starts failed (404): not found");
+      },
+    });
+    expect(commits).toBe(1);
+    expect(calls.n).toBe(0);
+    expect(outcome).toMatchObject({ type: "failed", error: { name: "EngineError" } });
+    expect(outcome.type === "failed" && outcome.error.message).toMatch(/\/starts failed \(404\)/);
+    expect(engine.all()).toEqual([]);
+  });
 });
+
+describe("a once step's start id", () => {
+  it("goes with the start, and is cleared with the start when the attempt settles", async () => {
+    const { calls, run } = charging("ok");
+    const store = new MemoryMemoStore();
+    const sent: MemoEntry[] = [];
+    const outcome = await settle({
+      run,
+      store,
+      startId: "pass-a",
+      commitStart: async (entry) => {
+        sent.push({ ...entry });
+      },
+    });
+    expect(output(outcome)).toBe("ok");
+    expect(calls.n).toBe(1);
+    expect(sent.map((e) => [e.attempts, e.startId, typeof e.startedAt])).toEqual([[1, "pass-a", "number"]]);
+    expect(store.all().map((e) => [e.status, e.startedAt, e.startId])).toEqual([["completed", undefined, undefined]]);
+  });
+
+  it("is not put on a step without once", async () => {
+    const store = new MemoryMemoStore();
+    await settle({
+      run: async (_p: null, { step }: TaskContext) => step.do("plain", () => 1),
+      store,
+      startId: "pass-a",
+    });
+    expect(store.all().map((e) => [e.status, e.startId, e.startedAt])).toEqual([["completed", undefined, undefined]]);
+  });
+});
+

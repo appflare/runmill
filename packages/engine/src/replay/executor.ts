@@ -599,6 +599,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         // written before the span opens: a step's memo write closes the span
         // of the execution it settles, and this one settles nothing.
         entry.startedAt = startedAt;
+        if (opts.startId !== undefined) entry.startId = opts.startId;
         persist(entry);
         phase = "committing";
         await opts.commitStart?.(entry);
@@ -607,6 +608,13 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         // but the start is stored, so the next pass reads it as unknown.
         if (closed || done) return never();
       }
+      // On a `once` step, a throw from here to `fn` (opening the span, an
+      // injected failure) fails the attempt as the callback throwing would,
+      // though the callback has not run, and `retry` may run the next one.
+      // That is safe. Ending the pass instead would leave the committed start
+      // with no outcome, and the next pass would report the step unknown,
+      // for good, over a callback that never ran. An injected failure stands
+      // in for the callback throwing on purpose.
       emitSpan(stepSpan({}));
       const injected = opts.injectStepFailure?.(entry.id, entry.attempts);
       if (injected) throw injected;
@@ -627,6 +635,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       entry.error = undefined;
       entry.resumeAt = undefined;
       entry.startedAt = undefined;
+      entry.startId = undefined;
       persist(entry);
       emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
       // The body gets what every later pass gets, the value read back from
@@ -673,6 +682,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       }
       if (err instanceof AbortRunError) {
         entry.startedAt = undefined;
+        entry.startId = undefined;
         entry.status = "failed";
         entry.aborted = true;
         entry.error = serializeError(err);
@@ -691,6 +701,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         return outcomeUnknown(entry);
       }
       entry.startedAt = undefined;
+      entry.startId = undefined;
       const delay = retryDelay(
         resolveRetry(taskRetry, stepOpts.retry),
         stepOpts.retry?.onError ?? opts.retry?.onError,
