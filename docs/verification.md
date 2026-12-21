@@ -7,7 +7,7 @@ and none of them sees everything.
 | layer | command (from `packages/engine`) | what it measures | cost | runtime |
 |---|---|---|---|---|
 | 1. Cost ledger | `bun run ledger:compare` | rows written and read, Durable Object requests, calls between objects, per run, on every object a run touches, healthy path | free, local | about 2 min; about 4 when a scenario is measured again |
-| 2. Load simulation | `bun run sim:compare` | behaviour under a sustained backlog with calibrated latency and compressed recovery intervals: completions, slot hold, duplicate work, memory gauges, cost under load | free, local | about 2 min (1 for `sim`) |
+| 2. Load simulation | `bun run sim:compare` | behaviour under a sustained backlog with calibrated latency and compressed recovery intervals: completions, slot hold, duplicate work, memory gauges, cost under load | free, local | about 4 min (2 for `sim`); up to 2 more for each scenario run again |
 | 3. Deployed A/B | `bun packages/runmill/bench/ab.ts run` (repo root) | the real thing: both engines deployed side by side on Cloudflare under the same load, in both orders | real money; **only with the user's approval** | 30 to 90 min |
 
 Before trusting either local gate on a branch that touches the harness or
@@ -116,24 +116,97 @@ base: ...". Read those diffs before trusting a pass.
 ### What it runs
 
 Five scenarios, the deployed A/B's two queue shapes, each in its own
-workerd and kept under 2,400 runs (local SQLite gives out near 2,800 live run
-objects, all of which stay live in one process):
+workerd. Each holds a backlog for 15 s (`SUSTAIN_SECONDS` in
+`test/sim/profile.ts`): the harness keeps a set number of runs waiting for
+their first start, triggers not yet answered included, and offers another
+run whenever fewer wait. Then it stops offering and the backlog drains.
 
-| scenario | queue | load | latency |
+| scenario | queue | backlog held | latency |
 |---|---|---|---|
-| `flat` | 1 shard, 200 slots | a burst of 600, then 800 triggers a second offered (open loop): more than a local shard completes, so a backlog forms | calibrated, time compressed 10x |
+| `flat` | 1 shard, 200 slots | 1,000 waiting; the first 1,000 in one bulk enqueue, then trigger by trigger | calibrated, time compressed 10x |
 | `flat-slow` | same | same | 3x calibrated, standing in for objects queueing work under load, which the idle-object calibration cannot see |
-| `shard8` | 8 shards, 200 slots each | a burst of 800, then 128 triggers in flight (closed loop) | calibrated, 10x |
-| `flat-cloud` | 1 shard, 100 slots | 32 triggers in flight (closed loop) | calibrated, no compression, plus each object's output gate and Cloudflare's alarm floor |
-| `shard8-cloud` | 8 shards, 200 slots each | 1,000 triggers a second offered (open loop) | as `flat-cloud` |
+| `shard8` | 8 shards, 200 slots each | 2,000 waiting, enqueued in bulk, 100 a shard at a time | calibrated, 10x |
+| `flat-cloud` | 1 shard, 100 slots | 500 waiting, trigger by trigger | calibrated, no compression, plus each object's output gate and Cloudflare's alarm floor |
+| `shard8-cloud` | 8 shards, 200 slots each | 2,000 waiting, trigger by trigger | as `flat-cloud` |
 
-**The backlog is short now (#40).** The scenarios were sized when a local
-shard completed 150 to 400 runs a second. It now completes about 600, so on
-21 December 2026 `flat` had offered all 2,400 runs within 2.6 s, peaked at
-about 800 waiting and drained in 4.1 s; `shard8` peaked at 91 waiting on
-1,600 slots and never counted as backlogged; `flat-cloud` held one for
-about 10 s. Anything that only goes wrong after a backlog has lasted a while
-has 3 to 4 seconds to show in the one-shard scenarios.
+In the three 10x scenarios, 15 s stands for 150 s deployed: thirty
+lost-dispatch intervals and two and a half leases. The two cloud scenarios
+run at 1x, so their 15 s is 15 s deployed. A scenario takes about 25 s of wall time with
+workerd's start and the drain, so `bun run sim` about 2 minutes and
+`sim:compare` about 4, plus about 2 for each scenario run again. That is the
+budget: a longer window costs every compare the same again per 15 s.
+
+**Why the backlog is held, not offered (#40).** The scenarios used to offer
+a fixed 2,400 runs (an open loop of 800 triggers a second after a burst of
+600, or a set number of triggers in flight), sized when a local shard
+completed 150 to 400 runs a second. Once the engine completed about 600,
+`flat` had offered all 2,400 within 2.6 s and drained them in about 4: a
+fault that builds up only once a backlog has lasted a while had 3 to 4 s to
+show. A loop closed on the backlog keeps it there for the whole window
+however fast the engine is, and a candidate that slows down is offered fewer
+runs rather than buried; its backlog stays the same size and its
+completions fall. Measured 21 December 2026, one laptop (aarch64, tmpfs),
+one `bun run sim` each, seconds with more runs waiting than the backlog
+floor (below):
+
+| scenario | before: runs, peak waiting, backlog | after: runs, peak waiting, backlog | completions/s under backlog, before and after |
+|---|---|---|---|
+| `flat` | 2,400, 921, 3.8 s | 8,111, 999, 16.4 s | 617, 492 |
+| `flat-slow` | 2,400, 910, 3.8 s | 8,199, 1,000, 16.2 s | 607, 500 |
+| `shard8` | 2,400, 114, 0.9 s | 12,300, 1,991, 17.6 s | 820 (not judged), 690 |
+| `flat-cloud` | 2,400, 1,156, 10.3 s | 4,331, 500, 17.5 s | 223, 243 |
+| `shard8-cloud` | 2,400, 944, 4.1 s | 9,649, 2,000, 18.8 s | 510, 497 |
+
+`shard8` is topped up in bulk because single triggers did not hold a
+backlog there: eight shards dispatch a run as fast as one workerd answers
+its trigger, so with 2,000 triggers in flight the accept p50 was 2.5 s, no
+run ever waited for a slot, and the harness's own timers stalled for up to
+12 s at a time (2.6 s on the old `shard8` too).
+
+**Settled run objects are evicted.** Every run object stays open in the
+one workerd until workerd evicts it, about 10 s after its last request, and
+local SQLite gives out near 3,000 open databases in one process
+(`SQLITE_NOMEM`, measured: 3,019 open at 1.1 GB resident). At 600
+completions a second that is about 4 s of backlog, which is why the old
+scenarios stopped at 2,400 runs. So once a run has completed (its queue
+item is deleted) and its object has seen no request, call or write for 1 s
+(`SETTLED_IDLE_MS`), the harness evicts it: `__simEvict` on the meter's
+wrapper calls `ctx.abort()`, which resets the object and closes its
+database, and its storage stays. An object serving a request is never
+evicted: the meter counts each object's entries in flight
+(`meter.inFlight`), and `__simEvict` answers without resetting while one is
+open, so a run still waiting on a reply keeps what it holds in memory.
+Live run objects then peak at about 800 to 1,000. Deployed, Cloudflare
+evicts an idle object after 70 to 140 s (7 to 14 s at 10x), so this is
+sooner than deployed.
+
+Eviction is not free, and it changes what the engine shows. Resetting
+about 550 objects a second costs the one workerd thread, and the shard's
+own calls go out later, so its 10x re-dispatch distortion (below) grows.
+`flat` over a 3 s window, eviction on against off, four interleaved pairs
+(21 December 2026):
+
+| | eviction on | eviction off |
+|---|---|---|
+| completions/s under backlog | 543 to 552 | 605 to 629 |
+| extra starts per run | 0.27 to 0.29 | 0.19 to 0.23 |
+| `checkDispatch` per run | 0.29 to 0.30 | 0.21 to 0.24 |
+| DO requests per run | 3.89 to 3.91 | 3.71 to 3.79 |
+
+About a tenth less throughput and a third more re-dispatch. Base and
+candidate both carry it, so the verdicts compare like with like, but no
+figure from a held-backlog scenario is the engine's alone.
+
+A completed run of the simulation's task is sent nothing more but those
+re-dispatches. When one reaches a run already evicted, it wakes from
+storage and the report counts it as woken after eviction, by method: 24 to
+55 of about 8,000 to 8,300 in `flat` and `flat-slow` (all `start`: the
+shard re-dispatching a run it took for lost, below), up to 6 in `shard8`,
+none in the cloud scenarios. A run warns when more than 1% of its evicted
+runs are woken, when any is woken by a method other than `start` or
+`checkDispatch` (the engine sending a completed run something), or when
+the candidate's share is more than twice base's and half a point above it.
+More than 2,400 live run objects warns too.
 
 **Latency.** `setLatencyModel` (in `src/test-hooks.ts`) delays every call one
 engine object makes to another, at the seam every such call already passes
@@ -187,7 +260,8 @@ here, and memory is the one thing nothing else counts.
 Everything a verdict reads is observed from outside the engine, so a
 candidate need not instrument itself (gauges excepted):
 
-- accepts, end-to-end and accept latency: the harness's own triggers;
+- accepts, end-to-end and accept latency: the harness's own triggers (in
+  `shard8`, topped up in bulk, each chunk of 100 is timed as one accept);
 - completions: each queue shard's `DELETE FROM queue_item` for the run that
   wrote a row, seen by the meter (`test/meter.ts`);
 - slot hold: from the first `start` call the meter sees for a run to that
@@ -206,7 +280,7 @@ Each scenario, candidate against base (`test/sim/report.ts`):
 
 | check | fails when |
 |---|---|
-| drained | the candidate left runs unfinished or triggers failed where base did not |
+| drained | the candidate left runs unfinished or triggers failed where base did not (after 100 failed triggers the harness stops offering runs; the check fails all the same) |
 | completions/s under backlog | more than 25% below base: runs completed while more runs waited for their first start than a tenth of the scenario's slots, over that time, from event times (a run that never starts waits until the end); judged when both sides held such a backlog for 2 s or more |
 | completions/s overall | more than 25% below base (runs completed over drain time) |
 | drain time | more than 25% and 1 s above base |
@@ -254,11 +328,12 @@ And a run waits for the length of a dispatch even on a queue that keeps up,
 so "waiting" alone made the backlog last nearly the whole drain on `shard8`
 and the figure read the same as completions a second overall. A backlog is
 therefore more runs waiting than a tenth of the scenario's slots
-(`backlogFloor`: 20 on one shard of 200, 160 on eight). In six
-runs of one tree (21 December 2026) it read: `flat` 597 to 637 completions a
-second over 3.7 to 3.9 s, `flat-slow` 604 to 614 over 3.8 s, `flat-cloud` 215
-to 239 over 9.7 to 10.8 s, `shard8-cloud` 490 to 527 over 4.0 to 4.2 s.
-`shard8` held one for 0.8 s and is not judged on it.
+(`backlogFloor`: 20 on one shard of 200, 160 on eight). Now that the
+backlog is held, every scenario is judged on it. In six runs of one tree
+(the three self-checks below, 21 December 2026) it read: `flat` 493 to 504
+completions a second over 16.3 s, `flat-slow` 477 to 503 over 16.1 to
+16.3 s, `shard8` 641 to 698 over 17.2 to 17.8 s, `flat-cloud` 234 to 246
+over 17.0 to 17.7 s, `shard8-cloud` 468 to 502 over 18.7 to 19.2 s.
 
 ### Reading it, and what is not deployed behaviour
 
@@ -268,14 +343,19 @@ otherwise; they move with the engine, so read them as an order of size.
 - **Timers in a busy object fire late.** All objects share one thread, and a
   busy object's timers run late, so latency the model asks for in a busy
   caller is slept far longer: in `flat`, calls the queue shard makes to runs
-  ask about 50 ms (most are first calls) and sleep about 260 ms, while calls
+  ask about 40 ms (most are first calls) and sleep about 300 ms, while calls
   runs make to index shards sleep what they ask. The report prints asked
   against slept, by callee role. Read the injected latency as a minimum.
 - **The shard re-reads some dispatches at 10x.** Because its own `start`
   calls go out late, the lost-dispatch sweep finds leases older than 500 ms
-  and asks the run: about 0.2 `checkDispatch` and 0.2 extra starts per run in
-  `flat`, almost none in `shard8`. Deployed, the engine reads none. (On the
-  14 December engine it was about 11 a run.) The verdicts compare against base
+  and asks the run: about 0.38 `checkDispatch` and 0.36 extra starts per run
+  in `flat`, 0.11 and 0.08 in `shard8`. Deployed, the engine reads none. (On
+  the 14 December engine it was about 11 a run. With the short backlog of
+  the scenarios before #40 it read 0.2 and 0.2 in `flat`. Two things raised
+  it, about equally: the harness's eviction of settled runs (0.19 to 0.23
+  extra starts over 3 s without it, 0.27 to 0.29 with it; see "Settled run
+  objects are evicted"), and the backlog lasting longer (0.36 over 15 s).
+  Rows written per run under load read 8.7 against 8.2.) The verdicts compare against base
   under the same distortion, so this shows as base's figure, not as a
   regression; do not quote an absolute request count from Layer 2 as a
   deployed cost.
@@ -283,10 +363,12 @@ otherwise; they move with the engine, so read them as an order of size.
   14 December engine the shard completed only 10 to 60 runs a second for the
   first five to seven seconds, and accept p50 read 4 to 5 s. On the
   21 December engine it no longer does: `flat` completed about 600 in its
-  first second, and accept p50 was 58 ms.
+  first second.
 - **Local throughput is not deployed throughput.** Locally one shard now
-  completes about 600 runs a second (150 to 400 on the 14 December engine,
-  and the incident's candidate 800 when healthy); deployed, about 200.
+  completes about 600 runs a second over a few seconds and about 500 over a
+  held backlog of 15 s, about two thirds of the difference the harness's
+  own eviction (150 to 400 on the 14 December engine, and the
+  incident's candidate 800 when healthy); deployed, about 200.
   Compare base and candidate, never a local number with a deployed one.
 
 ### What it cannot see
@@ -299,27 +381,54 @@ carries the same warning at its top.
   candidate that goes wrong in a fraction p of runs is caught about p of the
   time per compare, whatever the re-run rule (the rule only keeps that from
   dropping). Measured 21 December 2026 with a deliberately bad candidate that,
-  in about one workerd process in three, took a finished run's slot back
-  8 s late (800 ms at 10x, past the lost-dispatch interval), `flat` only:
-  in 12 compares against its base the first candidate run was slow in 2 and
-  both failed; 4 of its 16 runs were slow. Over every combination of those
-  real runs in which the first candidate run was slow (420), the current
-  rule failed all 420; judging each side by its median-drain run failed 156
-  (37%), only those where a second slow run happened to come up. Base triples
-  against base triples from the same runs failed 0 of 104. How often the incident's own candidate collapses
+  in about one workerd process in three, took every finished run's slot back
+  8 s late (800 ms at 10x, past the lost-dispatch interval), `flat` only.
+  With the backlog held (#40): in 12 compares against its base the first
+  candidate run was slow in 3, and all 3 failed; the 9 others passed. 6 of
+  its 18 runs were slow. A slow run read 230 completions a second under
+  backlog against base's 500 (-55%), slot hold p99 1.3 s against 60 ms, 8.7
+  `checkDispatch` per run against 0.37, and failed 9 checks. Pairing every
+  real run with every other: each slow run failed against each base run
+  (108 of 108), no healthy candidate run did (0 of 216), and no base run
+  against another base run (0 of 306). Before the backlog was held (#39's
+  scenarios), 12 compares caught the first candidate run slow in 2, both
+  failed, and 4 of 16 runs were slow; over every combination of those runs
+  in which the first candidate run was slow (420), the per-run rule failed
+  all 420, where judging each side by its median-drain run failed 156
+  (37%). Base triples against base triples from the same runs failed 0 of
+  104. So with the held backlog the catch rate is still the rate the fault
+  happens, and a slow run is told from a healthy one every time. (#39's
+  patch was not kept; the candidate measured here is a recreation from its
+  description, and the two rounds share no runs.)
+  How often the incident's own candidate collapses
   here on the current harness has not been re-measured; on the 14 December
   engine and rules it collapsed in `flat-slow` 5 times in 5 and in `flat`
   1 in 5 (see "Calibration of the thresholds").
+- **What the held backlog catches that the old window did not (#40).** A
+  fault built on purpose to take seconds of backlog to show (21 December
+  2026; the patch is in #42's description, not in the engine): the queue
+  shard keeps every run it finishes in a list it never trims or gauges, and
+  passes over it on each finish, so each costs more than the last
+  (n² / 100 steps). Three full compares against `main`'s engine each way:
+  with the scenarios before this change (2,400 runs, about 4 s), 3 of 3
+  passed, `flat` reading 571 to 584 completions a second under backlog
+  against base's 596 to 612 (-4 to -6%); with the held backlog, 3 of 3
+  failed, `flat` 298 to 302 against 497 to 506 (-39 to -41%), end-to-end
+  p99 5.0 to 5.2 s against 2.3 to 2.4 s, and `flat-slow` the same; each
+  compare failed 11 checks across the two. `shard8` and the cloud scenarios passed: eight shards
+  split the list eightfold, and `flat-cloud` offers about half the runs.
+  The slow shard's re-dispatches also reached evicted runs: 13 to 17% of
+  them were woken again against base's 0.3 to 0.6%, which warns.
 - **`shard8` did not reproduce the deployed eight-shard regression.** There
   the incident's candidate looks like a win (drain 2.5 s against 15 s). A
   candidate that is worse on eight shards deployed can look better here.
 - **Effective latency is timer lateness, not the latency model.** All
   objects share one workerd thread, and a busy shard's timers fire late:
-  calls the shard makes to runs asked about 50 ms and slept about 260 ms in
+  calls the shard makes to runs asked about 40 ms and slept about 300 ms in
   `flat` (21 December 2026; on the 14 December engine 9 ms asked and 350
-  slept, and an open loop offering 800 triggers a second achieved 280, where
-  it now achieves about 770). `flat-slow`'s 3x moves the calls to runs less
-  than 3x (160 ms asked, 250 slept); where it shows fully is in the calls
+  slept, and an open loop offering 800 triggers a second achieved 280).
+  `flat-slow`'s 3x moves the calls to runs less than 3x (130 ms asked, 290
+  slept); where it shows fully is in the calls
   runs make to index and queue shards, which are not busy and sleep what
   they ask (4 ms becomes 12, the finish path included). That, not a tripled
   round trip everywhere, is the measured difference between `flat` and
@@ -336,7 +445,8 @@ of 5, base against base 6 of 12; `shard8` at 20x caught the candidate's
 duplicate work 3 of 3 but base against base failed 4 of 12 (base's own slot
 hold sits at the interval); `flat` at an offered 300 a second (so the
 thread is less saturated) 0 of 2, with base against base already failing 2
-of 6. The defaults stay at 10x and 800 a second.
+of 6. The defaults stayed at 10x and 800 a second (the offered rate has
+since given way to a held backlog, #40).
 
 - Real network behaviour: congestion, colo placement, a callee's queue
   under real load. Latency is drawn from idle-object calibration; `flat-slow`
@@ -346,9 +456,11 @@ of 6. The defaults stay at 10x and 800 a second.
   call `noteGauge` is not seen. The 128 MB limit is never hit locally.
 - CPU time and duration charges, and anything that depends on several
   machines: locally every object shares one core.
-- Runs longer than the local cap of about 2,800 live run objects; time
-  compression stands in for longer runs, but not for anything that grows
-  with run count rather than with time.
+- A backlog held longer than 15 s, or more runs than one window offers
+  (about 4,200 to 12,300 a scenario): time compression stands in for longer
+  runs, but not for anything that grows with run count rather than with
+  time. And settled run objects are evicted sooner than deployed (see
+  "Settled run objects are evicted"); the report counts any woken again.
 - Calls that bypass `#stubFor` (reported as coverage below 1), and durations
   not named `*_MS` that escape `scaledMs`.
 - Durable Object resets and evictions under memory pressure.
@@ -383,7 +495,16 @@ the median ledger rule, the pinned `triggerAndWait` child):
 | self-check | result | runtime |
 |---|---|---|
 | `ledger:compare -- --self` | 3 of 3 passed. Two measured the batch again (warm requests 127 to 167, cold 126 to 145, on both sides) and passed on the ranges; one of those warned that the warm batch's median requests read 132 against 146, inside both ranges. Cold `triggerAndWait` read 95 rows written and 15 requests on all six measurements (in five standalone measurements one read 96 and 12: its child finished before the parent parked). | 2 to 4 min |
-| `sim:compare -- --self` | 3 of 3 passed, no warnings, no scenario run again | under 2 min |
+| `sim:compare -- --self` | 3 of 3 passed, no warnings, no scenario run again (before the backlog was held, #40; again 3 of 3 after it, below) | under 2 min |
+
+With the backlog held (#40), the same day: `sim:compare -- --self` passed
+3 of 3, no warnings, no scenario run again, 228 s each. The largest move
+base against candidate on any check that gates throughput or cost was 9%
+(`shard8-cloud` completions a second overall); completions a second under
+backlog moved at most 8% (`shard8`), drain time 7% (`flat-cloud`), rows
+written per run 1%, requests 5%. The thresholds are 25%, 25%, 10% and 15%.
+Slot hold p99 in the 10x scenarios read 48 to 214 ms against an interval of
+500.
 
 An earlier round of five of each, before the review fixes, also passed 5 of
 5 (then cold `triggerAndWait` read 89 to 96 rows written and the batch 127 to

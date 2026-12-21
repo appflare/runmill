@@ -3,6 +3,11 @@
  * its result as JSON after `SIM_MARKER`, for the CLI (`cli.ts`). Run through
  * the CLI, not on its own.
  *
+ * It holds a backlog (`SimLoad`): reading the meter as the scenario runs,
+ * it offers a run whenever fewer than the scenario's `pending` wait for
+ * their first start, and evicts each run object once its run has completed
+ * and it has been idle `SETTLED_IDLE_MS`.
+ *
  * Everything the verdicts read is observed from outside the engine, so a
  * candidate need not instrument itself: completions and slot hold come from
  * the meter's record of each queue's `DELETE FROM queue_item` and each `start`
@@ -31,8 +36,8 @@ import {
   type LatencyDistribution,
 } from "../../src/index";
 import { costOf } from "../ledger/ledger";
-import { countingNamespace, meter, type MeterEvent } from "../meter";
-import { backlogFloor, backlogOf, SIM_MARKER, type SimResult, type SimScenario, type SimSecond, type Summary } from "./profile";
+import { countingNamespace, meter } from "../meter";
+import { backlogFloor, backlogOf, SETTLED_IDLE_MS, SIM_MARKER, type SimResult, type SimScenario, type SimSecond, type Summary } from "./profile";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -40,6 +45,17 @@ declare module "cloudflare:test" {
     SIM_SCENARIO: string;
   }
 }
+
+/** Runs a bulk trigger enqueues on one shard at once. */
+const BULK_CHUNK = 100;
+
+/**
+ * Failed triggers (a bulk chunk counts once) after which the harness stops
+ * offering runs. A candidate that rejects every enqueue answers at once, so
+ * the backlog loop would otherwise send hundreds of thousands in a window.
+ * One failure already fails the scenario (`drained`).
+ */
+const MAX_FAILED_TRIGGERS = 100;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -126,32 +142,162 @@ it("simulates sustained load", async () => {
     }
   })();
 
-  // Preload: a burst through enqueueMany, chunks of 100 per shard.
+  // What the harness sees of each run, read off the meter as it happens:
+  // completions, first starts (which end a run's wait), and when each run
+  // object was last busy, for eviction.
+  const completedAt = new Map<string, number>();
+  const finishAttempts = new Map<string, number>();
+  const firstStart = new Map<string, number>();
+  const starts = new Map<string, number>();
+  /** Run id to its object's id, from the start call. */
+  const objOf = new Map<string, string>();
+  /** Run object to the time of its last request, call or write. */
+  const lastBusy = new Map<string, number>();
+  /** Run objects that have had a request and have not been evicted since. */
+  const live = new Set<string>();
+  /** Run objects whose run completed, awaiting eviction. */
+  const settling = new Set<string>();
+  /** Run objects sent `__simEvict` that have not answered yet. */
+  const evicting = new Set<string>();
+  let liveRunsPeak = 0;
+  const liveBySecond: number[] = [];
+  let reawakened = 0;
+  const reawakenedBy: Record<string, number> = {};
+  let seenEvents = 0;
+  let seenCalls = 0;
+  let seenEntries = 0;
+  let lastEvictionPass = 0;
+  const runCache = new Map<string, string | false>();
+  /** The run id of a run object of this scenario, or undefined for any other object. */
+  const runOf = (obj: string): string | undefined => {
+    const hit = runCache.get(obj);
+    if (hit !== undefined) return hit || undefined;
+    const id = meter.identity(obj);
+    if (id?.role === undefined) return undefined;
+    const key = id.env === e && id.role === "run" ? id.key! : false;
+    runCache.set(obj, key);
+    return key || undefined;
+  };
+  const busy = (obj: string, at: number) => {
+    if (runOf(obj) !== undefined && at > (lastBusy.get(obj) ?? 0)) lastBusy.set(obj, at);
+  };
+  // `SETTLED_IDLE_MS`: a run object whose run completed and that has been
+  // idle since is reset, so workerd closes its database. Never one serving a
+  // request: one still awaiting a reply would lose what it holds in memory.
+  // The object checks again itself, as a request may have begun since: it
+  // answers false when busy, and is tried again on a later pass. Reset, it
+  // notes the reset in the meter (`simEvicted`) and the call rejects.
+  const evict = (obj: string) => {
+    evicting.add(obj);
+    const stub = ns.get(ns.idFromString(obj)) as unknown as { __simEvict(): Promise<false> };
+    void stub.__simEvict().then(
+      () => void evicting.delete(obj),
+      () => {
+        evicting.delete(obj);
+        // Unless a request has already woken it again (see `scan`).
+        if (meter.simEvicted.has(obj)) {
+          settling.delete(obj);
+          live.delete(obj);
+        }
+      }
+    );
+  };
+  /**
+   * Read what the meter recorded since the last call. A statement's cursor
+   * counts its rows as it is consumed, so a write is read once it is
+   * `settleMs` old.
+   */
+  const scan = (settleMs: number) => {
+    const now = Date.now();
+    const calls = meter.calls;
+    for (; seenCalls < calls.length; seenCalls++) {
+      const c = calls[seenCalls]!;
+      busy(c.from, c.at);
+      if (c.method !== "start") continue;
+      const runId = runOf(c.to);
+      if (runId === undefined) continue;
+      objOf.set(runId, c.to);
+      starts.set(runId, (starts.get(runId) ?? 0) + 1);
+      if (!firstStart.has(runId)) firstStart.set(runId, c.at);
+    }
+    const entries = meter.entries;
+    for (; seenEntries < entries.length; seenEntries++) {
+      const en = entries[seenEntries]!;
+      if (runOf(en.obj) === undefined) continue;
+      busy(en.obj, en.at);
+      const evictedAt = meter.simEvicted.get(en.obj);
+      if (evictedAt !== undefined && en.seq > evictedAt) {
+        meter.simEvicted.delete(en.obj);
+        reawakened++;
+        reawakenedBy[en.method] = (reawakenedBy[en.method] ?? 0) + 1;
+        // Woken again: it is evicted again once idle.
+        settling.add(en.obj);
+      }
+      live.add(en.obj);
+    }
+    if (live.size > liveRunsPeak) liveRunsPeak = live.size;
+    const sec = Math.floor((now - t0) / 1000);
+    liveBySecond[sec] = Math.max(liveBySecond[sec] ?? 0, live.size);
+    const events = meter.events;
+    for (; seenEvents < events.length; seenEvents++) {
+      const ev = events[seenEvents]!;
+      if (ev.at > now - settleMs) break;
+      busy(ev.obj, ev.at);
+      if (ev.kind !== "DELETE" || ev.table !== "queue_item") continue;
+      const id = meter.identity(ev.obj);
+      if (id?.env !== e) continue;
+      for (const b of ev.bindings ?? []) {
+        if (typeof b !== "string" || !sentAt.has(b)) continue;
+        finishAttempts.set(b, (finishAttempts.get(b) ?? 0) + 1);
+        if ((ev.cursor?.rowsWritten ?? 0) > 0 && !completedAt.has(b)) {
+          completedAt.set(b, ev.at);
+          const obj = objOf.get(b);
+          if (obj !== undefined && live.has(obj)) settling.add(obj);
+        }
+      }
+    }
+    if (now - lastEvictionPass >= 100) {
+      lastEvictionPass = now;
+      for (const obj of settling) {
+        if (!evicting.has(obj) && (lastBusy.get(obj) ?? 0) <= now - SETTLED_IDLE_MS && !meter.inFlight.has(obj)) evict(obj);
+      }
+    }
+  };
+
+  /**
+   * Enqueue `ids` on `shard` in one `enqueueMany`, as a bulk trigger does. In
+   * a scenario topped up in bulk (`SimLoad.bulk`), each chunk's answer is
+   * timed as one accept; elsewhere only the preload is bulk, and accepts are
+   * the single triggers'.
+   */
+  const enqueueBulk = async (shard: number, ids: string[]): Promise<void> => {
+    const sent = Date.now();
+    for (const id of ids) sentAt.set(id, sent);
+    try {
+      await workerHalf();
+      await queueStub(shard).enqueueMany({
+        env: e,
+        queue: queueShardKey(sc.queue, shard),
+        items: ids.map((runId) => ({ taskId: "sim-noop", payload, runId })),
+      });
+      await workerHalf();
+      const now = Date.now();
+      for (const id of ids) acceptedAt.set(id, now);
+      if (sc.load.bulk) acceptMs.push(now - sent);
+    } catch (err) {
+      for (const id of ids) sentAt.delete(id);
+      fail(err);
+    }
+  };
+
+  // The first `preload` runs in bulk, chunks of `BULK_CHUNK` per shard.
   if (sc.load.preload > 0) {
     const perShard: string[][] = Array.from({ length: sc.shards }, () => []);
     for (let i = 0; i < sc.load.preload; i++) perShard[shardOf(i)]!.push(newRunId());
     offered += sc.load.preload;
     await Promise.all(
       perShard.map(async (ids, shard) => {
-        for (let at = 0; at < ids.length; at += 100) {
-          const chunk = ids.slice(at, at + 100);
-          const sent = Date.now();
-          for (const id of chunk) sentAt.set(id, sent);
-          try {
-            await workerHalf();
-            await queueStub(shard).enqueueMany({
-              env: e,
-              queue: queueShardKey(sc.queue, shard),
-              items: chunk.map((runId) => ({ taskId: "sim-noop", payload, runId })),
-            });
-            await workerHalf();
-            const now = Date.now();
-            for (const id of chunk) acceptedAt.set(id, now);
-          } catch (err) {
-            for (const id of chunk) sentAt.delete(id);
-            fail(err);
-          }
-        }
+        for (let at = 0; at < ids.length; at += BULK_CHUNK) await enqueueBulk(shard, ids.slice(at, at + BULK_CHUNK));
       })
     );
   }
@@ -174,80 +320,60 @@ it("simulates sustained load", async () => {
     }
   };
 
-  // Sustained load.
-  const loadStart = Date.now();
-  const within = () => Date.now() - loadStart < sc.load.seconds * 1000;
-  if (sc.load.mode === "open") {
-    const rate = sc.load.rate ?? 100;
-    const inflight = new Set<Promise<void>>();
-    // A trigger answered late does not hold the next one back, up to a cap
-    // that keeps the harness itself from exhausting memory.
-    const cap = 2_000;
-    while (offered < sc.load.runs && within()) {
-      const due = Math.min(sc.load.runs, sc.load.preload + Math.floor(((Date.now() - loadStart) / 1000) * rate));
-      while (offered < due && inflight.size < cap) {
-        const p = trigger(offered++);
-        inflight.add(p);
-        void p.finally(() => inflight.delete(p));
-      }
-      await sleep(5);
-    }
-    await Promise.all(inflight);
-  } else {
-    const workers = Array.from({ length: sc.load.concurrency ?? 64 }, async () => {
-      while (offered < sc.load.runs && within()) await trigger(offered++);
+  // The sustained backlog (see `SimLoad`): keep `pending` runs waiting for
+  // their first start, triggers not yet answered included, until the window
+  // closes.
+  const inflight = new Set<Promise<void>>();
+  // Runs offered and not yet answered. They count as waiting; the cap keeps
+  // the harness itself from exhausting memory.
+  let unanswered = 0;
+  const cap = 2_000;
+  const offer = (n: number, send: () => Promise<void>) => {
+    unanswered += n;
+    const p = send().finally(() => {
+      unanswered -= n;
+      inflight.delete(p);
     });
-    await Promise.all(workers);
+    inflight.add(p);
+  };
+  let nextShard = 0;
+  const until = t0 + sc.load.seconds * 1000;
+  while (Date.now() < until) {
+    scan(20);
+    if (failed >= MAX_FAILED_TRIGGERS) {
+      failures.push(`stopped offering runs after ${failed} failed triggers, ${Math.round((Date.now() - t0) / 100) / 10} s in`);
+      break;
+    }
+    let short = sc.load.pending - (sentAt.size - firstStart.size);
+    if (sc.load.bulk) {
+      // Topped up a full chunk at a time, on each shard in turn.
+      while (short >= BULK_CHUNK && unanswered < cap) {
+        const ids = Array.from({ length: BULK_CHUNK }, () => newRunId());
+        const shard = nextShard++ % sc.shards;
+        offered += BULK_CHUNK;
+        offer(BULK_CHUNK, () => enqueueBulk(shard, ids));
+        short -= BULK_CHUNK;
+      }
+    } else {
+      for (; short > 0 && unanswered < cap; short--) {
+        const i = offered++;
+        offer(1, () => trigger(i));
+      }
+    }
+    await sleep(5);
   }
+  await Promise.all(inflight);
   const loadEnd = Date.now();
 
-  // Completions and dispatches, read off the meter as they happen.
-  const completedAt = new Map<string, number>();
-  const finishAttempts = new Map<string, number>();
-  const firstStart = new Map<string, number>();
-  const starts = new Map<string, number>();
-  let seenEvents = 0;
-  let seenCalls = 0;
-  const pendingDeletes: MeterEvent[] = [];
-  const runOf = (obj: string) => {
-    const id = meter.identity(obj);
-    return id?.env === e && id.role === "run" ? id.key : undefined;
-  };
-  const scan = () => {
-    const events = meter.events;
-    for (; seenEvents < events.length; seenEvents++) {
-      const ev = events[seenEvents]!;
-      if (ev.kind === "DELETE" && ev.table === "queue_item") pendingDeletes.push(ev);
-    }
-    // A cursor's count grows as it is consumed; read each delete once its statement has run.
-    for (const ev of pendingDeletes.splice(0)) {
-      const id = meter.identity(ev.obj);
-      if (id?.env !== e) continue;
-      for (const b of ev.bindings ?? []) {
-        if (typeof b !== "string" || !sentAt.has(b)) continue;
-        finishAttempts.set(b, (finishAttempts.get(b) ?? 0) + 1);
-        if ((ev.cursor?.rowsWritten ?? 0) > 0 && !completedAt.has(b)) completedAt.set(b, ev.at);
-      }
-    }
-    const calls = meter.calls;
-    for (; seenCalls < calls.length; seenCalls++) {
-      const c = calls[seenCalls]!;
-      if (c.method !== "start") continue;
-      const runId = runOf(c.to);
-      if (runId === undefined) continue;
-      starts.set(runId, (starts.get(runId) ?? 0) + 1);
-      if (!firstStart.has(runId)) firstStart.set(runId, c.at);
-    }
-  };
   const drainBy = loadEnd + sc.drainSeconds * 1000;
   for (;;) {
-    scan();
+    scan(20);
     if (completedAt.size >= acceptedAt.size || Date.now() > drainBy) break;
-    await sleep(250);
+    await sleep(50);
   }
   // A settled run's last duties (index writes) may still be in flight; let them land so they are counted.
   await sleep(1_000);
-  scan();
+  scan(0);
   lagOn = false;
   await lagLoop;
   const end = Date.now();
@@ -280,6 +406,7 @@ it("simulates sustained load", async () => {
       // An accept is timed when the harness's reply lands, which can be after the run's first start.
       pending: Math.max(0, accBy - dispBy),
       lagMs: lagBySecond[t] ?? 0,
+      liveRuns: liveBySecond[t] ?? 0,
     });
   }
 
@@ -334,7 +461,11 @@ it("simulates sustained load", async () => {
     drained: completed >= acceptedAt.size,
     drainSeconds: Math.round(((completed ? Math.max(...completedAt.values()) : end) - t0) / 100) / 10,
     loadSeconds: Math.round((loadEnd - t0) / 100) / 10,
-    offeredRate: Math.round((offered - sc.load.preload) / Math.max(0.001, (loadEnd - loadStart) / 1000)),
+    offeredRate: Math.round(offered / Math.max(0.001, (loadEnd - t0) / 1000)),
+    liveRunsPeak,
+    evicted: meter.simEvictions,
+    reawakened,
+    reawakenedBy,
     peakPending: Math.max(0, ...timeline.map((s) => s.pending)),
     peakInSystem: Math.max(0, ...timeline.map((s) => s.inSystem)),
     lostDispatchMs: lostDispatchMs(sc.compression),

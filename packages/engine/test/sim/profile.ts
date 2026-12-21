@@ -34,19 +34,30 @@ export interface SimLatency {
   source: string;
 }
 
+/**
+ * How the harness offers load: it holds a backlog. For `seconds` it keeps
+ * `pending` runs waiting for their first start (triggers not yet answered
+ * included), offering another run whenever fewer wait, then stops and lets
+ * the backlog drain. A closed loop on the backlog rather than on triggers in
+ * flight or a fixed offered rate: however fast the engine completes runs, a
+ * backlog of that size is there for the whole window, and a candidate that
+ * slows down is offered fewer runs rather than buried (#40).
+ */
 export interface SimLoad {
-  /** `open`: a fixed offered rate, whatever the engine answers. `closed`: a fixed number of triggers in flight. */
-  mode: "open" | "closed";
-  /** Open loop: triggers offered per second. */
-  rate?: number;
-  /** Closed loop: triggers in flight at once. */
-  concurrency?: number;
-  /** Runs enqueued in bulk (`enqueueMany`) at the start, a burst that opens the backlog. */
+  /** Runs kept waiting for their first start. */
+  pending: number;
+  /** Of the first `pending`, how many are enqueued in bulk (`enqueueMany`) at the start, the rest trigger by trigger. */
   preload: number;
-  /** Total runs, the preload included. Kept under the local cap (about 2,800 run objects). */
-  runs: number;
-  /** Stop offering after this long, whether or not every run was offered. */
+  /** How long the backlog is held, s, from the first trigger. */
   seconds: number;
+  /**
+   * Top the backlog up in bulk, 100 runs a shard at a time (`enqueueMany`),
+   * rather than trigger by trigger. On eight shards single triggers are
+   * answered slower than the shards dispatch them (accept p50 2.5 s with
+   * 2,000 in flight on the 21 December 2026 engine): no run ever waited for
+   * a slot, and the harness's own timers stalled for seconds at a time.
+   */
+  bulk?: boolean;
 }
 
 export interface SimScenario {
@@ -91,6 +102,8 @@ export interface SimSecond {
   pending: number;
   /** Largest event-loop lag seen in the second, ms. */
   lagMs: number;
+  /** Most run objects live in the second (see `SimResult.liveRunsPeak`). */
+  liveRuns: number;
 }
 
 export interface SimResult {
@@ -107,10 +120,18 @@ export interface SimResult {
   drained: boolean;
   /** Seconds from the first trigger to the last completion. */
   drainSeconds: number;
-  /** Seconds the triggers took to offer. */
+  /** Seconds from the first trigger to the last one offered: the window the backlog was held. */
   loadSeconds: number;
-  /** Offered triggers per second achieved (open loop: against the target rate). */
+  /** Triggers offered per second over that window, the preload included. */
   offeredRate: number;
+  /** Most run objects live at once: started, and not yet evicted (see `SETTLED_IDLE_MS`). */
+  liveRunsPeak: number;
+  /** Settled run objects the harness evicted during the scenario. */
+  evicted: number;
+  /** Requests into a run object after the harness evicted it: each woke it again from storage. */
+  reawakened: number;
+  /** `reawakened`, by the method that woke the object. */
+  reawakenedBy: Record<string, number>;
   peakPending: number;
   peakInSystem: number;
   /** The queue's lost-dispatch interval under this compression, ms. */
@@ -219,25 +240,61 @@ const scaleDist = (d: Dist, k: number): Dist => ({
 });
 
 /**
- * The default profile: the deployed A/B's two queue shapes, scaled to a
- * local run of at most 2,400 runs (local SQLite gives out near 2,800 live
- * run objects).
+ * How long each scenario holds its backlog, s (`SimLoad.seconds`). At the
+ * default 10x compression, 15 s stands for 150 s deployed: thirty
+ * lost-dispatch intervals and two and a half leases, where the fixed 2,400
+ * runs of the first scenarios drained in 3 to 4 s on the 21 December 2026
+ * engine (#40). Each scenario takes about 25 s of wall time with workerd's
+ * start and the drain, so `bun run sim` about two minutes.
+ */
+export const SUSTAIN_SECONDS = 15;
+
+/**
+ * A run object that has completed (its queue item is deleted) and seen no
+ * request, call or write for this long, ms, is evicted by the harness: reset
+ * with `ctx.abort()`, so workerd closes its SQLite database. Its storage
+ * stays; a later request wakes it from storage like any evicted object and
+ * is counted as `reawakened`.
  *
- * - `flat`: one shard with 200 slots, a burst of 600 and then 800 triggers
- *   a second offered (open loop), more than one local shard completes, so a
- *   backlog forms. Calibrated latency. On the 21 December 2026 engine it
- *   peaks near 800 and drains in about 4 s, which is short (#40).
+ * Without it every run object stays live until workerd's own idle eviction,
+ * about 10 s after its last request, and local SQLite gives out near 3,000
+ * open databases in one process (`SQLITE_NOMEM`): at 600 completions a
+ * second a backlog could be held for about 4 s. With it, live objects are
+ * the runs holding a slot plus about a second's completions. Deployed,
+ * Cloudflare evicts an idle object after 70 to 140 s, 7 to 14 s at 10x.
+ *
+ * It is not free. A completed run of the simulation's task is sent nothing
+ * more but the shard's 10x re-dispatches (`reawakened` counts those that
+ * reach an evicted run), yet resetting about 550 objects a second costs the
+ * one workerd thread: in `flat` over a 3 s window, four interleaved pairs
+ * on 21 December 2026, completions a second under backlog read 543 to 552
+ * with eviction and 605 to 629 without, extra starts per run 0.27 to 0.29
+ * against 0.19 to 0.23, DO requests per run 3.89 to 3.91 against 3.71 to
+ * 3.79. Base and candidate both carry it. An object serving a request is
+ * never evicted (`meter.inFlight`).
+ */
+export const SETTLED_IDLE_MS = 1_000;
+
+/** Live run objects past which a scenario is close to local SQLite's limit (near 3,000) and warns. */
+export const LIVE_RUNS_WARN = 2_400;
+
+/**
+ * The default profile: the deployed A/B's two queue shapes, each holding a
+ * backlog for `SUSTAIN_SECONDS` (see `SimLoad`).
+ *
+ * - `flat`: one shard with 200 slots, 1,000 runs kept waiting, the first
+ *   1,000 in one bulk enqueue. Calibrated latency, time compressed.
  * - `flat-slow`: the same with every latency three times the calibration,
  *   standing in for objects that queue work under load, which the idle-object
  *   calibration does not see.
- * - `shard8`: eight shards of 200, a burst of 800 and 128 triggers in flight
- *   (closed loop), as the deployed eight-shard A/B ran.
- * - `flat-cloud` / `shard8-cloud`: deployed-shape closed-loop scenarios
- *   (`c=64` on 1 shard, `c=128` on 8 shards, `compression: 1`) with per-object
- *   Cloudflare output-gate serialization (`outputGateMeanMs`) and DO alarm
- *   scheduling floor (`CLOUD_ALARM_FLOOR_MS`), avoiding local 10x single-thread
+ * - `shard8`: eight shards of 200, 2,000 kept waiting (250 a shard), the
+ *   first 2,000 in bulk.
+ * - `flat-cloud` / `shard8-cloud`: the same two queue shapes (`flat-cloud`
+ *   on 100 slots) without compression, with per-object Cloudflare
+ *   output-gate serialization (`outputGateMeanMs`) and DO alarm scheduling
+ *   floor (`CLOUD_ALARM_FLOOR_MS`), avoiding local 10x single-thread
  *   `checkDispatch` distortion while exposing queue-DO contention and alarm
- *   handoff stalls.
+ *   handoff stalls. Filled trigger by trigger, no bulk enqueue.
  */
 export function defaultProfile(o: ProfileOptions): SimScenario[] {
   const lat = (scale: number) => o.latency && { ...o.latency, scale: o.latency.scale * scale };
@@ -257,7 +314,7 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
     queue: "flat",
     shards: 1,
     slots: 200,
-    load: { mode: "open", rate: 800, preload: 600, runs: 2_400, seconds: 30 },
+    load: { pending: 1_000, preload: 1_000, seconds: SUSTAIN_SECONDS },
     compression: o.compression,
     latency: lat(scale),
     drainSeconds: 90,
@@ -271,7 +328,7 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       queue: "shard8",
       shards: 8,
       slots: 200,
-      load: { mode: "closed", concurrency: 128, preload: 800, runs: 2_400, seconds: 30 },
+      load: { pending: 2_000, preload: 2_000, seconds: SUSTAIN_SECONDS, bulk: true },
       compression: o.compression,
       latency: lat(1),
       drainSeconds: 90,
@@ -282,7 +339,7 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       queue: "flat100",
       shards: 1,
       slots: 100,
-      load: { mode: "closed", concurrency: 32, preload: 0, runs: 2_400, seconds: 60 },
+      load: { pending: 500, preload: 0, seconds: SUSTAIN_SECONDS },
       compression: 1,
       latency: cloudLat,
       physics: cloudPhysics,
@@ -294,7 +351,7 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       queue: "shard8",
       shards: 8,
       slots: 200,
-      load: { mode: "open", rate: 1_000, preload: 0, runs: 2_400, seconds: 60 },
+      load: { pending: 2_000, preload: 0, seconds: SUSTAIN_SECONDS },
       compression: 1,
       latency: cloudLat,
       physics: cloudPhysics,

@@ -15,7 +15,7 @@
  * scenario measured on one side only, no check run at all) is never a pass:
  * `couldNotMeasure` says why, and the CLI exits 2.
  */
-import { backlogFloor, type SimResult, type Summary } from "./profile";
+import { backlogFloor, DEFAULT_COMPRESSION, LIVE_RUNS_WARN, SETTLED_IDLE_MS, SUSTAIN_SECONDS, type SimResult, type Summary } from "./profile";
 
 export type Verdict = "pass" | "warn" | "fail";
 
@@ -142,6 +142,7 @@ export function absoluteChecks(r: SimResult, t: Thresholds = DEFAULT_THRESHOLDS)
       detail: "timers ran late: every latency and interval was longer than asked; lower the offered load",
     });
   }
+  checks.push(...harnessWarnings(r, s));
   if (r.latency && r.latency.coverage < 0.99) {
     checks.push({
       scenario: s,
@@ -150,6 +151,93 @@ export function absoluteChecks(r: SimResult, t: Thresholds = DEFAULT_THRESHOLDS)
       candidate: `coverage ${r.latency.coverage}`,
       detail: "some calls bypassed #stubFor, so they paid no latency",
     });
+  }
+  return checks;
+}
+
+/**
+ * Share of evicted run objects that may be woken again before a run warns.
+ * At 10x the shard re-dispatches a few runs it finds slow (an extra start a
+ * run in some hundreds, see docs/verification.md), and some of those reach a
+ * run already evicted: 24 to 55 of about 8,000 to 8,300 in `flat` and
+ * `flat-slow` on the 21 December 2026 engine.
+ */
+export const REAWAKENED_WARN = 0.01;
+
+/**
+ * The methods that may wake an evicted run object without a warning: the
+ * shard's re-dispatch (`start`) and its lost-dispatch question
+ * (`checkDispatch`), the 10x distortion above. Any other is the engine
+ * sending a completed run something, which the harness's early eviction
+ * turns from a warm call into a wake from storage.
+ */
+export const REAWAKEN_EXPECTED = new Set(["start", "checkDispatch"]);
+
+/**
+ * How far the candidate's share of evicted runs woken again may pass base's
+ * before a compare warns: more than `ratio` times base's share, and by more
+ * than `points` of the evicted. Base's own share moved from 0.3 to 0.7% in
+ * `flat` between runs of one tree, under both.
+ */
+export const REAWAKENED_VS_BASE = { ratio: 2, points: 0.005 };
+
+const reawakenShare = (r: SimResult) => (r.reawakened ?? 0) / Math.max(1, r.evicted ?? 0);
+const reawakenedBy = (r: SimResult) =>
+  Object.entries(r.reawakenedBy ?? {})
+    .map(([m, n]) => `${m} ${n}`)
+    .join(", ");
+
+/**
+ * What makes a run's harness less trustworthy, as warnings: live run objects
+ * near local SQLite's limit, and run objects woken after the harness evicted
+ * them (see `SETTLED_IDLE_MS`), which a deployed object would have served
+ * warm: more than `REAWAKENED_WARN` of them, any woken by a method outside
+ * `REAWAKEN_EXPECTED`, or, given base's result, a share well above base's
+ * (`REAWAKENED_VS_BASE`).
+ */
+export function harnessWarnings(r: SimResult, s: string, side?: string, base?: SimResult): Check[] {
+  const checks: Check[] = [];
+  const who = side ? `${side}: ` : "";
+  if ((r.liveRunsPeak ?? 0) > LIVE_RUNS_WARN) {
+    checks.push({
+      scenario: s,
+      name: `${who}live run objects under ${LIVE_RUNS_WARN}`,
+      verdict: "warn",
+      candidate: `peak ${r.liveRunsPeak}`,
+      detail: "local SQLite gives out near 3,000 open databases in one workerd (SQLITE_NOMEM); lower the scenario's backlog",
+    });
+  }
+  if ((r.reawakened ?? 0) > REAWAKENED_WARN * Math.max(1, r.evicted ?? 0)) {
+    checks.push({
+      scenario: s,
+      name: `${who}no run woken after eviction`,
+      verdict: "warn",
+      candidate: `${r.reawakened} of ${r.evicted} evicted (${reawakenedBy(r)})`,
+      detail: `more than ${REAWAKENED_WARN * 100}% of the completed runs evicted after ${SETTLED_IDLE_MS} ms idle were sent a request afterwards, which a deployed object would have served warm`,
+    });
+  }
+  const unexpected = Object.entries(r.reawakenedBy ?? {}).filter(([m, n]) => n > 0 && !REAWAKEN_EXPECTED.has(m));
+  if (unexpected.length) {
+    checks.push({
+      scenario: s,
+      name: `${who}runs woken after eviction only by a re-dispatch`,
+      verdict: "warn",
+      candidate: unexpected.map(([m, n]) => `${m} ${n}`).join(", "),
+      detail: `a completed run was sent something other than ${[...REAWAKEN_EXPECTED].join(" or ")} after ${SETTLED_IDLE_MS} ms idle; each woke it from storage where a deployed object would have served it warm`,
+    });
+  }
+  if (base !== undefined) {
+    const [bs, cs] = [reawakenShare(base), reawakenShare(r)];
+    if (cs > REAWAKENED_VS_BASE.ratio * bs && cs - bs > REAWAKENED_VS_BASE.points) {
+      checks.push({
+        scenario: s,
+        name: `${who}runs woken after eviction near base's`,
+        verdict: "warn",
+        base: `${base.reawakened ?? 0} of ${base.evicted ?? 0} (${f1(bs * 100)}%)`,
+        candidate: `${r.reawakened ?? 0} of ${r.evicted ?? 0} (${f1(cs * 100)}%; ${reawakenedBy(r)})`,
+        detail: `more than ${REAWAKENED_VS_BASE.ratio}x base's share and ${REAWAKENED_VS_BASE.points * 100} points above it: the candidate sends completed runs more, and the harness's early eviction makes each a wake from storage`,
+      });
+    }
   }
   return checks;
 }
@@ -263,8 +351,19 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
   checks.push(relative(s, "DO requests per run (under load)", b.cost.total.requests, c.cost.total.requests, t.requestsPct, true));
   // Latency.
   const lat = (name: string, bs: Summary, cs: Summary) => {
-    checks.push(relative(s, `${name} p50`, bs.p50, cs.p50, t.latencyPct, true, " ms", t.latencyAbsMs));
-    checks.push(relative(s, `${name} p99`, bs.p99, cs.p99, t.latencyPct, true, " ms", t.latencyAbsMs));
+    for (const q of ["p50", "p99"] as const) {
+      if (bs.n === 0 || cs.n === 0) {
+        // Never 0 against 0 read as a pass.
+        checks.push({
+          scenario: s,
+          name: `${name} ${q}`,
+          verdict: "warn",
+          base: bs.n === 0 ? "not measured" : `${f1(bs[q])} ms`,
+          candidate: cs.n === 0 ? "not measured" : `${f1(cs[q])} ms`,
+          detail: "no sample on a side, so not judged",
+        });
+      } else checks.push(relative(s, `${name} ${q}`, bs[q], cs[q], t.latencyPct, true, " ms", t.latencyAbsMs));
+    }
   };
   lat("end-to-end", b.endToEnd, c.endToEnd);
   lat("accept", b.accept, c.accept);
@@ -281,6 +380,7 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
         detail: "timers ran late; the comparison is weaker",
       });
     }
+    checks.push(...harnessWarnings(r, s, side, side === "candidate" ? b : undefined));
     if (r.latency && r.latency.coverage < 0.99) {
       checks.push({
         scenario: s,
@@ -420,12 +520,9 @@ const mark = (v: Verdict) => (v === "fail" ? "FAIL" : v === "warn" ? "warn" : "o
 
 function scenarioLine(r: SimResult): string {
   const sc = r.scenario;
-  const load =
-    sc.load.mode === "open"
-      ? `open loop ${sc.load.rate}/s (achieved ${r.offeredRate}/s)`
-      : `closed loop, ${sc.load.concurrency} in flight (${r.offeredRate}/s)`;
+  const load = `${sc.load.pending} runs kept waiting for ${sc.load.seconds} s (${r.offered} offered, ${r.offeredRate}/s), the first ${sc.load.preload} in bulk`;
   const lat = sc.latency ? `latency ${sc.latency.scale}x calibrated` : "no latency";
-  return `${sc.shards} shard(s) x ${sc.slots} slots, ${load}, burst ${sc.load.preload}, ${sc.load.runs} runs, time compressed ${sc.compression}x, ${lat}`;
+  return `${sc.shards} shard(s) x ${sc.slots} slots, ${load}, time compressed ${sc.compression}x, ${lat}`;
 }
 
 /** The headline figures of one result, as markdown. */
@@ -435,12 +532,15 @@ export function formatResult(r: SimResult): string {
   lines.push("| figure | value |", "|---|---|");
   const row = (k: string, v: string) => lines.push(`| ${k} | ${v} |`);
   row("completed / accepted", `${r.completed} / ${r.accepted}${r.drained ? "" : " (did not drain)"}`);
-  row("drain time", `${f1(r.drainSeconds)} s (load offered over ${f1(r.loadSeconds)} s)`);
+  row("drain time", `${f1(r.drainSeconds)} s (backlog held for ${f1(r.loadSeconds)} s)`);
   row("peak backlog (pending)", `${r.peakPending}, ${r.backlogSeconds} s with more than ${backlogFloor(r.scenario)} waiting`);
   row("completions/s under backlog", f1(r.backlogCompletionRate));
   row("slot hold p50 / p99 / max", `${r.slotHold.p50} / ${r.slotHold.p99} / ${r.slotHold.max} ms (interval ${r.lostDispatchMs} ms)`);
   row("end-to-end p50 / p99", `${r.endToEnd.p50} / ${r.endToEnd.p99} ms`);
-  row("accept p50 / p99", `${r.accept.p50} / ${r.accept.p99} ms`);
+  row(
+    "accept p50 / p99",
+    r.accept.n === 0 ? "not measured" : `${r.accept.p50} / ${r.accept.p99} ms${r.scenario.load.bulk ? ", a bulk chunk of 100 each" : ""}`
+  );
   row("rows written / read per run", `${r.cost.total.rowsWritten} / ${r.cost.total.rowsRead}`);
   row("DO requests per run", String(r.cost.total.requests));
   row("finish attempts / extra starts per run", `${r.finishAttemptsPerRun} / ${r.extraStartsPerRun}`);
@@ -457,6 +557,8 @@ export function formatResult(r: SimResult): string {
       `${r.latency.wantedMeanMs} -> ${r.latency.realizedMeanMs}; late p50 ${r.latency.late.p50}, p99 ${r.latency.late.p99}; ${byRole}`
     );
   }
+  const by = reawakenedBy(r);
+  row("run objects live, peak / evicted / woken after eviction", `${r.liveRunsPeak} / ${r.evicted} / ${r.reawakened}${by ? ` (${by})` : ""}`);
   row("event-loop lag p50 / p99", `${r.loopLag.p50} / ${r.loopLag.p99} ms${r.cpuSaturated ? " (SATURATED)" : ""}`);
   lines.push("", "Requests per run by callee:", "");
   lines.push(
@@ -476,6 +578,13 @@ export function formatResult(r: SimResult): string {
 }
 
 /**
+ * Runs a scenario offers per second of its window, lowest and highest across
+ * the default scenarios (21 December 2026 engine: 4,331 in `flat-cloud` to
+ * 12,300 in `shard8` over 15 s), for the banner.
+ */
+const RUNS_PER_WINDOW_PER_S = { min: 280, max: 820 };
+
+/**
  * The limits of a Layer 2 result, measured (docs/verification.md, "What it
  * cannot see"). Printed at the top of every compare so nobody reads a pass
  * as clearance.
@@ -483,9 +592,9 @@ export function formatResult(r: SimResult): string {
 export const LIMITS_BANNER = [
   "> **What this is worth.** See docs/verification.md, \"What it cannot see\".",
   "> - A scenario is run again only when its first comparison failed, so a change that goes wrong in one run out of five is caught in about one compare out of five. Compare a timing-sensitive change more than once.",
-  "> - The backlog is short (#40): on the 21 December 2026 engine the one-shard scenarios drained their 2,400 runs in about 4 s, so a fault that needs a long backlog to build may not show.",
+  `> - Each scenario holds its backlog for ${SUSTAIN_SECONDS} s (${SUSTAIN_SECONDS * DEFAULT_COMPRESSION} s deployed in the ${DEFAULT_COMPRESSION}x scenarios; the two cloud ones run at 1x), about ${RUNS_PER_WINDOW_PER_S.min * SUSTAIN_SECONDS} to ${RUNS_PER_WINDOW_PER_S.max * SUSTAIN_SECONDS} runs: a fault that needs longer, or more runs, to build may not show.`,
   "> - `shard8` did not reproduce the deployed eight-shard regression; there a bad candidate can look like a win.",
-  "> - Effective latency is timer lateness on the one workerd thread, not the model: in `flat`, calls to runs asked about 50 ms and slept about 260 ms.",
+  "> - Effective latency is timer lateness on the one workerd thread, not the model: in `flat`, calls to runs asked about 40 ms and slept about 300 ms.",
   "> - A pass is necessary, not sufficient. Layer 3 (`packages/runmill/bench/ab.ts`, only with the user's approval) is the final word for anything going to main.",
 ];
 

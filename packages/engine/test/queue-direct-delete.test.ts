@@ -13,7 +13,7 @@
  * The buffer notes its size as the gauge `pendingDirectDeletes`, so a peak
  * above 0 is a finish that was buffered.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { gaugePeaks, queueDOName, runDOName, setGauges, type RunId, type RunSnapshot } from "../src/index";
@@ -35,10 +35,9 @@ afterEach(() => expectTouchedQueuesInStep());
 const QUEUE = "wide";
 const ns = () => env.RUNMILL_LOST;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
+const shard = () => stub<{ enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }> }>(touchQueue(queueDOName(testEnv, QUEUE), ns()));
 const enqueue = (taskId: string, payload: unknown) =>
-  stub<{ enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }> }>(
-    touchQueue(queueDOName(testEnv, QUEUE), ns())
-  ).enqueue({ env: testEnv, queue: QUEUE, taskId, payload: superjson.stringify(payload) });
+  shard().enqueue({ env: testEnv, queue: QUEUE, taskId, payload: superjson.stringify(payload) });
 
 async function until(pred: () => boolean | Promise<boolean>, what: string, ms = 30_000): Promise<void> {
   const deadline = Date.now() + ms;
@@ -48,14 +47,24 @@ async function until(pred: () => boolean | Promise<boolean>, what: string, ms = 
   }
 }
 
+/**
+ * The run completed and its shard has deleted its queue item, buffered or
+ * not. A run records itself completed before its reply reaches the shard, so
+ * the run's own status alone let the next enqueue reach the shard first: the
+ * finish then had another enqueue since its kick, and was rightly buffered.
+ */
 const completed = (runId: RunId) =>
   until(async () => {
     try {
-      return (await stub<{ getState(): Promise<RunSnapshot> }>(runDOName(testEnv, runId)).getState()).status === "completed";
+      if ((await stub<{ getState(): Promise<RunSnapshot> }>(runDOName(testEnv, runId)).getState()).status !== "completed") return false;
     } catch {
       return false; // Not started yet.
     }
-  }, `run ${runId} to complete`);
+    return runInDurableObject(
+      shard() as unknown as DurableObjectStub,
+      async (_i, state) => state.storage.sql.exec(`SELECT 1 FROM queue_item WHERE run_id = ?`, runId).toArray().length === 0
+    );
+  }, `run ${runId} to complete and leave its shard`);
 
 /** The largest the shard's buffer of finished runs' deletes has been. */
 const buffered = () => Math.max(0, ...Object.values(gaugePeaks(testEnv)).map((g) => g.pendingDirectDeletes ?? 0));
