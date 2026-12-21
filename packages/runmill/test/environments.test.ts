@@ -318,7 +318,7 @@ describe("POST /api/environments/:name/destroy", () => {
     expect(malformed.status).toBe(400);
   });
 
-  it("destroys the environment named in the path, not the caller's", async () => {
+  it("destroys the environment named in the path from production, not production's own", async () => {
     const envName = freshEnv();
     const vars = varsFor(envName);
     const run = await sendReceipt.trigger({ orderId: `${envName}-http`, to: "a@b.c" }, { env: vars });
@@ -330,7 +330,19 @@ describe("POST /api/environments/:name/destroy", () => {
     });
     const { runId: survivorId } = (await trigger.json()) as { runId: RunId };
 
-    const res = await api(`/api/environments/${envName}/destroy`, {
+    // Only production may name another environment: every other deployment
+    // may destroy only its own.
+    const production = createRunmillHandler();
+    const prodVars = { RUNMILL: env.RUNMILL, RUNMILL_ENV: "production", RUNMILL_API_KEY: "k" };
+    const fromProduction = (init: RequestInit = {}) =>
+      production(
+        new Request(`${BASE}/api/environments/${envName}/destroy`, {
+          ...init,
+          headers: { Authorization: "Bearer k" },
+        }),
+        prodVars
+      ) as Promise<Response>;
+    const res = await fromProduction({
       method: "POST",
       body: JSON.stringify({ confirm: envName, since: "2h" }),
     });
@@ -341,7 +353,7 @@ describe("POST /api/environments/:name/destroy", () => {
     expect(body.started).toBe(true);
     expect(body.status).toBe("running");
 
-    const status = await api(`/api/environments/${envName}/destroy`);
+    const status = await fromProduction();
     expect(status.status).toBe(200);
     const { destroy } = (await status.json()) as { destroy: DestroyProgress };
     expect(destroy.destroyId).toBe(body.destroyId);
@@ -354,7 +366,7 @@ describe("POST /api/environments/:name/destroy", () => {
     expect(final.destroyed.runs).toBeGreaterThanOrEqual(1);
     expect(await runs.get(run.runId, { env: vars })).toBeUndefined();
 
-    // The environment serving the request kept its own state.
+    // Another environment kept its own state.
     expect((await api(`/api/runs/${survivorId}`)).status).toBe(200);
   }, 45_000);
 

@@ -169,9 +169,12 @@ curl https://app.example.com/admin/runmill/api/environments/feature-checkout/des
 
 The route runs in the environment that serves the request and destroys the one
 in the path, which is the point: a branch environment has no deployment left
-to call from. A tool built for that job can also be pointed at production by
-accident, so a request whose path names the serving deployment's own
-production environment is refused unless the body also sets
+to call from. Call it on the production deployment, which may name any
+environment. Every other deployment (a branch, a staging deploy, a keyless dev
+server) shares the Durable Object namespace with production and may destroy
+only its own environment; naming another returns `403`. A tool built for that
+job can also be pointed at production by accident, so a request whose path
+names production is refused unless the body also sets
 `"iKnowThisIsProduction": true`.
 
 See [POST /api/environments/:name/destroy](/docs/reference/http-api).

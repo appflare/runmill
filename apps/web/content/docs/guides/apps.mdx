@@ -263,7 +263,9 @@ RUNMILL_URL=http://localhost:8787/admin/runmill next dev  # also cf dev on Wrang
 ```
 
 Without `RUNMILL_API_KEY` the local engine runs in open mode and the app needs
-no key either. Trigger a task from the app, or `curl -X PUT
+no key either, as long as its `RUNMILL_URL` is a loopback URL like the ones
+above. A keyless app pointed at any other engine refuses its passes until it
+has the engine's key. Trigger a task from the app, or `curl -X PUT
 http://localhost:3000/api/runmill`, and the dashboard at the same mount shows
 the run with every step, log, and
 span as the app produces them. Chromium in a container app runs on your machine.

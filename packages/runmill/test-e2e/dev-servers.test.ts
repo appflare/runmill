@@ -56,8 +56,6 @@ interface DevServerSpec {
   restart?: boolean;
   /** Run a task served by an app connected as a runner (`connect` from runmill/node). */
   runner?: boolean;
-  /** The Worker binds RUNMILL_OPEN=loopback: its keyless API answers localhost only. */
-  loopbackOnly?: boolean;
   /** A code-defined schedule the Worker arms with no code of its own (runmill/alchemy's mount). */
   armsSchedule?: string;
 }
@@ -100,7 +98,6 @@ function alchemyDev(name: string, example: string, worker: string): DevServerSpe
     },
     child: "notify-warehouse",
     restart: true,
-    loopbackOnly: true,
   };
 }
 
@@ -383,7 +380,6 @@ for (const spec of DEV_SERVERS) {
     });
 
     it("refuses the keyless API to a request for another host, which the dev proxy passes through", async () => {
-      if (!spec.loopbackOnly) return;
       const { port } = new URL(url);
       const status = (host: string) =>
         new Promise<number>((done, fail) => {
@@ -399,6 +395,18 @@ for (const spec of DEV_SERVERS) {
         });
       expect(await status(`localhost:${port}`)).toBe(200);
       expect(await status("jobs.example.com")).toBe(403);
+    });
+
+    it("refuses a keyless trigger from a page on another site, and takes the dashboard's own", async () => {
+      // An unknown task: a request past the origin check answers 404 and starts nothing.
+      const trigger = (origin: string) =>
+        fetch(`${url}/api/tasks/no-such-task/trigger`, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain", Origin: origin },
+          body: "{}",
+        });
+      expect((await trigger("https://elsewhere.example")).status).toBe(403);
+      expect((await trigger(new URL(url).origin)).status).toBe(404);
     });
 
     it("runs a task served by an app connected as a runner", async () => {

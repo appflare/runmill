@@ -116,7 +116,7 @@ describe("the serve route", () => {
       now: Date.now(),
     };
     const body = JSON.stringify(begin);
-    const secret = protocolSecret({ RUNMILL_API_KEY: "rm_test_key" });
+    const secret = protocolSecret({ RUNMILL_API_KEY: "rm_test_key" }, { open: false });
     const res = await appHandler.fetch(
       new Request("https://bots.local/api/runmill", {
         method: "POST",
