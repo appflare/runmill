@@ -763,7 +763,9 @@ export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Pro
   const e = freshEnv("apptoken");
   appControl.mode = "normal";
   appControl.ns = ns;
-  appControl.residentMs = 10_000;
+  // Half the default ten-second lease: a pass that left its wait unwoken
+  // would park well inside its lease, not race the lease watchdog.
+  appControl.residentMs = 5_000;
   const manifest: AppManifest = {
     version: 1,
     app: "meter",
@@ -783,8 +785,11 @@ export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Pro
   const runRows = () => meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
   try {
     await trigger(ns, e, "app-gate-hold", { token }, { runId });
-    // The pass is resident once the run reads as waiting.
-    await settle(e, () => runRows().some((r) => r.table === "run" && r.after?.status === "waiting"), "app wait");
+    // The pass is resident once the run reads as waiting. Its session writes
+    // every quarter second while it waits, so this does not wait for the
+    // meter to go quiet: that came only once the wait gave up and parked,
+    // and the token then woke a second pass, not the resident one.
+    await settle(e, () => runRows().some((r) => r.table === "run" && r.after?.status === "waiting"), "app wait", 0);
     const tokenStub = stub<{ completeTokenById(a: unknown): Promise<boolean> }>(ns, tokenDOName(e, token));
     await tokenStub.completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
     await settle(e, (rows) => retained(rows) >= 1, "app token run");

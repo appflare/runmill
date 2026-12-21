@@ -11,7 +11,15 @@
  * rows behind 100 items as behind 3,000, or at a limit of 5,000. The
  * shard's depth count reads every waiting and executing item on purpose, at
  * its own pace (see `#paced` in `runmill.ts`), so its two statements and
- * the depth row it writes are left out.
+ * the depth row it writes are left out. The default lane's count is taken
+ * again once it has stood for a while, a second for a full lane (see
+ * `#defaultLaneExecuting`), so how often it runs in a window depends on how
+ * long the window took: its rows are held apart and compared per count.
+ *
+ * What an enqueue reads also depends on the items at its score (see
+ * `nextSeq`), so the measured enqueues never share a millisecond with each
+ * other or with a filled item: a tie there came and went with how fast the
+ * machine was (issue #24).
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -80,33 +88,66 @@ async function shard(queue: string, concurrency: number, fill: Fill) {
   return { e, q, obj: id.toString(), name };
 }
 
+/** The default lane's executing count (`countDefaultExecuting`). */
+const DEFAULT_COUNT =
+  /^SELECT COUNT\(\*\) AS n FROM queue_item INDEXED BY queue_item_lease WHERE .* AND \(concurrency_key IS NULL\) = 1$/;
+
+interface Reads {
+  /** Rows read, the depth counts and the default lane's counts left out. */
+  read: number;
+  by: Record<string, number>;
+  /** Rows each default lane count read, one entry a count. */
+  counts: number[];
+}
+
 /** Rows `obj` read in the events since `from`, the depth counts left out. */
-function readsSince(obj: string, from: number): { read: number; by: Record<string, number> } {
+function readsSince(obj: string, from: number): Reads {
   const by: Record<string, number> = {};
+  const counts: number[] = [];
   let read = 0;
   for (const ev of meter.events.slice(from)) {
     if (ev.obj !== obj || !ev.cursor) continue;
     const text = ev.sql.replace(/\s+/g, " ").trim();
     if (DEPTH_COUNT.test(text)) continue;
+    if (DEFAULT_COUNT.test(text)) {
+      counts.push(ev.cursor.rowsRead);
+      continue;
+    }
     read += ev.cursor.rowsRead;
     by[text.slice(0, 90)] = (by[text.slice(0, 90)] ?? 0) + ev.cursor.rowsRead;
   }
-  return { read, by };
+  return { read, by, counts };
 }
 
-/** Rows read by each of `n` enqueues after the shard is filled, on average. */
+/** Wait until the clock has moved past `t`, so the next call starts in a later millisecond. */
+async function past(t: number): Promise<void> {
+  while (Date.now() <= t) await new Promise((r) => setTimeout(r, 1));
+}
+
+/**
+ * Rows read by each of `n` enqueues after the shard is filled, on average.
+ * Each enqueue starts in a later millisecond than the one before, so no two
+ * arrive at one score.
+ */
 async function perEnqueue(
   s: Awaited<ReturnType<typeof shard>>,
   queue: string,
   item: Record<string, unknown>,
   n = 4
-): Promise<{ read: number; by: Record<string, number> }> {
+): Promise<Reads> {
   const from = meter.events.length;
   for (let i = 0; i < n; i++) {
     await s.q.enqueue({ env: s.e, queue, taskId: "simple", payload: superjson.stringify({ n: i }), ...item });
+    await past(Date.now());
   }
   const r = readsSince(s.obj, from);
-  return { read: r.read / n, by: r.by };
+  return { ...r, read: r.read / n };
+}
+
+/** Every default lane count in `r` read the lane's `limit` executing items, and there was one. */
+function expectCountsRead(r: Reads, limit: number): void {
+  expect(r.counts.length, JSON.stringify(r)).toBeGreaterThanOrEqual(1);
+  expect(r.counts, JSON.stringify(r)).toEqual(r.counts.map(() => limit));
 }
 
 const sizes = [100, 3_000] as const;
@@ -115,23 +156,22 @@ describe("queue shard reads on the default lane's indexes", () => {
   it("an enqueue reads the same rows behind 100 delayed items as behind 3,000", async () => {
     // Is anything due, when to wake, and the arrival order among ties: the
     // default lane's part of `queue_item_lane`.
+    // The items fall due a minute before the enqueues do, one a millisecond,
+    // so the enqueues land behind all of them and at no item's score. Due
+    // just after the fill was made, as they were, the enqueues tied with an
+    // item of the 3,000 (three seconds of them) but not of the 100 (a tenth
+    // of a second) whenever making the shard took longer than that.
     const cost: number[] = [];
     for (const size of sizes) {
-      // Every delayed item scores a minute or more before the enqueues below
-      // (a day out from when they run), so none ties with one. A tie costs
-      // `nextSeq` a row (the ties' own test is below). With the fill at
-      // `now + 1 day + i`, an enqueue tied whenever it ran within `size` ms of
-      // the fill, which held for 3,000 and not for 100 depending on how fast
-      // the machine was (issue #24).
-      const far = Date.now() + 86_400_000 - 60_000 - size;
+      const last = Date.now() + 86_400_000 - 60_000;
       const s = await shard("reads-delayed", 10, {
-        rows: Array.from({ length: size }, (_, i) => [`run_d${i}`, far + i, "pending", 0, null, 0, null]),
+        rows: Array.from({ length: size }, (_, i) => [`run_d${i}`, last - size + i, "pending", 0, null, 0, null]),
       });
       const r = await perEnqueue(s, "reads-delayed", { delay: 86_400_000 });
       cost.push(r.read);
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(60);
     }
-    expect(cost[1]).toBe(cost[0]);
+    expect(cost[1], JSON.stringify(cost)).toBe(cost[0]);
   });
 
   it("an enqueue behind a full default lane reads the same rows behind 100 waiting as behind 3,000", async () => {
@@ -148,10 +188,11 @@ describe("queue shard reads on the default lane's indexes", () => {
         ],
       });
       const r = await perEnqueue(s, "reads-full", {});
+      expectCountsRead(r, limit);
       cost.push(r.read);
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(60);
     }
-    expect(cost[1]).toBe(cost[0]);
+    expect(cost[1], JSON.stringify(cost)).toBe(cost[0]);
   });
 
   it("the default lane's count reads its own executing items, not every keyed one", async () => {
@@ -170,10 +211,12 @@ describe("queue shard reads on the default lane's indexes", () => {
         ],
       });
       const r = await perEnqueue(s, "reads-mixed", {});
+      // The count reads the default lane's five, not the keyed thousands.
+      expectCountsRead(r, limit);
       cost.push(r.read);
       expect(r.read, JSON.stringify(r.by)).toBeLessThanOrEqual(60);
     }
-    expect(cost[1]).toBe(cost[0]);
+    expect(cost[1], JSON.stringify(cost)).toBe(cost[0]);
   });
 
   it("a finish that frees a slot in a full default lane reads the same rows behind 100 waiting as behind 3,000", async () => {
@@ -216,8 +259,9 @@ describe("queue shard reads on the default lane's indexes", () => {
     });
     // The first enqueue takes the count: a row per executing item.
     const first = await perEnqueue(s, "reads-wide", {}, 1);
-    expect(first.read).toBeGreaterThanOrEqual(limit);
+    expect(first.counts).toEqual([limit]);
     const later = await perEnqueue(s, "reads-wide", {});
+    expect(later.counts).toEqual([]);
     expect(later.read, JSON.stringify(later.by)).toBeLessThanOrEqual(60);
     const admittedBy = (from: number) =>
       meter.events.slice(from).filter((ev) => ev.obj === s.obj && ev.kind === "UPDATE" && /SET state = 'executing'/.test(ev.sql)).length;

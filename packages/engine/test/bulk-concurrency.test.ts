@@ -165,11 +165,17 @@ async function faultOnce(ns: DurableObjectNamespace, bulkId: BulkId, prefix: str
   });
 }
 
-/** Milliseconds until the action's alarm, or -1 when none is set. */
+/**
+ * Milliseconds until the action's alarm, or -1 when none is set, measured in
+ * the object as it reads the alarm: the reply can take long enough on a
+ * loaded machine for an alarm due soon to be due by the time it lands.
+ */
 async function alarmIn(ns: DurableObjectNamespace, bulkId: BulkId): Promise<number> {
   const object = ns.get(ns.idFromName(bulkDOName(testEnv, bulkId)));
-  const at = await runInDurableObject(object, (_instance, state) => state.storage.getAlarm());
-  return at === null ? -1 : at - Date.now();
+  return runInDurableObject(object, async (_instance, state) => {
+    const at = await state.storage.getAlarm();
+    return at === null ? -1 : at - Date.now();
+  });
 }
 
 /** Runs of `simple` this test's environment has listed. */
@@ -296,7 +302,10 @@ describe("bulk targets acted on at once", () => {
     // Two or three ticks at most in two and a half seconds, four targets each,
     // three attempts a target.
     expect(chaosMethodCounts(testEnv)["run.cancel"]).toBeLessThanOrEqual(36);
-    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(0);
+    // The action waits on its alarm. A tick spends that alarm and sets the
+    // next when it has tried its targets, so a read while one runs finds
+    // none (issue #24): the read waits for the tick to finish.
+    expect(await waitFor(() => alarmIn(wide, bulkId), (ms) => ms > 0, 5_000)).toBeGreaterThan(0);
     // An abort finishes the action, which then waits on nothing.
     await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
     const aborted = await driven(wide, bulkId);
@@ -313,12 +322,20 @@ describe("bulk targets acted on at once", () => {
     const ids = unstarted(12);
     arm({ rate: 1, modes: ["overloaded"], roles: ["run"], methods: ["cancel"] });
     const bulkId = await startBulk(wide, "cancel", ids);
-    const record = (await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId }))!;
+    // Creating the action arms its alarm for now, and that alarm's tick is
+    // the one read here. A kick joins a tick in flight, but one that lands
+    // after the alarm's tick has finished is a second tick, four more calls
+    // (issue #24). The next tick is a second away.
+    const record = (await waitFor(
+      () => bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }),
+      (r) => r?.retrying !== undefined,
+      5_000
+    ))!;
     expect([record.done, record.skipped, record.failed]).toEqual([0, 0, 0]);
     expect(record.retrying).toMatchObject({ runId: ids[0] });
     expect(record.retrying!.error.message).toContain("overloaded");
+    expect(await waitFor(() => alarmIn(wide, bulkId), (ms) => ms > 0, 5_000)).toBeGreaterThan(0);
     expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(4);
-    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(0);
     await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
     // Every other caller of retryDOCall sees such an error as it always has:
     // not one to retry, so it throws at once.

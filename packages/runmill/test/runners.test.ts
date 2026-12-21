@@ -246,21 +246,29 @@ describe("a connected runner's pass on a queue", () => {
     });
 
   it("serves the re-dispatch of a pass that outlived its lease, and parks under that lease", async () => {
-    // The fixture's lease is one second, and the step holds the pass for
-    // three, so the queue's watchdog re-dispatches the run while the runner
-    // still has it. The live session serves the re-dispatch and takes its
-    // lease (`#remotePass`), so the park that follows lands. Under the old
-    // lease the queue would set the park aside as a late copy, keep the item
+    // The fixture's lease is one second, and the step holds the pass until
+    // the queue's watchdog has re-dispatched the run while the runner still
+    // has it. The live session serves the re-dispatch and takes its lease
+    // (`#remotePass`), so the park that follows lands. Under the old lease
+    // the queue would set the park aside as a late copy, keep the item
     // executing, and run the waiting run again when the new lease ran out.
     // The lost-dispatch sweep's question would hand the session the lease
     // too, so it fails here: only the dispatch can.
+    //
+    // The step is let go as soon as the session holds the new lease, so the
+    // park lands early in that lease's second. A fixed hold raced the next
+    // expiry instead: three seconds is three leases, and under load the park
+    // landed milliseconds after a third re-dispatch, whose lease it did not
+    // carry (issue #24).
     const warn = vi.spyOn(console, "warn");
     const expired = (runId: string) =>
       warn.mock.calls.filter((c) => String(c[0]).includes(`lease for ${runId} expired`)).length;
+    let letGo!: () => void;
+    gpuHold.step = new Promise<void>((r) => (letGo = r));
     try {
       const runner = startRunner({ instance: "gpu-q", tasks: { gpuQueued }, residentWaits: false });
       await runner.ready();
-      const runId = await trigger({ holdMs: 3_000, waitFor: "1m" }, "gpu-queued");
+      const runId = await trigger({ holdMs: 0, waitFor: "1m" }, "gpu-queued");
       setChaosInjector(DO_ENV, {
         seed: 5,
         rate: 1,
@@ -271,6 +279,25 @@ describe("a connected runner's pass on a queue", () => {
       await waitRun(runId, (r) => r.session?.state === "attached", "attached");
       const first = (await itemOf(runId))!;
       expect(first.state).toBe("executing");
+
+      // The watchdog re-dispatches, and the session takes the new lease.
+      const servedBy = Date.now() + 15_000;
+      for (;;) {
+        const item = await itemOf(runId);
+        if (
+          expired(runId) >= 1 &&
+          item?.state === "executing" &&
+          item.lease > first.lease &&
+          (await passLeaseOf(runId)) === item.lease
+        ) {
+          break;
+        }
+        if (Date.now() > servedBy) {
+          throw new Error(`re-dispatch never served: ${expired(runId)} expired, item ${JSON.stringify(item)}`);
+        }
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      letGo();
 
       await waitRun(runId, (r) => r.status === "waiting", "waiting");
       const redispatches = expired(runId);
@@ -292,6 +319,8 @@ describe("a connected runner's pass on a queue", () => {
       expect((await api(`/api/runs/${runId}/cancel`, { method: "POST" })).status).toBe(200);
       await waitRun(runId, (r) => r.status === "canceled", "canceled");
     } finally {
+      letGo();
+      gpuHold.step = undefined;
       setChaosInjector(DO_ENV, undefined);
       warn.mockRestore();
     }
