@@ -255,7 +255,13 @@ async function play(c: Case, e: string, off: boolean) {
     await runInDurableObject(stub, async (_i, state) => {
       await state.storage.deleteAlarm();
       await state.storage.deleteAll();
+      await state.storage.sync();
     });
+    // The instance outlives its storage, and a dispatch it still had going
+    // went on once chaos was off: it started runs for real, whose finish then
+    // found the shard empty and was retried, a few minutes apart, forever,
+    // into every later file. Reset it while chaos still fails every start.
+    await reset(stub);
     setDirectStartOff(e, false);
     setChaosInjector(e, undefined);
   }
