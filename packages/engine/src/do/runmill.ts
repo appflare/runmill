@@ -8816,7 +8816,8 @@ export function defineRunmill<Env = unknown>(
      */
     async #sessionWatchdog(): Promise<boolean> {
       const session = this.#sessionRow();
-      if (!session || !isLiveSessionState(session.state)) return false;
+      if (!session) return false;
+      if (!isLiveSessionState(session.state)) return this.#holdForSessionRetry(session);
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
       const now = this.#now();
@@ -8834,6 +8835,26 @@ export function defineRunmill<Env = unknown>(
       });
       console.warn(`[runmill] run ${run.id}: app pass ${session.pass} lost; dispatching again`);
       return false;
+    }
+
+    /**
+     * An alarm that comes before the retry `#sessionFailed` armed for the
+     * latest pass. The watchdog `#remotePass` armed for that pass is still
+     * set, and once the backoff passes `sessionGraceMs` it is the sooner of
+     * the two, so waking on it started the next pass a grace apart however
+     * often the app had failed, forever. The alarm goes back to the retry's
+     * time instead. A run settled meanwhile has nothing to retry.
+     */
+    async #holdForSessionRetry(session: SessionRow): Promise<boolean> {
+      if ((session.state !== "failed" && session.state !== "lost") || session.endedAt === undefined) return false;
+      const run = this.#loadRun();
+      if (!run || isTerminalStatus(run.status)) return false;
+      const failures = Number(this.#meta("session_failures") ?? 0);
+      if (failures === 0) return false;
+      const retryAt = session.endedAt - this.#clockOffset + runRetryBackoff(failures);
+      if (Date.now() >= retryAt) return false;
+      await this.#armAlarmAt(retryAt);
+      return true;
     }
 
     /** The run behind a live pass ticket, or a refusal the app can act on. */
