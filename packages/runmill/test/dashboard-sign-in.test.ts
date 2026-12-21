@@ -13,6 +13,7 @@ import {
   exchangeLink,
   linkInLocation,
   migrateStoredKey,
+  sessionsNeedSecureOrigin,
   STORED_KEY,
   type SignInDeps,
 } from "../../dashboard/src/lib/sign-in";
@@ -37,9 +38,15 @@ function store(initial: Record<string, string> = {}) {
   };
 }
 
-/** The page's fetch, answered by the handler as the browser's same-origin request would be. */
-function viaHandler(): { deps: Omit<SignInDeps, "stores">; cookies: string[] } {
+/**
+ * The page's fetch, answered by the handler as the browser's same-origin
+ * request would be, with a cookie jar of one cookie. `keepCookies: false`
+ * is a browser that drops the cookie, as one does a `Secure` cookie on a
+ * plain-http page that isn't loopback.
+ */
+function viaHandler(opts: { keepCookies?: boolean } = {}): { deps: Omit<SignInDeps, "stores">; cookies: string[] } {
   const cookies: string[] = [];
+  let jar: string | undefined;
   const envName = `signin${crypto.randomUUID().slice(0, 8)}`;
   return {
     cookies,
@@ -47,14 +54,18 @@ function viaHandler(): { deps: Omit<SignInDeps, "stores">; cookies: string[] } {
       base: BASE,
       fetch: async (url, init) => {
         const headers = new Headers(init.headers);
-        headers.set("Origin", "https://app");
+        if ((init.method ?? "GET") !== "GET") headers.set("Origin", "https://app");
+        if (jar !== undefined) headers.set("Cookie", jar);
         const res = (await handler(new Request(url, { ...init, headers }), {
           RUNMILL: env.RUNMILL,
           RUNMILL_ENV: envName,
           RUNMILL_API_KEY: KEY,
         }))!;
         const set = res.headers.get("Set-Cookie");
-        if (set !== null) cookies.push(set);
+        if (set !== null) {
+          cookies.push(set);
+          if (opts.keepCookies !== false) jar = set.split(";")[0];
+        }
         return res;
       },
     },
@@ -105,6 +116,53 @@ describe("migrating a stored key", () => {
     }
   });
 
+  it("keeps the key when the browser didn't keep the cookie, which GET /api/auth/me shows", async () => {
+    const local = store({ [STORED_KEY]: KEY });
+    const { deps, cookies } = viaHandler({ keepCookies: false });
+    expect(await migrateStoredKey({ ...deps, stores: [store(), local] })).toEqual({ kind: "kept", key: KEY });
+    expect(cookies).toHaveLength(1);
+    expect(local.items.get(STORED_KEY)).toBe(KEY);
+  });
+
+  it("keeps the key on a 2xx that names no session, and on a 401 that isn't Runmill's unauthorized", async () => {
+    for (const res of [
+      () => Response.json({ ok: true }),
+      () => Response.json({ error: "app session expired" }, { status: 401 }),
+    ]) {
+      const local = store({ [STORED_KEY]: KEY });
+      expect(await migrateStoredKey({ ...answering(res), stores: [local] })).toEqual({ kind: "kept", key: KEY });
+      expect(local.items.get(STORED_KEY)).toBe(KEY);
+    }
+  });
+
+  it("doesn't try on a plain-http page that isn't loopback, where the cookie can't be held", async () => {
+    expect(sessionsNeedSecureOrigin({ protocol: "http:", hostname: "192.168.1.5" })).toBe(true);
+    expect(sessionsNeedSecureOrigin({ protocol: "http:", hostname: "devbox.tailnet.ts.net" })).toBe(true);
+    expect(sessionsNeedSecureOrigin({ protocol: "http:", hostname: "localhost" })).toBe(false);
+    expect(sessionsNeedSecureOrigin({ protocol: "http:", hostname: "127.0.0.1" })).toBe(false);
+    expect(sessionsNeedSecureOrigin({ protocol: "http:", hostname: "[::1]" })).toBe(false);
+    expect(sessionsNeedSecureOrigin({ protocol: "https:", hostname: "192.168.1.5" })).toBe(false);
+    let called = false;
+    const local = store({ [STORED_KEY]: KEY });
+    const outcome = await migrateStoredKey({
+      base: BASE,
+      fetch: async () => {
+        called = true;
+        return new Response();
+      },
+      stores: [local],
+      insecureOrigin: true,
+    });
+    expect(outcome).toEqual({ kind: "kept", key: KEY });
+    expect(called).toBe(false);
+  });
+
+  it("skips an empty stored value for one in the next store", async () => {
+    const local = store({ [STORED_KEY]: KEY });
+    const { deps } = viaHandler();
+    expect(await migrateStoredKey({ ...deps, stores: [store({ [STORED_KEY]: "" }), local] })).toEqual({ kind: "migrated" });
+  });
+
   it("does nothing without a stored key", async () => {
     let called = false;
     const outcome = await migrateStoredKey({
@@ -137,8 +195,11 @@ describe("a sign-in link", () => {
     });
     const { link } = (await minted.json()) as { link: string };
     const secret = linkInLocation(new URL(link), "/admin/runmill")!;
-    expect(await exchangeLink({ ...deps, stores: [] }, secret)).toEqual({ kind: "link", ok: true });
+    const local = store({ [STORED_KEY]: "an-old-key" });
+    expect(await exchangeLink({ ...deps, stores: [local] }, secret)).toEqual({ kind: "link", ok: true });
     expect(cookies).toHaveLength(1);
+    // A key an earlier dashboard stored is deleted once the link has signed the page in.
+    expect(local.items.has(STORED_KEY)).toBe(false);
     const again = await exchangeLink({ ...deps, stores: [] }, secret);
     expect(again.ok).toBe(false);
     expect(again).toMatchObject({ error: expect.stringContaining("runmill login") });

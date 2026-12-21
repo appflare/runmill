@@ -3,7 +3,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { CopyButton } from "@/components/shared/run-id";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { api, authStore, signInWithKey, type AuthMethods } from "@/lib/api";
+import { api, authStore, insecureOrigin, signInWithKey, type AuthMethods } from "@/lib/api";
 
 /**
  * The sign-in screen, shown after Runmill answers 401. It is built from
@@ -62,8 +62,8 @@ export function SignInScreen() {
               From a terminal
             </div>
             <p className="text-sm text-muted-foreground">
-              Run this with the API key in <code className="font-mono">RUNMILL_API_KEY</code> or{" "}
-              <code className="font-mono">--key</code>. It opens this dashboard signed in.
+              Run this with the API key in <code className="font-mono">RUNMILL_API_KEY</code>, which keeps it out of
+              your shell history. It opens this dashboard signed in.
             </p>
             <div className="group/id flex items-center gap-2 border border-border bg-muted px-2 py-1.5">
               <code className="min-w-0 flex-1 truncate font-mono text-xs">{methods.login}</code>
@@ -104,7 +104,9 @@ export function SignInScreen() {
               </Button>
             </form>
             <p className="text-xs text-muted-foreground">
-              The key is exchanged for a session that lasts 24 hours. The browser does not keep it.
+              {insecureOrigin()
+                ? "Sessions need https or localhost, so at this address the key is used for this tab only, until it reloads."
+                : "The key is exchanged for a session that lasts 24 hours. The browser does not keep it."}
             </p>
             {error && <p className="text-xs text-status-error">{error}</p>}
           </section>

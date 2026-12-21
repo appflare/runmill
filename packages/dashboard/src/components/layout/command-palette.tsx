@@ -55,6 +55,11 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     navigate(to);
   };
 
+  /** A sign out the server didn't confirm: Settings says why, and the page stays signed in. */
+  const signOutFailed = (result: Awaited<ReturnType<typeof signOut>>) => {
+    if (!result.ok) navigate("/settings", { state: { signOutError: result.error } });
+  };
+
   const trimmed = query.trim();
   // Run ids are TypeIDs: `run_` plus a base32 UUIDv7. Anything else typed here
   // is treated as a search term, never as a route.
@@ -129,9 +134,9 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           <CommandItem
             value="sign out session log out"
             onSelect={() => {
-              // Ends this browser's session on the server; the next request
-              // shows the sign-in screen.
-              void signOut();
+              // Ends this browser's session on the server and shows the
+              // sign-in screen. A failure is shown on Settings, still signed in.
+              void signOut().then(signOutFailed);
               onOpenChange(false);
             }}
           >
@@ -141,7 +146,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           <CommandItem
             value="sign out everywhere every session"
             onSelect={() => {
-              void signOut({ everywhere: true });
+              void signOut({ everywhere: true }).then(signOutFailed);
               onOpenChange(false);
             }}
           >

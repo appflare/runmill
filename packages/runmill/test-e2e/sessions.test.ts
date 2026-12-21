@@ -100,7 +100,7 @@ afterAll(async () => {
   rmSync(HOME, { recursive: true, force: true });
 }, 30_000);
 
-/** The page's fetch: same-origin, so it sends `Origin` and stores the cookie it gets. */
+/** The page's fetch: same-origin, so it sends `Origin` on a write, and keeps and sends the cookie it gets. */
 function page(): { deps: Omit<SignInDeps, "stores">; cookie: () => string | undefined } {
   let cookie: string | undefined;
   return {
@@ -109,7 +109,8 @@ function page(): { deps: Omit<SignInDeps, "stores">; cookie: () => string | unde
       base: url,
       fetch: async (target, init) => {
         const headers = new Headers(init.headers);
-        headers.set("Origin", origin);
+        if ((init.method ?? "GET") !== "GET") headers.set("Origin", origin);
+        if (cookie !== undefined) headers.set("Cookie", cookie);
         const res = await fetch(target, { ...init, headers });
         const set = res.headers.get("set-cookie");
         if (set !== null) cookie = set.split(";")[0];

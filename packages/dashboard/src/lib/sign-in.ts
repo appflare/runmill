@@ -7,15 +7,23 @@
  * things can sign a page in as it loads:
  *
  * - A sign-in link from `runmill login`, `{mount}/login#rml_…`. The fragment
- *   never reaches the server; the page reads it, removes it from the address
- *   bar, and posts it once to `POST /api/auth/login` for a cookie.
+ *   never reaches the server; the page reads it before it renders, removes it
+ *   from the address bar, and posts it once to `POST /api/auth/login` for a
+ *   cookie.
  * - A key an earlier dashboard stored under `runmill:apiKey`, in
  *   `sessionStorage` or `localStorage`. It is exchanged for a cookie, and
- *   deleted from both stores on a 2xx (exchanged) or Runmill's own 401 (the
- *   key no longer works), and on nothing else: on a 503, a network error, or
- *   a 404 from a deployment that predates sessions, it is kept, used from
- *   memory as a bearer for this page load, as before, and tried again on the
- *   next.
+ *   deleted from both stores once the exchange is confirmed (a 2xx with a
+ *   session, and `GET /api/auth/me` answering with that session over the
+ *   cookie alone), or on Runmill's own 401 (the key no longer works). On
+ *   anything else it is kept, used from memory as a bearer for this page
+ *   load, as before, and tried again on the next: a 503, a network error, a
+ *   404 from a deployment that predates sessions, a proxy's 401, or a cookie
+ *   the browser didn't keep.
+ *
+ * A page on plain `http:` at an address that isn't loopback (a dev server
+ * reached by LAN address, a container's name) can't hold the session cookie:
+ * it is `Secure`, which browsers drop there. Such a page doesn't migrate its
+ * key at all, and keeps using it as a bearer.
  */
 
 /** The storage key the dashboard kept the API key under before sessions. */
@@ -39,16 +47,51 @@ export type BootOutcome =
   /** The key could not be exchanged now: it stays stored, and this page uses it as a bearer. */
   | { kind: "kept"; key: string };
 
-/** Whether a response is Runmill's own 401, not a proxy's in front of the mount. */
-async function runmillUnauthorized(res: Response): Promise<boolean> {
+/** Whether a host name is this machine: `localhost`, a `.localhost` name, 127.0.0.0/8 or `[::1]`. */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "[::1]" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+  );
+}
+
+/**
+ * Whether a page at this address can't hold a session cookie: plain `http:`
+ * on a host that isn't loopback, where browsers drop the `Secure` cookie.
+ */
+export function sessionsNeedSecureOrigin(location: { protocol: string; hostname: string }): boolean {
+  return location.protocol === "http:" && !isLoopbackHost(location.hostname);
+}
+
+/**
+ * Whether a response is Runmill's own 401, which says the credential is no
+ * good, not a 401 from a proxy or an app's middleware in front of the mount,
+ * which says nothing about it.
+ */
+export async function runmillUnauthorized(res: Response): Promise<boolean> {
   if (res.status !== 401) return false;
   const body = (await res.clone().json().catch(() => undefined)) as { error?: unknown } | undefined;
-  return typeof body?.error === "string";
+  return body?.error === "unauthorized";
+}
+
+/** Delete the key an earlier dashboard stored, from every store. */
+export function forgetStoredKey(stores: SignInDeps["stores"]): void {
+  for (const store of stores) {
+    try {
+      store.removeItem(STORED_KEY);
+    } catch {
+      // Storage that can't be written held nothing this page could use.
+    }
+  }
 }
 
 function login(deps: SignInDeps, init: { bearer?: string; body: unknown }): Promise<Response> {
   return deps.fetch(`${deps.base}/api/auth/login`, {
-    // Same-origin, so the browser stores the cookie the response sets.
+    // Same-origin (fetch's default credentials), so the browser stores the
+    // cookie the response sets.
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -58,7 +101,26 @@ function login(deps: SignInDeps, init: { bearer?: string; body: unknown }): Prom
   });
 }
 
-/** Post a sign-in link's `rml_` value for a session cookie. */
+/**
+ * Whether this browser now holds the session a login answered with: a 2xx
+ * that names a session, and `GET /api/auth/me` over the cookie alone saying
+ * so. A browser that dropped the cookie answers 401 to the second.
+ */
+export async function sessionConfirmed(deps: Pick<SignInDeps, "fetch" | "base">, res: Response): Promise<boolean> {
+  if (!res.ok) return false;
+  const body = (await res.clone().json().catch(() => undefined)) as { session?: { id?: unknown } } | undefined;
+  if (typeof body?.session?.id !== "string") return false;
+  try {
+    const me = await deps.fetch(`${deps.base}/api/auth/me`, { method: "GET" });
+    if (!me.ok) return false;
+    const who = (await me.json().catch(() => undefined)) as { session?: { id?: unknown } } | undefined;
+    return who?.session?.id === body.session.id;
+  } catch {
+    return false;
+  }
+}
+
+/** Post a sign-in link's `rml_` value for a session cookie. A key an earlier dashboard stored is then deleted. */
 export async function exchangeLink(deps: SignInDeps, link: string): Promise<Extract<BootOutcome, { kind: "link" }>> {
   let res: Response;
   try {
@@ -66,33 +128,49 @@ export async function exchangeLink(deps: SignInDeps, link: string): Promise<Extr
   } catch {
     return { kind: "link", ok: false, error: "could not reach the server to use the sign-in link" };
   }
-  if (res.ok) return { kind: "link", ok: true };
+  if (res.ok) {
+    forgetStoredKey(deps.stores);
+    return { kind: "link", ok: true };
+  }
   const body = (await res.json().catch(() => ({}))) as { error?: string };
   return { kind: "link", ok: false, error: body.error ?? `the sign-in link was refused (${res.status})` };
 }
 
-/** Exchange a stored key for a session cookie, and delete it when that settles whether it works. */
-export async function migrateStoredKey(deps: SignInDeps): Promise<BootOutcome> {
-  let key: string | undefined;
-  for (const store of deps.stores) {
-    key ??= store.getItem(STORED_KEY) ?? undefined;
+/** The key an earlier dashboard stored, from the first store that holds a non-empty one. */
+export function storedKey(stores: SignInDeps["stores"]): string | undefined {
+  for (const store of stores) {
+    let value: string | null;
+    try {
+      value = store.getItem(STORED_KEY);
+    } catch {
+      continue;
+    }
+    if (value !== null && value !== "") return value;
   }
-  if (key === undefined || key === "") return { kind: "none" };
+  return undefined;
+}
+
+/**
+ * Exchange a stored key for a session cookie, and delete it when that
+ * settles whether it works. `insecureOrigin` (see `sessionsNeedSecureOrigin`)
+ * keeps the key without trying: the cookie couldn't be held.
+ */
+export async function migrateStoredKey(deps: SignInDeps & { insecureOrigin?: boolean }): Promise<BootOutcome> {
+  const key = storedKey(deps.stores);
+  if (key === undefined) return { kind: "none" };
+  if (deps.insecureOrigin === true) return { kind: "kept", key };
   let res: Response;
   try {
     res = await login(deps, { bearer: key, body: { want: ["cookie"] } });
   } catch {
     return { kind: "kept", key };
   }
-  const forget = () => {
-    for (const store of deps.stores) store.removeItem(STORED_KEY);
-  };
-  if (res.ok) {
-    forget();
+  if (await sessionConfirmed(deps, res)) {
+    forgetStoredKey(deps.stores);
     return { kind: "migrated" };
   }
   if (await runmillUnauthorized(res)) {
-    forget();
+    forgetStoredKey(deps.stores);
     return { kind: "key-rejected" };
   }
   return { kind: "kept", key };

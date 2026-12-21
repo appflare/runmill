@@ -10,11 +10,12 @@
  */
 import { LogOut, RefreshCw } from "lucide-react";
 import { useState } from "react";
+import { useLocation } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { api, signOut, usingFallbackKey, type AuthMe, type SessionRow } from "@/lib/api";
+import { api, insecureOrigin, signOut, usingFallbackKey, type AuthMe, type SessionRow } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/utils";
 
@@ -24,13 +25,26 @@ export function SettingsPage() {
   const me = usePoll(() => api.auth.me(), [], POLL_MS);
   const sessions = usePoll(() => api.sessions.list(), [], POLL_MS);
   const [error, setError] = useState<string | undefined>(undefined);
+  // The command palette sends a failed sign out here.
+  const location = useLocation();
+  const [signOutError, setSignOutError] = useState<string | undefined>(
+    (location.state as { signOutError?: string } | null)?.signOutError
+  );
+
+  const signOutHere = async (opts: { everywhere?: boolean } = {}) => {
+    setSignOutError(undefined);
+    const result = await signOut(opts);
+    if (!result.ok) setSignOutError(result.error);
+  };
 
   const revoke = async (row: SessionRow) => {
     setError(undefined);
     try {
       await api.sessions.revoke(row.id);
-      if (row.current) await signOut();
-      else sessions.refresh();
+      if (row.current) {
+        const result = await signOut();
+        if (!result.ok) setError(result.error);
+      } else sessions.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -56,20 +70,21 @@ export function SettingsPage() {
           )}
           {session !== undefined && (
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" onClick={() => void signOut()}>
+              <Button variant="outline" size="sm" onClick={() => void signOutHere()}>
                 <LogOut className="mr-2 h-3.5 w-3.5" />
                 Sign out
               </Button>
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => void signOut({ everywhere: true })}
+                onClick={() => void signOutHere({ everywhere: true })}
                 title="End every session that began the same way, in every browser and CLI"
               >
                 Sign out everywhere
               </Button>
             </div>
           )}
+          {signOutError && <p className="text-sm text-status-error">{signOutError}</p>}
         </section>
 
         <section className="space-y-3">
@@ -161,7 +176,9 @@ function SignedInAs({ me }: { me: AuthMe }) {
       )}
       {usingFallbackKey() && (
         <span className="block text-xs text-muted-foreground">
-          This page is using a saved key it could not exchange for a session yet. It tries again on the next load.
+          {insecureOrigin()
+            ? "This page is using a key from memory: sessions need https or localhost, so it can't hold one at this address."
+            : "This page is using a saved key it could not exchange for a session yet. It tries again on the next load."}
         </span>
       )}
     </p>

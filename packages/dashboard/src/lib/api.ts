@@ -27,7 +27,17 @@ import type {
   WaitpointRow,
 } from "runmill/client";
 import { basePathname, baseUrl } from "./base";
-import { exchangeLink, linkInLocation, migrateStoredKey, STORED_KEY, type BootOutcome, type SignInDeps } from "./sign-in";
+import {
+  exchangeLink,
+  forgetStoredKey,
+  linkInLocation,
+  migrateStoredKey,
+  runmillUnauthorized,
+  sessionConfirmed,
+  sessionsNeedSecureOrigin,
+  type BootOutcome,
+  type SignInDeps,
+} from "./sign-in";
 
 /**
  * Trace, metrics, batch, and bulk shapes come straight from the engine through
@@ -464,25 +474,46 @@ export interface AlertActivityRow {
  */
 let boot: Promise<BootOutcome> | undefined;
 /**
- * A stored key the server could not exchange on this load (a 503, a network
- * error, a deployment without sessions). It is sent as a bearer for this
- * page load only, as the dashboard did before sessions.
+ * A key this page sends as a bearer because it has no session: a stored key
+ * the server could not exchange on this load (a 503, a network error, a
+ * deployment without sessions), or one pasted on a page that can't hold the
+ * session cookie. It is kept in memory for this page load only.
  */
 let fallbackKey: string | undefined;
+/** The sign-in link `captureSignInLink` took out of the address, until the boot spends it. */
+let pendingLink: string | undefined;
+
+/**
+ * Take a sign-in link out of the address bar, before the router renders and
+ * redirects `/login` away. `main.tsx` calls it first; the boot spends the link.
+ */
+export function captureSignInLink(): void {
+  const link = linkInLocation(window.location, basePathname());
+  if (link === undefined) return;
+  pendingLink = link;
+  // Out of the address bar before anything else, so it is not bookmarked,
+  // shared or posted again by a reload.
+  window.history.replaceState(null, "", `${basePathname()}/runs`);
+}
+
+/** Whether this page can't hold a session cookie: plain http on an address that isn't this machine. */
+export function insecureOrigin(): boolean {
+  return sessionsNeedSecureOrigin(window.location);
+}
+
+function signInDeps(): SignInDeps {
+  return { fetch: (url, init) => fetch(url, init), base: baseUrl(), stores: storesOrNone() };
+}
 
 /** What the page load did about signing in. Starts it on the first call. */
 export function authBoot(): Promise<BootOutcome> {
   boot ??= (async () => {
-    const deps: SignInDeps = {
-      fetch: (url, init) => fetch(url, init),
-      base: baseUrl(),
-      stores: storesOrNone(),
-    };
-    const link = linkInLocation(window.location, basePathname());
+    const deps = signInDeps();
+    // A link left in the address (a caller that skipped `captureSignInLink`).
+    if (pendingLink === undefined) captureSignInLink();
+    const link = pendingLink;
+    pendingLink = undefined;
     if (link !== undefined) {
-      // Out of the address bar before anything else, so it is not bookmarked,
-      // shared or posted again by a reload.
-      window.history.replaceState(null, "", `${basePathname()}/runs`);
       const outcome = await exchangeLink(deps, link);
       if (!outcome.ok) {
         authState = { ...authState, notice: outcome.error, version: authState.version + 1 };
@@ -490,7 +521,7 @@ export function authBoot(): Promise<BootOutcome> {
       }
       return outcome;
     }
-    const outcome = await migrateStoredKey(deps);
+    const outcome = await migrateStoredKey({ ...deps, insecureOrigin: insecureOrigin() });
     if (outcome.kind === "kept") fallbackKey = outcome.key;
     return outcome;
   })();
@@ -506,16 +537,23 @@ function storesOrNone(): SignInDeps["stores"] {
   }
 }
 
-/** Exchange a pasted key for a session cookie. The key is not kept. */
+/**
+ * Exchange a pasted key for a session cookie. The key is not stored. On a
+ * page that can't hold the cookie (see `insecureOrigin`), or when the browser
+ * didn't keep it, the key is used from memory for this page load instead.
+ */
 export async function signInWithKey(key: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const deps = signInDeps();
   let res: Response;
   try {
-    res = await fetch(`${baseUrl()}/api/auth/login`, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ want: ["cookie"] }),
-    });
+    res = insecureOrigin()
+      ? await fetch(`${baseUrl()}/api/auth/me`, { headers: { Authorization: `Bearer ${key}` } })
+      : await fetch(`${baseUrl()}/api/auth/login`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+          body: JSON.stringify({ want: ["cookie"] }),
+        });
   } catch {
     return { ok: false, error: "could not reach the server" };
   }
@@ -523,32 +561,54 @@ export async function signInWithKey(key: string): Promise<{ ok: true } | { ok: f
     const body = (await res.json().catch(() => ({}))) as { error?: string };
     return {
       ok: false,
-      error: res.status === 401 ? "That key was not accepted." : (body.error ?? `sign-in failed (${res.status})`),
+      error: (await runmillUnauthorized(res))
+        ? "That key was not accepted."
+        : (body.error ?? `sign-in failed (${res.status})`),
     };
   }
-  fallbackKey = undefined;
+  fallbackKey = insecureOrigin() || !(await sessionConfirmed(deps, res)) ? key : undefined;
+  forgetStoredKey(deps.stores);
   scopedTokens.clear();
   authState = { unauthorized: false, version: authState.version + 1 };
   emitAuth();
   return { ok: true };
 }
 
-/** End this session, or every session that began the same way, and show the sign-in screen. */
-export async function signOut(opts: { everywhere?: boolean } = {}): Promise<void> {
+/**
+ * End this session, or every session that began the same way, and show the
+ * sign-in screen. When the server can't confirm it, the page stays signed in
+ * and the error is returned. A page with no session (one using a key from
+ * memory) just forgets its key.
+ */
+export async function signOut(opts: { everywhere?: boolean } = {}): Promise<{ ok: true } | { ok: false; error: string }> {
   await authBoot();
-  await fetch(`${baseUrl()}/api/auth/logout`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(opts.everywhere === true ? { all: true } : {}),
-  }).catch(() => undefined);
-  fallbackKey = undefined;
-  scopedTokens.clear();
-  authState = { unauthorized: true, notice: "Signed out.", version: authState.version + 1 };
-  emitAuth();
+  const signedOut = () => {
+    fallbackKey = undefined;
+    forgetStoredKey(storesOrNone());
+    scopedTokens.clear();
+    authState = { unauthorized: true, notice: "Signed out.", version: authState.version + 1 };
+    emitAuth();
+    return { ok: true } as const;
+  };
+  if (fallbackKey !== undefined) return signedOut();
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl()}/api/auth/logout`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(opts.everywhere === true ? { all: true } : {}),
+    });
+  } catch {
+    return { ok: false, error: "Could not reach the server to sign out. This page is still signed in." };
+  }
+  // Runmill's own 401: the session had ended already.
+  if (res.ok || (await runmillUnauthorized(res))) return signedOut();
+  const body = (await res.json().catch(() => ({}))) as { error?: string };
+  return { ok: false, error: `Sign out failed (${res.status}${body.error ? `: ${body.error}` : ""}). This page is still signed in.` };
 }
 
-/** Whether this page is using a stored key as a bearer because it could not be exchanged yet. */
+/** Whether this page is using a key from memory as a bearer, because it has no session. */
 export function usingFallbackKey(): boolean {
   return fallbackKey !== undefined;
 }
@@ -658,12 +718,11 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     // Only Runmill's own 401 signs the page out. Middleware in front of the
     // mount (an expired app session, say) can answer 401 too, and that says
     // nothing about this page's session.
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    if (body.error === "unauthorized") {
+    if (await runmillUnauthorized(res)) {
       // A stored key that is refused no longer works: it is not tried again.
       if (key !== undefined && key === fallbackKey) {
         fallbackKey = undefined;
-        for (const store of storesOrNone()) store.removeItem(STORED_KEY);
+        forgetStoredKey(storesOrNone());
       }
       // Only a change is announced: every poller refetches on one, and each
       // refetch would 401 again.
