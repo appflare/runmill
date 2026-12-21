@@ -40,6 +40,12 @@
  * `queue_item_lane` and `queue_item_resumable`; a keyed lane's executing
  * count through `queue_item_executing`.
  *
+ * While an app's breaker is open (see `breaker.ts`), a lane's read passes
+ * over the waiting items of the tasks it holds, where they stand, and reads
+ * at most `BREAKER_SKIP_ROWS` of them past what it takes. They spend no rate
+ * token and take no room, so the lane's other items go ahead of them. With no
+ * breaker open the reads are the ones above, row for row.
+ *
  * Among equal scores a never-dispatched item comes first, then earlier
  * leases, then earlier arrivals (`seq`). The lane indexes carry those columns
  * after `score`, and every read here orders by `ADMISSION_ORDER`.
@@ -47,6 +53,7 @@
 import type { RunId } from "../id";
 import { LANE_RECORD_FLOOR } from "./lanes";
 import { scaledMs } from "../test-hooks";
+import { BREAKER_SKIP_ROWS, type AdmissionGate } from "./breaker";
 
 /**
  * Concurrency lane of a queue item. Every distinct concurrency key is its own
@@ -303,7 +310,8 @@ class DueLane {
     private readonly now: number,
     readonly lane: Lane,
     private readonly room: number,
-    resumable: boolean
+    resumable: boolean,
+    private readonly gate?: AdmissionGate
   ) {
     this.#resumable = resumable;
   }
@@ -332,7 +340,10 @@ class DueLane {
     if (want <= 0) return [];
     const [index, waiting] = this.#resumable ? RESUMABLE_ITEMS : PENDING_ITEMS;
     // Resumable items at or before `after` are among the ones taken, so
-    // asking for that many more is enough to find `want` after it.
+    // asking for that many more is enough to find `want` after it. Held
+    // items (see `AdmissionGate`) are passed over where they stand, as far
+    // as `BREAKER_SKIP_ROWS` of them.
+    const skip = this.gate === undefined ? 0 : BREAKER_SKIP_ROWS;
     const rows = this.sql
       .exec(
         `SELECT *
@@ -340,8 +351,8 @@ class DueLane {
            WHERE ${waiting} AND concurrency_key IS ? AND score <= ?${after ? " AND score >= ?" : ""}
            ORDER BY ${ADMISSION_ORDER} LIMIT ?`,
         ...(after
-          ? [this.lane ?? null, this.now, after.score, want + this.#taken]
-          : [this.lane ?? null, this.now, want])
+          ? [this.lane ?? null, this.now, after.score, want + this.#taken + skip]
+          : [this.lane ?? null, this.now, want + skip])
       )
       .toArray()
       .map((r) => ({
@@ -354,7 +365,16 @@ class DueLane {
         raw: r,
       }));
     const later = after ? rows.filter((r) => compare(r, after) > 0) : rows;
-    return later.slice(0, want);
+    if (this.gate === undefined) return later.slice(0, want);
+    // In order, and no further than what is taken: the gate lets the first
+    // item of a due probe through, and asking about one past that would
+    // spend the probe on an item this read does not return.
+    const out: DueItem[] = [];
+    for (const r of later) {
+      if (out.length >= want) break;
+      if (!this.gate.holds(String(r.raw.task_id))) out.push(r);
+    }
+    return out;
   }
 }
 
@@ -392,6 +412,7 @@ export function admitDue(
     defaultExecuting: () => number;
     keyedEmpty?: boolean;
     onDefaultFullDue?: () => void;
+    gate?: AdmissionGate;
   }
 ): Array<{ runId: RunId; fresh: boolean }> {
   return admitDueWithRows(sql, now, args).map(({ runId, fresh }) => ({ runId, fresh }));
@@ -406,9 +427,11 @@ export function admitDueWithRows(
     defaultExecuting: () => number;
     keyedEmpty?: boolean;
     onDefaultFullDue?: () => void;
+    /** Items to pass over, of apps whose breaker is open (see `breaker.ts`). */
+    gate?: AdmissionGate;
   }
 ): Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> {
-  const { limit, budget } = args;
+  const { limit, budget, gate } = args;
   // Fast path when the shard is known to hold no keyed lanes: only the
   // default lane can admit, so check its room first and read its due items
   // directly in one query instead of querying `anyDue` + `roomyLanes` +
@@ -420,7 +443,7 @@ export function admitDueWithRows(
       if (dueHead(sql, now, undefined, budget === 0) !== undefined) args.onDefaultFullDue?.();
       return [];
     }
-    const lane = new DueLane(sql, now, undefined, room, budget === 0);
+    const lane = new DueLane(sql, now, undefined, room, budget === 0, gate);
     const admitted: Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> = [];
     let spent = 0;
     for (;;) {
@@ -452,7 +475,7 @@ export function admitDueWithRows(
   const candidates: Array<{ due: DueLane; head: Position }> = [];
   const defaultRunning = Math.min(args.defaultExecuting(), limit);
   if (defaultRunning < limit) {
-    const due = new DueLane(sql, now, undefined, limit - defaultRunning, budget === 0);
+    const due = new DueLane(sql, now, undefined, limit - defaultRunning, budget === 0, gate);
     const head = due.peek();
     if (head !== undefined) {
       executing.set(undefined, defaultRunning);
@@ -464,7 +487,7 @@ export function admitDueWithRows(
   // Read each roomy keyed lane once via DueLane and use its first item as the
   // sort head, eliminating the redundant `dueHead` query per lane.
   for (const l of found) {
-    const due = new DueLane(sql, now, l.lane, limit - l.executing, budget === 0);
+    const due = new DueLane(sql, now, l.lane, limit - l.executing, budget === 0, gate);
     const head = due.peek();
     if (head !== undefined) {
       executing.set(l.lane, l.executing);

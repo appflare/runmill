@@ -98,6 +98,7 @@ beforeEach(async () => {
   appControl.mode = "normal";
   appControl.rejectAll = false;
   appControl.rejectTask = undefined;
+  appControl.dieAfterHello = false;
   appControl.deadlineOnce = undefined;
   appControl.deadlineAlways = false;
   // Every wait parks, so a pass gives its slot back the moment it waits.
@@ -412,6 +413,7 @@ describe("an app that is down", () => {
   const cleanUp = async (namespace: DurableObjectNamespace, runIds: RunId[]) => {
     appControl.rejectAll = false;
     appControl.rejectTask = undefined;
+    appControl.dieAfterHello = false;
     setTimeCompression(1);
     for (const runId of runIds) await stubIn<RunStub>(namespace, runDOName(testEnv, runId)).cancel();
     const q = stubIn<QueueStub>(namespace, queueDOName(testEnv, "solo"));
@@ -491,6 +493,26 @@ describe("an app that is down", () => {
     }
   });
 
+  it("climbs the ladder when the app says hello and then dies", { timeout: 60_000 }, async () => {
+    // A hello is not progress. Counted from hello, every pass started the
+    // ladder over, and the run was retried 200 ms apart forever.
+    setTimeCompression(10);
+    appControl.dieAfterHello = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      await waitFor(
+        async () => (await runStub(runId).getState()).session,
+        (s) => s?.pass === 6 && s.state === "lost",
+        10_000
+      );
+      expectOnTheLadder(passTimes(runId), 10);
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
   it("lets the next run on its queue in while it backs off", { timeout: 60_000 }, async () => {
     // `solo` runs one at a time, so the second run can start only in the
     // slot the first gave back.
@@ -511,6 +533,43 @@ describe("an app that is down", () => {
       );
       expect(done.output).toBe(payload(1));
       expect(passTimes(down)).toHaveLength(4);
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("sends its park again, not a pass, when its queue re-dispatches it before the retry", { timeout: 60_000 }, async () => {
+    // Pass 4's release never lands, so its item stays executing under the
+    // lease of the dispatch pass 4 ran on, with the retry 5 s away. When that
+    // lease runs out, the queue's re-dispatch reaches a run whose retry is
+    // still pending: it must release again under the new lease, and open no
+    // pass before the retry.
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      await failedPass(ns(), runId, 3, BEFORE_WATCHDOG_MS);
+      setChaosInjector(testEnv, {
+        seed: 11,
+        rate: 1,
+        methods: ["release"],
+        targets: [queueName()],
+        modes: ["before"],
+        maxFaults: 3,
+      });
+      await failedPass(ns(), runId, 4, BEFORE_WATCHDOG_MS);
+      await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3, 5_000);
+      expect((await itemOf(runId))?.state).toBe("executing");
+      const fourth = passTimes(runId)[3]!;
+      await expireLease(runId);
+      await waitFor(async () => (await itemOf(runId))?.state, (s) => s === "parked", 2_000);
+      // Until the 5 s step is nearly up, still four passes.
+      await new Promise((r) => setTimeout(r, Math.max(0, fourth + 4_500 - Date.now())));
+      expect(passTimes(runId)).toHaveLength(4);
+      // And the retry comes on its own alarm.
+      await failedPass(ns(), runId, 5, 5_000);
+      expect(passTimes(runId)[4]! - fourth).toBeGreaterThanOrEqual(5_000 * 0.95);
     } finally {
       await cleanUp(ns(), runIds);
     }

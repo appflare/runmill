@@ -1645,6 +1645,8 @@ export const appControl: {
   rejectAll?: boolean;
   /** Answer 503 to every pass of this task until cleared, and serve the rest. */
   rejectTask?: string;
+  /** Say hello to every pass and close it at once, as an app that dies on start does. */
+  dieAfterHello?: boolean;
   /** Invocation deadline handed to the next pass only. */
   deadlineOnce?: number;
   /** Every pass gets a deadline already inside the detach margin. */
@@ -1907,6 +1909,18 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
     return new Response(`no test is serving app passes; run ${begin.runId} outlived the test that started it`, {
       status: 503,
     });
+  }
+  if (appControl.dieAfterHello) {
+    const frame = new TextEncoder().encode(JSON.stringify({ t: "hello", region: "test" }) + "\n");
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(frame);
+          c.close();
+        },
+      }),
+      { headers: { "content-type": FRAME_CONTENT_TYPE } }
+    );
   }
   if (mode === "silent-once") {
     const stream = new ReadableStream<Uint8Array>({
