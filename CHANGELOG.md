@@ -138,6 +138,17 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Alchemy
 
+- **Task bodies see Alchemy's `WorkerEnvironment`** (#59). `engine()` gives it
+  to every pass of an Effect task, beside `Bindings`, from the env the Durable
+  Object runs with. Before, a pass ran without it, so Alchemy's runtime
+  accessors (a `Random`'s text, an AI Gateway's id, a Turnstile key, any
+  variable or secret bound through an `Output`) read `undefined` inside runs
+  and worked only in requests, and an AI Gateway client resolved first by a
+  run kept the `undefined` id for the isolate, requests included. The layer
+  given to `Runmill.provide` builds with it too, and one that provides its own
+  `WorkerEnvironment` keeps it. A layer that builds `WorkerEnvironment` from
+  `Runmill.Bindings`, the workaround, can be removed. `runmill/worker` and
+  the rest of the SDK are unchanged.
 - **The 503 `runmill/alchemy` answers when its engine failed to load carries the
   security headers** (`nosniff`, `X-Frame-Options: DENY`, `frame-ancestors
   'none'`, `no-referrer`, `noindex`), like every other response under the

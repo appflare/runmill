@@ -3,7 +3,7 @@
  * operations reach the engine, and what its `Exit` becomes for the engine.
  */
 import * as Cause from "effect/Cause";
-import type * as Context from "effect/Context";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -23,6 +23,7 @@ import {
 } from "@runmill/engine";
 import { AbortRun, errorInfoOf } from "./errors";
 import { decodeJson, encodeJson, unserializablePart, type AnySchema } from "./codec";
+import type { HostServices } from "./host";
 import { Bindings, CurrentRun, currentRunOf, PassLock, PassStateKey, type PassState } from "./services";
 import { defined, span } from "./tracing";
 
@@ -367,12 +368,13 @@ function asEngineWork<A, E>(ctx: TaskContext, effect: Effect.Effect<A, E>): Effe
 }
 
 /** The function a task handle runs: one pass of an Effect body. */
-export function runBody(def: BodyDef, source: ServiceSource) {
+export function runBody(def: BodyDef, source: ServiceSource, host?: HostServices) {
   return (payload: unknown, ctx: TaskContext): Promise<unknown> => {
     const passEnd = passEndOf(ctx);
     const cancel = ctx.signal;
     let state: PassState | undefined;
     const bindings = { env: ctx.env };
+    const hosted = host === undefined ? Context.empty() : host(ctx.env);
     const markConcurrent = markConcurrentOf(ctx);
     const lock = new PassLock();
     // When the pass is over, a call holding the lock may never settle (a
@@ -400,7 +402,12 @@ export function runBody(def: BodyDef, source: ServiceSource) {
             }
           },
         };
-        const services = yield* asEngineWork(ctx, Effect.provideService(source(scope), Bindings, bindings));
+        const built = yield* asEngineWork(
+          ctx,
+          source(scope).pipe(Effect.provideService(Bindings, bindings), Effect.provideContext(hosted))
+        );
+        // What the layer or runtime provides replaces what the host gives.
+        const services = Context.merge(hosted, built);
         let input = payload;
         if (def.payload !== undefined) {
           const decoded = decodeJson(def.payload, payload);
