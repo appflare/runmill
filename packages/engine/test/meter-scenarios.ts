@@ -662,9 +662,27 @@ export async function appSteps(n: number, ns: Ns = env.RUNMILL_APPS_METER): Prom
   });
   meter.reset();
   const runId = runIdFor(e, 0);
-  await trigger(ns, e, "app-n-steps", { n }, { runId });
-  await settle(e, (rows) => retained(rows) >= 1, "app run");
-  return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+  try {
+    await trigger(ns, e, "app-n-steps", { n }, { runId });
+    await settle(e, (rows) => retained(rows) >= 1, "app run");
+    return meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
+  } finally {
+    await endAppRun(ns, e, runId);
+  }
+}
+
+/**
+ * Cancel an app scenario's run if it has not settled, and put the fake app
+ * back as it was. A scenario that throws (Vitest retries a failed test on
+ * CI) would otherwise leave a run that dispatches passes into every later
+ * file of the shard, and from the next file on the fake app is a fresh
+ * module that serves no one, so every pass fails and the run never ends.
+ */
+async function endAppRun(ns: Ns, e: string, runId: RunId): Promise<void> {
+  appControl.residentMs = 5_000;
+  await stub<{ cancel(): Promise<unknown> }>(ns, runDOName(e, runId))
+    .cancel()
+    .catch((err) => console.warn(`meter: could not cancel ${runId}`, err));
 }
 
 /**
@@ -720,14 +738,18 @@ export async function appResidentTokenWait(ns: Ns = env.RUNMILL_APPS_METER): Pro
   meter.reset();
   const runId = runIdFor(e, 0);
   const token = `gate-${e}`;
-  await trigger(ns, e, "app-gate-hold", { token }, { runId });
   const runRows = () => meter.rows(e).filter((r) => r.role === "run" && r.key === runId);
-  // The pass is resident once the run reads as waiting.
-  await settle(e, () => runRows().some((r) => r.table === "run" && r.after?.status === "waiting"), "app wait");
-  const tokenStub = stub<{ completeTokenById(a: unknown): Promise<boolean> }>(ns, tokenDOName(e, token));
-  await tokenStub.completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
-  await settle(e, (rows) => retained(rows) >= 1, "app token run");
-  return runRows();
+  try {
+    await trigger(ns, e, "app-gate-hold", { token }, { runId });
+    // The pass is resident once the run reads as waiting.
+    await settle(e, () => runRows().some((r) => r.table === "run" && r.after?.status === "waiting"), "app wait");
+    const tokenStub = stub<{ completeTokenById(a: unknown): Promise<boolean> }>(ns, tokenDOName(e, token));
+    await tokenStub.completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
+    await settle(e, (rows) => retained(rows) >= 1, "app token run");
+    return runRows();
+  } finally {
+    await endAppRun(ns, e, runId);
+  }
 }
 
 /**
