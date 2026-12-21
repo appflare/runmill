@@ -19,6 +19,10 @@
  *
  * A dynamic schedule can be paused, resumed, deleted and opened in a detail
  * sheet. Creating and editing stay in the customer's code, which owns them.
+ *
+ * Code-defined schedules the deployed code no longer defines, which a
+ * reconcile deactivated, come with the first page and sit in a collapsed
+ * group of their own below the list.
  */
 import {
   CalendarClock,
@@ -590,6 +594,62 @@ function ScheduleRow({ schedule, lastRun, onChange, onOpen, onDelete, onOwner }:
   );
 }
 
+/**
+ * Code-defined schedules a reconcile deactivated because the deployed code no
+ * longer defines them, with the recurrence they had. Collapsed: they no longer
+ * fire, and defining one again in the code brings it back to the list above.
+ */
+function RemovedSchedules({ schedules }: { schedules: ScheduleInfo[] }) {
+  return (
+    <details className="border-t border-border/60 py-3">
+      <summary className="cursor-pointer text-xs text-muted-foreground">
+        <span className="font-medium text-foreground">Removed</span>{" "}
+        <span className="font-mono tabular-nums">{schedules.length}</span>{" "}
+        <span>removed from the code, no longer firing</span>
+      </summary>
+      <ul className="mt-2 divide-y divide-border/50" aria-label="Schedules removed from the code">
+        {schedules.map((schedule) => {
+          const spec = cadence(schedule);
+          return (
+            <li
+              key={schedule.key}
+              className="flex flex-wrap items-baseline gap-x-4 gap-y-1 py-1.5 text-xs"
+            >
+              <span className="font-mono font-medium">{schedule.id}</span>
+              <span className="text-muted-foreground">
+                task{" "}
+                <Link
+                  to={`/runs?task=${encodeURIComponent(schedule.taskId ?? schedule.id)}`}
+                  className="text-foreground hover:underline"
+                >
+                  {schedule.taskId ?? schedule.id}
+                </Link>
+              </span>
+              <span className="font-mono">
+                {spec === "" ? <span className="text-muted-foreground">not recorded</span> : spec}
+                <span className="ml-1.5 text-[10px] text-muted-foreground">
+                  {schedule.timezone ?? "UTC"}
+                </span>
+              </span>
+              <span className="text-muted-foreground">
+                removed from the code{" "}
+                {schedule.removedAt !== undefined && (
+                  <span className="text-foreground" title={formatAbsoluteTime(schedule.removedAt)}>
+                    {formatRelativeTime(schedule.removedAt)}
+                  </span>
+                )}
+              </span>
+              <Link to={runsLink(schedule)} className="text-muted-foreground hover:underline">
+                runs
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+    </details>
+  );
+}
+
 /* ---------------------------------------------------------------- filters */
 
 /** The owner box commits on Enter or blur, like the runs page's key filters. */
@@ -1112,6 +1172,7 @@ export function SchedulesPage() {
   const sheetOpen = sheet.stask !== null && sheet.sid !== null;
 
   const nextCursor = current?.page.cursor;
+  const removed = current?.page.removed ?? [];
   const filtered = task !== undefined || owner !== undefined;
 
   const taskOptions = tasksState.data ?? [];
@@ -1315,6 +1376,7 @@ export function SchedulesPage() {
             </p>
           </>
         )}
+        {pageNumber === 1 && removed.length > 0 && <RemovedSchedules schedules={removed} />}
       </div>
 
       {sheetOpen && (

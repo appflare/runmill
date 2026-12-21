@@ -179,6 +179,15 @@ dashboard would notice. Internal fixes that change no answer are left out.
   tracked run reads as `"queued"` until it starts. `settle()` and
   `refresh()` now fail on any other error from that read, where they used
   to swallow it.
+- **`settle()` and `advance()` in `runmill/test` ask only the queue shards
+  that hold work.** They used to call every shard of every registered task's
+  queue in the test engine's environment, nearly all of them never
+  contacted. Each call instantiated a Durable Object, and each one held a
+  SQLite connection. workerd caps SQLite's memory at 512 MiB per process,
+  so a suite that makes an engine per test in one workerd could fail with
+  `SQLITE_NOMEM` once it registered enough tasks. They now ask the shards
+  the engine's own triggers reached and the ones the environment's queue
+  directory lists.
 
 ### Dashboard
 
@@ -208,6 +217,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `private, no-cache`.
 - A `401` no longer sets every poller on the page refetching in a loop while
   the key prompt is open.
+- **The Schedules page shows schedules removed from the code.** A schedule a
+  reconcile deactivated because the code no longer defines it used to vanish
+  from the list. It now sits in a collapsed **Removed** group below the list
+  with its id, task, last recurrence and when it was removed. The first page
+  of `GET /api/schedules` carries them in a new `removed` array, rows with
+  `removedAt`. The alert hub remembers the 100 most recent, in at most
+  64 KiB; one the code defines again leaves the group. Schedules retired before this release are
+  not in it.
 
 ## 0.1.0-alpha.1
 

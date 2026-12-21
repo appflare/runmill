@@ -310,6 +310,11 @@ export interface ScheduleInfo {
   createdAt?: number;
   /** Dynamic schedules only: last create, update, pause or resume. */
   updatedAt?: number;
+  /**
+   * Rows of `removed` only: when a reconcile deactivated this code-defined
+   * schedule because the deployed code no longer defines it.
+   */
+  removedAt?: number;
 }
 
 /**
@@ -331,6 +336,12 @@ export interface DynamicScheduleDetail extends ScheduleInfo {
 export interface SchedulesPage {
   /** Code-defined schedules first, then dynamic ones in task and id order. */
   schedules: ScheduleInfo[];
+  /**
+   * First page only, when code-defined schedules are listed: the ones the
+   * code no longer defines, which a reconcile deactivated. Most recent
+   * first, at most 100.
+   */
+  removed?: ScheduleInfo[];
   /** Pass back for the next page. Absent on the last page. */
   cursor?: string;
 }

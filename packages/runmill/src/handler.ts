@@ -36,6 +36,7 @@ import {
   type BulkKind,
   type LogLine,
   type MetricsRange,
+  type RetiredSchedule,
   type RunId,
   type RunSnapshot,
   type RunStatus,
@@ -132,6 +133,7 @@ interface AlertHubStub {
     key: string;
     until: number;
   }): Promise<{ ok: boolean; group?: AlertGroupRow }>;
+  listRetiredSchedules(args: { env: string }): Promise<RetiredSchedule[]>;
 }
 
 const alertHub = (ns: DurableObjectNamespace, envName: string): AlertHubStub =>
@@ -296,6 +298,54 @@ async function codeScheduleRow(
     if (isFormatRefusal(err)) throw err;
     // A schedule is inactive until this environment reconciles it.
     return { ...base, every: every(base.everyMs), active: false };
+  }
+}
+
+/**
+ * A code-defined schedule a reconcile retired because the code no longer
+ * defines it, as `GET /api/schedules` lists it under `removed`.
+ */
+function retiredScheduleRow(r: RetiredSchedule): Record<string, unknown> {
+  return {
+    kind: "code",
+    id: r.key,
+    key: r.key,
+    taskId: r.taskId,
+    cron: r.cron,
+    every: r.everyMs === undefined ? undefined : formatDuration(r.everyMs),
+    everyMs: r.everyMs,
+    timezone: r.timezone,
+    active: false,
+    removedAt: r.removedAt,
+  };
+}
+
+/** Whether this isolate has logged a failed read of the removed schedules. */
+let removedReadFailed = false;
+
+/**
+ * The `removed` of `GET /api/schedules`: what the alert hub remembers of
+ * retired schedules, minus what the deployed code defines. Undefined when
+ * the hub cannot answer, which a hub still on an older engine does on every
+ * poll during a gradual deployment, so that is logged once per isolate.
+ */
+async function removedScheduleRows(
+  ns: DurableObjectNamespace,
+  envName: string,
+  taskFilter: string | undefined
+): Promise<Array<Record<string, unknown>> | undefined> {
+  const defined = new Set(allRegisteredSchedules().map((h) => h.id));
+  try {
+    const retired = await alertHub(ns, envName).listRetiredSchedules({ env: envName });
+    return retired
+      .filter((r) => !defined.has(r.key) && (taskFilter === undefined || r.taskId === taskFilter))
+      .map(retiredScheduleRow);
+  } catch (err) {
+    if (!removedReadFailed) {
+      removedReadFailed = true;
+      console.warn("[runmill] could not read the schedules removed from the code; logged once", err);
+    }
+    return undefined;
   }
 }
 
@@ -1563,6 +1613,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // `externalId` filter returns dynamic schedules only, because a schedule
     // defined in code has no owner. `nextTick` and `nextRunAt` are the same
     // instant: the dashboard reads the first, the typed client the second.
+    // The first page of a listing that includes code-defined schedules also
+    // carries `removed`: the code-defined schedules a reconcile retired
+    // because the deployed code no longer defines them, most recent first
+    // (at most 100, which the alert hub remembers).
     if (rest === "/api/schedules" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const limitParam = url.searchParams.get("limit");
@@ -1584,6 +1638,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const wantCode = kind !== "dynamic" && externalId === undefined;
       const wantDynamic = kind !== "code";
       const rows: Array<Record<string, unknown>> = [];
+      // Every response below spreads this in. A hub that cannot answer (one
+      // still on an older engine during a gradual deployment) leaves
+      // `removed` out rather than failing the listing.
+      const first: { removed?: Array<Record<string, unknown>> } = {};
+      // Read alongside the code-defined rows below.
+      const removing = wantCode && cursor === undefined ? removedScheduleRows(ns, envInfo.name, taskFilter) : undefined;
       // Code-defined schedules: the deployment's own list, so they are paged
       // here by id, and each one's state is read from its object.
       if (wantCode && (cursor === undefined || cursor.startsWith("c."))) {
@@ -1593,12 +1653,17 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           .filter((h) => after === undefined || h.id > after)
           .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
         const page = code.slice(0, limit);
-        rows.push(...(await Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name)))));
+        const [pageRows, removed] = await Promise.all([
+          Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name))),
+          removing,
+        ]);
+        rows.push(...pageRows);
+        if (removed !== undefined) first.removed = removed;
         if (code.length > limit) {
-          return json({ schedules: rows, cursor: `c.${page[page.length - 1]!.id}` });
+          return json({ schedules: rows, ...first, cursor: `c.${page[page.length - 1]!.id}` });
         }
       }
-      if (!wantDynamic) return json({ schedules: rows });
+      if (!wantDynamic) return json({ schedules: rows, ...first });
       const left = limit - rows.length;
       const dynamicCursor = cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined;
       let dynamic: Awaited<ReturnType<typeof schedules.list>>;
@@ -1613,7 +1678,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           cursor: dynamicCursor,
         });
         if (left === 0) {
-          return json({ schedules: rows, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
+          return json({ schedules: rows, ...first, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
         }
       } catch (err) {
         if (err instanceof EngineError) return json({ error: err.message }, 400);
@@ -1622,6 +1687,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       for (const row of dynamic.schedules) rows.push(dynamicScheduleRow(row));
       return json({
         schedules: rows,
+        ...first,
         cursor: dynamic.cursor === undefined ? undefined : `d.${dynamic.cursor}`,
       });
     }

@@ -346,6 +346,135 @@ describe("retiring a schedule the code no longer defines", () => {
     expect((await registry()).map((r) => r.key)).toContain("tick-log");
   });
 
+  const retiredList = () =>
+    (
+      hubStub() as unknown as {
+        listRetiredSchedules(a: { env: string }): Promise<Array<Record<string, unknown>>>;
+      }
+    ).listRetiredSchedules({ env: testEnv });
+
+  it("is remembered by the hub until the schedule holds a lease again", async () => {
+    await code();
+    expect(await retiredList()).toEqual([]);
+    await retire("tick-log");
+    const { removedAt } = await scheduleStub("tick-log").scheduleState();
+    expect(await retiredList()).toEqual([
+      { key: "tick-log", taskId: "tick-log", everyMs: parseDuration("1h"), removedAt },
+    ]);
+    await code();
+    expect(await retiredList()).toEqual([]);
+  });
+
+  const storedRetired = () =>
+    runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'schedules_retired'`).toArray()[0];
+      return row === undefined ? [] : (JSON.parse(String(row.value)) as Array<{ key: string }>).map((r) => r.key);
+    });
+
+  it("is remembered from the sweep's kick when the retire's lease removal never reached the hub", async () => {
+    await code();
+    // The removal is lost on its way: the hub keeps the lease and hears nothing.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["unregisterSchedule"], modes: ["unreached"], maxFaults: 1_000 });
+    expect(await retire("tick-log")).toBe(true);
+    setChaosInjector(testEnv, undefined);
+    expect((await registry()).map((r) => r.key)).toContain("tick-log");
+    expect(await storedRetired()).toEqual([]);
+    // The lease runs out and the sweep kicks the schedule, which answers retired.
+    await hubStub().advanceClock(parseDuration("3h"));
+    const { removedAt } = await scheduleStub("tick-log").scheduleState();
+    expect((await registry()).map((r) => r.key)).not.toContain("tick-log");
+    expect(await retiredList()).toEqual([
+      { key: "tick-log", taskId: "tick-log", everyMs: parseDuration("1h"), removedAt },
+    ]);
+  });
+
+  it("is forgotten when the schedule, added back, is disabled, and is not brought back by another removal", async () => {
+    await code();
+    await retire("tick-log");
+    expect(await storedRetired()).toEqual(["tick-log"]);
+    // Defined again but disabled: it holds no lease, so only deleting the
+    // record keeps it off the list.
+    const back = await scheduleStub("tick-log").configureSchedule({
+      env: testEnv,
+      key: "tick-log",
+      taskId: "tick-log",
+      queue: "tick-log",
+      everyMs: parseDuration("1h"),
+      active: false,
+    });
+    expect(back.removedAt).toBeUndefined();
+    expect(await storedRetired()).toEqual([]);
+    // Removed from the code again: already inactive, so it is not retired,
+    // and the old retirement does not come back.
+    expect(await retire("tick-log")).toBe(false);
+    expect(await retiredList()).toEqual([]);
+  });
+
+  it("records nothing for a retire's removal that arrives after a newer registration", async () => {
+    await code();
+    const hub = hubStub() as unknown as {
+      unregisterSchedule(a: Record<string, unknown>): Promise<void>;
+    };
+    // Version 1 is older than the registration `code()` sent.
+    await hub.unregisterSchedule({
+      env: testEnv,
+      key: "tick-log",
+      version: 1,
+      removed: { taskId: "tick-log", everyMs: parseDuration("1h"), removedAt: 1_000 },
+    });
+    expect((await registry()).map((r) => r.key)).toContain("tick-log");
+    expect(await storedRetired()).toEqual([]);
+  });
+
+  it("keeps the 100 most recent retirements on the hub", async () => {
+    await code();
+    const hub = hubStub() as unknown as {
+      unregisterSchedule(a: Record<string, unknown>): Promise<void>;
+    };
+    for (let i = 0; i < 101; i++) {
+      await hub.unregisterSchedule({
+        env: testEnv,
+        key: `gone-${String(i).padStart(3, "0")}`,
+        version: 1,
+        removed: { taskId: "x", removedAt: 1_000 + i },
+      });
+    }
+    const list = await retiredList();
+    expect(list).toHaveLength(100);
+    expect(list[0]!.key).toBe("gone-100");
+    expect(list.map((r) => r.key)).not.toContain("gone-000");
+  });
+
+  it("keeps the retirement record within its byte bound, dropping the oldest", async () => {
+    await code();
+    const hub = hubStub() as unknown as {
+      unregisterSchedule(a: Record<string, unknown>): Promise<void>;
+    };
+    // Ten retirements of about 10 KiB each: more than the 64 KiB the row may hold.
+    for (let i = 0; i < 10; i++) {
+      await hub.unregisterSchedule({
+        env: testEnv,
+        key: `big-${i}`,
+        version: 1,
+        removed: { taskId: "t".repeat(10_000), removedAt: 1_000 + i },
+      });
+    }
+    const rowBytes = await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'schedules_retired'`).toArray()[0];
+      return new TextEncoder().encode(String(row?.value)).length;
+    });
+    expect(rowBytes).toBeLessThanOrEqual(64 * 1024);
+    expect(await storedRetired()).toEqual(["big-9", "big-8", "big-7", "big-6", "big-5", "big-4"]);
+    // One retirement too large on its own is not remembered, and takes nothing else with it.
+    await hub.unregisterSchedule({
+      env: testEnv,
+      key: "huge",
+      version: 1,
+      removed: { taskId: "t".repeat(70_000), removedAt: 2_000 },
+    });
+    expect(await storedRetired()).toEqual(["big-9", "big-8", "big-7", "big-6", "big-5", "big-4"]);
+  });
+
   it("is refused, storing nothing, by code on another Worker version than the object runs", async () => {
     runs("v2");
     await code("v2");

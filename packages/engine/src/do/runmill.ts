@@ -992,6 +992,20 @@ export interface ScheduleState {
 }
 
 /**
+ * A code-defined schedule a reconcile retired because the deployed code no
+ * longer defines it, as the alert hub remembers it for the dashboard: its
+ * last recurrence and when it was retired. See `listRetiredSchedules`.
+ */
+export interface RetiredSchedule {
+  key: string;
+  taskId: string;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  removedAt: number;
+}
+
+/**
  * What a kick from the alert hub's watchdog found, besides the schedule's
  * state. The hub cannot work either out for itself: it hears from a schedule
  * about once an hour, so its row does not know the schedule's ticks.
@@ -1690,7 +1704,12 @@ interface AlertStubApi {
     until: number;
     version: number;
   }): Promise<void>;
-  unregisterSchedule(args: { env: string; key: string; version: number }): Promise<void>;
+  unregisterSchedule(args: {
+    env: string;
+    key: string;
+    version: number;
+    removed?: Omit<RetiredSchedule, "key">;
+  }): Promise<void>;
 }
 
 interface ScheduleStubApi {
@@ -2243,7 +2262,23 @@ interface ScheduleTickFail {
  * What a change of a schedule's state tells the hub: drop its lease, keep it
  * for the next tick (`force` renews one already held), or nothing.
  */
-type ScheduleHubPlan = "drop" | { taskId: string; next: number; force?: boolean } | undefined;
+type ScheduleHubPlan =
+  | "drop"
+  /** Drop the lease of a schedule a reconcile retired, telling the hub so (`listRetiredSchedules`). */
+  | { retired: Omit<RetiredSchedule, "key"> }
+  | { taskId: string; next: number; force?: boolean }
+  | undefined;
+
+/** What the alert hub remembers of a retired schedule; see {@link RetiredSchedule}. */
+function retiredRecord(spec: ScheduleSpec): Omit<RetiredSchedule, "key"> {
+  return {
+    taskId: spec.taskId,
+    cron: spec.cron,
+    everyMs: spec.everyMs,
+    timezone: spec.timezone,
+    removedAt: spec.removedAt ?? 0,
+  };
+}
 
 /** What a schedule's wake did: ticks it found late, or why its tick failed. */
 interface ScheduleWake {
@@ -2800,6 +2835,19 @@ const SCHEDULE_SWEEP_PARALLEL = 10;
  * answer, so one that is truly gone is reported a sweep later than it is found.
  */
 const SCHEDULE_KICK_TIMEOUT_MS = 15_000;
+/**
+ * Most retired schedules the alert hub remembers (`listRetiredSchedules`).
+ * Past it the oldest retirement is forgotten. Retirements are rare, so this
+ * holds months of them, in one `_rm_meta` row.
+ */
+const RETIRED_SCHEDULES_MAX = 100;
+/**
+ * Most bytes of that `_rm_meta` row. A retirement carries an id, a task id,
+ * a cron and a time zone from the code, so the entry cap alone does not
+ * bound the row; past this the oldest retirements are forgotten too. 100
+ * ordinary retirements take about 12 KiB.
+ */
+const RETIRED_SCHEDULES_MAX_BYTES = 64 * 1024;
 
 /**
  * The class `defineRunmill` returns. The Durable Object's RPC methods are
@@ -13894,13 +13942,16 @@ export function defineRunmill<Env = unknown>(
       if (!this.#named()) return false;
       this.#assertRole("schedule", "retireSchedule");
       const prev = this.#loadScheduleSpec();
+      // Retired already: if the lease removal that told the hub never landed,
+      // the hub's sweep kicks the schedule once the lease runs out, and
+      // records the retirement from its answer (`#recordKick`).
       if (prev === undefined || prev.id !== undefined || !prev.active) return false;
       const spec: ScheduleSpec = { ...prev, active: false, removedAt: this.#now() };
       await this.#commitSchedule(() => {
         this.#setMeta("schedule_spec", JSON.stringify(spec));
         this.#setTicks({ next: null });
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
-        return "drop";
+        return { retired: retiredRecord(spec) };
       });
       return true;
     }
@@ -14290,6 +14341,7 @@ export function defineRunmill<Env = unknown>(
     async #settleSchedule(plan: ScheduleHubPlan, opts: { directories?: boolean } = {}): Promise<void> {
       await this.#armScheduleAlarm();
       if (plan === "drop") await this.#dropHubLease();
+      else if (plan !== undefined && "retired" in plan) await this.#dropHubLease(plan.retired);
       else if (plan !== undefined) await this.#keepHubLease(plan.taskId, plan.next, { force: plan.force });
       if (opts.directories === false || this.#loadDirOwed() === undefined) return;
       await this.#driveScheduleDirectory();
@@ -14504,15 +14556,18 @@ export function defineRunmill<Env = unknown>(
       if (this.#loadScheduleSpec()?.active) this.#setMeta("hub_lease", String(until));
     }
 
-    /** Stop the hub watching this schedule, which is paused or gone. */
-    async #dropHubLease(): Promise<void> {
+    /**
+     * Stop the hub watching this schedule, which is paused or gone, or was
+     * retired by a reconcile (`removed`), which the hub then remembers.
+     */
+    async #dropHubLease(removed?: Omit<RetiredSchedule, "key">): Promise<void> {
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
       const who = this.#who();
       const version = this.#nextScheduleVersion(this.#now());
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.unregisterSchedule({ env: who.env, key: who.key, version });
+          return hub.unregisterSchedule({ env: who.env, key: who.key, version, removed });
         });
       } catch (err) {
         console.error(`[runmill] schedule registry removal for "${who.key}" failed`, err);
@@ -15368,7 +15423,19 @@ export function defineRunmill<Env = unknown>(
         // Paused, deleted, or never configured here: nothing to watch. A
         // pause or delete whose own removal of this row did not land ends
         // here, rather than being kicked and reported on every sweep.
-        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version = ?`, key, row.version);
+        const dropped =
+          this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version = ?`, key, row.version)
+            .rowsWritten > 0;
+        // So does a retire's: the hub remembers the retirement from the answer.
+        if (dropped && kick.id === undefined && kick.removedAt !== undefined && kick.taskId !== undefined) {
+          this.#rememberRetired(key, {
+            taskId: kick.taskId,
+            cron: kick.cron,
+            everyMs: kick.everyMs,
+            timezone: kick.timezone,
+            removedAt: kick.removedAt,
+          });
+        }
       } else {
         this.#sql.exec(
           `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ? AND version = ?`,
@@ -15487,7 +15554,17 @@ export function defineRunmill<Env = unknown>(
      * its way here, behind a create that registered the schedule again, must
      * not take the new registration with it.
      */
-    async unregisterSchedule(args: { env: string; key: string; version: number }): Promise<void> {
+    async unregisterSchedule(args: {
+      env: string;
+      key: string;
+      version: number;
+      /**
+       * Set when a reconcile retired the schedule because the code no longer
+       * defines it: remembered for `listRetiredSchedules`, unless a newer
+       * registration stays.
+       */
+      removed?: Omit<RetiredSchedule, "key">;
+    }): Promise<void> {
       // A registry never written holds nothing to remove.
       if (!this.#hasStorage()) return;
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
@@ -15496,6 +15573,78 @@ export function defineRunmill<Env = unknown>(
         args.key,
         args.version
       );
+      // A newer registration stayed: the schedule holds a lease again, and
+      // this removal, retire or not, is older than what the hub knows.
+      if (this.#hasScheduleLease(args.key)) return;
+      if (args.removed !== undefined) {
+        this.#rememberRetired(args.key, args.removed);
+        return;
+      }
+      // Paused, disabled or deleted after being added back: whatever an
+      // earlier retirement left is stale. Only these removals read the
+      // record; lease renewals never do.
+      const all = this.#retiredSchedules();
+      const kept = all.filter((r) => r.key !== args.key);
+      if (kept.length !== all.length) this.#setMeta("schedules_retired", JSON.stringify(kept));
+    }
+
+    /**
+     * Remember that a reconcile retired `key` (`listRetiredSchedules`): the
+     * most recent retirements, newest first, at most `RETIRED_SCHEDULES_MAX`
+     * of them in at most `RETIRED_SCHEDULES_MAX_BYTES`. One retirement larger
+     * than that alone is not remembered.
+     */
+    #rememberRetired(key: string, removed: Omit<RetiredSchedule, "key">): void {
+      const all = this.#retiredSchedules().filter((r) => r.key !== key);
+      all.push({ ...removed, key });
+      all.sort((a, b) => b.removedAt - a.removedAt);
+      const kept: RetiredSchedule[] = [];
+      // The brackets, then each entry and the comma before it.
+      let bytes = 2;
+      for (const r of all) {
+        if (kept.length === RETIRED_SCHEDULES_MAX) break;
+        const size = byteLength(JSON.stringify(r)) + 1;
+        // One that could never fit is left out rather than ending the list.
+        if (size + 2 > RETIRED_SCHEDULES_MAX_BYTES) continue;
+        if (bytes + size > RETIRED_SCHEDULES_MAX_BYTES) break;
+        bytes += size;
+        kept.push(r);
+      }
+      this.#setMeta("schedules_retired", JSON.stringify(kept));
+    }
+
+    /**
+     * The code-defined schedules reconciles retired because the code no
+     * longer defined them, most recent first: at most
+     * `RETIRED_SCHEDULES_MAX`, and none that holds a lease again (one the
+     * code defines again and that is active). Read by the dashboard, which
+     * also leaves out what the deployed code defines.
+     */
+    async listRetiredSchedules(args: { env: string }): Promise<RetiredSchedule[]> {
+      if (this.#neverStored()) return [];
+      this.#ensure();
+      if (!this.#named()) return [];
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      // One query, rather than a registry read per remembered schedule. The
+      // array is kept newest first, and `json_each` keeps its order.
+      return this.#sql
+        .exec(
+          `SELECT r.value AS v FROM _rm_meta m, json_each(m.value) r
+           WHERE m.key = 'schedules_retired'
+             AND json_extract(r.value, '$.key') NOT IN (SELECT key FROM schedule_registry)
+           ORDER BY r.key`
+        )
+        .toArray()
+        .map((row) => JSON.parse(String((row as Record<string, unknown>).v)) as RetiredSchedule);
+    }
+
+    #retiredSchedules(): RetiredSchedule[] {
+      const raw = this.#meta("schedules_retired");
+      return raw === undefined ? [] : (JSON.parse(raw) as RetiredSchedule[]);
+    }
+
+    #hasScheduleLease(key: string): boolean {
+      return this.#sql.exec(`SELECT 1 FROM schedule_registry WHERE key = ?`, key).toArray().length > 0;
     }
 
     /**

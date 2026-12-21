@@ -177,6 +177,14 @@ the code and reconciling makes it active again, with its recurrence starting
 over from that moment. A schedule still in the code with
 `enabled: () => false` is only disabled, not removed.
 
+The [dashboard](/docs/guides/dashboard#schedules) lists a removed schedule
+in a collapsed **Removed** group with its last recurrence and the time it was
+removed, and `GET /api/schedules` returns it under
+[`removed`](/docs/reference/http-api#get-apischedules). The environment's
+alert hub keeps that record when the schedule stops: the 100 most recent
+removals in at most 64 KiB, the oldest forgotten first. A schedule added back leaves the list.
+Schedules deactivated before this record existed are not on it.
+
 A reconcile finds these schedules among the active schedules of its
 environment, so this also catches a schedule that was removed before Runmill
 did this and has been ticking since. Dynamic schedules are never touched:
