@@ -9,8 +9,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { harnessDiff, harnessNotice } from "./compare-tree";
-import type { SimResult, Summary } from "./sim/profile";
-import { compareResults, formatComparison, LIMITS_BANNER } from "./sim/report";
+import { backlogOf, type SimResult, type Summary } from "./sim/profile";
+import { compareResults, formatComparison, LIMITS_BANNER, medianRun } from "./sim/report";
 import { compareLedgerRuns, formatComparison as formatLedgerComparison, PRICES, type Ledger, type ScenarioCost } from "./ledger/report";
 
 describe("harness differs from base", () => {
@@ -142,6 +142,46 @@ describe("a load-simulation comparison of nothing is never a pass", () => {
     test("and 0 on a whole comparison that passes", () => {
       expect(diff({ results: [result("flat")] }, { results: [result("flat")] })).toBe(0);
     }, 30_000);
+  });
+});
+
+describe("completions a second under backlog", () => {
+  const withBacklog = (name: string, seconds: number, rate: number): SimResult => ({ ...result(name), backlogSeconds: seconds, backlogCompletionRate: rate });
+  const check = (b: SimResult, c: SimResult) => compareResults([b], [c]).checks.find((x) => x.name === "completions/s under backlog");
+
+  test("is judged over a backlog of at least five seconds on both sides", () => {
+    const r = check(withBacklog("flat", 12, 160), withBacklog("flat", 12, 100));
+    expect(r?.verdict).toBe("fail");
+  });
+
+  test("is not judged over a backlog of a second or two, as shard8's same tree read 915 and 570", () => {
+    const r = check(withBacklog("shard8", 1, 915), withBacklog("shard8", 3, 570));
+    expect(r?.verdict).toBe("pass");
+    expect(r?.detail).toMatch(/^not judged/);
+    // Throughput is still held to base, by the figures over the whole run.
+    const slow = compareResults([withBacklog("shard8", 1, 915)], [{ ...withBacklog("shard8", 3, 570), drainSeconds: 30 }]);
+    expect(slow.regressions.map((x) => x.name)).toContain("drain time");
+  });
+});
+
+describe("a backlog's length", () => {
+  test("is taken from the times a run waited, not from whole seconds", () => {
+    // Two runs wait 0.2-1.5 s and 1.0-2.1 s, one is accepted after it started.
+    const b = backlogOf([[200, 1500], [1000, 2100], [3000, 2900]], [100, 1200, 1400, 2000, 2500]);
+    expect(b).toEqual({ ms: 1900, completions: 3 });
+  });
+});
+
+describe("a sim scenario run several times a side", () => {
+  const drain = (seconds: number): SimResult => ({ ...result("shard8"), drainSeconds: seconds });
+
+  test("is judged by its run with the median drain time, so one slow run does not decide", () => {
+    expect(medianRun([drain(7.5), drain(2.9), drain(3)]).drainSeconds).toBe(3);
+    expect(medianRun([drain(2.9), drain(7.5)]).drainSeconds).toBe(2.9);
+    const slowOnce = [drain(2.9), drain(7.5), drain(3)];
+    expect(compareResults([medianRun([drain(2.9), drain(3), drain(3)])], [medianRun(slowOnce)]).regressions).toEqual([]);
+    const slowAlways = [drain(7.5), drain(8), drain(7)];
+    expect(compareResults([medianRun([drain(2.9), drain(3), drain(3)])], [medianRun(slowAlways)]).regressions.map((c) => c.name)).toContain("drain time");
   });
 });
 

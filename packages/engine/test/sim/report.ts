@@ -32,6 +32,13 @@ export interface Check {
 export interface Thresholds {
   /** Completions per second under backlog, and drain time: relative. */
   throughputPct: number;
+  /**
+   * Seconds of backlog both sides need before completions per second under
+   * backlog is judged. `shard8` drains its burst in about a second, and a
+   * rate over a moment that short swings with where the moment falls (see
+   * `backlogOf`).
+   */
+  minBacklogSeconds: number;
   /** Rows written per run under load: relative. */
   rowsWrittenPct: number;
   /** Durable Object requests per run under load: relative. */
@@ -48,6 +55,7 @@ export interface Thresholds {
 
 export const DEFAULT_THRESHOLDS: Thresholds = {
   throughputPct: 25,
+  minBacklogSeconds: 2,
   rowsWrittenPct: 10,
   requestsPct: 15,
   dupAbs: 0.1,
@@ -181,8 +189,17 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
     candidate: `${c.completed}/${c.accepted}, ${c.failed} failed`,
     detail: c.failures.slice(0, 2).join(" | "),
   });
-  if (b.backlogSeconds > 0 && c.backlogSeconds > 0) {
+  if (b.backlogSeconds >= t.minBacklogSeconds && c.backlogSeconds >= t.minBacklogSeconds) {
     checks.push(relative(s, "completions/s under backlog", b.backlogCompletionRate, c.backlogCompletionRate, t.throughputPct, false));
+  } else if (b.backlogSeconds > 0 || c.backlogSeconds > 0) {
+    checks.push({
+      scenario: s,
+      name: "completions/s under backlog",
+      verdict: "pass",
+      base: `${f1(b.backlogCompletionRate)} over ${b.backlogSeconds} s`,
+      candidate: `${f1(c.backlogCompletionRate)} over ${c.backlogSeconds} s`,
+      detail: `not judged: a backlog under ${t.minBacklogSeconds} s on a side is too short for a mean a second; completions/s overall and drain time judge throughput here`,
+    });
   }
   const overallRate = (r: SimResult) => r.completed / Math.max(0.001, r.drainSeconds);
   checks.push(relative(s, "completions/s overall", overallRate(b), overallRate(c), t.throughputPct, false));
@@ -275,6 +292,17 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
     }
   }
   return checks;
+}
+
+/**
+ * Of several runs of one scenario on one side, the one with the median drain
+ * time (the faster middle one of an even count). The whole run is kept, not
+ * a median of each figure, so its figures stay consistent with one another.
+ */
+export function medianRun(runs: SimResult[]): SimResult {
+  if (runs.length === 0) throw new Error("medianRun of no runs");
+  const sorted = [...runs].sort((a, b) => a.drainSeconds - b.drainSeconds);
+  return sorted[Math.floor((sorted.length - 1) / 2)]!;
 }
 
 export interface SimComparison {

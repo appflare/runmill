@@ -116,8 +116,9 @@ export interface SimResult {
   /** The queue's lost-dispatch interval under this compression, ms. */
   lostDispatchMs: number;
   timeline: SimSecond[];
-  /** Completions per second over the seconds a backlog was waiting (pending > 0 at the second's start). */
+  /** Completions per second while a backlog was waiting (see `backlogOf`). */
   backlogCompletionRate: number;
+  /** Seconds, to the tenth, during which an accepted run waited for its first start. */
   backlogSeconds: number;
   /** ms, a run's first `start` call to its queue item's delete: how long it held its slot. */
   slotHold: Summary;
@@ -300,4 +301,35 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       seed: 5,
     },
   ];
+}
+
+/**
+ * How long a backlog waited, and the runs completed meanwhile, from event
+ * times in ms. `waits` holds each run's accept and first start; a run waits
+ * between the two (one the harness saw accepted only after it started never
+ * waited). Taken from the times themselves, not from whole seconds: a backlog
+ * of three or four seconds counted by the seconds that began with one read
+ * 605 and 470 completions a second on the same tree, as one stray item at a
+ * second's turn added a second.
+ */
+export function backlogOf(waits: Array<[accepted: number, started: number]>, completed: number[]): { ms: number; completions: number } {
+  const events: Array<[number, 1 | -1]> = [];
+  for (const [a, s] of waits) if (s > a) events.push([a, 1], [s, -1]);
+  events.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const intervals: Array<[number, number]> = [];
+  let waiting = 0;
+  let from = 0;
+  for (const [t, d] of events) {
+    if (waiting === 0) from = t;
+    waiting += d;
+    if (waiting === 0 && t > from) intervals.push([from, t]);
+  }
+  const done = [...completed].sort((a, b) => a - b);
+  let completions = 0;
+  let i = 0;
+  for (const [a, b] of intervals) {
+    while (i < done.length && done[i]! < a) i++;
+    while (i < done.length && done[i]! < b) i++, completions++;
+  }
+  return { ms: intervals.reduce((n, [a, b]) => n + (b - a), 0), completions };
 }
