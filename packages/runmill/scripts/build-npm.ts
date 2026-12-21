@@ -94,7 +94,11 @@ const manifest = {
   author: pkg.author,
   type: pkg.type,
   engines: { node: ">=18" },
-  bin: pkg.bin,
+  // npm 10 rewrites a bin path that starts with "./" when it publishes, and
+  // warns that it "auto-corrected" the manifest. Write the form it keeps.
+  bin: Object.fromEntries(
+    Object.entries(pkg.bin as Record<string, string>).map(([name, path]) => [name, path.replace(/^\.\//, "")])
+  ),
   exports: {
     ...Object.fromEntries(
       entries.map((e) => [e.subpath, { types: `./${e.name}.d.ts`, default: `./${e.name}.js` }])
