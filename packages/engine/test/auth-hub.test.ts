@@ -36,6 +36,7 @@ interface AuthStub {
     env: string;
     now: number;
     link: string;
+    bases: string[];
     session: { hash: string; expiresAt: number; userAgent?: string };
     end?: string;
   }): Promise<AuthRecord | undefined>;
@@ -51,12 +52,14 @@ const newEnv = () => `authhub${++n}${crypto.randomUUID().slice(0, 6)}`;
 const hub = (e: string) => env.RUNMILL.get(env.RUNMILL.idFromName(authDOName(e))) as unknown as AuthStub;
 const T0 = 1_900_000_000_000;
 
+const BASIS = JSON.stringify({ kind: "env-key" });
+
 const row = (hash: string, over: Partial<AuthRowInput> = {}): AuthRowInput => ({
   hash,
   kind: "browser",
   principal: JSON.stringify({ id: "env-key", role: "admin" }),
   group: "env-key",
-  basis: JSON.stringify({ kind: "env-key" }),
+  basis: BASIS,
   expiresAt: T0 + 60_000,
   ...over,
 });
@@ -101,6 +104,7 @@ describe("the sign-in hub", () => {
       env: e,
       now: T0 + 1,
       link: "link",
+      bases: [BASIS],
       session: { hash: "new", expiresAt: T0 + 50_000, userAgent: "ua" },
       end: "old",
     });
@@ -109,7 +113,7 @@ describe("the sign-in hub", () => {
     // The session it replaced is gone, and the link is spent.
     expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "old" })).toBeUndefined();
     expect(
-      await hub(e).authExchange({ env: e, now: T0 + 3, link: "link", session: { hash: "again", expiresAt: T0 + 9 } })
+      await hub(e).authExchange({ env: e, now: T0 + 3, link: "link", bases: [BASIS], session: { hash: "again", expiresAt: T0 + 9 } })
     ).toBeUndefined();
   });
 
@@ -117,11 +121,72 @@ describe("the sign-in hub", () => {
     const e = newEnv();
     await hub(e).authCreate({ env: e, now: T0, rows: [row("s"), row("l", { kind: "link", expiresAt: T0 + 10 })] });
     const exchange = (link: string) =>
-      hub(e).authExchange({ env: e, now: T0 + 10, link, session: { hash: `x-${link}`, expiresAt: T0 + 99 } });
+      hub(e).authExchange({ env: e, now: T0 + 10, link, bases: [BASIS], session: { hash: `x-${link}`, expiresAt: T0 + 99 } });
     expect(await exchange("l")).toBeUndefined();
     expect(await exchange("s")).toBeUndefined();
     // The session stays: only a link is spent by an exchange.
     expect(await hub(e).authLookup({ env: e, now: T0 + 10, hash: "s" })).toBeDefined();
+  });
+
+  it("answers a retried create or exchange with what the first call made, once", async () => {
+    const e = newEnv();
+    const first = await hub(e).authCreate({ env: e, now: T0, rows: [row("a"), row("l", { kind: "link" })] });
+    const again = await hub(e).authCreate({ env: e, now: T0 + 5, rows: [row("a"), row("l", { kind: "link" })] });
+    expect(again.ids).toEqual(first.ids);
+    expect(await hub(e).authLookup({ env: e, now: T0 + 6, hash: "a" })).toMatchObject({ id: first.ids[0], createdAt: T0 });
+
+    const exchange = () =>
+      hub(e).authExchange({ env: e, now: T0 + 7, link: "l", bases: [BASIS], session: { hash: "s", expiresAt: T0 + 9_000 } });
+    const made = await exchange();
+    expect(made).toMatchObject({ kind: "browser" });
+    // The link is spent, but the retry finds the session the first call created.
+    expect(await exchange()).toEqual(made);
+    expect(await hub(e).authList({ env: e, now: T0 + 8 })).toHaveLength(2);
+  });
+
+  it("ends a session from a link by the link's ceiling, when that is sooner", async () => {
+    const e = newEnv();
+    await hub(e).authCreate({
+      env: e,
+      now: T0,
+      rows: [row("capped", { kind: "link", sessionUntil: T0 + 1_000 }), row("free", { kind: "link" })],
+    });
+    const exchange = (link: string) =>
+      hub(e).authExchange({ env: e, now: T0 + 1, link, bases: [BASIS], session: { hash: `s-${link}`, expiresAt: T0 + 50_000 } });
+    expect(await exchange("capped")).toMatchObject({ expiresAt: T0 + 1_000 });
+    expect(await exchange("free")).toMatchObject({ expiresAt: T0 + 50_000 });
+  });
+
+  it("spends a link whose basis the handler no longer accepts, and changes nothing else", async () => {
+    const e = newEnv();
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("old"), row("l", { kind: "link" })] });
+    const refused = await hub(e).authExchange({
+      env: e,
+      now: T0 + 1,
+      link: "l",
+      bases: [JSON.stringify({ kind: "env-key", keyHash: "rotated" })],
+      session: { hash: "new", expiresAt: T0 + 9_000 },
+      end: "old",
+    });
+    expect(refused).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "old" })).toBeDefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "new" })).toBeUndefined();
+    expect(
+      await hub(e).authExchange({ env: e, now: T0 + 3, link: "l", bases: [BASIS], session: { hash: "x", expiresAt: T0 + 9 } })
+    ).toBeUndefined();
+  });
+
+  it("returns no hash from any call", async () => {
+    const e = newEnv();
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("a", { expiresAt: T0 + 10 * AUTH_TOUCH_MS }), row("l", { kind: "link", sessionUntil: T0 + 5 })] });
+    const lookedUp = await hub(e).authLookup({ env: e, now: T0 + 1, hash: "a" });
+    const touched = await hub(e).authLookup({ env: e, now: T0 + 2 * AUTH_TOUCH_MS, hash: "a" });
+    const made = await hub(e).authExchange({ env: e, now: T0 + 1, link: "l", bases: [BASIS], session: { hash: "b", expiresAt: T0 + 9 } });
+    for (const record of [lookedUp, touched, made, ...(await hub(e).authList({ env: e, now: T0 + 1 }))]) {
+      expect(record).toBeDefined();
+      expect(Object.keys(record!)).not.toContain("hash");
+      expect(Object.keys(record!)).not.toContain("sessionUntil");
+    }
   });
 
   it("revokes by hash, by public id, by group (links too), and by id only for its own principal", async () => {
@@ -137,7 +202,7 @@ describe("the sign-in hub", () => {
     expect(await hub(e).authRevoke({ env: e, id: ids[2]!, principal: "key:k_1" })).toEqual({ hashes: ["c"] });
     expect((await hub(e).authRevoke({ env: e, group: "env-key" })).hashes.sort()).toEqual(["b", "d", "l"]);
     expect(
-      await hub(e).authExchange({ env: e, now: T0, link: "l", session: { hash: "z", expiresAt: T0 + 9 } })
+      await hub(e).authExchange({ env: e, now: T0, link: "l", bases: [BASIS], session: { hash: "z", expiresAt: T0 + 9 } })
     ).toBeUndefined();
     expect(await hub(e).authList({ env: e, now: T0 })).toEqual([]);
   });

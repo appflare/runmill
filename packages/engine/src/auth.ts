@@ -30,6 +30,12 @@ export interface AuthRowInput {
   expiresAt: number;
   /** A CLI session's idle limit: it ends this long after it was last used. */
   idleMs?: number;
+  /**
+   * A sign-in link's ceiling: the browser session it signs in ends by then at
+   * the latest. Set when a CLI session minted the link, to that session's
+   * expiry, so the link can't outlast what proved it.
+   */
+  sessionUntil?: number;
   userAgent?: string;
 }
 

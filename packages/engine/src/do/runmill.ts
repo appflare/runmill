@@ -722,6 +722,12 @@ function authRecordOf(r: Record<string, SqlStorageValue>): AuthRecord {
   };
 }
 
+/** A row as an RPC returns it: an `AuthRecord` and nothing more, so no hash leaves the hub. */
+function publicAuthRecord(r: AuthRecord & { hash?: string; sessionUntil?: number }): AuthRecord {
+  const { hash: _hash, sessionUntil: _until, ...record } = r;
+  return record;
+}
+
 /** The `id` of a principal the hub stores as JSON, which is all it reads of one. */
 function principalIdOf(json: string): string | undefined {
   try {
@@ -9511,6 +9517,10 @@ export function defineRunmill<Env = unknown>(
     /**
      * Create rows in one write: the outputs of one login. `end` is the hash of
      * a session the login replaces, which is deleted in the same write.
+     *
+     * A retry of a call that already committed changes nothing: a row whose
+     * hash exists keeps its id, which is returned again. Each hash is of a
+     * secret the handler just generated, so a hash that exists is this call's.
      */
     async authCreate(args: {
       env: string;
@@ -9523,7 +9533,7 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("auth", "authCreate");
       const ids = this.#tx(() => {
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
-        return args.rows.map((row) => this.#insertAuthRow(row, args.now));
+        return args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
       });
       await this.#armAuthPrune();
       return { ids };
@@ -9532,31 +9542,52 @@ export function defineRunmill<Env = unknown>(
     /**
      * Spend a sign-in link and create the browser session it signs in as, in
      * one write, so a link signs in once. Undefined when the link is unknown,
-     * spent or expired. `end` is the hash of a session the new one replaces.
+     * spent or expired, or when its basis is not one of `bases`, the bases
+     * the handler accepts now (a link minted before the env key rotated):
+     * such a link is spent, and nothing else changes. `end` is the hash of a
+     * session the new one replaces.
+     *
+     * The session lasts until `session.expiresAt`, or the link's
+     * `sessionUntil` when that is sooner.
+     *
+     * A retry of a call that already committed returns the session it
+     * created: the session's hash is of a secret the handler just generated.
      */
     async authExchange(args: {
       env: string;
       now: number;
       link: string;
-      session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis">;
+      bases: string[];
+      session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis" | "sessionUntil">;
       end?: string;
     }): Promise<AuthRecord | undefined> {
       if (!this.#hasStorage()) return undefined;
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authExchange");
       const created = this.#tx(() => {
+        const done = this.#authRow(args.session.hash);
+        if (done !== undefined) return done.kind === "browser" ? done : undefined;
         const link = this.#authRow(args.link);
         this.#sql.exec(`DELETE FROM auth_session WHERE hash = ? AND kind = 'link'`, args.link);
         if (link === undefined || link.kind !== "link" || link.expiresAt <= args.now) return undefined;
+        if (!args.bases.includes(link.basis)) return undefined;
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
+        const expiresAt = Math.min(args.session.expiresAt, link.sessionUntil ?? Infinity);
         this.#insertAuthRow(
-          { ...args.session, kind: "browser", principal: link.principal, group: link.group, basis: link.basis },
+          {
+            ...args.session,
+            expiresAt,
+            kind: "browser",
+            principal: link.principal,
+            group: link.group,
+            basis: link.basis,
+          },
           args.now
         );
         return this.#authRow(args.session.hash);
       });
       if (created !== undefined) await this.#armAuthPrune();
-      return created;
+      return created === undefined ? undefined : publicAuthRecord(created);
     }
 
     /**
@@ -9575,7 +9606,7 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.hash);
         return undefined;
       }
-      if (args.now - row.lastSeenAt <= AUTH_TOUCH_MS) return row;
+      if (args.now - row.lastSeenAt <= AUTH_TOUCH_MS) return publicAuthRecord(row);
       this.#sql.exec(
         `UPDATE auth_session SET last_seen_at = ?, idle_until = CASE WHEN idle_ms IS NULL THEN NULL ELSE ? + idle_ms END
          WHERE hash = ?`,
@@ -9583,7 +9614,8 @@ export function defineRunmill<Env = unknown>(
         args.now,
         args.hash
       );
-      return this.#authRow(args.hash);
+      const touched = this.#authRow(args.hash);
+      return touched === undefined ? undefined : publicAuthRecord(touched);
     }
 
     /**
@@ -9640,8 +9672,9 @@ export function defineRunmill<Env = unknown>(
       const id = `s_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
       this.#sql.exec(
         `INSERT INTO auth_session
-           (hash, id, kind, principal, grp, basis, created_at, last_seen_at, expires_at, idle_ms, idle_until, user_agent)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (hash, id, kind, principal, grp, basis, created_at, last_seen_at, expires_at, idle_ms, idle_until,
+            session_until, user_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         row.hash,
         id,
         row.kind,
@@ -9653,14 +9686,18 @@ export function defineRunmill<Env = unknown>(
         row.expiresAt,
         row.idleMs ?? null,
         row.idleMs === undefined ? null : now + row.idleMs,
+        row.sessionUntil ?? null,
         row.userAgent ?? null
       );
       return id;
     }
 
-    #authRow(hash: string): (AuthRecord & { hash: string }) | undefined {
+    /** A row with what only the hub reads of it: its hash and a link's ceiling. Never returned as is. */
+    #authRow(hash: string): (AuthRecord & { hash: string; sessionUntil?: number }) | undefined {
       const raw = this.#sql.exec(`SELECT * FROM auth_session WHERE hash = ?`, hash).toArray()[0];
-      return raw === undefined ? undefined : { ...authRecordOf(raw), hash };
+      if (raw === undefined) return undefined;
+      const until = raw.session_until;
+      return { ...authRecordOf(raw), hash, ...(until === null || until === undefined ? {} : { sessionUntil: Number(until) }) };
     }
 
     /** Arm the prune alarm, keeping one that is already set sooner. */

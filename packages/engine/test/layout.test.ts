@@ -465,7 +465,7 @@ describe("a new object of each role", () => {
     expect(await auth.authList!({ env: e, now: Date.now() })).toEqual([]);
     expect(await auth.authRevoke!({ env: e, group: "env-key" })).toEqual({ hashes: [] });
     expect(
-      await auth.authExchange!({ env: e, now: Date.now(), link: "nothing", session: { hash: "x", expiresAt: 1 } })
+      await auth.authExchange!({ env: e, now: Date.now(), link: "nothing", bases: [], session: { hash: "x", expiresAt: 1 } })
     ).toBeUndefined();
     await pool.poolRelease!({ env: e, runId: "run_x" });
     const batchId = "batch_00000000000000000000000000";

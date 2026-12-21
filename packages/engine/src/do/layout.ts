@@ -681,6 +681,7 @@ export const TABLES = {
       expires_at INTEGER NOT NULL,
       idle_ms INTEGER,
       idle_until INTEGER,
+      session_until INTEGER,
       user_agent TEXT
     ) WITHOUT ROWID`,
     indexes: [
