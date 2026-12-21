@@ -322,8 +322,12 @@ time, so some bodies that do lose it:
   Effect layer's) or the global `fetch`, as it starts, however fast it
   answers. When the timer above did not see it (a cache or a Durable Object
   that answers at once, loopback I/O, `void fetch(url)`, a call in a timer
-  or fiber the body left running), the run goes on as before and the pass
+  or fiber the body left running) and the body then makes a Runmill call
+  that is still matched by order, the run goes on as before and the pass
   logs one warning to the run's logs, which the dashboard and the API show.
+  Only calls through bindings and `fetch` are seen this way: a plain object
+  or function you put in `env` yourself (common in Node and Bun runners) is
+  handed to the body as is, so its calls are caught only by the timer.
   The warning names the call (`env.KV.get`, `fetch https://api.example.com`)
   and the step it came after. Before this release such a call went unseen,
   and a call after it whose payload had changed could keep the child an

@@ -15,8 +15,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   runner), or one nothing awaited, went unseen. A `trigger`,
   `triggerAndWait` or batch after it whose payload changed then silently kept
   the child an earlier pass started for another call. Runmill now sees a call
-  the body makes through `ctx.env` or the global `fetch` as it starts. When
-  the timer did not see it, the run goes on as before, and the pass logs one
+  the body makes through a binding in `ctx.env` or the global `fetch` as it
+  starts (a plain object or function placed in `env` is passed through
+  unwatched). When the timer did not see it and a Runmill call that is still
+  matched by order follows, the run goes on as before, and the pass logs one
   warning to the run's logs (shown by the dashboard and the API) naming the
   call (`env.KV.get`, `fetch https://…`) and the step it came after.
 
@@ -36,7 +38,7 @@ dashboard would notice. Internal fixes that change no answer are left out.
     (`db ??= drizzle(ctx.env.DB)`) is seen on every pass that uses it. It
     reads, writes, spreads, enumerates and freezes like `env`, and what you
     write to it reads back as itself. But `ctx.env !== env` and
-    `ctx.env.DB !== env.DB`: each binding is a proxy, the same one however you
+    `ctx.env.DB !== env.DB`: each binding (not a plain object or function you put in `env`) is a proxy, the same one however you
     reach it (`ctx.env.DB.self() === ctx.env.DB`). Proxies are unwrapped when
     passed back into a binding call (at the top level, in arrays, in plain
     objects), not inside a class instance.
