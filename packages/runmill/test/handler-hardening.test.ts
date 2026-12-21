@@ -70,6 +70,17 @@ describe("force on the trigger route", () => {
     });
     expect(res.status).toBe(200);
   });
+
+  it("is refused as a 400 when it is not a boolean, rather than silently not forcing", async () => {
+    for (const force of [1, "true"]) {
+      const res = await SELF.fetch(`${BASE}/api/tasks/prod-only/trigger`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ force }),
+      });
+      expect(res.status, String(force)).toBe(400);
+    }
+  });
 });
 
 describe("the follow token on a scoped trigger", () => {
@@ -256,6 +267,8 @@ describe("keyless open mode", () => {
     );
     expect(misspelt?.status).toBe(403);
     expect((await trigger("https://dev.example.com", { Origin: "https://dev.example.com" }, anyHost))?.status).toBe(200);
+    // Behind a proxy that terminates TLS the page is https and the Worker sees http: same site.
+    expect((await trigger("http://dev.example.com", { Origin: "https://dev.example.com" }, anyHost))?.status).toBe(200);
     expect((await trigger("https://dev.example.com", { Origin: "https://elsewhere.example" }, anyHost))?.status).toBe(
       403
     );

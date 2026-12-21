@@ -147,9 +147,7 @@ Response `200`:
 ```
 
 A missing scope, an unknown scope prefix, an invalid `expiresIn`, or malformed
-JSON returns `400`. A non-admin caller returns `401`. Outside open mode, a
-deployment with neither `RUNMILL_SIGNING_KEY` nor `RUNMILL_API_KEY` returns
-`500` rather than signing a token without a secret.
+JSON returns `400`. A non-admin caller returns `401`.
 
 ## POST /api/tasks/:id/trigger
 

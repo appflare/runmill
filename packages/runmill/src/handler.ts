@@ -515,7 +515,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         }
       }
       // Only open mode signs with the shared placeholder secret. Anywhere
-      // else a token signed with it would be no secret at all.
+      // else a token signed with it would be no secret at all. Outside open
+      // mode an admin caller implies a key, so this guard is not reached
+      // today; it keeps a later change from signing without a secret.
       const secret = openMode ? signingSecretOrFallback(vars) : jwtSecret;
       if (secret === undefined) {
         return json(
@@ -585,6 +587,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // decision, so it needs the API key. A scoped token asking for it is
       // refused rather than quietly downgraded: the caller learns why the
       // run did not start the way it asked.
+      if (body.force !== undefined && typeof body.force !== "boolean") {
+        return json({ error: "`force` must be true or false" }, 400);
+      }
       if (body.force === true && !isAdmin) {
         return json({ error: "force requires the API key; a trigger token cannot override `enabled`" }, 403);
       }
@@ -1962,9 +1967,12 @@ function crossSiteBrowserWrite(req: Request, url: URL): boolean {
   if (!upgrade && (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS")) return false;
   const origin = req.headers.get("Origin");
   if (origin !== null) {
-    if (origin === url.origin) return false;
     try {
-      return !isLoopbackHost(new URL(origin).hostname);
+      const from = new URL(origin);
+      // Host, not origin: behind a proxy that terminates TLS the page is
+      // https while the Worker sees http, and that is still the same site.
+      if (from.host === url.host) return false;
+      return !isLoopbackHost(from.hostname);
     } catch {
       return true;
     }

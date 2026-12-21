@@ -252,6 +252,9 @@ your network, or a tunnel that rewrites the Host header to `localhost`, is
 answered as local. Set a key before exposing one. For a keyless dev server you
 reach under another name, such as a container's hostname, set
 `RUNMILL_OPEN=any-host` (exactly; any other value keeps the loopback rule).
+`wrangler dev` with `routes` or `dev.host` configured hands the Worker the
+route's host, so a keyless dev server there needs `RUNMILL_OPEN=any-host` in
+`.dev.vars` (never in deployed variables) or `--local-upstream localhost`.
 `runmill/alchemy` sets `RUNMILL_OPEN=loopback` on the keyless Worker it builds
 for `alchemy dev`, which is the default rule spelled out.
 

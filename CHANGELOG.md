@@ -13,7 +13,13 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `127.0.0.0/8` and `[::1]` only, whatever `RUNMILL_OPEN` says, except
   `RUNMILL_OPEN=any-host`, which lifts the host rule for a dev server reached
   under another name. A keyless non-production Worker deployed to Cloudflare
-  now refuses its API: give it a key. See Environments.
+  now refuses its API: give it a key. See Environments. Two local setups
+  meet this too: `wrangler dev` with `routes` or `dev.host`, where the Worker
+  sees the route's host (set `RUNMILL_OPEN=any-host` in `.dev.vars`, never in
+  deployed variables, or pass `--local-upstream localhost`), and your own HTTP
+  tests of a keyless Worker that call it at a non-loopback URL such as
+  `https://example.com` (call `http://localhost/...`, give the test a key, or
+  set `RUNMILL_OPEN=any-host` in the test environment).
 - **A keyless app trusts a keyless engine only on a loopback URL.** An app
   with no `RUNMILL_API_KEY` or `RUNMILL_SIGNING_KEY` whose `RUNMILL_URL` is
   not a loopback URL refuses the engine's passes with a configuration error
@@ -42,8 +48,8 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **The API key is compared in constant time.**
 - **Nothing is signed with the open-mode placeholder outside open mode.** A
   keyless production engine fails an app pass with a configuration error
-  instead of signing it with the placeholder, and `POST /api/tokens` answers
-  `500` there instead of minting a token.
+  instead of signing it with the placeholder, and `POST /api/tokens` never
+  signs with it outside open mode.
 
 ### Alchemy
 
