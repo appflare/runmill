@@ -315,16 +315,30 @@ time, so some bodies that do lose it:
   every pass, and `handle.publicToken()`, which mints over HTTP in an app, are
   Runmill calls and do not.
 
-  Runmill sees the call as it is made, however fast it answers, when it goes
-  through the body's bindings (`ctx.env`, or a service built from them on each
-  pass, such as an Effect layer's) or the global `fetch`, and no step is
-  running: a call that returns a promise counts, while making an id, a stub
-  or a prepared statement does not. Anything else Runmill sees only once time
-  passes with nothing of its own in flight: a timer, a socket, a client
-  holding a binding it got elsewhere (`import { env } from
-  "cloudflare:workers"`, a `ManagedRuntime`), or a module that kept its own
-  reference to `fetch`. One of those that answers within the same turn is
-  missed (see the last item below).
+  Runmill sees the body wait on a call, however fast the call answers, when
+  the call goes through the body's bindings (`ctx.env`, or a service built from
+  them on each pass, such as an Effect layer's) or the global `fetch`:
+
+  - **The body made it.** A call made inside a step, or by something a step
+    started (a timer it set, a promise it left running), is the step's, even
+    after the step returns. So is a call Runmill makes for you. A branch of
+    the body running beside a step is still the body.
+  - **The body waits on it.** `await`, `.then(fn)`, `Promise.all` (or `race`,
+    `any`, `allSettled`), and returning it from an async function or a `then`
+    callback are waits. A call nothing waits on is fire-and-forget and does
+    not count: `void fetch(url)`, `env.QUEUE.send(m).catch(() => {})`.
+    `catch` and `finally` alone are not waits; awaiting the promise they
+    return is. A library that waits for you counts as you waiting: a database
+    client that awaits its query inside a call you did not await, or a
+    tracing wrapper around `fetch` that attaches a handler to every response.
+
+  Making an id, a stub or a prepared statement is not a call. A client you
+  cache across passes (`db ??= drizzle(ctx.env.DB)`) is seen on every pass
+  that uses it. Anything else Runmill sees only once time passes with nothing
+  of its own in flight: a timer, a socket, a client holding a binding it got
+  elsewhere (`import { env } from "cloudflare:workers"`, a `ManagedRuntime`),
+  or a module that kept its own reference to `fetch`. One of those that
+  answers within the same turn is missed (see the last item below).
 
   After such an await, a call that matches no recorded child by its key or
   payload would start a new one. If a call of the same task that an earlier
@@ -405,9 +419,8 @@ time, so some bodies that do lose it:
   turn.** Branches that race on promises that are already resolved, such as a
   warm in-memory cache, or on I/O that goes through neither `ctx.env` nor the
   global `fetch` and answers before a timer would fire, look like one thing at
-  a time. So does a call a branch makes while a step or a Runmill call is
-  running beside it, which Runmill takes to be that step's. A body that does
-  its I/O in steps, as task bodies must for replay, has no such races.
+  a time. A body that does its I/O in steps, as task bodies must for replay,
+  has no such races.
 - **Engine work left running counts as running beside what follows.** An
   un-awaited `handle.publicToken()` in an app, or a Runmill call that never
   settles, turns rule 3 off for the rest of that pass.
