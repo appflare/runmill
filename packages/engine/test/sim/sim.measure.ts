@@ -32,7 +32,7 @@ import {
 } from "../../src/index";
 import { costOf } from "../ledger/ledger";
 import { countingNamespace, meter, type MeterEvent } from "../meter";
-import { backlogOf, SIM_MARKER, type SimResult, type SimScenario, type SimSecond, type Summary } from "./profile";
+import { backlogFloor, backlogOf, SIM_MARKER, type SimResult, type SimScenario, type SimSecond, type Summary } from "./profile";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -317,12 +317,11 @@ it("simulates sustained load", async () => {
   const lat = latencyStats(e);
   const lagSummary = summary(lagSamples);
 
+  // A run that never started waited until the end: a candidate that loses
+  // runs must not shorten its own backlog by losing them.
   const waits: Array<[number, number]> = [];
-  for (const [runId, at] of acceptedAt) {
-    const started = firstStart.get(runId);
-    if (started !== undefined) waits.push([at, started]);
-  }
-  const backlog = backlogOf(waits, [...completedAt.values()]);
+  for (const [runId, at] of acceptedAt) waits.push([at, firstStart.get(runId) ?? end]);
+  const backlog = backlogOf(waits, [...completedAt.values()], backlogFloor(sc));
   const result: SimResult = {
     scenario: sc,
     env: e,

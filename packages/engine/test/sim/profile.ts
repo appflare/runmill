@@ -118,7 +118,7 @@ export interface SimResult {
   timeline: SimSecond[];
   /** Completions per second while a backlog was waiting (see `backlogOf`). */
   backlogCompletionRate: number;
-  /** Seconds, to the tenth, during which an accepted run waited for its first start. */
+  /** Seconds, to the tenth, during which more accepted runs waited for their first start than `backlogFloor`. */
   backlogSeconds: number;
   /** ms, a run's first `start` call to its queue item's delete: how long it held its slot. */
   slotHold: Summary;
@@ -304,15 +304,39 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
 }
 
 /**
+ * Runs waiting for their first start, per slot of the scenario, at or below
+ * which the queue does not count as backlogged (see `backlogFloor`).
+ */
+export const BACKLOG_FLOOR_PER_SLOT = 0.1;
+
+/**
+ * How many runs may wait before a scenario counts as backlogged: a tenth of
+ * its slots (20 on one shard of 200, 160 on eight). A run waits from its
+ * accept to its first start, so a queue that keeps up still has runs waiting
+ * for the length of a dispatch: on `shard8`, which drains a burst of 800 in
+ * under a second on 1,600 slots, one run or another was waiting for nearly
+ * all of its 3 s, and "completions a second under backlog" read the same as
+ * completions a second overall. A backlog is runs waiting for a slot, more
+ * than a dispatch's worth; the floor keeps the check to that.
+ */
+export const backlogFloor = (sc: Pick<SimScenario, "shards" | "slots">): number => Math.ceil(BACKLOG_FLOOR_PER_SLOT * sc.shards * sc.slots);
+
+/**
  * How long a backlog waited, and the runs completed meanwhile, from event
  * times in ms. `waits` holds each run's accept and first start; a run waits
  * between the two (one the harness saw accepted only after it started never
- * waited). Taken from the times themselves, not from whole seconds: a backlog
- * of three or four seconds counted by the seconds that began with one read
- * 605 and 470 completions a second on the same tree, as one stray item at a
- * second's turn added a second.
+ * waited; one that never started waits until the measurement ends, which the
+ * caller passes as its start). The queue is backlogged while more than
+ * `floor` runs wait (see `backlogFloor`). Taken from the times themselves,
+ * not from whole seconds: a backlog of three or four seconds counted by the
+ * seconds that began with one read 605 and 470 completions a second on the
+ * same tree, as one stray item at a second's turn added a second.
  */
-export function backlogOf(waits: Array<[accepted: number, started: number]>, completed: number[]): { ms: number; completions: number } {
+export function backlogOf(
+  waits: Array<[accepted: number, started: number]>,
+  completed: number[],
+  floor = 0
+): { ms: number; completions: number } {
   const events: Array<[number, 1 | -1]> = [];
   for (const [a, s] of waits) if (s > a) events.push([a, 1], [s, -1]);
   events.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
@@ -320,9 +344,10 @@ export function backlogOf(waits: Array<[accepted: number, started: number]>, com
   let waiting = 0;
   let from = 0;
   for (const [t, d] of events) {
-    if (waiting === 0) from = t;
+    const was = waiting;
     waiting += d;
-    if (waiting === 0 && t > from) intervals.push([from, t]);
+    if (was <= floor && waiting > floor) from = t;
+    if (was > floor && waiting <= floor && t > from) intervals.push([from, t]);
   }
   const done = [...completed].sort((a, b) => a - b);
   let completions = 0;

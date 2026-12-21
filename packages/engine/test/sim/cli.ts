@@ -30,7 +30,7 @@ import {
   type SimResult,
   type SimScenario,
 } from "./profile";
-import { absoluteChecks, compareResults, formatComparison, formatRun, medianRun } from "./report";
+import { absoluteChecks, compareResults, formatComparison, formatRun } from "./report";
 
 const ENGINE = fileURLToPath(new URL("../..", import.meta.url));
 const ROOT = resolve(ENGINE, "../..");
@@ -168,19 +168,12 @@ function run(opts: Opts): number {
   return checks.some((c) => c.verdict === "fail") ? 1 : 0;
 }
 
-function report(
-  base: SimResult[],
-  cand: SimResult[],
-  out: string,
-  harnessDiffers?: string[],
-  again?: { note: string; base: SimResult[]; candidate: SimResult[] }
-): number {
+/** `base` and `cand` hold every run measured, several of a scenario that was run again. */
+function report(base: SimResult[], cand: SimResult[], out: string, harnessDiffers?: string[], note?: string): number {
   const result = compareResults(base, cand);
   const notice = harnessDiffers === undefined ? [] : [`**${harnessNotice(harnessDiffers)}**`, ""];
-  const confirmed = again ? [again.note, ""] : [];
-  const md = [...notice, ...confirmed, formatComparison(result, base, cand)].join("\n");
-  const runs = again ? { allBase: again.base, allCandidate: again.candidate } : {};
-  write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions, harnessDiffers, ...runs }, md);
+  const md = [...notice, ...(note ? [note, ""] : []), formatComparison(result, base, cand)].join("\n");
+  write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions, runs: result.runs, harnessDiffers }, md);
   console.log(md);
   process.stderr.write(`wrote ${join(out, "compare.json")} and ${join(out, "compare.md")}\n`);
   // Could-not-measure wins over a regression found in what was measured: the
@@ -220,9 +213,10 @@ function compare(opts: Opts): number {
     // of sixteen shard8 runs the one workerd thread stalled for seconds
     // twice, slots outlived the lost-dispatch interval and drain took 7.5 s
     // against 3. So a scenario that failed is run again on both sides,
-    // alternating, and each side is judged by its run with the median drain
-    // time: one stray run on a side no longer decides, a change that is slow
-    // every time still fails.
+    // alternating, and each check is judged on every run (see
+    // `compareScenarioRuns`): a stray slow run on base excuses one on the
+    // candidate, but a candidate run that fails where no base run does still
+    // fails, so a change that collapses only sometimes is not voted away.
     const failed = list.filter((sc) => compareResults(baseResults, candResults).regressions.some((c) => c.scenario === sc.name));
     if (failed.length === 0 || rounds === 0) return report(baseResults, candResults, outOf(opts), differs);
     process.stderr.write(`running again, ${rounds} times on both sides: ${failed.map((sc) => sc.name).join(", ")}\n`);
@@ -232,11 +226,11 @@ function compare(opts: Opts): number {
       allBase.push(...measure(base, failed, `base ${ref}, again (${i}/${rounds})`));
       allCand.push(...measure(ROOT, failed, `candidate, again (${i}/${rounds})`));
     }
-    const pick = (all: SimResult[]) => list.map((sc) => medianRun(all.filter((r) => r.scenario.name === sc.name)));
     const note =
       `Run again on both sides: ${failed.map((sc) => sc.name).join(", ")} (${rounds + 1} runs a side). ` +
-      "Each side is judged by its run with the median drain time; every run is in compare.json (`allBase`, `allCandidate`).";
-    return report(pick(allBase), pick(allCand), outOf(opts), differs, { note, base: allBase, candidate: allCand });
+      "Each check is judged on every run: it fails when more candidate runs fail it than base runs (see the runs table). " +
+      "Every run is in compare.json.";
+    return report(allBase, allCand, outOf(opts), differs, note);
   };
   // This tree against itself: the check that the verdicts are stable. A
   // failure here is noise the thresholds do not absorb.
