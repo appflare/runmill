@@ -46,7 +46,22 @@ type Body = (payload: null, ctx: TaskContext) => unknown;
 
 const PARENT = "run_parent";
 
-function driver(store: MemoStore, body: Body) {
+/**
+ * A binding whose call settles within the turn, as a cache in front of a
+ * database does, or a Durable Object whose answer is already back: no
+ * macrotask goes by.
+ */
+class InstantKv {
+  async get(key: string): Promise<string> {
+    return `value of ${key}`;
+  }
+}
+
+/** What a body is handed as `ctx.env`, through the executor's watched view (see `watchEnv`). */
+const bodyEnv = { RUNMILL: env.RUNMILL, KV: new InstantKv() };
+type BodyEnv = typeof bodyEnv;
+
+function driver(store: MemoStore, body: Body, bindings: unknown = bodyEnv) {
   let clock = 1_000_000;
   let runAttempts = 0;
   /** Payload of each child run, by run id, in creation order. */
@@ -78,8 +93,9 @@ function driver(store: MemoStore, body: Body) {
   }
 
   async function pass(): Promise<ReplayOutcome> {
-    const outcome = await executeReplay<null, undefined>({
+    const outcome = await executeReplay<null, unknown>({
       run: (p, ctx) => body(p, ctx),
+      env: bindings,
       payload: superjson.stringify(null),
       store,
       now: () => clock,
@@ -629,7 +645,8 @@ describe("work outside the engine between calls", () => {
       await batch.outcomes();
       await ctx.stream("log", (async function* () {
         await sleep(2);
-        yield "line";
+        // What the source calls to produce a chunk is the stream's.
+        yield await (ctx.env as BodyEnv).KV.get("line");
       })());
       await d.fire(ctx, "leaf", { pass });
       await ctx.wait.for(100);
@@ -643,31 +660,62 @@ describe("work outside the engine between calls", () => {
 /** What a run that failed says, for the assertions below. */
 const failure = (o: ReplayOutcome) => (o as { error?: { message: string } }).error?.message ?? "";
 
+/** The Durable Object stub of the probe, from the bindings the body was handed. */
+const probe = (ctx: TaskContext) => {
+  const ns = (ctx.env as BodyEnv).RUNMILL;
+  return ns.get(ns.idFromName("sequential-identity-probe"));
+};
+
 /**
  * A call to a Durable Object, made directly in the body rather than in a
- * step. The object answers after a timer of its own, as a call that crosses
- * the network takes time. The executor sees work outside the engine as a
- * macrotask going by (see `opaque` in `executor.ts`), and an object in this
- * isolate that answers at once can beat that macrotask when earlier test
- * files leave other objects busy: a probe measured 112 of 300 such answers
- * ahead of a `setTimeout(0)` set before the call under that load, and none
- * on an idle isolate. That is the limit `executor.ts` documents for work
- * that settles within the turn, not what these tests are about.
+ * step, through the body's own bindings. The object answers after a timer of
+ * its own, as a call that crosses the network takes time.
  */
-const rpc = async (): Promise<void> => {
-  const stub = env.RUNMILL.get(env.RUNMILL.idFromName("sequential-identity-probe"));
-  await runInDurableObject(stub, () => sleep(1));
+const rpc = async (ctx: TaskContext): Promise<void> => {
+  await runInDurableObject(probe(ctx), () => sleep(1));
+};
+
+/**
+ * The same call, answered at once: the object refuses a request that is not
+ * one of the engine's. Before #45 the executor saw work outside the engine
+ * only as a macrotask going by, and an answer like this one beat that
+ * macrotask whenever other objects in the isolate were busy: 112 of 300
+ * calls under the load earlier test files leave (#44), none on an idle
+ * isolate. The call is seen as it is made now (see `outside.ts`).
+ */
+const instantRpc = async (ctx: TaskContext): Promise<void> => {
+  await (await probe(ctx).fetch("https://probe/")).arrayBuffer();
+};
+
+/**
+ * A call started, then awaited after Runmill work (as `wait.createToken`
+ * is): the answer is back by the time the body awaits it, so no macrotask
+ * goes by with nothing in flight, on any isolate. Unseen before #45.
+ */
+const rpcAwaitedLater = async (ctx: TaskContext): Promise<void> => {
+  const answer = probe(ctx).fetch("https://probe/");
+  await engineWorkOf(ctx)!(() => sleep(20));
+  void (await answer).body?.cancel();
 };
 
 describe("a sequential body that awaits work outside a step, then a call whose payload changes", () => {
-  const outside = { timer: () => sleep(1), "Durable Object call": rpc } as const;
-  for (const [what, wait] of Object.entries(outside)) {
+  const outside: Record<string, { wait: (ctx: TaskContext) => Promise<unknown>; named?: string }> = {
+    timer: { wait: () => sleep(1) },
+    "Durable Object call": { wait: rpc, named: "env.RUNMILL.get().fetch" },
+    "Durable Object call answered at once": { wait: instantRpc, named: "env.RUNMILL.get().fetch" },
+    "Durable Object call already answered when awaited": { wait: rpcAwaitedLater, named: "env.RUNMILL.get().fetch" },
+    "binding call that settles within the turn": {
+      wait: (ctx) => (ctx.env as BodyEnv).KV.get("plan"),
+      named: "env.KV.get",
+    },
+  };
+  for (const [what, { wait, named }] of Object.entries(outside)) {
     for (const kind of ["trigger", "triggerAndWait"] as const) {
       it(`${kind} after a ${what}: no second child, and the run fails saying why`, async () => {
         let pass = 0;
         const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
           pass += 1;
-          await wait();
+          await wait(ctx);
           if (kind === "trigger") await d.fire(ctx, "leaf", { pass });
           else await ctx.triggerAndWait("leaf", { pass });
           await ctx.wait.for(100);
@@ -679,6 +727,7 @@ describe("a sequential body that awaits work outside a step, then a call whose p
         const message = failure(end);
         expect(message).toContain(`${kind} of "leaf"`);
         expect(message).toContain("awaited something outside a step");
+        expect(message).toContain(named !== undefined ? `it called ${named} outside a step` : "time went by");
         expect(message).toContain("made it with a different payload");
         expect(message).toContain("step.do");
         expect(message).toContain("idempotencyKey");
@@ -728,25 +777,27 @@ describe("a sequential body that awaits work outside a step, then a call whose p
     }
   }
 
-  it("work the SDK runs as engine work (wait.createToken) keeps the match by order", async () => {
-    let pass = 0;
-    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
-      pass += 1;
-      // What `wait.createToken` does on every pass: sign, and list the token
-      // in the directory over RPC.
-      const url = await engineWorkOf(ctx)!(async () => {
-        await rpc();
-        await sleep(1);
-        return `https://example.test/complete?token=${pass}`;
+  for (const [what, call] of Object.entries({ "a slow": rpc, "an instant": instantRpc })) {
+    it(`work the SDK runs as engine work (wait.createToken), with ${what} binding call in it, keeps the match by order`, async () => {
+      let pass = 0;
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        pass += 1;
+        // What `wait.createToken` does on every pass: sign, and list the
+        // token in the directory over RPC.
+        const url = await engineWorkOf(ctx)!(async () => {
+          await call(ctx);
+          await sleep(1);
+          return `https://example.test/complete?token=${pass}`;
+        });
+        await ctx.triggerAndWait("leaf", { url });
+        await ctx.wait.for(100);
+        return "done";
       });
-      await ctx.triggerAndWait("leaf", { url });
-      await ctx.wait.for(100);
-      return "done";
+      expect((await d.finish()).type).toBe("completed");
+      expect(d.ran()).toEqual([{ url: "https://example.test/complete?token=1" }]);
+      expect(changed(d.warnings).length).toBeGreaterThan(0);
     });
-    expect((await d.finish()).type).toBe("completed");
-    expect(d.ran()).toEqual([{ url: "https://example.test/complete?token=1" }]);
-    expect(changed(d.warnings).length).toBeGreaterThan(0);
-  });
+  }
 
   it("engine work is not on the public context, so a body cannot hide its own I/O with it", async () => {
     let seen: { onType: boolean; inKeys: boolean; reachable: boolean } | undefined;
@@ -773,6 +824,79 @@ describe("a sequential body that awaits work outside a step, then a call whose p
     });
     expect((await d.finish()).type).toBe("completed");
     expect(d.ran()).toEqual([{ x: 1 }, { pass: 1 }, { pass: 2 }, { pass: 3 }]);
+  });
+});
+
+describe("calls through ctx.env that are not the body's work outside the engine", () => {
+  // Each body below reaches its trigger with a payload that changes on every
+  // pass, after a call through its bindings that is not the body's own: the
+  // trigger keeps its child by order, with a warning, and the run completes.
+  // Counted against the body, the same call would fail the run on its first
+  // replay, as above.
+  const shapes: Record<string, (ctx: TaskContext, pass: number) => Promise<unknown>> = {
+    // A new id on every pass, so the step runs for real on the replay pass
+    // that matches the trigger, as a step a deploy adds would.
+    "a Durable Object call in a step that runs on this pass": (ctx, pass) =>
+      ctx.step.do(`read-${pass}`, () => instantRpc(ctx)),
+    "a binding call in a step that runs on this pass": (ctx, pass) =>
+      ctx.step.do(`read-${pass}`, () => (ctx.env as BodyEnv).KV.get("plan")),
+    "a stub and an id made outside a step, with no call through them": async (ctx) => {
+      const stub = probe(ctx);
+      return stub.id.toString();
+    },
+    "a plain variable read from env": async (ctx) =>
+      (ctx.env as { CONFIG: { plans: string[] } }).CONFIG.plans.map((p) => p.toUpperCase()),
+  };
+  for (const [what, shape] of Object.entries(shapes)) {
+    it(`${what}: one child, and the run completes`, async () => {
+      let pass = 0;
+      const d = driver(
+        new MemoryMemoStore(),
+        async (_p, ctx) => {
+          pass += 1;
+          await shape(ctx, pass);
+          await d.fire(ctx, "leaf", { pass });
+          await ctx.wait.for(100);
+          await ctx.wait.for(100);
+          return "done";
+        },
+        { ...bodyEnv, CONFIG: { plans: ["trial", "paid"] } }
+      );
+      const end = await d.finish();
+      expect(failure(end)).toBe("");
+      expect(end.type).toBe("completed");
+      expect(d.ran()).toEqual([{ pass: 1 }]);
+      expect(changed(d.warnings).length).toBeGreaterThan(0);
+    });
+  }
+
+  it("the SDK's enqueue of a trigger, through the body's bindings: the call after it keeps its child", async () => {
+    // A deploy adds a trigger ahead of the recorded one. Starting its child
+    // calls a Durable Object through `ctx.env`, as the SDK's enqueue does
+    // through the Runmill binding; that is the engine's work.
+    let pass = 0;
+    let deployed = false;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      if (deployed) {
+        await ctx.recordTrigger!("other", { payload: superjson.stringify({ x: 1 }) }, async (childKey) => {
+          await instantRpc(ctx);
+          const runId = (await deriveTriggeredRunId(PARENT, "other", childKey)) as RunId;
+          d.children.set(runId, { x: 1 });
+          return { runId, deduplicated: false };
+        });
+      }
+      await d.fire(ctx, "leaf", { pass });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(end.type).toBe("completed");
+    expect(d.ran()).toEqual([{ pass: 1 }, { x: 1 }]);
   });
 });
 
@@ -862,7 +986,7 @@ describe("a recorded call that finds its child taken by order", () => {
 describe("what counts as evidence that a call after work outside a step was made differently", () => {
   it("a body retry that asks for a different child starts it, and the run completes", async () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
-      await rpc(); // a config read outside a step
+      await rpc(ctx); // a config read outside a step
       const r = (await ctx.triggerAndWait("work", { id: 7, attempt: ctx.run.attempt })) as { ok: boolean };
       if (!r.ok || ctx.run.attempt === 1) throw new Error("child failed");
       return "done";

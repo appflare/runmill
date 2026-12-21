@@ -13,6 +13,7 @@ import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
 import { deserializeError, serializeError, thrownText, withoutDetail } from "../serialize";
 import { byteLength } from "../storage/spill";
+import { watchEnv, type OutsideCall } from "./outside";
 import { assertTokenId } from "../keys";
 import {
   decodeBatchOutcome,
@@ -176,11 +177,31 @@ export function markConcurrentOf(ctx: TaskContext): (() => void) | undefined {
 }
 
 /**
- * `ctx` without its `EngineWork`, for the context a step body runs with:
- * inside a step everything is already the step's work.
+ * Where a run body's context carries its `OutsideCall`, the same way as its
+ * `EngineWork`: a registered symbol, enumerable so a scoped context keeps
+ * it, and off the `TaskContext` type.
+ */
+const OUTSIDE_CALL = Symbol.for("runmill.outsideCall");
+
+/**
+ * How code that knows it runs in a run body reports a call it saw the body
+ * start outside the engine, for the pass `ctx` belongs to: the SDK's watched
+ * `fetch` (see `watchFetch`) reads the context of the calling code and
+ * reports here. The pass decides whether the call counts (see `outsideCall`
+ * in `executeReplay`). Undefined for a context that is not a run body's, and
+ * for a step body's (see `withoutEngineWork`).
+ */
+export function outsideCallOf(ctx: TaskContext): OutsideCall | undefined {
+  return (ctx as { [OUTSIDE_CALL]?: OutsideCall })[OUTSIDE_CALL];
+}
+
+/**
+ * `ctx` without its `EngineWork` or its `OutsideCall`, for the context a
+ * step body runs with: inside a step everything is already the step's work,
+ * including I/O it leaves running after it returns.
  */
 export function withoutEngineWork<C extends TaskContext>(ctx: C): C {
-  return { ...ctx, [ENGINE_WORK]: undefined };
+  return { ...ctx, [ENGINE_WORK]: undefined, [OUTSIDE_CALL]: undefined };
 }
 
 /**
@@ -337,15 +358,32 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   /** Operations the body has started this pass, counted as it starts them. */
   let calls = 0;
   /**
-   * True from the first operation the body started after waiting on
-   * something other than the engine: a macrotask went by while nothing the
-   * engine tracks was in flight, so the body was awaiting a `fetch`, a timer
-   * or other work outside a step. Branches that race on such work can reach
-   * their calls in another order on another pass with no two operations
-   * ever in flight together, so from here on order is not an identity
-   * either (see `matchByOrder`). It stays set, like `concurrent`.
+   * True once the body has waited on, or started, work outside the engine.
+   * Seen two ways:
+   *
+   * - The body started a call through a binding of `ctx.env` that returned
+   *   a promise, or called the global `fetch`, while no step and no engine
+   *   work was running (see `outsideCall` and `outside.ts`). That is seen as
+   *   the call is made, however fast it settles.
+   * - The fallback, for I/O nothing wraps (a socket, a client holding a
+   *   binding from outside `ctx.env`) and for timers: the first operation
+   *   the body starts after a macrotask went by while nothing the engine
+   *   tracks was in flight.
+   *
+   * Branches that race on such work can reach their calls in another order
+   * on another pass with no two operations ever in flight together, so from
+   * here on order is not an identity either (see `matchByOrder`). It stays
+   * set, like `concurrent`.
    */
   let opaque = false;
+  /** The call that set `opaque`, when one did, for the message of `outsideError`. */
+  let opaqueBy: string | undefined;
+  /**
+   * Engine work in flight that runs code of the SDK's in the body's context
+   * (see `engineScoped`): calls it makes through the body's bindings are
+   * the engine's, not the body's. A step's are covered by `executing`.
+   */
+  let engineActive = 0;
   /** Macrotasks seen go by, and the count when the body last had nothing in flight. */
   let turns = 0;
   let idleSince = 0;
@@ -439,6 +477,37 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   /** Whether order may still identify a call: see `concurrent` and `opaque`. */
   const inOrder = () => !concurrent && !opaque;
+
+  /**
+   * The body started `what`, a call outside the engine (see `outside.ts`).
+   * It counts unless a step is executing or engine work is in flight, whose
+   * calls these are taken to be, or the pass is over. Attributing calls to
+   * whatever engine work is running can only miss a call a branch of the
+   * body makes beside it, which the macrotask fallback may still see; it
+   * never counts a step's own call against the body.
+   */
+  function outsideCall(what: string): void {
+    if (opaque || closed || done || executing !== null || engineActive > 0) return;
+    opaque = true;
+    opaqueBy = what;
+  }
+
+  /** Run `work` as engine work: see `engineActive`. Counted until its promise settles. */
+  function engineScoped<T>(work: () => Promise<T>): Promise<T> {
+    engineActive += 1;
+    let p: Promise<T>;
+    try {
+      p = work();
+    } catch (err) {
+      engineActive -= 1;
+      return Promise.reject(err);
+    }
+    const end = () => {
+      engineActive -= 1;
+    };
+    p.then(end, end);
+    return p;
+  }
 
   /**
    * The body has nothing in flight. Count the next macrotask, so the next
@@ -1258,7 +1327,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       // flight like any operation, and is not work outside the engine.
       outcomes: (query = {}) => {
         beginCall();
-        return track(readOutcomes(batchId, query));
+        return track(engineScoped(() => readOutcomes(batchId, query)));
       },
     };
   }
@@ -1361,9 +1430,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * `outstanding`). Three more conditions make that enough:
    *
    * - The body has not waited on work outside the engine either (`opaque`):
-   *   no macrotask went by while nothing was in flight. A branch awaiting a
+   *   it started no call through `ctx.env` or `fetch` outside a step, and no
+   *   macrotask went by while nothing was in flight. A branch awaiting a
    *   `fetch` before its call is concurrency the engine cannot see as two
-   *   operations at once, but it can see the time pass.
+   *   operations at once, but it can see the call start.
    *
    * - Only an entry recorded while its own pass was still sequential has an
    *   order to match (`order` in its result). An entry concurrent code made
@@ -1377,19 +1447,25 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * Why this is sound: concurrency made of engine operations (a `Promise.all`
    * over steps, waits and calls) shows itself as two operations in flight
    * before any branch gets an answer, on a live pass and on a replay alike,
-   * and branches that differ by work outside the engine show a macrotask
-   * going by first. So rule 3 only applies to code that reaches its calls
-   * one after another, in the same order on every pass, where a call's place
+   * and branches that differ by work outside the engine show that work
+   * starting first (or, for work nothing wraps, a macrotask going by). So
+   * rule 3 only applies to code that reaches its calls one after another,
+   * in the same order on every pass, where a call's place
    * among the calls of its kind is as good a name as a step's id and count.
    * Inside concurrent code order is not an identity, and only a key or an
    * exact payload matches. A step's own calls never match by order (see
    * `stepTriggers`).
    *
-   * Its limits. Work outside the engine is seen as a macrotask going by, so
-   * a race on work that settles within the turn (a chain of microtasks, a
-   * cache already warm) is not, and can reach calls in another order on
-   * another pass; such a body already breaks the rule that a body is
-   * deterministic and does its I/O in steps. The other way round, any wait
+   * Its limits. Work outside the engine is seen where it starts when it
+   * goes through `ctx.env` or the global `fetch` (see `outside.ts`), and
+   * otherwise only as a macrotask going by. So a race on work that settles
+   * within the turn and goes through neither (a chain of microtasks, a cache
+   * already warm, a socket or a client built from a binding outside
+   * `ctx.env` that answers at once) is not seen, and can reach calls in
+   * another order on another pass; such a body already breaks the rule that
+   * a body is deterministic and does its I/O in steps. A call made beside a
+   * running step or engine work is taken to be theirs, and is seen only by
+   * the fallback. The other way round, any wait
    * outside the engine turns rule 3 off for the rest of the pass, a
    * sequential body's too: a call after it that would start a new child
    * fails the run (the second case above) where this code and attempt
@@ -1713,10 +1789,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    */
   function outsideError(call: SpawnCall): EngineError {
     const t = terms(call);
+    const seen =
+      opaqueBy !== undefined
+        ? `it called ${opaqueBy} outside a step`
+        : `time went by with no step or Runmill call in flight, as for a timer, or I/O through something ` +
+          `other than ctx.env or the global fetch`;
     return new EngineError(
       `${call.label} matched no ${t.what} an earlier pass started, and the ${t.what} an earlier pass ` +
         `started for ${t.aCall} is still unclaimed on this pass, which awaited something outside a ` +
-        `step (a fetch, a timer, a Durable Object or database call) before this call. So this pass ` +
+        `step before this call (${seen}). So this pass ` +
         `made a call the earlier pass did not make at this point, or made it with ${t.aDifferent}: ` +
         `something read or awaited outside a step came out differently or finished in another ` +
         `order, or a value computed in the body (a time, a random value) changed, for example one ` +
@@ -1851,7 +1932,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       missed.push({ scope, key, call });
       const createdAt = now();
       const position = seq;
-      const started = start(childKey).then((child) => {
+      // The SDK's enqueue is the engine's work, whatever bindings it uses.
+      const started = engineScoped(() => start(childKey)).then((child) => {
         if (!closed && !done) {
           persist({
             key,
@@ -2036,7 +2118,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       until: (date: Date, sleepOpts?: SleepOptions) => parkSleep(sleepId(sleepOpts, "wait.until"), () => date.getTime()),
       forToken: forToken as TaskContext["wait"]["forToken"],
     },
-    env: opts.env as Env,
+    // Calls through its bindings report themselves (see `outside.ts`).
+    env: watchEnv(opts.env, outsideCall) as Env,
     run: {
       id: info?.id ?? "local",
       taskId: info?.taskId ?? "unknown",
@@ -2057,10 +2140,12 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     signal: opts.signal,
     metadata: metadataApi,
     // Consuming the source is engine work the body awaits, like an
-    // operation: it counts as in flight (see `opaque`).
+    // operation: it counts as in flight (see `opaque`), and what the source
+    // calls to produce its chunks is the stream's (see `engineScoped`), as
+    // it was when only time passing was seen.
     stream: ((name: string, source: unknown) => {
       beginCall();
-      return track(streamTo(name, source));
+      return track(engineScoped(() => streamTo(name, source)));
     }) as TaskContext["stream"],
     triggerAndWait: triggerAndWait as TaskContext["triggerAndWait"],
     batchTriggerAndWait: batchTriggerAndWait as TaskContext["batchTriggerAndWait"],
@@ -2072,9 +2157,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   const engineWork: EngineWork = <T>(work: () => Promise<T>): Promise<T> => {
     if (closed || done) return work();
     beginCall();
-    return track(Promise.resolve().then(work));
+    return track(engineScoped(() => Promise.resolve().then(work)));
   };
   (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK] = engineWork;
+  (ctx as { [OUTSIDE_CALL]?: OutsideCall })[OUTSIDE_CALL] = outsideCall;
   if (opts.link) (ctx as { [ENGINE_LINK]?: EngineLink })[ENGINE_LINK] = opts.link;
   (ctx as { [PASS_END]?: AbortSignal })[PASS_END] = passEnd.signal;
   (ctx as { [PASS_CONCURRENT]?: () => void })[PASS_CONCURRENT] = () => {

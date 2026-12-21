@@ -133,10 +133,19 @@ export {
   passEndOf,
   markConcurrentOf,
   withoutEngineWork,
+  outsideCallOf,
   type EngineWork,
   batchIdentity,
   spawnMemoKey,
 } from "./replay/executor";
+export {
+  watchEnv,
+  watchFetch,
+  unwatchedFetch,
+  unwrapBinding,
+  type OutsideCall,
+  type OutsideResolver,
+} from "./replay/outside";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {
   batchDirectoryRow,
