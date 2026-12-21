@@ -838,6 +838,36 @@ export const fxGatedStream = Runmill.task({
   }),
 });
 
+/** Set by a test: called when a `fx-once` attempt in `hold` mode reaches its hold, which never ends. */
+export const onceHold: { reached: (() => void) | undefined } = { reached: undefined };
+
+/**
+ * A `once` step. `hold` stops inside the effect for good, so a test can cut
+ * the pass off there; `fail-first` fails the first attempt; `timeout` runs
+ * past the step's timeout. A `StepOutcomeUnknown` is the output.
+ */
+export const fxOnce = Runmill.task({
+  id: "fx-once",
+  retry: { maxAttempts: 2, minDelay: "10ms" },
+  run: Effect.fn("fx-once")(function* (payload: { key: string; mode: "hold" | "fail-first" | "timeout" }) {
+    return yield* Runmill.step(
+      "refund",
+      ({ attempt }) =>
+        Effect.gen(function* () {
+          fx.push(`${payload.key}:attempts`, attempt);
+          if (payload.mode === "fail-first" && attempt === 1) return yield* Effect.die(new Error("declined"));
+          if (payload.mode === "hold") {
+            onceHold.reached?.();
+            return yield* Effect.never;
+          }
+          if (payload.mode === "timeout") yield* Effect.sleep("2 seconds");
+          return `refunded:${attempt}`;
+        }),
+      { once: true, timeout: payload.mode === "timeout" ? "20 millis" : undefined }
+    ).pipe(Effect.catchTag("StepOutcomeUnknown", (e) => Effect.succeed(`unknown:${e.stepId}:${e.attempt}`)));
+  }),
+});
+
 /** The Effect fixtures the test app serves. */
 export const effectAppTasks = Runmill.provide([fxAppCharge, fxAppApproval]);
 
@@ -875,6 +905,7 @@ export const effectTasks = [
       fxSameIdLate,
       fxBareSleeps,
       fxGatedStream,
+      fxOnce,
     ],
     CounterLive
   ),

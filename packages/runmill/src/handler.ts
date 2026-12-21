@@ -52,8 +52,10 @@ import {
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
   validateRunLabels,
+  isStepStart,
   type AppManifest,
   type BatchMemberSpec,
+  type MemoEntry,
 } from "@runmill/engine";
 import {
   appTaskHandle,
@@ -1324,13 +1326,19 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Pass routes: what an app pass needs an answer for, authenticated by
     // the per-pass ticket the engine issued. A ticket from a pass the engine
     // has replaced is refused with 409, which tells the app to stop.
-    if ((m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/(children|batches)$/.exec(rest)) && req.method === "POST") {
+    if ((m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/(children|batches|starts)$/.exec(rest)) && req.method === "POST") {
       const runId = decodeURIComponent(m[1]!);
       const pass = Number(m[2]);
       const ticket = req.headers.get(HEADERS.ticket);
       if (!ticket) return json({ error: "missing pass ticket" }, 401);
       if (!isRunId(runId)) return json({ error: "run not found" }, 404);
-      let body: { items?: unknown[]; batchId?: string; members?: BatchMemberSpec[]; waitToken?: string };
+      let body: {
+        items?: unknown[];
+        batchId?: string;
+        members?: BatchMemberSpec[];
+        waitToken?: string;
+        entry?: MemoEntry;
+      };
       try {
         body = JSON.parse(await req.text());
       } catch {
@@ -1338,6 +1346,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
       const stub = ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as {
         passSpawnChildren(args: { pass: number; ticket: string; items: unknown[] }): Promise<void>;
+        passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void>;
         passCreateBatch(args: {
           pass: number;
           ticket: string;
@@ -1349,6 +1358,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       try {
         if (m[3] === "children") {
           await retryDOCall(() => stub.passSpawnChildren({ pass, ticket, items: body.items ?? [] }));
+        } else if (m[3] === "starts") {
+          const entry = body.entry;
+          if (!isStepStart(entry)) return json({ error: "malformed step start" }, 400);
+          await retryDOCall(() => stub.passStartStep({ pass, ticket, entry }));
         } else {
           if (!isBatchId(body.batchId ?? "")) return json({ error: "malformed batch id" }, 400);
           await retryDOCall(() =>
@@ -1364,7 +1377,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json({ ok: true });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (message.includes("stale pass ticket")) return json({ error: message }, 409);
+        // A start another runner of the same pass took (see `passStartStep`)
+        // is refused the way a stale ticket is: the app stops.
+        if (message.includes("stale pass ticket") || message.includes("step start refused")) {
+          return json({ error: message }, 409);
+        }
         throw err;
       }
     }

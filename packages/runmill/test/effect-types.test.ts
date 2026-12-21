@@ -31,6 +31,13 @@ describe("runmill/effect types", () => {
       Effect.Effect<number, Runmill.StepFailed, Runmill.CurrentRun>
     >();
     expectTypeOf(Runmill.sleep("1 minute")).toEqualTypeOf<Effect.Effect<void, never, Runmill.CurrentRun>>();
+    // Only a `once` step can fail with StepOutcomeUnknown.
+    expectTypeOf(Runmill.step("s", Effect.succeed(1), { once: true })).toEqualTypeOf<
+      Effect.Effect<number, Runmill.StepFailed | Runmill.StepOutcomeUnknown, Runmill.CurrentRun>
+    >();
+    expectTypeOf(Runmill.step("s", Effect.succeed(1), { once: false })).toEqualTypeOf<
+      Effect.Effect<number, Runmill.StepFailed, Runmill.CurrentRun>
+    >();
     // Outside a body there is no CurrentRun to run it with.
     // Never called: only its type matters.
     void (() =>

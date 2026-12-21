@@ -107,14 +107,16 @@ Runmill.step(id, effect, options?)
 A step runs its effect, stores the result, and hands the stored result to
 every later pass. Put every side effect of a task in one: anything else
 between steps runs again on every pass. A pass cut off before the result is
-stored runs the effect again (see
+stored runs the effect again, unless the step is `once` (see
+[At most once](#at-most-once) and
 [A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)).
 `effect` can also be a function of the attempt, `({ attempt }) => Effect`.
 
 | Option | Meaning |
 | --- | --- |
 | `retry` | The step's retry budget, over the task's. Every failed attempt counts, a typed failure or a defect. `while` and `until` judge a typed failure: one they refuse is not retried. `delay` sets when one is retried. |
-| `timeout` | Time each attempt may take. An attempt that runs longer is interrupted and counts as a failed attempt. |
+| `timeout` | Time each attempt may take. An attempt that runs longer is interrupted and counts as a failed attempt. On a `once` step it fails the step with `StepOutcomeUnknown` instead, and is not retried. |
+| `once` | Run each attempt at most once (see [At most once](#at-most-once)). Adds `StepOutcomeUnknown` to the step's error channel. |
 | `success` | Schema of the result. The step stores it through `Schema.toCodecJson`, so a `Schema.Class` instance, an `Option`, or a `DateTime` comes back as itself. |
 | `error` | Schema of the typed failure, used to store it when the step is exhausted and restore it on every later pass. |
 
@@ -166,6 +168,44 @@ as an uncaught `StepError` does in core code: replay would hand back the same
 stored failure. The one exception is a restored failure that is a primitive (a
 string, a number), which fails the body as a typed failure and is retried under
 the task's budget.
+
+### At most once
+
+With `once: true`, Runmill stores that an attempt started before the effect
+runs, and the effect starts only once that write is durable. A pass that finds
+an attempt started with no outcome stored (the pass running it was cut off)
+does not run the effect again: the step fails with `StepOutcomeUnknown`, which
+carries `stepId` and `attempt`, on that pass and on every later one. So does an
+attempt that ran past the step's `timeout`: it was interrupted without saying
+whether it took effect. An attempt whose effect failed is stored as usual, so
+`retry` may run the next attempt; an outcome-unknown attempt is never retried.
+
+```ts
+export const refund = Runmill.task({
+  id: "refund",
+  run: Effect.fn("refund")(function* (payload: { orderId: string; amount: number }) {
+    const psp = yield* Psp;
+    return yield* Runmill.step("refund", psp.refund(payload.orderId, payload.amount), {
+      once: true,
+      retry: { maxAttempts: 1 },
+      timeout: "30 seconds",
+    }).pipe(
+      // It may or may not have gone through: find out before acting.
+      Effect.catchTag("StepOutcomeUnknown", (e) => Runmill.step("flag", flagForReview(payload.orderId, e.attempt)))
+    );
+  }),
+});
+```
+
+Left uncaught, `StepOutcomeUnknown` fails the run without a body retry, as
+an exhausted step does. A `once` step covers its own attempts only: a new
+step call is a new step, so `Effect.retry(Runmill.step("refund", ..., { once:
+true }))`, or a `catchTag` that calls `Runmill.step("refund", ...)` again,
+runs the effect again, as do renaming the step id in a deploy and replaying
+the run from the dashboard. Put retries in the step's own `retry`. The rules,
+the cost (one more storage write per attempt, waited for before the effect
+runs), and the edge cases are the core step's: see
+[At most once: `once`](/docs/concepts/steps-and-waits#at-most-once-once).
 
 Inside a step's effect, `step`, the waits, `triggerAndWait`, and
 `batch.triggerAndWait` die at once: a step runs to completion before anything
@@ -1099,7 +1139,8 @@ const charged = yield* Runmill.step("charge", charge(payload.orderId), {
   without spending the budget. `maxAttempts: 1` does not make a step
   at-most-once: make its side effect safe to repeat, as
   [A step runs at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)
-  shows.
+  shows, or give the step `once: true`, which fails a cut-off attempt with
+  `StepOutcomeUnknown` and never retries it (see [At most once](#at-most-once)).
 - Each function is asked once per failed attempt, on the pass that saw the
   failure. What it decided, including when the next attempt runs, is stored,
   so a replay never asks again, and each must be synchronous. One that

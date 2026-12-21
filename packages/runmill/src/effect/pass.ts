@@ -39,7 +39,8 @@ export const passScheduler = (): Scheduler.Scheduler => new Scheduler.MixedSched
 /**
  * The engine error a failure stands for, when it stands for one: a restored
  * step failure or `StepFailed` maps to the `StepError` the engine threw, a
- * `WaitTimeout` to the `WaitpointTimeoutError`. An uncaught one is thrown as
+ * `StepOutcomeUnknown` to the engine's own, a `WaitTimeout` to the
+ * `WaitpointTimeoutError`. An uncaught one is thrown as
  * that error, so the engine fails the run the way it does for core code,
  * without a body retry.
  */

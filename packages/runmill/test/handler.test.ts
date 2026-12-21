@@ -7,6 +7,7 @@ import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
   ENGINE_FORMAT_VERSION,
+  HEADERS,
   isBatchId,
   newBatchId,
   newRunId,
@@ -769,6 +770,18 @@ describe("batches over HTTP", () => {
   it("rejects a malformed batch id rather than reading it as an empty batch", async () => {
     expect((await api("/api/runs?batch=bat_nope&since=1h")).status).toBe(400);
     expect((await api("/api/batches/bat_nope")).status).toBe(400);
+  });
+
+  it("answers 400 for a once step's start that is not a pending step entry", async () => {
+    const start = (entry: unknown) =>
+      api(`/api/runs/${newRunId()}/passes/1/starts`, {
+        method: "POST",
+        headers: { [HEADERS.ticket]: "tkt", "content-type": "application/json" },
+        body: JSON.stringify({ entry }),
+      });
+    expect((await start(undefined)).status).toBe(400);
+    expect((await start({ kind: "step", status: "pending", key: "k#0", id: "charge", attempts: 1 })).status).toBe(400);
+    expect((await start({ kind: "step", status: "completed", key: "k#0", id: "charge", attempts: 1, startedAt: 1 })).status).toBe(400);
   });
 
   it("answers 404 for an id no object, row, or member run carries", async () => {

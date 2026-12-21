@@ -13,6 +13,7 @@ export {
   REPLAY_PAYLOAD_UNAVAILABLE_CODE,
   ReplayPayloadUnavailableError,
   StepError,
+  StepOutcomeUnknown,
   WaitpointTimeoutError,
 } from "./errors";
 export {
@@ -459,6 +460,7 @@ export {
   type RunnerMessage,
 } from "./protocol";
 export {
+  isStepStart,
   passHoldOf,
   runPass,
   type PassHost,
