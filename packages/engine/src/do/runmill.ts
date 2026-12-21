@@ -13878,11 +13878,10 @@ export function defineRunmill<Env = unknown>(
       if (!this.#named()) return false;
       this.#assertRole("schedule", "retireSchedule");
       const prev = this.#loadScheduleSpec();
-      if (prev === undefined || prev.id !== undefined) return false;
-      // Retired already, yet the hub still lists it, so the lease removal
-      // that tells the hub it was retired never landed: send it again.
-      if (!prev.active && prev.removedAt !== undefined) await this.#dropHubLease(retiredRecord(prev));
-      if (!prev.active) return false;
+      // Retired already: if the lease removal that told the hub never landed,
+      // the hub's sweep kicks the schedule once the lease runs out, and
+      // records the retirement from its answer (`#recordKick`).
+      if (prev === undefined || prev.id !== undefined || !prev.active) return false;
       const spec: ScheduleSpec = { ...prev, active: false, removedAt: this.#now() };
       await this.#commitSchedule(() => {
         this.#setMeta("schedule_spec", JSON.stringify(spec));
@@ -15360,7 +15359,19 @@ export function defineRunmill<Env = unknown>(
         // Paused, deleted, or never configured here: nothing to watch. A
         // pause or delete whose own removal of this row did not land ends
         // here, rather than being kicked and reported on every sweep.
-        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version = ?`, key, row.version);
+        const dropped =
+          this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version = ?`, key, row.version)
+            .rowsWritten > 0;
+        // So does a retire's: the hub remembers the retirement from the answer.
+        if (dropped && kick.id === undefined && kick.removedAt !== undefined && kick.taskId !== undefined) {
+          this.#rememberRetired(key, {
+            taskId: kick.taskId,
+            cron: kick.cron,
+            everyMs: kick.everyMs,
+            timezone: kick.timezone,
+            removedAt: kick.removedAt,
+          });
+        }
       } else {
         this.#sql.exec(
           `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ? AND version = ?`,
@@ -15498,9 +15509,28 @@ export function defineRunmill<Env = unknown>(
         args.key,
         args.version
       );
-      if (args.removed === undefined || this.#hasScheduleLease(args.key)) return;
-      const kept = this.#retiredSchedules().filter((r) => r.key !== args.key);
-      kept.push({ ...args.removed, key: args.key });
+      // A newer registration stayed: the schedule holds a lease again, and
+      // this removal, retire or not, is older than what the hub knows.
+      if (this.#hasScheduleLease(args.key)) return;
+      if (args.removed !== undefined) {
+        this.#rememberRetired(args.key, args.removed);
+        return;
+      }
+      // Paused, disabled or deleted after being added back: whatever an
+      // earlier retirement left is stale. Only these removals read the
+      // record; lease renewals never do.
+      const all = this.#retiredSchedules();
+      const kept = all.filter((r) => r.key !== args.key);
+      if (kept.length !== all.length) this.#setMeta("schedules_retired", JSON.stringify(kept));
+    }
+
+    /**
+     * Remember that a reconcile retired `key` (`listRetiredSchedules`): the
+     * `RETIRED_SCHEDULES_MAX` most recent retirements, newest first.
+     */
+    #rememberRetired(key: string, removed: Omit<RetiredSchedule, "key">): void {
+      const kept = this.#retiredSchedules().filter((r) => r.key !== key);
+      kept.push({ ...removed, key });
       kept.sort((a, b) => b.removedAt - a.removedAt);
       this.#setMeta("schedules_retired", JSON.stringify(kept.slice(0, RETIRED_SCHEDULES_MAX)));
     }
@@ -15517,7 +15547,17 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       if (!this.#named()) return [];
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      return this.#retiredSchedules().filter((r) => !this.#hasScheduleLease(r.key));
+      // One query, rather than a registry read per remembered schedule. The
+      // array is kept newest first, and `json_each` keeps its order.
+      return this.#sql
+        .exec(
+          `SELECT r.value AS v FROM _rm_meta m, json_each(m.value) r
+           WHERE m.key = 'schedules_retired'
+             AND json_extract(r.value, '$.key') NOT IN (SELECT key FROM schedule_registry)
+           ORDER BY r.key`
+        )
+        .toArray()
+        .map((row) => JSON.parse(String((row as Record<string, unknown>).v)) as RetiredSchedule);
     }
 
     #retiredSchedules(): RetiredSchedule[] {
