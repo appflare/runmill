@@ -195,9 +195,19 @@ run: async (payload: { orderId: string; amount: number }, { step }) => {
   that write commits. A pass in the Worker waits for its storage to commit.
   An app pass (`runmill/next`, `runmill/node`'s `serve` and `connect`) sends
   the start to the engine and waits for its answer, one request per attempt.
-  If that request fails, the callback does not run, the pass ends, and the
-  next pass tries the same attempt again; the failed request spends no
-  attempt. Steps without `once` pay nothing.
+  If that request fails, the callback does not run and the pass ends. The
+  failed request spends no attempt, but what the next pass does depends on
+  whether the engine stored the start. If it did not, the next pass makes
+  the same attempt again. If it did and only its answer was lost, or it
+  answered `409` because another runner handed the same pass started the
+  step first, the next pass finds a start with no outcome and fails the step
+  with `StepOutcomeUnknown`, though this pass never ran the callback. If the
+  engine itself refuses the request for good (a `4xx` with the engine's JSON
+  error other than `408`, `409` or `429`, such as an engine too old to have
+  the route), the run fails with that error and the callback never runs; a
+  `4xx` from something in front of the engine, such as a WAF or Cloudflare
+  Access, ends the pass like a `5xx`. Upgrade the engine before the app.
+  Steps without `once` pay nothing.
 - **Await it before you park.** A step whose callback is still running when
   another branch of the body ends the pass (a wait in a `Promise.all`
   parks the run) loses its result, as any step does. A `once` step then

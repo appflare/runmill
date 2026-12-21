@@ -23,9 +23,18 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `StepOutcomeUnknown`, which an attempt past its `timeout` also fails with.
   It costs one more storage write per attempt, and in an app pass one
   request to the engine (`POST /api/runs/:id/passes/:pass/starts`) before
-  the callback runs; if that request fails, `fn` does not run and the next
-  pass tries the attempt again without spending it. Steps without `once`
-  cost what they did. **Rolling back** to an engine without this change
+  the callback runs. If that request fails, `fn` does not run, the pass
+  ends and no attempt is spent; the next pass makes the attempt again, or,
+  if the engine stored the start and its answer was lost (or it answered
+  `409` because another runner of the same pass started the step first),
+  throws `StepOutcomeUnknown`. A `4xx` with the engine's JSON error other
+  than `408`, `409` or `429` (an engine without the route, a key it does not
+  take) fails the run instead; a `4xx` from something in front of the engine
+  (a WAF, Cloudflare Access) ends the pass like a `5xx`.
+  Each app pass sends a random start id with its starts, so two runners
+  handed the same pass are told apart even when they compute the same start
+  time. A connected runner ignores an assignment for a pass it is already
+  running. Steps without `once` cost what they did. **Rolling back** to an engine without this change
   loses the stored starts' meaning: a `once` step cut off before the
   rollback runs `fn` again on the next pass.
 
@@ -170,6 +179,15 @@ dashboard would notice. Internal fixes that change no answer are left out.
   tracked run reads as `"queued"` until it starts. `settle()` and
   `refresh()` now fail on any other error from that read, where they used
   to swallow it.
+- **`settle()` and `advance()` in `runmill/test` ask only the queue shards
+  that hold work.** They used to call every shard of every registered task's
+  queue in the test engine's environment, nearly all of them never
+  contacted. Each call instantiated a Durable Object, and each one held a
+  SQLite connection. workerd caps SQLite's memory at 512 MiB per process,
+  so a suite that makes an engine per test in one workerd could fail with
+  `SQLITE_NOMEM` once it registered enough tasks. They now ask the shards
+  the engine's own triggers reached and the ones the environment's queue
+  directory lists.
 
 ### Dashboard
 
@@ -199,6 +217,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `private, no-cache`.
 - A `401` no longer sets every poller on the page refetching in a loop while
   the key prompt is open.
+- **The Schedules page shows schedules removed from the code.** A schedule a
+  reconcile deactivated because the code no longer defines it used to vanish
+  from the list. It now sits in a collapsed **Removed** group below the list
+  with its id, task, last recurrence and when it was removed. The first page
+  of `GET /api/schedules` carries them in a new `removed` array, rows with
+  `removedAt`. The alert hub remembers the 100 most recent, in at most
+  64 KiB; one the code defines again leaves the group. Schedules retired before this release are
+  not in it.
 
 ## 0.1.0-alpha.1
 

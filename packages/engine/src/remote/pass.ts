@@ -24,7 +24,8 @@ import { appCodeVersion } from "../version";
 
 /**
  * Whether `entry` is what an app pass sends as a `once` step's start: a
- * pending step entry, with its attempt and start time. Checked by the route
+ * pending step entry, with its attempt and start time, and the id of the
+ * pass that made it (absent from an SDK older than it). Checked by the route
  * the app calls and by the run object.
  */
 export function isStepStart(entry: unknown): entry is MemoEntry & { startedAt: number } {
@@ -37,7 +38,8 @@ export function isStepStart(entry: unknown): entry is MemoEntry & { startedAt: n
     typeof e.id === "string" &&
     Number.isInteger(e.attempts) &&
     e.attempts! >= 1 &&
-    typeof e.startedAt === "number"
+    typeof e.startedAt === "number" &&
+    (e.startId === undefined || (typeof e.startId === "string" && e.startId.length > 0 && e.startId.length <= 64))
   );
 }
 
@@ -309,6 +311,9 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
           }
           return "run";
         },
+        // Tells this pass's starts from another runner's of the same pass,
+        // which can carry the same start time (see `passStartStep`).
+        startId: crypto.randomUUID(),
         commitStart:
           opts.host?.commitStart ??
           (() => Promise.reject(new EngineError("this app's host cannot store a step's start, so a once step cannot run"))),

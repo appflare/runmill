@@ -16,6 +16,8 @@ import {
   DEFAULT_INDEX_BUCKET_MS,
   parseDuration,
   queryRuns,
+  queueDirDOName,
+  queueDOName,
   queueShardDOName,
   retryDOCall,
   runDOName,
@@ -30,7 +32,6 @@ import {
   type RunStatus,
 } from "@runmill/engine";
 import { sdkConfig } from "../config";
-import { allRegisteredTasks } from "../registry";
 import {
   allRegisteredSchedules,
   reconcileScheduleSet,
@@ -52,6 +53,9 @@ interface ClockStub {
 }
 interface QueueStub extends ClockStub {
   stats(): Promise<QueueStats>;
+}
+interface QueueDirStub {
+  queueDirList(args: { env: string }): Promise<string[]>;
 }
 interface RunStub extends ClockStub {
   /** The run's snapshot, or `undefined` while it is delayed or queued and has no object yet. */
@@ -256,21 +260,27 @@ export class TestEngine {
   }
 
   /**
-   * Durable Object names of every queue shard this engine can dispatch
-   * through. A queue known only from a task definition takes its shard count
-   * from that task's own queue handle.
+   * Durable Object names of every queue shard holding work for this engine:
+   * the shards its own triggers reached, and the shards the environment's
+   * queue directory lists. A shard joins the directory on its first dispatch,
+   * before it admits anything and before the enqueue that reached it returns,
+   * so a shard a run reached is listed by the time that run's trigger
+   * returns.
+   *
+   * Not every shard of every registered queue: a shard never contacted
+   * answers nothing, but asking it instantiates its object, and every object
+   * holds a SQLite connection. workerd caps SQLite's heap per process (512
+   * MiB), so a suite that makes a fresh engine per test on one workerd ran
+   * out of it (`SQLITE_NOMEM`) with one connection per registered shard per
+   * test.
    */
-  #queueDONames(): string[] {
-    const names: string[] = [];
-    for (const t of allRegisteredTasks()) {
-      const queue = queueNameOf(t.def.queue, t.id);
-      const shards = queueShardsOf(queue, t.def.queue);
-      for (let shard = 0; shard < shards; shard++) {
-        const name = queueShardDOName(this.doEnv, queue, shard);
-        if (!names.includes(name)) names.push(name);
-      }
-    }
-    return names;
+  async #queueDONames(): Promise<string[]> {
+    const listed = await retryDOCall(() =>
+      this.#stub<QueueDirStub>(queueDirDOName(this.doEnv)).queueDirList({ env: this.doEnv })
+    );
+    const names = new Set(this.#used);
+    for (const key of listed) names.add(queueDOName(this.doEnv, key));
+    return [...names];
   }
 
   /**
@@ -381,9 +391,9 @@ export class TestEngine {
           `engine.settle(): activity did not quiesce within ${timeoutMs}ms (last saw ${busiest})`
         );
       }
-      // A sweep asks every shard of every registered task, which is a round
-      // trip apiece; a poll asks only the shards this engine has been seen
-      // using. On a loaded runtime a round trip costs enough that sweeping on
+      // A sweep asks every shard the queue directory lists, which is a round
+      // trip apiece plus the directory's; a poll asks only the shards this
+      // engine has been seen using. On a loaded runtime a round trip costs enough that sweeping on
       // every poll turns the wait itself into the slowest thing running, so
       // sweeps happen when the poll is about to conclude that nothing is left
       // and cheap polls carry the waiting in between.
@@ -392,7 +402,7 @@ export class TestEngine {
       // rescue for a queue that somehow lost one, not part of every poll.
       const kick = Date.now() - lastKick >= KICK_INTERVAL_MS;
       if (kick) lastKick = Date.now();
-      const names = sweep ? this.#queueDONames() : [...this.#used];
+      const names = sweep ? await this.#queueDONames() : [...this.#used];
       const stats = await Promise.all(names.map((doName) => this.#queueStats(doName, kick)));
       let busy = false;
       for (const [at, s] of stats.entries()) {
@@ -497,7 +507,7 @@ export class TestEngine {
     // Each group runs in parallel and the groups run in order: the objects
     // within a group never call each other, so the only ordering that matters
     // is the one between groups.
-    await Promise.all(this.#queueDONames().map((doName) => this.#nudge(doName)));
+    await Promise.all((await this.#queueDONames()).map((doName) => this.#nudge(doName)));
     await Promise.all(
       allRegisteredSchedules().map((s) => this.#nudge(scheduleDOName(this.doEnv, s.id)))
     );

@@ -20,6 +20,7 @@ import {
 } from "@runmill/engine";
 import { reconcileSchedules, schedule, schedules } from "../src/index";
 import { registerApp, removeApp } from "../src/apps";
+import { createRunmillHandler } from "../src/handler";
 import { reconcileScheduleSet } from "../src/schedule";
 import { createTestEngine } from "../src/test/index";
 import { sendDigest } from "./fixtures/worker";
@@ -231,6 +232,50 @@ describe("a schedule removed from the code", () => {
     expect((await state(engine.internalEnv, retired.id)).active).toBe(true);
     await engine.reconcileSchedules();
     expect((await state(engine.internalEnv, retired.id)).active).toBe(false);
+  });
+});
+
+describe("the dashboard's schedules API", () => {
+  const handler = createRunmillHandler();
+  const list = async (vars: Record<string, unknown>, query = "") => {
+    const res = await handler(
+      new Request(`https://app/admin/runmill/api/schedules${query}`, {
+        headers: { Authorization: "Bearer rm_test_key" },
+      }),
+      { ...vars, RUNMILL_API_KEY: "rm_test_key" }
+    );
+    expect(res?.status).toBe(200);
+    return (await res!.json()) as { schedules: Array<{ key: string }>; removed?: Array<Record<string, unknown>> };
+  };
+
+  it("lists a schedule removed from the code with removedAt, until the code defines it again", async () => {
+    const name = freshEnv();
+    const vars = varsFor(name);
+    await reconcileScheduleSet(vars, { handles: [retired, kept] });
+    expect((await list(vars)).removed).toEqual([]);
+
+    await reconcileScheduleSet(vars, { handles: [kept] });
+    const { removedAt } = await state(name, retired.id);
+    const body = await list(vars);
+    expect(body.removed).toEqual([
+      {
+        kind: "code",
+        id: retired.id,
+        key: retired.id,
+        taskId: retired.id,
+        every: "15m",
+        everyMs: 15 * 60_000,
+        active: false,
+        removedAt,
+      },
+    ]);
+    expect(body.schedules.map((s) => s.key)).not.toContain(retired.id);
+    // A task filter applies to it; later pages and dynamic-only listings leave it out.
+    expect((await list(vars, `?task=${kept.id}`)).removed).toEqual([]);
+    expect((await list(vars, "?kind=dynamic")).removed).toBeUndefined();
+
+    await reconcileScheduleSet(vars, { handles: [retired, kept] });
+    expect((await list(vars)).removed).toEqual([]);
   });
 });
 
