@@ -5,6 +5,23 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Child runs
+
+- **A call through `ctx.env` or `fetch` outside a step is seen when it is
+  made, not once time passes** (#45). Before, Runmill saw a body await work
+  outside a step only when a timer went by with nothing of its own in
+  flight, so a Durable Object, KV, D1 or R2 call or a `fetch` that answered
+  sooner (an object in the same isolate answering at once, loopback I/O in an
+  app or runner) went unseen. A `trigger`, `triggerAndWait` or batch after it
+  whose payload changed then kept the child an earlier pass started for
+  another call, with only a warning. Such a body now fails on its first
+  replay with the error a slower call already gave, which now names the call
+  (`env.ORDERS.get().fetch`, `fetch to https://…`). A body that does its I/O
+  in steps, as the docs require, is unaffected. `ctx.env` is now a view that
+  hands each binding out behind a proxy; it reads, writes and spreads as the
+  `env` it stands for, and Runmill's own calls through it are never counted.
+  See Child runs, "Where order matching stops".
+
 ### Alchemy
 
 - **The 503 `runmill/alchemy` answers when its engine failed to load carries the

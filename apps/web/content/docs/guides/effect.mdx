@@ -276,12 +276,18 @@ services come from decides how long they live:
   layer may read `Bindings`, which on a Worker holds the Worker's `env`, so a
   layer can open what it needs from a binding, as `OrdersLive` does. A layer
   that fails to build fails the body outside a step, so the run retries
-  under the task's `retry` budget and builds the layer again.
+  under the task's `retry` budget and builds the layer again. The build is
+  the pass's own work, but a service it builds from `Bindings` that the body
+  then calls outside a step does work outside Runmill, and Runmill sees the
+  call as it is made (see
+  [Where order matching stops](/docs/concepts/child-runs#where-order-matching-stops)).
 - **A `ManagedRuntime` is built once and shared** by every pass in the
   isolate, until you dispose of it. On Workers, keep request-bound I/O out of
   it: a connection or stream opened while one request (or pass) runs cannot be
   used from another, so a database client or socket the runtime opens on its
-  first pass fails on the next. Build those in a `Layer`, per pass.
+  first pass fails on the next. Build those in a `Layer`, per pass. Bindings
+  a runtime's services hold are not the pass's, so a call they make outside a
+  step is seen only if it takes time.
 - **Nothing**, when no body needs a service: `provide([task])`.
 
 Core task handles in the list pass through unchanged, so one `provide` call can

@@ -315,13 +315,26 @@ time, so some bodies that do lose it:
   every pass, and `handle.publicToken()`, which mints over HTTP in an app, are
   Runmill calls and do not.
 
+  Runmill sees the call as it is made, however fast it answers, when it goes
+  through the body's bindings (`ctx.env`, or a service built from them on each
+  pass, such as an Effect layer's) or the global `fetch`, and no step is
+  running: a call that returns a promise counts, while making an id, a stub
+  or a prepared statement does not. Anything else Runmill sees only once time
+  passes with nothing of its own in flight: a timer, a socket, a client
+  holding a binding it got elsewhere (`import { env } from
+  "cloudflare:workers"`, a `ManagedRuntime`), or a module that kept its own
+  reference to `fetch`. One of those that answers within the same turn is
+  missed (see the last item below).
+
   After such an await, a call that matches no recorded child by its key or
   payload would start a new one. If a call of the same task that an earlier
   pass of this attempt recorded, on the same code and with nothing else
   running beside it, is still unclaimed, the run fails instead, on its first
   replay. The new child could be a duplicate, such as a second charge. The
-  error names the task, says that this pass made a call the earlier pass did
-  not make at that point, or made it with a different payload, because
+  error names the task and the call Runmill saw (`env.ORDERS.get().fetch`,
+  `fetch to https://api.example.com`), says that this pass made a call the
+  earlier pass did not make at that point, or made it with a different
+  payload, because
   something read or awaited outside a step came out differently or finished
   in another order, or a value computed in the body changed, and says to read
   or compute that value in a `step.do`. Three bodies that
@@ -388,10 +401,13 @@ time, so some bodies that do lose it:
   that start children on the same pass fail with
   `parallel steps are not supported`. Use `batch.triggerAndWait`. Branches
   that call `trigger` without waiting are fine.
-- **A race that settles within the same tick is not seen.** Branches that race
-  on promises that are already resolved, such as a warm in-memory cache, look
-  like one thing at a time. A body that does its I/O in steps, as task bodies
-  must for replay, has no such races.
+- **Work Runmill cannot see is missed when it settles within the same
+  turn.** Branches that race on promises that are already resolved, such as a
+  warm in-memory cache, or on I/O that goes through neither `ctx.env` nor the
+  global `fetch` and answers before a timer would fire, look like one thing at
+  a time. So does a call a branch makes while a step or a Runmill call is
+  running beside it, which Runmill takes to be that step's. A body that does
+  its I/O in steps, as task bodies must for replay, has no such races.
 - **Engine work left running counts as running beside what follows.** An
   un-awaited `handle.publicToken()` in an app, or a Runmill call that never
   settles, turns rule 3 off for the rest of that pass.
