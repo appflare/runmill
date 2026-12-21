@@ -31,9 +31,11 @@ dashboard would notice. Internal fixes that change no answer are left out.
   probe through 15 s, then 60 s, then every 5 min later. A probe that reaches
   a step, parks or finishes closes the breaker, and the held runs resume at
   the queue's concurrency. Other tasks on the queue, including tasks of the
-  same app that keep working, are still admitted. The breaker is per app across a
-  queue's concurrency keys and lives in the queue object's memory: a restart
-  falls back to the behaviour above until two runs fail again. A queue on an
+  same app that keep working, are still admitted. A run whose probe failed is
+  passed over for the next probes while another held run can take them. The
+  breaker is per app across a queue's concurrency keys, one per queue shard,
+  and lives in the queue object's memory: a restart falls back to the
+  behaviour above until two runs fail again. A queue on an
   older engine ignores the app name a run sends with its park, and a run on
   an older engine sends none, so either way that queue has no breaker. See
   [When the app is down](/docs/guides/apps#when-the-app-is-down).
