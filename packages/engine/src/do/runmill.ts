@@ -8827,13 +8827,16 @@ export function defineRunmill<Env = unknown>(
      * entry also reaches this object in no frame (see `FrameMemoStore`).
      *
      * A compare-and-set, since one pass can be running on two runners (a
-     * `connect` runner whose assignment reply was lost and retried): the
-     * start is taken only for the attempt after the one stored, on a step
-     * that is pending with no start of its own, or for a new step. The same
-     * start again (same attempt and start time, as the route's own retry of
-     * this call sends) is answered as taken, without writing. Anything else
-     * is refused with `step start refused`, which the app takes as "do not
-     * run the callback" and ends its pass on.
+     * `serve` POST delivered twice, or a `connect` runner whose assignment
+     * reply was lost and retried): the start is taken only for the attempt
+     * after the one stored, on a step that is pending with no start of its
+     * own, or for a new step. The same start again (same attempt, start time
+     * and start id, as the route's own retry of this call sends) is answered
+     * as taken, without writing. The start id is what tells two runners of
+     * one pass apart: each computes its clock from the same `begin.now`, so
+     * their start times can match to the millisecond. Anything else is
+     * refused with `step start refused`, which the app takes as "do not run
+     * the callback" and ends its pass on.
      */
     async passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void> {
       this.#assertRole("run", "passStartStep");
@@ -8845,16 +8848,20 @@ export function defineRunmill<Env = unknown>(
       }
       const memo = this.#memo(this.#appSpans(args.pass, session.attempt));
       const current = memo.entry(entry.key);
-      const same = current?.status === "pending" && current.attempts === entry.attempts && current.startedAt === entry.startedAt;
+      const pending = current?.kind === "step" && current.status === "pending";
+      const same =
+        pending &&
+        current.attempts === entry.attempts &&
+        current.startedAt === entry.startedAt &&
+        current.startId === entry.startId;
       if (!same) {
         const next =
-          current === undefined ||
-          (current.status === "pending" && current.startedAt === undefined && current.attempts === entry.attempts - 1);
+          current === undefined || (pending && current.startedAt === undefined && current.attempts === entry.attempts - 1);
         if (!next) {
           throw new EngineError(
             `step start refused: step "${entry.id}" attempt ${entry.attempts} is not the next attempt of what this run ` +
-              `holds (${current.status}, attempt ${current.attempts}${current.startedAt === undefined ? "" : ", started"}). ` +
-              `Do not run the callback.`
+              `holds (${current.kind === "step" ? "" : `a ${current.kind}, `}${current.status}, attempt ${current.attempts}` +
+              `${current.startedAt === undefined ? "" : ", started"}). Do not run the callback.`
           );
         }
         memo.put({ ...entry, result: undefined, error: entry.error === undefined ? undefined : boundError(entry.error) });

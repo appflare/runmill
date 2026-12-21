@@ -55,6 +55,8 @@ export interface MemoEntry {
   aborted: boolean;
   /** A `once` step's attempt start, kept on an attempt whose outcome is unknown. */
   startedAt?: number;
+  /** Which app pass made that start. */
+  startId?: string;
   createdAt: number;
   /** Body attempt count when the entry was created. Absent reads as 0. */
   bodyAttempt?: number;

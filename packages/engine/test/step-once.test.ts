@@ -164,11 +164,11 @@ describe("a once step", () => {
 
 describe("a once step in an app pass", () => {
   /** Register the fake app and start `taskId` in it. */
-  async function appRun(taskId: string, key: string): Promise<RunId> {
+  async function appRun(taskId: string, key: string, payload: Record<string, unknown> = {}, residentMs = 0): Promise<RunId> {
     appControl.mode = "normal";
     appControl.deadlineOnce = undefined;
     appControl.deadlineAlways = false;
-    appControl.residentMs = 0;
+    appControl.residentMs = residentMs;
     appControl.calls = [];
     appControl.ns = env.RUNMILL_APPS;
     const manifest: AppManifest = {
@@ -188,7 +188,7 @@ describe("a once step in an app pass", () => {
       object(queueDOName(testEnv, taskId), env.RUNMILL_APPS) as unknown as {
         enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
       }
-    ).enqueue({ env: testEnv, queue: taskId, taskId, payload: superjson.stringify({ key }) });
+    ).enqueue({ env: testEnv, queue: taskId, taskId, payload: superjson.stringify({ key, ...payload }) });
     return runId;
   }
 
@@ -212,6 +212,16 @@ describe("a once step in an app pass", () => {
       passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void>;
     };
     const stored = held.steps[0]!;
+    expect(stored.startId).toMatch(/^[0-9a-f-]{36}$/);
+    // Another runner handed the same pass can compute the same start time
+    // (an app's clock is `begin.now` plus its own elapsed time). Its start
+    // carries its own id, so it is not taken for a resend.
+    await expect(
+      stub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry: { ...stored, startId: crypto.randomUUID() } })
+    ).rejects.toThrow(/step start refused/);
+    await expect(
+      stub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry: { ...stored, startId: undefined } })
+    ).rejects.toThrow(/step start refused/);
     await expect(
       stub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry: { ...stored, startedAt: stored.startedAt! + 1 } })
     ).rejects.toThrow(/step start refused/);
@@ -249,4 +259,32 @@ describe("a once step in an app pass", () => {
     expect(appControl.calls.length).toBe(2);
     expect(charge(done)).toMatchObject({ status: "completed", attempts: 1 });
   });
+
+  it("refuses a start at a key the run holds for something other than a step", async () => {
+    // `app-2fa` stays resident on a token wait, so its pass ticket is live.
+    const token = `${testEnv}-code`;
+    const runId = await appRun("app-2fa", `${testEnv}:2fa`, { token }, 5_000);
+    const held = await until(
+      () => runStub(runId, env.RUNMILL_APPS).getState(),
+      (s) => s.steps.some((e) => e.kind !== "step" && e.status === "pending") && s.session?.state === "attached",
+      "the app run never reached its wait"
+    );
+    const wait = held.steps.find((e) => e.kind !== "step")!;
+    const begin = appControl.calls[0]!;
+    const stub = runStub(runId, env.RUNMILL_APPS) as unknown as {
+      passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void>;
+    };
+    // Looks like the next attempt of a pending entry with no start, but the
+    // entry is a wait: taking it would overwrite the wait with a step.
+    await expect(
+      stub.passStartStep({
+        pass: begin.pass,
+        ticket: begin.ticket,
+        entry: { ...wait, kind: "step", attempts: wait.attempts + 1, startedAt: Date.now(), startId: crypto.randomUUID() },
+      })
+    ).rejects.toThrow(/step start refused/);
+    const after = await runStub(runId, env.RUNMILL_APPS).getState();
+    expect(after.steps.find((e) => e.key === wait.key)).toMatchObject({ kind: wait.kind, status: "pending" });
+  });
 });
+
