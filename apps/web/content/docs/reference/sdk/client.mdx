@@ -70,8 +70,11 @@ as SuperJSON in `payloadSuperjson`.
 interface TriggeredRun {
   runId: string;
   deduplicated: boolean;
-  /** Token for reading this run. Not required in keyless development mode. */
-  token: string;
+  /**
+   * Token for reading this run. Not required in keyless development mode.
+   * Absent when a trigger token's call was deduplicated onto an existing run.
+   */
+  token?: string;
 }
 ```
 

@@ -244,15 +244,32 @@ export async function* readFrames(
 
 /**
  * Secret the engine signs app requests with, and the app signs its own with.
- * `RUNMILL_SIGNING_KEY` wins, then `RUNMILL_API_KEY`. Keyless open-mode
- * deployments share a fixed string, which is what open mode means.
+ * `RUNMILL_SIGNING_KEY` wins, then `RUNMILL_API_KEY`. With neither, only a
+ * keyless open-mode setup (`open`) signs with a shared placeholder, which is
+ * what open mode means; anywhere else that would be no secret at all, so it
+ * throws {@link MissingProtocolSecretError}.
  */
-export function protocolSecret(vars: Record<string, unknown>): string {
+export function protocolSecret(vars: Record<string, unknown>, opts: { open: boolean }): string {
   const explicit = vars.RUNMILL_SIGNING_KEY;
   if (typeof explicit === "string" && explicit.length > 0) return explicit;
   const apiKey = vars.RUNMILL_API_KEY;
   if (typeof apiKey === "string" && apiKey.length > 0) return apiKey;
-  return "runmill-open-mode";
+  if (opts.open) return OPEN_MODE_SECRET;
+  throw new MissingProtocolSecretError();
+}
+
+/** The placeholder secret of keyless open mode. */
+export const OPEN_MODE_SECRET = "runmill-open-mode";
+
+/** Neither `RUNMILL_SIGNING_KEY` nor `RUNMILL_API_KEY` is set outside open mode. */
+export class MissingProtocolSecretError extends Error {
+  constructor() {
+    super(
+      "Set RUNMILL_SIGNING_KEY or RUNMILL_API_KEY: requests between the engine and an app are signed " +
+        "with one of them, and only a keyless local setup may go without."
+    );
+    this.name = "MissingProtocolSecretError";
+  }
 }
 
 async function hmac(secret: string, data: string): Promise<string> {

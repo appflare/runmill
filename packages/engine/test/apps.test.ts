@@ -522,6 +522,26 @@ describe("a pass that stays resident in a wait", () => {
   });
 });
 
+describe("a keyless production engine", () => {
+  it("fails the pass with a configuration error instead of signing it with the open-mode placeholder", async () => {
+    // The test worker binds no key. Only an environment named production is
+    // outside open mode, so this one runs there, under a task id of its own.
+    testEnv = "production";
+    await registerApp();
+    const runId = await trigger("app-observant", { n: 3 });
+    try {
+      const parked = await waitFor(runId, (s) => s.session?.state === "failed", "a failed session");
+      expect(parked.status).not.toBe("completed");
+      const dispatch = dispatchSpans(await run(runId).getTrace());
+      expect(dispatch[0]!.error?.message).toContain("RUNMILL_SIGNING_KEY");
+      expect(appControl.calls.some((c) => c.runId === runId)).toBe(false);
+    } finally {
+      await run(runId).cancel();
+      await hub().removeApp({ env: testEnv, app: "bots" });
+    }
+  });
+});
+
 describe("a pass the app does not finish", () => {
   it("is dispatched again after the app answers with an error", async () => {
     await registerApp();

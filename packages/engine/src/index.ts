@@ -447,6 +447,8 @@ export {
   encodeFrame,
   readFrames,
   protocolSecret,
+  MissingProtocolSecretError,
+  OPEN_MODE_SECRET,
   signPayload,
   verifySignature,
   newTicket,

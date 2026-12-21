@@ -8658,7 +8658,17 @@ export function defineRunmill<Env = unknown>(
     ): Promise<void> {
       const who = this.#who();
       const body = JSON.stringify(begin);
-      const secret = protocolSecret(this.env as Record<string, unknown>);
+      // A keyless production engine has no secret to sign with: the pass
+      // fails with the configuration error rather than going out signed with
+      // the open-mode placeholder, which any app would accept.
+      let secret: string;
+      try {
+        secret = protocolSecret(this.env as Record<string, unknown>, { open: who.env !== "production" });
+      } catch (err) {
+        if (this.#passAbort === abort) this.#passAbort = undefined;
+        await this.#sessionFailed(pass, err instanceof Error ? err.message : String(err));
+        return;
+      }
       const headers: Record<string, string> = {
         "content-type": "application/json",
         accept: FRAME_CONTENT_TYPE,
