@@ -307,6 +307,13 @@ const SAMPLES: Record<RouteId, [method: string, path: string]> = {
   "DELETE /api/schedules/:task/:id": ["DELETE", "/api/schedules/t/s"],
   "PUT|PATCH /api/schedules/:task/:id": ["PATCH", "/api/schedules/t/s"],
   "POST /api/schedules/:id/kick": ["POST", "/api/schedules/s/kick"],
+  "GET /api/auth/methods": ["GET", "/api/auth/methods"],
+  "GET /api/auth/me": ["GET", "/api/auth/me"],
+  "POST /api/auth/login": ["POST", "/api/auth/login"],
+  "POST /api/auth/logout": ["POST", "/api/auth/logout"],
+  "GET /api/sessions": ["GET", "/api/sessions"],
+  "DELETE /api/sessions/:id": ["DELETE", "/api/sessions/s_1"],
+  "GET {mount}/login": ["GET", "/login"],
   "GET {mount}/*": ["GET", "/"],
 };
 
@@ -316,7 +323,7 @@ describe("the route table", () => {
     expect(new Set(ids).size).toBe(ids.length);
     for (const route of ROUTES) {
       const need = route.need as Record<string, unknown>;
-      const kinds = ["public", "ticket", "role"].filter((k) => k in need);
+      const kinds = ["public", "ticket", "role", "login", "any"].filter((k) => k in need);
       expect(kinds, route.id).toHaveLength(1);
       if ("role" in need) expect(["viewer", "operator", "admin"], route.id).toContain(need.role);
     }
@@ -342,9 +349,12 @@ describe("the route table", () => {
       const [method, path] = SAMPLES[route.id];
       const res = await handler(new Request(`${BASE}${path}`, { method }), keyed());
       const body = await res!.text();
-      if ("role" in route.need) {
+      if ("role" in route.need || "any" in route.need) {
         expect(res!.status, route.id).toBe(401);
         expect(JSON.parse(body), route.id).toEqual({ error: "unauthorized" });
+      } else if ("login" in route.need) {
+        // A login with no credential and no link is a malformed login.
+        expect(res!.status, route.id).toBe(400);
       } else if ("ticket" in route.need) {
         expect(res!.status, route.id).toBe(401);
         expect(JSON.parse(body).error, route.id).toBe("missing pass ticket");

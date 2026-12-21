@@ -13,6 +13,7 @@ import { QueuesPage } from "./pages/queues";
 import { RunPage } from "./pages/run";
 import { RunsPage } from "./pages/runs";
 import { SchedulesPage } from "./pages/schedules";
+import { SettingsPage } from "./pages/settings";
 import { TasksPage } from "./pages/tasks";
 import { TokensPage } from "./pages/tokens";
 
@@ -64,6 +65,7 @@ export function App() {
             <Route path="tokens" element={<TokensPage />} />
             <Route path="alerts" element={<AlertsPage />} />
             <Route path="metrics" element={<MetricsPage />} />
+            <Route path="settings" element={<SettingsPage />} />
             <Route path="*" element={<Navigate to="/runs" replace />} />
           </Route>
         </Routes>

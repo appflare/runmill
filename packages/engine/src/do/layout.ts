@@ -676,6 +676,31 @@ export const TABLES = {
     indexes: [`CREATE INDEX IF NOT EXISTS destroy_target_todo ON destroy_target (kind, done)`],
   },
 
+  // The sign-in hub: sessions and links, keyed by the SHA-256 of their
+  // secret. `id` is what a person lists and revokes; `grp` is what "sign out
+  // everywhere" ends together.
+  auth_session: {
+    table: `CREATE TABLE IF NOT EXISTS auth_session (
+      hash TEXT PRIMARY KEY,
+      id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      principal TEXT NOT NULL,
+      grp TEXT NOT NULL,
+      basis TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      idle_ms INTEGER,
+      idle_until INTEGER,
+      session_until INTEGER,
+      user_agent TEXT
+    ) WITHOUT ROWID`,
+    indexes: [
+      `CREATE UNIQUE INDEX IF NOT EXISTS auth_session_id ON auth_session (id)`,
+      `CREATE INDEX IF NOT EXISTS auth_session_grp ON auth_session (grp)`,
+    ],
+  },
+
   // App-hosted and connected runners.
   app_registry: {
     table: `CREATE TABLE IF NOT EXISTS app_registry (
@@ -774,6 +799,7 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   destroyer: { eager: ["destroy_meta", "destroy_target"], lazy: [] },
   apps: { eager: ["app_registry"], lazy: [] },
   pool: { eager: ["pool_instance", "pool_assignment", "pool_waiting"], lazy: [] },
+  auth: { eager: ["auth_session"], lazy: [] },
 };
 
 /** Create one table in its current shape, with its indexes and triggers. */

@@ -32,17 +32,46 @@ status `401` with this body:
 
 ## Authentication
 
-Runmill accepts an admin API key or a scoped public token. The handler checks
-these locations in order:
+Runmill accepts an admin API key, a scoped public token, a CLI session from
+`runmill login`, and the dashboard's session cookie. The handler checks these
+locations in order:
 
-1. `Authorization: Bearer <credential>` header, which carries the admin API key
-   or a scoped public token. The scheme matches in any case (`bearer` works).
-   The header alone decides the request: a credential the handler doesn't
-   accept returns `401`, even when `?token=` holds a valid token.
+1. `Authorization: Bearer <credential>` header, which carries the admin API
+   key, a CLI session (`rmc_…`) or a scoped public token. The scheme matches in
+   any case (`bearer` works). The header alone decides the request: a
+   credential the handler doesn't accept returns `401`, even when `?token=`
+   holds a valid token or the request carries a session cookie. A browser
+   session (`rms_…`) or a sign-in link (`rml_…`) as a bearer returns `401`: a
+   session is accepted only as its cookie, and a link only by
+   [`POST /api/auth/login`](#post-apiauthlogin).
 2. The `?token=<jwt>` query parameter, read as a scoped public token only.
    Browser WebSocket constructors cannot set upgrade headers, so subscriptions
    use this form. The admin API key presented here returns `401`: query strings
    reach logs, referrers, and copied links.
+3. The session cookie, `__Host-runmill-session-<mountHash>`
+   (`runmill-session-<mountHash>` on `http://localhost`), which the dashboard
+   holds after signing in. See [Sessions](#sessions). A cookie that names no
+   session is ignored, and the response clears it; two values under the name
+   are no session at all.
+
+A request the session cookie authenticates is refused with `403` when it
+could change something (any method but `GET`, `HEAD` and `OPTIONS`, and every
+WebSocket upgrade) and a page on another site sent it: its `Origin` is not the
+mount's public origin (`RUNMILL_PUBLIC_URL`), the request's own origin, or an
+entry of `auth.allowedOrigins`; or, without an `Origin`, its `Sec-Fetch-Site`
+is not `same-origin` or `none`; or it has neither header.
+
+```json
+{ "error": "cross-site request refused" }
+```
+
+A session is checked against the environment's sign-in store at most once a
+minute per isolate. While that store can't be reached, a request that needs a
+check returns `503`, never an older answer:
+
+```json
+{ "error": "sessions are unavailable: could not reach this environment's sign-in store; try again shortly" }
+```
 
 An `Authorization` header that is empty, that is sent twice, or that holds a
 credential with no scheme (`Authorization: <key>`) returns `401`. A header
@@ -88,9 +117,8 @@ If `RUNMILL_SIGNING_KEY` is set without `RUNMILL_API_KEY`, routes that accept a
 matching public token still work. Admin-only routes and requests with a
 nonmatching token return `401`.
 
-The handler serves the dashboard HTML without authentication. Protect that
-path with application middleware or Cloudflare Access. The API still enforces
-its credentials.
+The handler serves the dashboard HTML without authentication: it holds no
+data, and the dashboard signs in to the API with a session.
 
 Every API response carries `Cache-Control: no-store`. The dashboard's HTML
 (`private, no-cache`) and assets keep their own caching.
@@ -131,6 +159,137 @@ API key. Public scopes do not grant access to them: each one names a single
 resource, and the metrics, batches, and environment routes are environment-wide
 views.
 
+## Sessions
+
+A session is what signing in with a key turns into. A **browser session** is
+the dashboard's cookie; it lasts 24 hours from sign-in, with no idle timeout.
+A **CLI session** (`rmc_…`) is a bearer `runmill login` keeps; it ends after 7
+days unused, or 30 days after login. A **sign-in link**
+(`<mount>/login#rml_…`) signs a browser in once, within two minutes. The
+lifetimes are set with `auth.sessions` on `createRunmill` or the handler
+(`absolute`, `cliIdle`, `cliAbsolute`).
+
+Ending a session takes effect in the isolate that ended it at once, and in
+every other within a minute. A session that began with the env key ends when
+`RUNMILL_API_KEY` changes.
+
+### GET /api/auth/methods
+
+How this mount signs people in. Public, and costs no lookup.
+
+```json
+{
+  "environment": "production",
+  "isProduction": true,
+  "open": false,
+  "methods": ["key"],
+  "signing": true,
+  "mount": "https://example.com/admin/runmill",
+  "login": "npx runmill login --url https://example.com/admin/runmill"
+}
+```
+
+`methods` lists `"key"` when the Worker has a `RUNMILL_API_KEY`. `open` is
+true in open mode. `signing` says whether public tokens can be signed.
+
+### GET /api/auth/me
+
+Who the request is: any principal or public token. `401` otherwise.
+
+```json
+{
+  "principal": { "id": "env-key", "role": "admin", "source": "session", "login": "env-key" },
+  "session": { "id": "s_3f9a…", "kind": "browser", "expiresAt": 1767225600000 }
+}
+```
+
+`principal.source` is `env-key`, `session`, `cli-session` or `open`. A public
+token answers `{ "grant": { "scope": "run:…", "exp": 1767225600 } }`.
+
+### POST /api/auth/login
+
+Signs in with exactly one input: an explicit credential as the bearer (the API
+key, or a CLI session), or a sign-in link in the body. Two inputs, or none, is
+a `400`, and so is a public token, which is a capability for one resource and
+never signs in.
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `want` | string[] | No | What to create: any of `"cookie"`, `"link"`, `"cli"`. Default `["cookie"]` |
+| `link` | string | No | The `rml_…` value of a sign-in link, instead of a bearer. Yields a cookie only |
+| `name` | string | No | A label for the session list, at most 200 characters |
+
+```bash
+curl -X POST https://example.com/admin/runmill/api/auth/login \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"want": ["link", "cli"]}'
+```
+
+Response `200`:
+
+```json
+{
+  "principal": { "id": "env-key", "role": "admin", "source": "cli-session", "login": "env-key" },
+  "link": "https://example.com/admin/runmill/login#rml_…",
+  "linkExpiresAt": 1767139320000,
+  "cli": { "token": "rmc_…", "id": "s_8c1d…", "expiresAt": 1769731200000 }
+}
+```
+
+With `"cookie"`, the response sets the session cookie and carries
+`session: { id, kind, expiresAt }`; the request must then come from the
+mount's own origin, as any cookie write must, so another site can't sign a
+browser in. A cookie the request already carried names a session that the new
+one replaces, which ends. A CLI session may ask for a link or a cookie, never
+another CLI session (`400`), so its 30-day limit holds: a browser session it
+creates, directly or through a link, ends when the CLI session does at the
+latest. Links and CLI sessions are created only for a bearer, never for a
+cookie.
+
+A wrong key, an unknown or ended CLI session, or a link that is unknown,
+used, expired, or minted with an API key the Worker no longer has returns
+`401`, sets no cookie, and leaves the session the browser already had alone.
+
+### POST /api/auth/logout
+
+Ends the session or CLI session that authenticated the request, and clears
+the cookie. `{ "all": true }` ends every session that began the same way: for
+the env key, every browser and CLI session anyone opened with it. Answers
+`{ "ended": <count> }`. A request with no session (the API key, a token, open
+mode) returns `400`, as does a body that is not a JSON object.
+
+### GET /api/sessions
+
+Live sessions, newest first: every session for an admin, else the caller's
+own. Hashes and secrets are never listed.
+
+```json
+{
+  "sessions": [
+    {
+      "id": "s_3f9a…",
+      "kind": "browser",
+      "principal": { "id": "env-key", "role": "admin", "login": "env-key" },
+      "createdAt": 1767139200000,
+      "lastSeenAt": 1767139500000,
+      "expiresAt": 1767225600000,
+      "userAgent": "Mozilla/5.0 …",
+      "current": true
+    }
+  ]
+}
+```
+
+`lastSeenAt` moves at most every five minutes. A CLI session adds
+`idleUntil`.
+
+### DELETE /api/sessions/:id
+
+Ends one session by its id: any session for an admin, else one of the
+caller's own. `404` for an unknown id. Ending the request's own browser
+session clears its cookie.
+
 ## POST /api/tokens
 
 Mints a scoped public token. Authentication requires admin credentials, so a
@@ -156,7 +315,9 @@ Response `200`:
 ```
 
 A missing scope, an unknown scope prefix, an invalid `expiresIn`, or malformed
-JSON returns `400`. A non-admin caller returns `401`.
+JSON returns `400`. A non-admin caller returns `401`. A request the session
+cookie authenticates returns `403`: a token outlives the browser tab that
+would ask for it, so mint tokens from a backend with the API key.
 
 ## POST /api/tasks/:id/trigger
 
@@ -195,7 +356,7 @@ Response `200`:
 |---|---|---|
 | `runId` | string | The new run id, or the existing run id when deduplicated |
 | `deduplicated` | boolean | `true` when the `idempotencyKey` matched an existing run and no new run was created |
-| `token` | string? | A `run:<runId>` token for following the new run. When the caller uses a trigger token, this token has the same expiry, and it is absent when the trigger was deduplicated: the existing run may be another caller's. For admin and open-mode callers, `publicTokenExpiresIn` controls its lifetime. The server does not require it in keyless development mode. |
+| `token` | string? | A `run:<runId>` token for following the new run. When the caller uses a trigger token, this token has the same expiry, and it is absent when the trigger was deduplicated: the existing run may be another caller's. For admin and open-mode callers, `publicTokenExpiresIn` controls its lifetime. Absent when the session cookie authenticated the trigger. The server does not require it in keyless development mode. |
 
 Errors:
 
@@ -1019,8 +1180,10 @@ each one is parked on also checks on a timer, at most an hour apart. See
 ### GET /api/connect
 
 WebSocket upgrade for a connected runner, authenticated with a `runner:<app>`
-scoped token from `POST /api/tokens`. The runner sends a `register` message
-naming its instance, capacity, and tasks, and receives `assign` messages.
+scoped token from `POST /api/tokens`, or the API key. The session cookie is
+refused with `403`: a runner is a process, never a browser tab. The runner
+sends a `register` message naming its instance, capacity, and tasks, and
+receives `assign` messages.
 
 ### GET /api/runs/:id/execute
 
@@ -2320,8 +2483,9 @@ also returns status `400` until the body sets `"iKnowThisIsProduction": true`:
 ## Dashboard assets
 
 Every GET under the mount path that is not an `/api/...` request serves the
-dashboard without authentication. The dashboard asks for the API key after an
-API request returns `401`. Set `dashboard: false` in
+dashboard without authentication, `<basePath>/login` (the page a sign-in link
+opens) included. The dashboard shows its sign-in screen after an API request
+returns `401`. Set `dashboard: false` in
 `createRunmillHandler` to disable dashboard assets without changing API routes.
 
 Serving rules:
@@ -2343,6 +2507,14 @@ Every response under the mount except a `101` WebSocket upgrade carries the
 headers listed in [Security headers](/docs/guides/dashboard#security-headers).
 
 ## WebSocket protocols
+
+A stream opened with a session (the dashboard's cookie, or a CLI session) must
+authenticate again by the earlier of the session's expiry and 15 minutes after
+it opened. Past that, the server closes it with code `4001` at the next frame
+it would send or message it receives, and sends nothing more; reconnecting
+authenticates again and starts with a fresh snapshot. `runmill/client` reports
+the close as a `SubscriptionClosedError` with `code` `4001`. A stream opened
+with a public token, the API key, or in open mode has no deadline.
 
 Both streams are read-only and ignore client messages. Every server frame has
 a `seq`, and a connection's `seq` only increases: the initial snapshot carries

@@ -19,6 +19,7 @@ import {
   queryRuns,
   alertDOName,
   appsDOName,
+  authDOName,
   batchDOName,
   poolDOName,
   queueDOName,
@@ -244,6 +245,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   destroyer: { tables: ["_rm_meta", "destroy_meta", "destroy_target"], indexes: ["destroy_target_todo"] },
   apps: { tables: ["_rm_meta", "app_registry"] },
   pool: { tables: ["_rm_meta", "pool_assignment", "pool_instance", "pool_waiting"] },
+  auth: { tables: ["_rm_meta", "auth_session"], indexes: ["auth_session_grp", "auth_session_id"] },
 };
 
 const expectedNames = (role: DORole) => ({
@@ -362,6 +364,25 @@ describe("a new object of each role", () => {
             createdAt: Date.now(),
           }),
       ],
+      [
+        "auth",
+        authDOName(e),
+        () =>
+          stubOf<{ authCreate(a: unknown): Promise<unknown> }>(authDOName(e)).authCreate({
+            env: e,
+            now: Date.now(),
+            rows: [
+              {
+                hash: "h1",
+                kind: "browser",
+                principal: "{}",
+                group: "env-key",
+                basis: "{}",
+                expiresAt: Date.now() + 60_000,
+              },
+            ],
+          }),
+      ],
       ...(["schedowner", "schedshard"] as const).map(
         (role) =>
           [
@@ -440,13 +461,29 @@ describe("a new object of each role", () => {
     expect(await apps.removeApp!({ env: e, app: "bots" })).toBe(false);
     const pool = stubOf<Hub>(poolDOName(e));
     expect(await pool.listRunners!({ env: e })).toEqual([]);
+    const auth = stubOf<Hub>(authDOName(e));
+    expect(await auth.authLookup!({ env: e, now: Date.now(), hash: "nothing" })).toBeUndefined();
+    expect(await auth.authList!({ env: e, now: Date.now() })).toEqual([]);
+    expect(await auth.authRevoke!({ env: e, group: "env-key" })).toEqual({ hashes: [] });
+    expect(
+      await auth.authExchange!({ env: e, now: Date.now(), link: "nothing", bases: [], session: { hash: "x", expiresAt: 1 } })
+    ).toBeUndefined();
     await pool.poolRelease!({ env: e, runId: "run_x" });
     const batchId = "batch_00000000000000000000000000";
     const batch = stubOf<Hub>(batchDOName(e, batchId as BatchId));
     await batch.settleBatchMember!({ env: e, batchId, runId: "run_x", ok: true });
     await expect(batch.sealBatch!({ env: e, batchId, total: 3 })).rejects.toThrow(/expected 3 members but holds 0/);
 
-    for (const name of [index, tag, queue, alertDOName(e), appsDOName(e), poolDOName(e), batchDOName(e, batchId as BatchId)]) {
+    for (const name of [
+      index,
+      tag,
+      queue,
+      alertDOName(e),
+      appsDOName(e),
+      poolDOName(e),
+      authDOName(e),
+      batchDOName(e, batchId as BatchId),
+    ]) {
       expect(await namesIn(name), name).toEqual({ tables: [], indexes: [], triggers: [] });
     }
   });

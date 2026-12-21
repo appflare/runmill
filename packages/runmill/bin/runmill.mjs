@@ -13,11 +13,15 @@
  *   npx runmill replay     starts the same task and payload again
  *   npx runmill queues     lists queues, and pauses or resumes one
  *   npx runmill preflight  counts runs in flight per task before a deploy
+ *   npx runmill login      opens the dashboard signed in, and signs the CLI in
+ *   npx runmill logout     ends the CLI's session
+ *   npx runmill whoami     says who the CLI is signed in as
  *
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import process from "node:process";
 import {
@@ -29,6 +33,15 @@ import {
   withoutJsComments,
   wranglerFiles,
 } from "./local-url.mjs";
+import {
+  chooseCredential,
+  credentialsPath,
+  forgetSession,
+  normalizeMount,
+  storedSession,
+  storeSession,
+} from "./credentials.mjs";
+import { checkSignInLink, openInBrowser } from "./browser.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -92,22 +105,53 @@ function readDotEnv() {
 }
 
 /**
- * The URL and key to call, and where the URL came from: `--url`, then
+ * The URL and credential to call, and where the URL came from: `--url`, then
  * RUNMILL_URL in the environment, then in a dev server's variable files,
  * then the URL the project's own dev server serves at (see local-url.mjs).
+ *
+ * The credential is `--key`, else a key configured for this URL, else the
+ * CLI session `runmill login` stored for it (see credentials.mjs). A key the
+ * environment or the dev files hold for another URL is not sent: the command
+ * stops and says how to pass one.
  */
-function connection(flags) {
+function connection(flags, opts = {}) {
   const dotenv = readDotEnv();
-  const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY?.value;
-  const [url, reason, command] =
+  const dev = projectDevServer();
+  const [rawUrl, reason, command] =
     flags.url !== undefined
       ? [flags.url, "--url"]
       : process.env.RUNMILL_URL !== undefined
         ? [process.env.RUNMILL_URL, "RUNMILL_URL in the environment"]
         : dotenv.RUNMILL_URL !== undefined
           ? [dotenv.RUNMILL_URL.value, `RUNMILL_URL in ${dotenv.RUNMILL_URL.file}`]
-          : (({ url, reason, command }) => [url, `no URL is set, and ${reason}`, command])(projectDevServer());
-  return { url: String(url).replace(/\/+$/, ""), key, reason, command: command ?? "cf dev or wrangler dev" };
+          : [dev.url, `no URL is set, and ${dev.reason}`, dev.command];
+  const url = String(rawUrl).replace(/\/+$/, "");
+  if (normalizeMount(url) === undefined) fail(`${url} (${reason}) is not a URL`);
+  if (flags.key === true || flags.key === "") {
+    fail("--key needs a value. Prefer RUNMILL_API_KEY=<key> in the environment, which keeps the key out of shell history.");
+  }
+  if (opts.credential === false) return { url, reason, command: command ?? "cf dev or wrangler dev" };
+  const chosen = chooseCredential({
+    url,
+    flagKey: flags.key,
+    env: { key: process.env.RUNMILL_API_KEY || undefined, url: process.env.RUNMILL_URL },
+    dotenv: {
+      key: dotenv.RUNMILL_API_KEY?.value || undefined,
+      url: dotenv.RUNMILL_URL?.value,
+      file: dotenv.RUNMILL_API_KEY?.file,
+    },
+    devServer: dev.url,
+    stored: storedSession(url),
+  });
+  if (chosen.refused !== undefined) fail(chosen.refused);
+  return {
+    url,
+    key: chosen.key,
+    keySource: chosen.source,
+    session: chosen.session === true,
+    reason,
+    command: command ?? "cf dev or wrangler dev",
+  };
 }
 
 async function api(conn, path, init) {
@@ -134,6 +178,12 @@ async function api(conn, path, init) {
     );
   }
   if (!res.ok) {
+    if (res.status === 401 && conn.session) {
+      fail(
+        `the CLI session for ${conn.url} has ended (signed out, expired or revoked).\n` +
+          `Sign in again with runmill login --url ${conn.url} --key <key>.`
+      );
+    }
     fail(`${res.status} from ${conn.url}${path}: ${body.error ?? JSON.stringify(body)}`);
   }
   return body;
@@ -815,6 +865,143 @@ async function preflightCommand(rest) {
   }
 }
 
+// Signing in
+
+/** Whether a response is Runmill's own 401, not a proxy's in front of the mount. */
+const runmillUnauthorized = (status, body) => status === 401 && body?.error === "unauthorized";
+
+/** A value the server sent, with control and bidirectional-override characters removed, for a terminal. */
+const printable = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
+
+/** End a CLI session on the server. Best effort: the answer is returned, a failure is undefined. */
+async function endSession(url, token, body = {}) {
+  try {
+    const res = await fetch(`${url}/api/auth/logout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, ok: res.ok, body: await res.json().catch(() => undefined) };
+  } catch (err) {
+    return { error: err };
+  }
+}
+
+/**
+ * `runmill login`: prove who you are with a key (`--key`, or one configured
+ * for this URL), or with the CLI session a previous login stored, and get a
+ * sign-in link that opens the dashboard signed in, plus, from a key, a CLI
+ * session the later commands use.
+ */
+async function loginCommand(rest) {
+  const { flags } = parseFlags(rest);
+  const conn = connection(flags);
+  if (conn.key === undefined) {
+    fail(
+      `no key for ${conn.url}. Pass it with --key, or set RUNMILL_API_KEY with RUNMILL_URL=${conn.url}.\n` +
+        `The key is RUNMILL_API_KEY as the Worker has it.`
+    );
+  }
+  const name =
+    typeof flags.name === "string"
+      ? flags.name
+      : (() => {
+          try {
+            return `${userInfo().username}@${hostname()}`;
+          } catch {
+            return hostname();
+          }
+        })();
+  const want = conn.session ? ["link"] : ["link", "cli"];
+  const previous = conn.session ? undefined : storedSession(conn.url);
+  const body = await api(conn, "/api/auth/login", { method: "POST", body: JSON.stringify({ want, name }) });
+  // Checked before anything is stored, printed or opened.
+  const link = checkSignInLink(body.link, conn.url);
+  if (link.error !== undefined) {
+    if (typeof body.cli?.token === "string") await endSession(conn.url, body.cli.token);
+    fail(link.error);
+  }
+  if (body.cli !== undefined) {
+    try {
+      storeSession(conn.url, {
+        token: body.cli.token,
+        id: body.cli.id,
+        expiresAt: body.cli.expiresAt,
+        principal: body.principal,
+      });
+    } catch (err) {
+      await endSession(conn.url, body.cli.token);
+      fail(`could not store the CLI session: ${err.message}`);
+    }
+    // The session this one replaces would otherwise live on, unused, until it expired.
+    if (previous !== undefined && previous.token !== body.cli.token) await endSession(conn.url, previous.token);
+  }
+  // The link signs in once, within two minutes, so it is printed only when
+  // there is no browser to hand it to.
+  if (flags["no-open"] !== true && (await openInBrowser(link.href))) {
+    console.log(`Opening ${conn.url} signed in, in your browser.`);
+  } else {
+    console.log(`Open this link within two minutes to sign the dashboard in (it works once):\n  ${link.href}`);
+  }
+  if (body.cli !== undefined) {
+    console.log(
+      `The CLI is signed in to ${conn.url} until ${new Date(body.cli.expiresAt).toISOString()} ` +
+        `(stored in ${credentialsPath()}).`
+    );
+  } else {
+    console.log(`The CLI was already signed in to ${conn.url} (${conn.keySource}).`);
+  }
+}
+
+/** `runmill logout [--all]`: end the stored CLI session, or every session of the same principal. */
+async function logoutCommand(rest) {
+  const { flags } = parseFlags(rest);
+  const conn = connection(flags, { credential: false });
+  const session = storedSession(conn.url);
+  if (session === undefined) {
+    console.log(`The CLI has no session for ${conn.url}.`);
+    return;
+  }
+  const res = await endSession(conn.url, session.token, flags.all === true ? { all: true } : {});
+  if (res.error !== undefined) {
+    fail(`could not reach ${conn.url} to end the session; it is still stored.\n  ${res.error.message}`);
+  }
+  // A session Runmill no longer knows has ended already. A 401 from a proxy
+  // in front of the mount says nothing about it, so it stays stored.
+  if (!res.ok && !runmillUnauthorized(res.status, res.body)) {
+    fail(
+      `${res.status} from ${conn.url}/api/auth/logout: ${printable(res.body?.error ?? "not a Runmill answer")}; ` +
+        `the session is still stored.`
+    );
+  }
+  try {
+    forgetSession(conn.url);
+  } catch (err) {
+    fail(`the session has ended, but could not be removed from the credentials file: ${err.message}`);
+  }
+  if (flags.all === true && res.ok) console.log(`Ended ${Number(res.body?.ended ?? 0)} session(s) for ${conn.url}.`);
+  else console.log(`Signed out of ${conn.url}.`);
+}
+
+/** `runmill whoami`: who the CLI is to the mount, and with what. */
+async function whoamiCommand(rest) {
+  const { flags } = parseFlags(rest);
+  const conn = connection(flags);
+  const body = await api(conn, "/api/auth/me");
+  const p = body.principal;
+  if (p === undefined) {
+    console.log(`${conn.url}: a public token for ${printable(body.grant?.scope ?? "one resource")}`);
+    return;
+  }
+  const how =
+    p.source === "open"
+      ? "open mode (no API key)"
+      : p.source === "cli-session"
+        ? `a CLI session${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
+        : (conn.keySource ?? printable(p.source));
+  console.log(`${conn.url}: ${printable(p.name ?? p.id)} (${printable(p.role)}), with ${how}`);
+}
+
 // Command dispatch
 
 const HELP = `runmill runs background jobs, schedules, and durable workflows on Cloudflare Workers
@@ -846,12 +1033,25 @@ Usage:
                                             count runs in flight per task, by the code version
                                             they last ran on, before a deploy changes a task;
                                             --fail-on-runs exits 2 when any are found
+  runmill login [--url <mount>] [--key <key>] [--name n] [--no-open]
+                                            open the dashboard signed in, and keep a CLI session
+                                            (7 days unused, 30 at most) for the commands here
+  runmill logout [--all]                    end the CLI session; --all ends every session that
+                                            began the same way, in every browser and CLI
+  runmill whoami                            say who the CLI is signed in as
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
 RUNMILL_API_KEY from the process environment, then from the files a local dev
 server reads: .dev.vars (or .dev.vars.development), .env.development.local,
-.env.development, .env.local and .env, the first that sets one winning. With
-no URL set, the CLI calls the dev server the project's files imply, at
+.env.development, .env.local and .env, the first that sets one winning.
+
+A key from the environment is sent only to the environment's RUNMILL_URL, and
+one from the dev files only to their RUNMILL_URL or the project's dev server;
+either goes to a URL on this machine. Anywhere else, pass --key, or sign in
+once with runmill login, whose CLI session the commands then use. The order is
+--key, the environment's key, the CLI session, the dev files' key.
+
+With no URL set, the CLI calls the dev server the project's files imply, at
 /admin/runmill: with an alchemy.run.ts, the URL alchemy dev recorded in
 .alchemy/state for the Worker that binds the Runmill class (1337 before it
 has run); else port 5173 when package.json lists @cloudflare/vite-plugin
@@ -886,6 +1086,15 @@ switch (command) {
     break;
   case "environments":
     await environmentsCommand(args.slice(1));
+    break;
+  case "login":
+    await loginCommand(args.slice(1));
+    break;
+  case "logout":
+    await logoutCommand(args.slice(1));
+    break;
+  case "whoami":
+    await whoamiCommand(args.slice(1));
     break;
   case undefined:
   case "help":

@@ -2,8 +2,10 @@
  * HTTP handler for task triggers, run queries, waitpoint completion,
  * realtime subscriptions, alerts, schedules, and the embedded dashboard.
  * Mount it inside your Worker router. API routes accept `RUNMILL_API_KEY` as
- * a Bearer token or a public JWT scoped to the requested resource. A `?token=`
- * query parameter is read as a scoped JWT only, never as the API key.
+ * a Bearer token or a public JWT scoped to the requested resource, a CLI
+ * session from `runmill login` as a Bearer, and the dashboard's session
+ * cookie. A `?token=` query parameter is read as a scoped JWT only, never as
+ * the API key.
  */
 import superjson from "superjson";
 import {
@@ -24,6 +26,7 @@ import {
   scheduleDOName,
   tagDOName,
   tokenDOName,
+  SOCKET_REAUTH_MS,
   BULK_MAX_SELECTION,
   EngineError,
   SCHEDULE_LIST_LIMIT_MAX,
@@ -73,7 +76,27 @@ import { isLoopbackHost, keylessAccess, missingNamespaceMessage, resolveEnvInfo,
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import { mintPublicToken, parseScopeString, signingSecret, signingSecretOrFallback } from "./public-tokens";
-import { authenticate, authorizeRoute, matchRoute, roleMeets, type RouteId } from "./auth";
+import {
+  authenticate,
+  authorizeRoute,
+  isCookiePrincipal,
+  matchRoute,
+  mountPublicUrl,
+  roleMeets,
+  type Authentication,
+  type RouteId,
+} from "./auth";
+import { authLogin, authLogout, authMe, authMethods, deleteSession, listSessions, type AuthRouteContext } from "./auth-routes";
+import {
+  cookieValues,
+  crossSiteCookieRequest,
+  resolveAuthOptions,
+  sessionCookie,
+  sessionNow,
+  SessionStore,
+  setCookieHeader,
+  type AuthOptions,
+} from "./sessions";
 import { batches, batchOutcomesRaw, startBatch } from "./batches";
 import { bulk, startBulk } from "./bulk";
 import { metrics } from "./metrics";
@@ -104,12 +127,13 @@ export interface HandlerOptions {
    */
   basePath?: string;
   /**
-   * Serve the embedded dashboard SPA at the mount path (default true).
-   * This does not authenticate the HTML response. Protect the mount with
-   * application middleware or Cloudflare Access. API routes still enforce
-   * `RUNMILL_API_KEY`.
+   * Serve the embedded dashboard SPA at the mount path (default true). The
+   * page holds no data and is served to anyone; the API behind it asks for a
+   * credential, which the dashboard signs in with.
    */
   dashboard?: boolean;
+  /** Session and cross-site settings for this mount, over `createRunmill`'s. */
+  auth?: AuthOptions;
 }
 
 interface RunStub {
@@ -386,8 +410,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
   // Waitpoint URL builders use the registered mount path. A handler that
   // names none keeps the one another handler (or the default) registered.
   if (opts.basePath !== undefined) configureSdk({ basePath });
+  // Read on the first request, after `createRunmill` has registered its own.
+  let authOptions: ReturnType<typeof resolveAuthOptions> | undefined;
 
-  const route = async (req: Request, env: unknown): Promise<Response | undefined> => {
+  const route = async (req: Request, env: unknown, setCookies: string[]): Promise<Response | undefined> => {
     const url = new URL(req.url);
     if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
       return undefined; // Let the caller handle routes outside this mount.
@@ -474,10 +500,30 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       bypass: req.headers.get(HEADERS.appBypass) ?? undefined,
     };
     const notices = !!identity.appUrl && rest.startsWith("/api/") && matched?.route.id !== "POST /api/tokens";
-    const auth =
-      (matched !== undefined && "role" in matched.route.need) || notices
-        ? await authenticate({ req, url, envName: envInfo.name, open: openMode, apiKey, signingSecret: jwtSecret })
+    // The session cookie is looked for only on a request that carries a
+    // cookie, so a request with a key or a token pays nothing for sessions.
+    const sessions = new SessionStore(ns, envInfo.name, apiKey);
+    const needsAuth = matched !== undefined && ("role" in matched.route.need || "any" in matched.route.need);
+    const isLogin = matched?.route.id === "POST /api/auth/login";
+    const wantsCookie = isLogin || ((needsAuth || notices) && req.headers.has("Cookie"));
+    const publicMountUrl = wantsCookie ? mountPublicUrl(vars, url, basePath) : undefined;
+    const cookie = publicMountUrl !== undefined ? await sessionCookie(url, publicMountUrl) : undefined;
+    const cookieHeld = cookie === undefined ? [] : cookieValues(req, cookie.name);
+    const auth: Authentication | undefined =
+      needsAuth || notices
+        ? await authenticate({
+            req,
+            url,
+            envName: envInfo.name,
+            open: openMode,
+            apiKey,
+            signingSecret: jwtSecret,
+            sessions,
+            cookie: cookieHeld,
+          })
         : undefined;
+    // A cookie that named no session is cleared, whatever the route answers.
+    if (auth?.clearCookie && cookie !== undefined) setCookies.push(setCookieHeader(cookie, undefined));
     if (matched !== undefined) {
       const refusal = authorizeRoute(matched.route.need, auth ?? {}, matched.m, url);
       if (refusal) return refusal;
@@ -485,6 +531,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const principal = auth === undefined || auth.refused ? undefined : auth.principal;
     const grant = auth === undefined || auth.refused ? undefined : auth.grant;
     const isAdmin = principal !== undefined && roleMeets(principal.role, "admin");
+    authOptions ??= resolveAuthOptions(opts.auth);
+    // A request the session cookie authenticates is refused when a page on
+    // another site sent it: every write, and every WebSocket upgrade.
+    if (
+      isCookiePrincipal(principal) &&
+      crossSiteCookieRequest(req, url, publicMountUrl ?? mountPublicUrl(vars, url, basePath), authOptions.allowedOrigins)
+    ) {
+      return json({ error: "cross-site request refused" }, 403);
+    }
     if (isAdmin && notices) {
       try {
         await noticeApp(vars, identity);
@@ -496,10 +551,58 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const routeId: RouteId = matched.route.id;
     const m = matched.m;
 
+    // The sign-in routes.
+    const authContext = (): AuthRouteContext => ({
+      req,
+      url,
+      envName: envInfo.name,
+      isProduction: envInfo.isProduction,
+      openMode,
+      apiKey,
+      signing: jwtSecret !== undefined || openMode,
+      publicMountUrl: publicMountUrl ?? mountPublicUrl(vars, url, basePath),
+      allowedOrigins: authOptions!.allowedOrigins,
+      lifetimes: authOptions!.lifetimes,
+      sessions,
+      cookie,
+      cookieValues: cookieHeld,
+      auth,
+      setCookies,
+    });
+    if (routeId === "GET /api/auth/methods") return authMethods(authContext());
+    if (routeId === "GET /api/auth/me") return authMe(authContext());
+    if (routeId === "POST /api/auth/login") return authLogin(authContext());
+    if (routeId === "POST /api/auth/logout") return authLogout(authContext());
+    if (routeId === "GET /api/sessions") return listSessions(authContext(), principal!);
+    if (routeId === "DELETE /api/sessions/:id") {
+      return deleteSession(authContext(), principal!, decodeURIComponent(m[1]!));
+    }
+
+    /**
+     * When a live tail must authenticate again: for a session, the earlier of
+     * its expiry and 15 minutes from now, so a logout or an expired session
+     * reaches an open socket by then. A token's socket, and one opened with
+     * the env key or in open mode, has none: neither can be revoked without a
+     * deploy, which closes every socket anyway.
+     */
+    const socketDeadline = (): Record<string, string> => {
+      const session = auth === undefined || auth.refused ? undefined : auth.session;
+      if (session === undefined) return {};
+      return { [HEADERS.until]: String(Math.min(session.expiresAt, sessionNow() + SOCKET_REAUTH_MS)) };
+    };
+
     // POST /api/tokens mints a scoped JWT for a browser. WebSocket clients
     // need a credential in the query string, and only a scoped token belongs
     // there.
     if (routeId === "POST /api/tokens") {
+      // A token outlives the tab that asked for it, so a cookie, which a
+      // script on the host's origin can ride, may not mint one.
+      if (isCookiePrincipal(principal)) {
+        return json(
+          { error: "a browser session cannot mint public tokens; call this route with an API key" },
+          403
+        );
+      }
       let body: { scope?: unknown; expiresIn?: unknown };
       try {
         body = JSON.parse(await req.text());
@@ -630,8 +733,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         // the browser can subscribe to the run it started. A deduplicated
         // trigger started nothing: the run it names may be another caller's,
         // so a scoped caller gets no token for it. Admin and open-mode
-        // callers receive the token minted by `trigger`.
-        const followToken = isAdmin
+        // callers receive the token minted by `trigger`, except over a
+        // session cookie, which may not mint tokens (see POST /api/tokens).
+        const followToken = isCookiePrincipal(principal)
+          ? undefined
+          : isAdmin
           ? run.publicAccessToken
           : grant !== undefined && jwtSecret !== undefined && !run.deduplicated
             ? await mintPublicToken(
@@ -822,7 +928,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const stub = ns.get(ns.idFromName(tagDOName(envInfo.name, tag))) as unknown as RunStub;
       // Put tag identity on the upgrade URL so clients may subscribe before
       // any run has used the tag.
-      return stub.fetch(forwardedUpgrade(req, { env: envInfo.name, tag }));
+      return stub.fetch(forwardedUpgrade(req, { env: envInfo.name, tag }, socketDeadline()));
     }
 
     // GET /api/runs/:id[?logs=1] and GET /api/runs/:id/stream
@@ -832,7 +938,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const stub = ns.get(
         ns.idFromName(runDOName(envInfo.name, runId))
       ) as unknown as RunStub;
-      if (m[2]) return stub.fetch(forwardedUpgrade(req, {})); // Forward the WebSocket upgrade.
+      if (m[2]) return stub.fetch(forwardedUpgrade(req, {}, socketDeadline())); // Forward the WebSocket upgrade.
       try {
         // peekState, not getState: a run polled before it starts (delayed or
         // queued) has no object yet, and getState's throw would be logged as
@@ -1298,6 +1404,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // socket straight to the run object, opened with the pass's own ticket.
     if (routeId === "GET /api/connect") {
       const app = url.searchParams.get("app") ?? "";
+      // A runner is a process with a key or a runner token, never a browser
+      // tab: a script on the host's page must not register one and receive
+      // the passes it would be handed.
+      if (isCookiePrincipal(principal)) {
+        return json({ error: "a runner connects with an API key or a runner token, not a browser session" }, 403);
+      }
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected a websocket upgrade" }, 426);
       }
@@ -1831,8 +1943,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ schedule: { id, taskId, active, cron, everyMs, timezone, nextTick } });
     }
 
-    // Everything else under the mount is the dashboard SPA (GET only).
-    if (routeId === "GET {mount}/*" && opts.dashboard !== false) {
+    // Everything else under the mount is the dashboard SPA (GET only), the
+    // page a sign-in link opens included.
+    if ((routeId === "GET {mount}/*" || routeId === "GET {mount}/login") && opts.dashboard !== false) {
       const page = serveDashboard(rest, basePath, url.searchParams.get("v"));
       if (page) return page;
     }
@@ -1859,9 +1972,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
    * Everything else is a 500 with its message, which is the convention the
    * routes above already follow for the failures they catch by hand.
    */
-  const answer = async (req: Request, env: unknown): Promise<Response | undefined> => {
+  const answer = async (req: Request, env: unknown, setCookies: string[]): Promise<Response | undefined> => {
     try {
-      return await route(req, env);
+      return await route(req, env, setCookies);
     } catch (err) {
       if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
       // A runs listing or metrics read over a window wider than one read of
@@ -1884,8 +1997,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
   };
 
   return async (req: Request, env: unknown): Promise<Response | undefined> => {
-    const res = await answer(req, env);
-    return res && withSecurityHeaders(res);
+    const setCookies: string[] = [];
+    const res = await answer(req, env, setCookies);
+    return res && withSecurityHeaders(res, setCookies);
   };
 }
 
@@ -1897,21 +2011,28 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
  * query, and will trust headers the handler sets; a client's copies of either
  * must not reach them.
  */
-export function forwardedUpgrade(req: Request, params: Record<string, string>): Request {
+export function forwardedUpgrade(
+  req: Request,
+  params: Record<string, string>,
+  trusted: Record<string, string> = {}
+): Request {
   const target = new URL(req.url);
   target.search = "";
   for (const [name, value] of Object.entries(params)) target.searchParams.set(name, value);
-  const headers = new Headers();
+  // Only the handler's own: a client's copy of a header the objects trust
+  // never reaches them.
+  const headers = new Headers(trusted);
   const upgrade = req.headers.get("Upgrade");
   if (upgrade !== null) headers.set("Upgrade", upgrade);
   return new Request(target, { method: req.method, headers });
 }
 
-function withSecurityHeaders(res: Response): Response {
+function withSecurityHeaders(res: Response, setCookies: readonly string[] = []): Response {
   // A 101 hands the socket over; its headers are not the handler's to change.
   if (res.status === 101) return res;
   // Responses forwarded from a Durable Object have immutable headers.
   const out = new Response(res.body, res);
+  for (const value of setCookies) out.headers.append("Set-Cookie", value);
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
     if (!out.headers.has(name)) out.headers.set(name, value);
   }

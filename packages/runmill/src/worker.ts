@@ -9,4 +9,5 @@ import "./worker-exports";
 export * from "./index";
 export { createRunmill, type RunmillClass, type RunmillConfig } from "./runmill";
 export { createRunmillHandler, type HandlerOptions } from "./handler";
+export type { AuthOptions } from "./sessions";
 export { registerApp, listApps, removeApp, refreshApp, listRunners } from "./apps";

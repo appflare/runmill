@@ -199,8 +199,10 @@ import {
   type DestroyProgress,
   type DestroyStatus,
 } from "../destroy";
+import { AUTH_PRUNE_MS, AUTH_TOUCH_MS, type AuthRecord, type AuthRowInput } from "../auth";
 import {
   alertDOName,
+  authDOName,
   batchDirDOName,
   batchDOName,
   bulkDirDOName,
@@ -242,6 +244,7 @@ import {
   type RunSessionState,
   type WaitPollResult,
   CONNECT_URL_PREFIX,
+  SOCKET_REAUTH_CODE,
   isLiveSessionState,
   type ExecutorMessage,
   type PoolAssignment,
@@ -711,6 +714,38 @@ const MAX_VERSION_ROWS = 50;
  * parses; one that does not reads as naming no ids rather than failing the
  * snapshot or the pass that consults it.
  */
+/** A stored sign-in row, as the hub hands it out. */
+function authRecordOf(r: Record<string, SqlStorageValue>): AuthRecord {
+  return {
+    id: String(r.id),
+    kind: String(r.kind) as AuthRecord["kind"],
+    principal: String(r.principal),
+    group: String(r.grp),
+    basis: String(r.basis),
+    createdAt: Number(r.created_at),
+    lastSeenAt: Number(r.last_seen_at),
+    expiresAt: Number(r.expires_at),
+    ...(r.idle_until === null || r.idle_until === undefined ? {} : { idleUntil: Number(r.idle_until) }),
+    ...(r.user_agent === null || r.user_agent === undefined ? {} : { userAgent: String(r.user_agent) }),
+  };
+}
+
+/** A row as an RPC returns it: an `AuthRecord` and nothing more, so no hash leaves the hub. */
+function publicAuthRecord(r: AuthRecord & { hash?: string; sessionUntil?: number }): AuthRecord {
+  const { hash: _hash, sessionUntil: _until, ...record } = r;
+  return record;
+}
+
+/** The `id` of a principal the hub stores as JSON, which is all it reads of one. */
+function principalIdOf(json: string): string | undefined {
+  try {
+    const id = (JSON.parse(json) as { id?: unknown }).id;
+    return typeof id === "string" ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseStepIds(raw: unknown): string[] {
   try {
     const ids = JSON.parse(String(raw)) as unknown;
@@ -4067,6 +4102,7 @@ export function defineRunmill<Env = unknown>(
       else if (role === "bulk") await this.#bulkAlarm();
       else if (role === "destroyer") await this.#destroyAlarm();
       else if (role === "token") await this.#tokenAlarm();
+      else if (role === "auth") await this.#authAlarm();
       else {
         this.#chain = 0;
         // Terminal duties first. Retention sits days out, so letting the prune
@@ -4269,6 +4305,8 @@ export function defineRunmill<Env = unknown>(
       // An environment destroy is the same shape again: a walk that ticks on
       // its own alarm, so an advance that deleted one runs the tick it took.
       else if (role === "destroyer") await this.#destroyAlarm();
+      // The sign-in hub prunes expired rows on its alarm.
+      else if (role === "auth") await this.#authAlarm();
       // Runs due work or restores the alarm. A duty pass already out has not
       // armed its retry alarm yet, so the touch joins it and waits, see
       // `#driveDuties`; a read of a settled run returns without waiting.
@@ -5308,10 +5346,16 @@ export function defineRunmill<Env = unknown>(
         server.send(JSON.stringify(message));
         return new Response(null, { status: 101, webSocket: client });
       }
+      // When a subscriber must authenticate again, which the handler sets
+      // for a principal's socket and the socket keeps in its attachment. A
+      // token's socket has none.
+      const untilHeader = Number(req.headers.get(HEADERS.until) ?? NaN);
+      const subscriber = Number.isFinite(untilHeader) ? { until: untilHeader } : undefined;
       if (role === "tag") {
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
         this.ctx.acceptWebSocket(server);
+        if (subscriber !== undefined) server.serializeAttachment(subscriber);
         server.send(
           JSON.stringify({
             type: "snapshot",
@@ -5327,6 +5371,7 @@ export function defineRunmill<Env = unknown>(
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server);
+      if (subscriber !== undefined) server.serializeAttachment(subscriber);
       server.send(
         JSON.stringify({
           type: "snapshot",
@@ -5339,9 +5384,11 @@ export function defineRunmill<Env = unknown>(
 
     async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
       this.#ensure();
-      const attachment = ws.deserializeAttachment() as { role?: string; pass?: number } | null;
-      // Subscribers are read-only. Ignore their messages.
+      const attachment = ws.deserializeAttachment() as { role?: string; pass?: number; until?: number } | null;
       if (attachment?.role === "runner") return this.#poolMessage(ws, message);
+      // Subscribers are read-only: a message only tells a socket past its
+      // deadline that it is.
+      if (this.#subscriberExpired(ws, attachment)) return;
       if (attachment?.role !== "executor" || attachment.pass === undefined) return;
       const pass = attachment.pass;
       const text = typeof message === "string" ? message : new TextDecoder().decode(message);
@@ -5421,8 +5468,10 @@ export function defineRunmill<Env = unknown>(
     #broadcast(event: Record<string, unknown>): void {
       const subscribers = this.ctx.getWebSockets().filter((ws) => {
         // Executor sockets carry frames the other way and want none of this.
-        const attachment = ws.deserializeAttachment() as { role?: string } | null;
-        return attachment?.role !== "executor" && attachment?.role !== "runner";
+        const attachment = ws.deserializeAttachment() as { role?: string; until?: number } | null;
+        if (attachment?.role === "executor" || attachment?.role === "runner") return false;
+        // A subscriber past its deadline is closed instead of sent to.
+        return !this.#subscriberExpired(ws, attachment);
       });
       const seq = this.#currentSeq() + 1;
       this.#eventSeq = seq;
@@ -5436,6 +5485,19 @@ export function defineRunmill<Env = unknown>(
           // The Hibernation API removes disconnected subscribers.
         }
       }
+    }
+
+    /**
+     * Whether a live-tail subscriber is past the deadline the handler set on
+     * its upgrade, in which case it is closed with `SOCKET_REAUTH_CODE`. The
+     * client reconnects, which authenticates again, so a logout or an expired
+     * session reaches an open socket by its deadline, with no alarm. The
+     * deadline is real time, as the handler stamps it.
+     */
+    #subscriberExpired(ws: WebSocket, attachment: { until?: number } | null): boolean {
+      if (attachment?.until === undefined || attachment.until > Date.now()) return false;
+      this.#closeSocket(ws, SOCKET_REAUTH_CODE, "authenticate again");
+      return true;
     }
 
     #currentSeq(): number {
@@ -9492,6 +9554,215 @@ export function defineRunmill<Env = unknown>(
         );
       }
       this.#dispatchWaiting();
+    }
+
+    // Sign-in hub methods. The handler generates every secret and sends only
+    // its SHA-256, and passes its own clock as `now`, so the hub decides
+    // expiry by the same clock the handler does.
+
+    /**
+     * Create rows in one write: the outputs of one login. `end` is the hash of
+     * a session the login replaces, which is deleted in the same write.
+     *
+     * A retry of a call that already committed changes nothing: a row whose
+     * hash exists keeps its id, which is returned again. Each hash is of a
+     * secret the handler just generated, so a hash that exists is this call's.
+     */
+    async authCreate(args: {
+      env: string;
+      now: number;
+      rows: AuthRowInput[];
+      end?: string;
+    }): Promise<{ ids: string[] }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authCreate");
+      const ids = this.#tx(() => {
+        if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
+        return args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
+      });
+      await this.#armAuthPrune();
+      return { ids };
+    }
+
+    /**
+     * Spend a sign-in link and create the browser session it signs in as, in
+     * one write, so a link signs in once. Undefined when the link is unknown,
+     * spent or expired, or when its basis is not one of `bases`, the bases
+     * the handler accepts now (a link minted before the env key rotated):
+     * such a link is spent, and nothing else changes. `end` is the hash of a
+     * session the new one replaces.
+     *
+     * The session lasts until `session.expiresAt`, or the link's
+     * `sessionUntil` when that is sooner.
+     *
+     * A retry of a call that already committed returns the session it
+     * created: the session's hash is of a secret the handler just generated.
+     */
+    async authExchange(args: {
+      env: string;
+      now: number;
+      link: string;
+      bases: string[];
+      session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis" | "sessionUntil">;
+      end?: string;
+    }): Promise<AuthRecord | undefined> {
+      if (!this.#hasStorage()) return undefined;
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authExchange");
+      const created = this.#tx(() => {
+        const done = this.#authRow(args.session.hash);
+        if (done !== undefined) return done.kind === "browser" ? done : undefined;
+        const link = this.#authRow(args.link);
+        this.#sql.exec(`DELETE FROM auth_session WHERE hash = ? AND kind = 'link'`, args.link);
+        if (link === undefined || link.kind !== "link" || link.expiresAt <= args.now) return undefined;
+        if (!args.bases.includes(link.basis)) return undefined;
+        if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
+        const expiresAt = Math.min(args.session.expiresAt, link.sessionUntil ?? Infinity);
+        this.#insertAuthRow(
+          {
+            ...args.session,
+            expiresAt,
+            kind: "browser",
+            principal: link.principal,
+            group: link.group,
+            basis: link.basis,
+          },
+          args.now
+        );
+        return this.#authRow(args.session.hash);
+      });
+      if (created !== undefined) await this.#armAuthPrune();
+      return created === undefined ? undefined : publicAuthRecord(created);
+    }
+
+    /**
+     * The session stored under `hash`, or undefined when there is none or it
+     * has expired. A sign-in link is never a session. Moves `lastSeenAt`, and
+     * a CLI session's idle deadline with it, when it is more than
+     * `AUTH_TOUCH_MS` old.
+     */
+    async authLookup(args: { env: string; now: number; hash: string }): Promise<AuthRecord | undefined> {
+      if (!this.#hasStorage()) return undefined;
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authLookup");
+      const row = this.#authRow(args.hash);
+      if (row === undefined || row.kind === "link") return undefined;
+      if (row.expiresAt <= args.now || (row.idleUntil !== undefined && row.idleUntil <= args.now)) {
+        this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.hash);
+        return undefined;
+      }
+      if (args.now - row.lastSeenAt <= AUTH_TOUCH_MS) return publicAuthRecord(row);
+      this.#sql.exec(
+        `UPDATE auth_session SET last_seen_at = ?, idle_until = CASE WHEN idle_ms IS NULL THEN NULL ELSE ? + idle_ms END
+         WHERE hash = ?`,
+        args.now,
+        args.now,
+        args.hash
+      );
+      const touched = this.#authRow(args.hash);
+      return touched === undefined ? undefined : publicAuthRecord(touched);
+    }
+
+    /**
+     * Delete sessions: the one under `hash`, the one with public id `id`, or
+     * every session and sign-in link of `group`. `principal`, when given, limits the delete to
+     * rows signed in as that principal id, for someone ending their own.
+     * Returns the hashes deleted, so the caller's cache can forget them.
+     */
+    async authRevoke(args: {
+      env: string;
+      hash?: string;
+      id?: string;
+      group?: string;
+      principal?: string;
+    }): Promise<{ hashes: string[] }> {
+      if (!this.#hasStorage()) return { hashes: [] };
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authRevoke");
+      const [column, value] =
+        args.hash !== undefined ? ["hash", args.hash] : args.id !== undefined ? ["id", args.id] : ["grp", args.group];
+      if (value === undefined) return { hashes: [] };
+      // A group revoke ("sign out everywhere") also voids the group's unspent
+      // sign-in links, which would otherwise still turn into sessions.
+      const kinds = column === "grp" ? "" : ` AND kind != 'link'`;
+      const rows = this.#sql
+        .exec(`SELECT hash, principal FROM auth_session WHERE ${column} = ?${kinds}`, value)
+        .toArray()
+        .filter((r) => args.principal === undefined || principalIdOf(String(r.principal)) === args.principal)
+        .map((r) => String(r.hash));
+      this.#tx(() => {
+        for (const hash of rows) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, hash);
+      });
+      return { hashes: rows };
+    }
+
+    /** Live sessions, newest first, without their hashes; sign-in links are not listed. */
+    async authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]> {
+      if (!this.#hasStorage()) return [];
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authList");
+      return this.#sql
+        .exec(
+          `SELECT * FROM auth_session WHERE kind != 'link' AND expires_at > ?
+             AND (idle_until IS NULL OR idle_until > ?) ORDER BY created_at DESC, id`,
+          args.now,
+          args.now
+        )
+        .toArray()
+        .map((r) => authRecordOf(r))
+        .filter((r) => args.principal === undefined || principalIdOf(r.principal) === args.principal);
+    }
+
+    #insertAuthRow(row: AuthRowInput, now: number): string {
+      const id = `s_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+      this.#sql.exec(
+        `INSERT INTO auth_session
+           (hash, id, kind, principal, grp, basis, created_at, last_seen_at, expires_at, idle_ms, idle_until,
+            session_until, user_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        row.hash,
+        id,
+        row.kind,
+        row.principal,
+        row.group,
+        row.basis,
+        now,
+        now,
+        row.expiresAt,
+        row.idleMs ?? null,
+        row.idleMs === undefined ? null : now + row.idleMs,
+        row.sessionUntil ?? null,
+        row.userAgent ?? null
+      );
+      return id;
+    }
+
+    /** A row with what only the hub reads of it: its hash and a link's ceiling. Never returned as is. */
+    #authRow(hash: string): (AuthRecord & { hash: string; sessionUntil?: number }) | undefined {
+      const raw = this.#sql.exec(`SELECT * FROM auth_session WHERE hash = ?`, hash).toArray()[0];
+      if (raw === undefined) return undefined;
+      const until = raw.session_until;
+      return { ...authRecordOf(raw), hash, ...(until === null || until === undefined ? {} : { sessionUntil: Number(until) }) };
+    }
+
+    /** Arm the prune alarm, keeping one that is already set sooner. */
+    async #armAuthPrune(): Promise<void> {
+      await this.#armAlarmAt(Date.now() + scaledMs(AUTH_PRUNE_MS));
+    }
+
+    /** Delete expired rows, and come back while any are left. */
+    async #authAlarm(): Promise<void> {
+      if (!this.#hasStorage()) return;
+      // The handler stamps rows by its own clock, which is real time.
+      const now = Date.now();
+      this.#sql.exec(
+        `DELETE FROM auth_session WHERE expires_at <= ? OR (idle_until IS NOT NULL AND idle_until <= ?)`,
+        now,
+        now
+      );
+      const left = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM auth_session`).toArray()[0]?.n ?? 0);
+      if (left > 0) await this.#setAlarm(Date.now() + scaledMs(AUTH_PRUNE_MS));
     }
 
     // App registry methods
@@ -20083,6 +20354,12 @@ export function defineRunmill<Env = unknown>(
        * directory lists (see `legacyIndexBounds`).
        */
       full?: boolean;
+      /**
+       * Leave the sign-in hub in place: the deployment destroying this
+       * environment serves it, and goes on running. Wiping the hub would sign
+       * everyone out of a deployment that keeps serving them.
+       */
+      keepAuth?: boolean;
     }): Promise<DestroyHandle> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
@@ -20115,9 +20392,10 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(
           `DELETE FROM _rm_meta WHERE key IN
              ('destroy_schedules_listed', 'destroy_schedshard_at', 'destroy_objects_at',
-              'destroy_fail_attempts', 'destroy_index_plan', 'destroy_full')`
+              'destroy_fail_attempts', 'destroy_index_plan', 'destroy_full', 'destroy_keep_auth')`
         );
         if (args.full === true) this.#setMeta("destroy_full", "1");
+        if (args.keepAuth === true) this.#setMeta("destroy_keep_auth", "1");
         this.#destroyAhead = undefined;
         this.#sql.exec(
           `INSERT INTO destroy_meta
@@ -20821,6 +21099,14 @@ export function defineRunmill<Env = unknown>(
             if (more) continue;
             break;
           }
+          case 12:
+            // The sign-in hub, unless the deployment walking this environment
+            // serves it and keeps running (`keepAuth`).
+            if (this.#meta("destroy_keep_auth") !== "1") {
+              budget.calls -= 1;
+              await this.#wipeObject(authDOName(env));
+            }
+            break;
           default:
             return true;
         }

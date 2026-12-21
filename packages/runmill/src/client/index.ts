@@ -81,6 +81,8 @@ export type {
 } from "@runmill/engine";
 
 export {
+  REAUTH_CLOSE_CODE,
+  SubscriptionClosedError,
   RunSubscription,
   TagSubscription,
   decodeRun,
