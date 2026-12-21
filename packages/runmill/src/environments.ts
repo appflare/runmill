@@ -54,6 +54,19 @@ export interface DestroyEnvironmentOptions {
    * window inside one request; it now decides how many ticks the walk takes.
    */
   since?: SinceInput;
+  /**
+   * Visit every index object of the window, not only those the environment's
+   * index directory lists and the ones it cannot vouch for. About 8,600
+   * objects for 90 days, so slower, and certain.
+   *
+   * Use it when a destroy must not miss anything, and after any of these:
+   * the environment ran on a Runmill from before December 9 2026; a deploy of
+   * this release was rolled out gradually, or rolled back and upgraded again,
+   * more than a day after the environment's first run on it. Index objects an
+   * older Runmill created then never joined the directory, and a destroy
+   * without `full` can miss them and the runs they list.
+   */
+  full?: boolean;
 }
 
 export interface AwaitDestroyOptions extends DestroyEnvironmentOptions {
@@ -70,6 +83,7 @@ interface DestroyerStub {
     until: number;
     queueKeys: string[];
     scheduleKeys: string[];
+    full?: boolean;
   }): Promise<DestroyHandle>;
   destroyProgress(args: { env: string }): Promise<DestroyProgress | undefined>;
   kickDestroy(args: { env: string }): Promise<DestroyProgress | undefined>;
@@ -141,7 +155,9 @@ async function queueKeysOf(ns: DurableObjectNamespace, envName: string): Promise
  *
  * - Runs whose index rows fall outside `since`, and the token directories of
  *   runs that retention already removed, are not found. They age out on their
- *   own retention periods.
+ *   own retention periods. Without `full`, neither are runs listed only in an
+ *   index object an older Runmill created where the index directory cannot
+ *   see it (see `full`).
  * - "Destroy" means emptying stored state. Cloudflare has no API for deleting
  *   an object identity, and an object that is never addressed again is never
  *   billed, so an emptied object costs nothing.
@@ -169,6 +185,7 @@ export async function destroyEnvironment(
       until,
       queueKeys,
       scheduleKeys: allRegisteredSchedules().map((handle) => handle.id),
+      full: opts.full === true,
     })
   );
 }

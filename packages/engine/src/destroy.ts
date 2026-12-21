@@ -120,15 +120,16 @@ export const DESTROY_DEFAULT_WINDOW = "90d";
  * - `index` wipes the bucket-shard objects whose hour the window covers, and
  *   deletes the window's rows from those of the one or two hours the window's
  *   edges fall in, up to eight objects with four shards.
- *
- * `runs` and `index` visit only the index objects that can hold a row: those
- * the environment's index directory lists, and every object of the window's
- * legacy range (see `legacyIndexRange`). A window is thousands of buckets and
- * most of them were never written, so walking each one is what made a destroy
- * of a small environment cost thousands of object wakes.
  * - `objects` wipes the alert hub last, because it holds the only enumeration
  *   of the environment's schedules, together with the waitpoint, batch, and
  *   bulk directories and the objects they list.
+ *
+ * `runs` and `index` visit only the index objects that can hold a row: those
+ * the environment's index directory lists, and every object of the window's
+ * legacy range (see `legacyIndexBounds`), which is the whole window when the
+ * destroy asks for `full`. A window is thousands of buckets and most of them
+ * were never written, so walking each one is what made a destroy of a small
+ * environment cost thousands of object wakes.
  */
 export type DestroyPhase =
   | "pausing"
@@ -221,45 +222,81 @@ export function nextIndexPlace(at: IndexPlace, shards: number): IndexPlace {
 }
 
 /**
- * The buckets of a destroy's window that an index object the index directory
- * does not list can be in, inclusive, or undefined when there are none.
+ * How far past the index directory's opening an index object that never
+ * joined it can still have been created: a day.
  *
- * Every index object joins the directory before it creates its storage, so
- * the directory lists every one an engine with the directory created. An
- * older engine created index objects without joining, and those are found the
- * old way, by visiting every bucket and shard where they can be.
+ * An engine from before the directory creates index objects without joining
+ * it. Once the directory has opened, the only such engine still writing is
+ * one running alongside during a gradual deployment, or one rolled back to and
+ * then upgraded from again. A day covers a rollout that takes hours and a
+ * rollback undone the same day. It costs a destroy a day of buckets, about a
+ * hundred index objects on four shards, while that day is in the window.
+ */
+export const INDEX_LEGACY_MARGIN_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The times, inclusive, at which index objects the index directory does not
+ * list can have been created, or undefined when there are none. Worked out by
+ * the directory, on its own clock, the first time an environment destroy asks,
+ * and kept there for good (see `indexDirPlan`): every destroy after that uses
+ * the same bounds, because a destroy wipes the queue directory they come from.
  *
- * Where they can be is bounded on both sides. No run is listed before the
- * environment's first queue admission, which the queue directory records
- * (`firstAdmittedAt`), because every run starts from a queue shard and a shard
- * joins the queue directory before it admits anything. No engine without the
- * directory created an index object after the directory opened
- * (`dirOpenedAt`), the first time an object joined it, except one still
- * running alongside during a gradual deployment. One bucket of margin on each
- * side covers a run on a virtual clock and a queue join that landed late.
+ * Every index object an engine with the directory creates joins it before it
+ * creates its storage. An older engine created index objects without joining,
+ * and those are found the old way, by visiting every bucket and shard where
+ * they can be.
  *
- * In an environment that started on an engine with the directory, the two
- * times are the first run's dispatch and its first index write, so the range
- * is about three buckets. In one that started earlier it covers its history
- * up to the upgrade, for as long as the window reaches back that far.
+ * Where they can be has two bounds, and neither is a proof:
  *
- * With no queue admission on record, the environment never started a run and
- * no index object can exist outside the directory. With no directory, no
- * engine that joins it ever wrote an index row, so every object is legacy.
+ * - From the environment's first queue admission (`firstAdmittedAt`, the
+ *   first join of the queue directory), less one bucket. Every run starts
+ *   from a queue shard, and a shard joins the queue directory at its first
+ *   dispatch, retrying every ten seconds when the join fails. An environment
+ *   that ran before the queue directory existed (before December 9 2026)
+ *   joined it only at its first dispatch after that release, so its older
+ *   index objects are outside this bound.
+ * - Up to the directory's opening (`dirOpenedAt`), plus
+ *   `INDEX_LEGACY_MARGIN_MS`. An older engine writing for longer than that
+ *   after the directory opened is outside this bound.
+ *
+ * Without both times the bounds cannot vouch for anything, and every index
+ * object up to the directory's opening, or `now` when it has none, plus the
+ * margin, counts as one that never joined: the walk visits every bucket, as a
+ * `full` destroy does. That is an environment with no index directory, whose
+ * index objects all predate it or which never indexed a run, and one with no
+ * queue directory.
+ */
+export function legacyIndexBounds(args: {
+  bucketMs: number;
+  now: number;
+  firstAdmittedAt?: number;
+  dirOpenedAt?: number;
+}): { from: number; to: number } | undefined {
+  if (args.firstAdmittedAt === undefined || args.dirOpenedAt === undefined) {
+    return { from: 0, to: (args.dirOpenedAt ?? args.now) + INDEX_LEGACY_MARGIN_MS };
+  }
+  const from = args.firstAdmittedAt - args.bucketMs;
+  const to = args.dirOpenedAt + INDEX_LEGACY_MARGIN_MS;
+  return from <= to ? { from, to } : undefined;
+}
+
+/**
+ * The buckets of a destroy's window, inclusive, that the walk visits whole
+ * because an index object there may not be on the index directory, or
+ * undefined when there are none: those of `bounds` (see
+ * `legacyIndexBounds`), or every bucket of the window for a `full` destroy.
  */
 export function legacyIndexRange(args: {
   firstBucket: number;
   lastBucket: number;
   bucketMs: number;
-  firstAdmittedAt?: number;
-  dirOpenedAt?: number;
+  bounds?: { from: number; to: number };
+  full?: boolean;
 }): [number, number] | undefined {
-  if (args.firstAdmittedAt === undefined) return undefined;
-  const first = Math.max(args.firstBucket, Math.floor(args.firstAdmittedAt / args.bucketMs) - 1);
-  const last = Math.min(
-    args.lastBucket,
-    args.dirOpenedAt === undefined ? args.lastBucket : Math.floor(args.dirOpenedAt / args.bucketMs) + 1
-  );
+  if (args.full) return [args.firstBucket, args.lastBucket];
+  if (args.bounds === undefined) return undefined;
+  const first = Math.max(args.firstBucket, Math.floor(args.bounds.from / args.bucketMs));
+  const last = Math.min(args.lastBucket, Math.floor(args.bounds.to / args.bucketMs));
   return first <= last ? [first, last] : undefined;
 }
 

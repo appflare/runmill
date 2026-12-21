@@ -61,11 +61,13 @@ export const indexDOName = (env: string, bucket: number, shard: number) =>
   `${env}:index:${bucket}:${shard}`;
 /**
  * Name the environment's index directory: every index object (a bucket and a
- * shard) that has been created. An index object joins it once, just before it
- * creates its storage, so a walk over the directory reaches every index object
- * that holds a row without waking the thousands of buckets that never held
- * one (see the environment destroyer). It only grows: an index object that
- * empties and is written again is already on it.
+ * shard) that has storage. An index object joins it just before it creates its
+ * storage, and leaves it when retention reclaims that storage, so a walk over
+ * the directory reaches every index object that holds a row without waking
+ * the thousands of buckets that never held one (see the environment
+ * destroyer). An environment destroy forgets the objects it wiped. The
+ * directory also keeps when it opened and the legacy bounds the first destroy
+ * worked out (see `legacyIndexBounds`), which nothing deletes.
  *
  * `indexdir` starts with `index`, so the parse tries it first.
  */

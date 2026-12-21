@@ -190,6 +190,7 @@ import {
   DESTROY_TICK_MS,
   compareIndexPlace,
   indexWalkPage,
+  legacyIndexBounds,
   legacyIndexRange,
   nextIndexPlace,
   type DestroyHandle,
@@ -1974,6 +1975,11 @@ interface IndexDirStubApi {
     lastBucket: number;
     limit: number;
   }): Promise<{ openedAt?: number; places: IndexPlace[] }>;
+  indexDirPlan(args: {
+    env: string;
+    firstAdmittedAt?: number;
+  }): Promise<{ at: number; bounds?: { from: number; to: number } }>;
+  indexDirRemove(args: { env: string; bucket: number; shard: number }): Promise<void>;
   indexDirPrune(args: {
     env: string;
     firstBucket: number;
@@ -3144,7 +3150,7 @@ export function defineRunmill<Env = unknown>(
      * instead of spending its call on the page. At most a page, and lost with
      * the instance, which reads the page again.
      */
-    #destroyAhead?: { key: string; places: IndexPlace[]; end: boolean };
+    #destroyAhead?: { key: string; places: IndexPlace[] };
     #name?: ParsedDOName;
     /**
      * Values fetched back from R2, by object key. Spilled values never change,
@@ -3360,6 +3366,11 @@ export function defineRunmill<Env = unknown>(
     #queueDirRetryAt?: number;
     /** An index object's join of the index directory in flight (see `#joinIndexDir`). */
     #indexDirJoin?: Promise<void>;
+    /**
+     * An index object's reclaim in flight: leaving the index directory, then
+     * deleting its storage (see `#reclaimIndex`). A write waits for it.
+     */
+    #indexReclaim?: Promise<void>;
     /** True once this queue shard has recorded its membership in `queue_dir`. */
     #joinedQueueDir = false;
     /** Cached paused state of this queue shard (`undefined` until first read). */
@@ -12068,14 +12079,68 @@ export function defineRunmill<Env = unknown>(
     }
 
     /**
+     * For an environment destroy: where index objects that never joined the
+     * directory can be (see `legacyIndexBounds`), and the directory's clock,
+     * which the destroy's prune compares join times with.
+     *
+     * The bounds are worked out the first time a destroy asks, from
+     * `firstAdmittedAt` and the directory's opening, and kept for good: the
+     * destroy that asks then wipes the queue directory `firstAdmittedAt` came
+     * from, so a later destroy, after the environment was used again, would
+     * work out narrower ones that leave the older objects out. Asking creates
+     * the directory when it has none, and its opening is then this call.
+     */
+    async indexDirPlan(args: {
+      env: string;
+      firstAdmittedAt?: number;
+    }): Promise<{ at: number; bounds?: { from: number; to: number } }> {
+      const existed = this.#hasStorage("indexdir");
+      this.#adopt({ env: args.env, role: "indexdir", key: "hub" });
+      this.#assertRole("indexdir", "indexDirPlan");
+      const at = Date.now();
+      const kept = this.#meta("index_dir_legacy");
+      if (kept !== undefined) {
+        const bounds = JSON.parse(kept) as { from: number; to: number } | null;
+        return bounds === null ? { at } : { at, bounds };
+      }
+      const opened = existed ? this.#meta("index_dir_opened") : undefined;
+      const bounds = legacyIndexBounds({
+        bucketMs: opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS,
+        now: at,
+        firstAdmittedAt: args.firstAdmittedAt,
+        dirOpenedAt: opened === undefined ? undefined : Number(opened),
+      });
+      this.#tx(() => {
+        if (opened === undefined) this.#setMeta("index_dir_opened", String(at));
+        this.#setMeta("index_dir_legacy", JSON.stringify(bounds ?? null));
+      });
+      return bounds === undefined ? { at } : { at, bounds };
+    }
+
+    /**
+     * Forget one index object, which retention has just emptied and is about
+     * to reclaim (see `#reclaimIndex`), so the directory does not list every
+     * hour an environment ever indexed.
+     */
+    async indexDirRemove(args: { env: string; bucket: number; shard: number }): Promise<void> {
+      if (!this.#hasStorage("indexdir")) return;
+      this.#adopt({ env: args.env, role: "indexdir", key: "hub" });
+      this.#assertRole("indexdir", "indexDirRemove");
+      this.#sql.exec(`DELETE FROM index_dir WHERE bucket = ? AND shard = ?`, args.bucket, args.shard);
+    }
+
+    /**
      * For an environment destroy: forget the index objects strictly between
      * `firstBucket` and `lastBucket`, which the destroy wiped whole, that last
-     * joined before `before`. An object of the window's two edge buckets can
-     * keep rows listed outside the window, and stays. One that joined again
-     * after the destroy began created its storage again, and stays too.
+     * joined before `before`, a time on this directory's clock (see
+     * `indexDirPlan`). An object of the window's two edge buckets can keep
+     * rows listed outside the window, and stays. One that joined again after
+     * the destroy began created its storage again, and stays too.
      *
      * At most `DESTROY_ROWS_PER_CALL` go per call; `more` says the caller has
-     * to come back. A directory left with nothing to list is wiped whole.
+     * to come back. The directory itself stays, with its opening and its
+     * legacy bounds, even with nothing left to list: they are what the next
+     * destroy of the environment has to go on.
      */
     async indexDirPrune(args: {
       env: string;
@@ -12088,11 +12153,6 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("indexdir", "indexDirPrune");
       const pruned = `bucket > ? AND bucket < ? AND added_at < ?`;
       const at = [args.firstBucket, args.lastBucket, args.before];
-      const kept = this.#sql.exec(`SELECT 1 FROM index_dir WHERE NOT (${pruned}) LIMIT 1`, ...at).toArray();
-      if (kept.length === 0) {
-        await this.#clearStorage();
-        return { more: false };
-      }
       this.#sql.exec(
         `DELETE FROM index_dir WHERE (bucket, shard) IN (
            SELECT bucket, shard FROM index_dir WHERE ${pruned} ORDER BY bucket, shard LIMIT ?
@@ -13635,8 +13695,13 @@ export function defineRunmill<Env = unknown>(
      * and unlisted. A join that fails fails the write, which the run retries
      * as it retries any failed index write. Writes that arrive together at a
      * new object share one join.
+     *
+     * A write that arrives while retention reclaims the object waits for the
+     * reclaim, which has taken the object off the directory: it then finds no
+     * storage, and joins again.
      */
     async #joinIndexDir(env: string, key: string): Promise<void> {
+      if (this.#indexReclaim !== undefined) await this.#indexReclaim;
       if (this.#hasStorage("index") || indexDirIsOff(env)) return;
       const [bucket, shard] = key.split(":").map(Number) as [number, number];
       this.#indexDirJoin ??= retryDOCall(() =>
@@ -13729,6 +13794,36 @@ export function defineRunmill<Env = unknown>(
       // If no rows remain in this hourly index shard, reclaim the entire object.
       const anyLeft = this.#sql.exec(`SELECT 1 FROM index_run LIMIT 1`).toArray().length > 0;
       if (!anyLeft) {
+        this.#indexReclaim ??= this.#reclaimIndex().finally(() => {
+          this.#indexReclaim = undefined;
+        });
+        await this.#indexReclaim;
+      }
+    }
+
+    /**
+     * Take an empty index object off the index directory, then delete its
+     * storage. In that order, a destroy reading the directory can find an
+     * object with no storage, which costs it one wake, but never one with rows
+     * that is not listed: a write that arrives meanwhile waits for this (see
+     * `#joinIndexDir`), so the object is still empty when its storage goes.
+     *
+     * A directory that does not answer keeps the entry, which is harmless, and
+     * the storage goes anyway, as it did before the directory.
+     */
+    async #reclaimIndex(): Promise<void> {
+      const { env, key } = this.#who();
+      if (!indexDirIsOff(env)) {
+        const [bucket, shard] = key.split(":").map(Number) as [number, number];
+        try {
+          await retryDOCall(() =>
+            (this.#stubFor(indexDirDOName(env)) as IndexDirStubApi).indexDirRemove({ env, bucket, shard })
+          );
+        } catch (err) {
+          console.warn(`[runmill] index ${key} could not leave the index directory; reclaiming anyway`, err);
+        }
+      }
+      if (this.#sql.exec(`SELECT 1 FROM index_run LIMIT 1`).toArray().length === 0) {
         await this.#clearStorage();
       }
     }
@@ -19983,6 +20078,11 @@ export function defineRunmill<Env = unknown>(
       queueKeys: string[];
       /** Schedule ids registered in this deployment's code. */
       scheduleKeys: string[];
+      /**
+       * Visit every index object of the window, not only those the index
+       * directory lists (see `legacyIndexBounds`).
+       */
+      full?: boolean;
     }): Promise<DestroyHandle> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
@@ -20015,8 +20115,9 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(
           `DELETE FROM _rm_meta WHERE key IN
              ('destroy_schedules_listed', 'destroy_schedshard_at', 'destroy_objects_at',
-              'destroy_fail_attempts', 'destroy_index_plan')`
+              'destroy_fail_attempts', 'destroy_index_plan', 'destroy_full')`
         );
+        if (args.full === true) this.#setMeta("destroy_full", "1");
         this.#destroyAhead = undefined;
         this.#sql.exec(
           `INSERT INTO destroy_meta
@@ -20334,9 +20435,15 @@ export function defineRunmill<Env = unknown>(
      * Which index objects of the window the walk visits, worked out once per
      * walk and kept in `destroy_index_plan`: the legacy range, where objects
      * an older engine created without joining the index directory can be
-     * (see `legacyIndexRange`), and when it was worked out, which bounds the
-     * directory's prune. Two calls, the first time; undefined when the budget
-     * has no room for them.
+     * (every bucket of the window for a `full` destroy), and the directory's
+     * clock when it was worked out, which bounds the directory's prune (see
+     * `indexDirPlan`). Two calls, the first time, one after the other because
+     * the directory needs the queue directory's answer; undefined when the
+     * budget has no room for them.
+     *
+     * The directory keeps the bounds the first destroy got for good, so a
+     * `full` destroy asks for them too, before it wipes the queue directory
+     * they come from.
      */
     async #destroyIndexPlan(
       budget: DestroyBudget
@@ -20347,24 +20454,18 @@ export function defineRunmill<Env = unknown>(
       budget.calls -= 2;
       const env = this.#who().env;
       const meta = this.#destroyRow()!;
-      const at = Date.now();
-      const [firstAdmittedAt, dir] = await Promise.all([
-        retryDOCall(() => (this.#stubFor(queueDirDOName(env)) as QueueDirStubApi).queueDirSince({ env })),
-        retryDOCall(() =>
-          (this.#stubFor(indexDirDOName(env)) as IndexDirStubApi).indexDirList({
-            env,
-            from: { bucket: meta.firstBucket, shard: 0 },
-            lastBucket: meta.lastBucket,
-            limit: 0,
-          })
-        ),
-      ]);
+      const firstAdmittedAt = await retryDOCall(() =>
+        (this.#stubFor(queueDirDOName(env)) as QueueDirStubApi).queueDirSince({ env })
+      );
+      const { at, bounds } = await retryDOCall(() =>
+        (this.#stubFor(indexDirDOName(env)) as IndexDirStubApi).indexDirPlan({ env, firstAdmittedAt })
+      );
       const legacy = legacyIndexRange({
         firstBucket: meta.firstBucket,
         lastBucket: meta.lastBucket,
         bucketMs: opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS,
-        firstAdmittedAt,
-        dirOpenedAt: dir.openedAt,
+        bounds,
+        full: this.#meta("destroy_full") !== undefined,
       });
       const plan = legacy === undefined ? { at } : { at, legacy };
       this.#setMeta("destroy_index_plan", JSON.stringify(plan));
@@ -20372,26 +20473,37 @@ export function defineRunmill<Env = unknown>(
     }
 
     /**
-     * The index objects the walk visits from `at` on, in order, as far as the
-     * page read ahead goes: every object the index directory lists, and every
-     * object of the legacy range. Empty once the window has no more, and
-     * `"spent"` when the budget has no call left to read the next page.
+     * The index objects the walk visits next, from `at` on, in order: every
+     * object the index directory lists, and every object of the legacy range.
+     * The first is where the walk now is, and the caller visits them now.
+     * Empty once the window has no more, and `"spent"` when the budget has no
+     * call left to read the directory.
      *
-     * A page is read from the directory when the one read ahead runs out, so
-     * an object that joins while the walk is short of it is visited, the way
-     * the walk over every bucket visited an object written before the walk
-     * reached it.
+     * The walk over every bucket visited any object written before the walk
+     * reached its bucket, and this keeps that. A page read ahead says nothing
+     * about objects that joined after it was read, so the walk takes from it
+     * only places that follow on from `at` without a gap, as the legacy range
+     * does, and reads the directory again from `at` before it jumps one. That
+     * read is what passes the places in the gap, and the walk moves to the
+     * first object it returns at once, so a tick paced down to one call still
+     * gets somewhere: the next tick visits that object. A phase ends only on a
+     * fresh read that returns nothing.
      */
     async #indexWalkFrom(at: IndexPlace, budget: DestroyBudget): Promise<IndexPlace[] | "spent"> {
       const plan = await this.#destroyIndexPlan(budget);
       if (plan === undefined) return "spent";
       const meta = this.#destroyRow()!;
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
       const key = `${meta.destroyId}:${meta.phase}`;
-      const behind = (p: IndexPlace) => compareIndexPlace(p, at) < 0;
-      const held = this.#destroyAhead?.key === key ? this.#destroyAhead : undefined;
-      if (held !== undefined) {
-        held.places = held.places.filter((p) => !behind(p));
-        if (held.places.length > 0 || held.end) return held.places;
+      const held = this.#destroyAhead?.key === key ? this.#destroyAhead.places : [];
+      const ahead = held.filter((p) => compareIndexPlace(p, at) >= 0);
+      let run = 0;
+      for (let expect = at; run < ahead.length && compareIndexPlace(ahead[run]!, expect) === 0; run++) {
+        expect = nextIndexPlace(expect, shards);
+      }
+      if (run > 0) {
+        this.#destroyAhead = { key, places: ahead };
+        return ahead.slice(0, run);
       }
       if (!destroyBudgetLeft(budget)) return "spent";
       budget.calls -= 1;
@@ -20408,11 +20520,11 @@ export function defineRunmill<Env = unknown>(
         from: at,
         listed,
         limit: DESTROY_SCAN_PAGE,
-        shards: opts.index?.shards ?? DEFAULT_INDEX_SHARDS,
+        shards,
         lastBucket: meta.lastBucket,
         legacy: plan.legacy,
       });
-      this.#destroyAhead = { key, places: page.places, end: page.end };
+      this.#destroyAhead = { key, places: page.places };
       this.#gauge("destroyAhead", page.places.length);
       return page.places;
     }
@@ -20448,6 +20560,8 @@ export function defineRunmill<Env = unknown>(
           done = true;
           break;
         }
+        // The read passed every place before the first object it returned.
+        at = next[0]!;
         // A wave of index objects, for the same reason the run walk uses one:
         // a wide window can be thousands of these and they do not order
         // against each other.

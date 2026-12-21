@@ -3,6 +3,39 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Environments
+
+- **Destroying an environment visits only the index objects that hold runs**
+  (#61). The walk used to read every hourly bucket of its window on every
+  index shard, about 8,600 Durable Objects for the default 90 days, twice,
+  even for an environment that ran a handful of runs: some 17,700 calls and a
+  minute of work locally, where it also ran workerd out of SQLite memory. Each
+  index object now joins an index directory before it is created, once per
+  hour per shard rather than once per run, and leaves it when retention
+  reclaims it; the walk reads the directory. A destroy of a few runs over 90
+  days now makes a few hundred calls.
+
+  Index objects that an earlier Runmill created never joined the directory.
+  The walk visits every bucket where those can be, from an hour before the
+  environment's first queued run to a day after the directory opened, and
+  every bucket of the window when the environment has no index or queue
+  directory to bound them. Those bounds are inferred, not proven: an
+  environment that ran on a Runmill from before December 9 2026, or an older
+  Runmill still writing more than a day after the upgrade (a gradual rollout,
+  or a rollback and upgrade again), can leave index objects outside them, and
+  a destroy then misses their runs. **Pass `full: true`** to
+  `destroyEnvironment`, `"full": true` to `POST
+  /api/environments/:name/destroy`, or `--full` to the new `runmill
+  environments destroy` command, to visit every bucket of the window as
+  before. See Environments.
+
+  The first run listed in each hour on each index shard waits one more call,
+  the join, before its row appears in listings; a run's row was never written
+  before its trigger returned, so a listing read right after a trigger could
+  already miss it.
+
 ## 0.1.0-alpha.3
 
 A fourth preview under the `next` tag.
@@ -173,24 +206,6 @@ A fourth preview under the `next` tag.
   afterwards could also skip its own finish and its last index write, so the
   run listed as waiting after it completed. Each call now keeps what it takes
   on to itself.
-
-### Environments
-
-- **Destroying an environment visits only the index objects that hold runs**
-  (#61). The walk used to read every hourly bucket of its window on every
-  index shard, about 8,600 Durable Objects for the default 90 days, twice,
-  even for an environment that ran a handful of runs: some 17,700 calls and a
-  minute of work locally, where it also ran workerd out of SQLite memory. Each
-  index object now joins an index directory when it is created, once per hour
-  per shard rather than once per run, and the walk reads the directory. Index
-  objects written before this release never joined it; for those the walk
-  visits every bucket from the environment's first queued run up to the
-  directory's creation, so they are still destroyed, and an environment that
-  started on this release pays about three buckets for them. A destroy of a
-  few runs over 90 days now makes about 50 calls. The first run listed in
-  each hour on each index shard waits one more call, the join, before its
-  row appears in listings; a run's row was never written before its trigger
-  returned, so a listing read right after a trigger could already miss it.
 
 ### Alchemy
 

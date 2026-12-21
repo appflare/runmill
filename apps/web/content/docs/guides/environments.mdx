@@ -107,9 +107,10 @@ from the same expression you pass as the name.
    per call.
 8. `objects` wipes the alert hub, the waitpoint directory, the batch and
    bulk objects with their directories, and the queue directory, and removes
-   the objects step 7 wiped from the index directory. The hub goes last because step 5 reads
-   its registry, and each directory is read before it is wiped because it is
-   the only enumeration of what it lists.
+   the objects step 7 wiped from the index directory. The hub goes last
+   because step 5 reads its registry, and each directory is read before it is
+   wiped because it is the only enumeration of what it lists. The index
+   directory itself stays: see "The since window".
 
 Every step is idempotent, and every one of them records where it got to before
 the tick ends, so a walk interrupted by a reset resumes rather than restarts.
@@ -136,15 +137,50 @@ removed. Both age out on their own retention periods.
 Runmill buckets the run index by hour across four shards, so a 90 day window
 spans about 8,600 index objects, and most of them were never written. The walk
 reads only the ones that can hold a row: every index object joins the
-environment's index directory when it is created, and the walk visits the
-ones the directory lists. An environment that ran on a Runmill from before the
-directory also has index objects that never joined it. For those, the walk
-visits every bucket between the environment's first queued run and the
-directory's creation, as far back as the window reaches. An environment with a
-few runs costs a few index objects to destroy, whatever the window.
+environment's index directory before it is created, and the walk visits the
+ones the directory lists. An environment with a few runs costs a few hundred
+calls to destroy, whatever the window.
+
+Index objects that a Runmill from before the directory created never joined
+it, and the walk finds those by visiting every bucket where they can be: from
+an hour before the environment's first queued run up to a day after the
+directory opened. The directory works these bounds out the first time the
+environment is destroyed and keeps them, with its opening, through every
+destroy after it, so destroying an environment, using it again and destroying
+it again still covers its older objects. When the bounds cannot be worked out,
+because the environment has no index directory or no queue directory yet, the
+walk visits every bucket of the window, as `full` does.
+
+The bounds are an inference, not a proof, so they leave gaps:
+
+- An environment that ran before the queue directory existed, on a Runmill
+  from before December 9 2026, joined it only at its first dispatch after
+  that. Its older index objects come before the lower bound.
+- During a gradual rollout of this release, or after a rollback to an earlier
+  one and an upgrade again, an older Runmill can create index objects more
+  than a day after the directory opened. Those come after the upper bound.
+- An index object created while the walk has already passed its hour is
+  missed, as it was before the directory: the walk passes an hour when it
+  reads the directory past it, or visits it.
+
+In each of these cases, or whenever a destroy must be complete, pass
+`full: true` (`"full": true` in the HTTP body, `--full` on the CLI). The walk
+then visits every bucket and shard of the window, as it did before the
+directory: about 17,000 calls for 90 days, so it takes minutes rather than
+seconds.
+
+```ts
+await destroyEnvironment("feature-checkout", { confirm: "feature-checkout", full: true, env });
+```
+
+```sh
+runmill environments destroy feature-checkout --confirm feature-checkout --full
+runmill environments status feature-checkout
+```
 
 Pass a window close to your longest retention period. A narrower one is
-faster only where the window holds index objects. Repeating the destroy with a different window is safe, with one
+faster only where the window holds index objects, and always for a `full`
+destroy. Repeating the destroy with a different window is safe, with one
 caveat: a destroy that failed after its `runs` phase leaves the index and tag
 rows of the runs it destroyed listed, until a destroy with the same window or
 a wider one finishes.
