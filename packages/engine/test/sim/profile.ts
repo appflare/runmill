@@ -261,10 +261,17 @@ export const SUSTAIN_SECONDS = 15;
  * open databases in one process (`SQLITE_NOMEM`): at 600 completions a
  * second a backlog could be held for about 4 s. With it, live objects are
  * the runs holding a slot plus about a second's completions. Deployed,
- * Cloudflare evicts an idle object after 70 to 140 s, 7 to 14 s at 10x; a
- * completed run of the simulation's task is sent nothing more, so evicting
- * it sooner changes nothing the engine sees, and `reawakened` shows when
- * it does.
+ * Cloudflare evicts an idle object after 70 to 140 s, 7 to 14 s at 10x.
+ *
+ * It is not free. A completed run of the simulation's task is sent nothing
+ * more but the shard's 10x re-dispatches (`reawakened` counts those that
+ * reach an evicted run), yet resetting about 550 objects a second costs the
+ * one workerd thread: in `flat` over a 3 s window, four interleaved pairs
+ * on 21 December 2026, completions a second under backlog read 543 to 552
+ * with eviction and 605 to 629 without, extra starts per run 0.27 to 0.29
+ * against 0.19 to 0.23, DO requests per run 3.89 to 3.91 against 3.71 to
+ * 3.79. Base and candidate both carry it. An object serving a request is
+ * never evicted (`meter.inFlight`).
  */
 export const SETTLED_IDLE_MS = 1_000;
 

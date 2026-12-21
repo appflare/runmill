@@ -129,8 +129,9 @@ run whenever fewer wait. Then it stops offering and the backlog drains.
 | `flat-cloud` | 1 shard, 100 slots | 500 waiting, trigger by trigger | calibrated, no compression, plus each object's output gate and Cloudflare's alarm floor |
 | `shard8-cloud` | 8 shards, 200 slots each | 2,000 waiting, trigger by trigger | as `flat-cloud` |
 
-At 10x, 15 s stands for 150 s deployed: thirty lost-dispatch intervals and
-two and a half leases. A scenario takes about 25 s of wall time with
+In the three 10x scenarios, 15 s stands for 150 s deployed: thirty
+lost-dispatch intervals and two and a half leases. The two cloud scenarios
+run at 1x, so their 15 s is 15 s deployed. A scenario takes about 25 s of wall time with
 workerd's start and the drain, so `bun run sim` about 2 minutes and
 `sim:compare` about 4, plus about 2 for each scenario run again. That is the
 budget: a longer window costs every compare the same again per 15 s.
@@ -171,15 +172,41 @@ scenarios stopped at 2,400 runs. So once a run has completed (its queue
 item is deleted) and its object has seen no request, call or write for 1 s
 (`SETTLED_IDLE_MS`), the harness evicts it: `__simEvict` on the meter's
 wrapper calls `ctx.abort()`, which resets the object and closes its
-database, and its storage stays. Live run objects then peak at about 800 to
-1,000. Deployed, Cloudflare evicts an idle object after 70 to 140 s (7 to
-14 s at 10x), so this is sooner than deployed, but a completed run of the
-simulation's task is sent nothing more. When one is sent a request anyway,
-it wakes from storage and the report counts it as woken after eviction: 24
-to 55 of about 8,000 to 8,300 in `flat` and `flat-slow` (all `start`: the
+database, and its storage stays. An object serving a request is never
+evicted: the meter counts each object's entries in flight
+(`meter.inFlight`), and `__simEvict` answers without resetting while one is
+open, so a run still waiting on a reply keeps what it holds in memory.
+Live run objects then peak at about 800 to 1,000. Deployed, Cloudflare
+evicts an idle object after 70 to 140 s (7 to 14 s at 10x), so this is
+sooner than deployed.
+
+Eviction is not free, and it changes what the engine shows. Resetting
+about 550 objects a second costs the one workerd thread, and the shard's
+own calls go out later, so its 10x re-dispatch distortion (below) grows.
+`flat` over a 3 s window, eviction on against off, four interleaved pairs
+(21 December 2026):
+
+| | eviction on | eviction off |
+|---|---|---|
+| completions/s under backlog | 543 to 552 | 605 to 629 |
+| extra starts per run | 0.27 to 0.29 | 0.19 to 0.23 |
+| `checkDispatch` per run | 0.29 to 0.30 | 0.21 to 0.24 |
+| DO requests per run | 3.89 to 3.91 | 3.71 to 3.79 |
+
+About a tenth less throughput and a third more re-dispatch. Base and
+candidate both carry it, so the verdicts compare like with like, but no
+figure from a held-backlog scenario is the engine's alone.
+
+A completed run of the simulation's task is sent nothing more but those
+re-dispatches. When one reaches a run already evicted, it wakes from
+storage and the report counts it as woken after eviction, by method: 24 to
+55 of about 8,000 to 8,300 in `flat` and `flat-slow` (all `start`: the
 shard re-dispatching a run it took for lost, below), up to 6 in `shard8`,
-none in the cloud scenarios. More than 1%
-warns, as do more than 2,400 live run objects.
+none in the cloud scenarios. A run warns when more than 1% of its evicted
+runs are woken, when any is woken by a method other than `start` or
+`checkDispatch` (the engine sending a completed run something), or when
+the candidate's share is more than twice base's and half a point above it.
+More than 2,400 live run objects warns too.
 
 **Latency.** `setLatencyModel` (in `src/test-hooks.ts`) delays every call one
 engine object makes to another, at the seam every such call already passes
@@ -233,7 +260,8 @@ here, and memory is the one thing nothing else counts.
 Everything a verdict reads is observed from outside the engine, so a
 candidate need not instrument itself (gauges excepted):
 
-- accepts, end-to-end and accept latency: the harness's own triggers;
+- accepts, end-to-end and accept latency: the harness's own triggers (in
+  `shard8`, topped up in bulk, each chunk of 100 is timed as one accept);
 - completions: each queue shard's `DELETE FROM queue_item` for the run that
   wrote a row, seen by the meter (`test/meter.ts`);
 - slot hold: from the first `start` call the meter sees for a run to that
@@ -252,7 +280,7 @@ Each scenario, candidate against base (`test/sim/report.ts`):
 
 | check | fails when |
 |---|---|
-| drained | the candidate left runs unfinished or triggers failed where base did not |
+| drained | the candidate left runs unfinished or triggers failed where base did not (after 100 failed triggers the harness stops offering runs; the check fails all the same) |
 | completions/s under backlog | more than 25% below base: runs completed while more runs waited for their first start than a tenth of the scenario's slots, over that time, from event times (a run that never starts waits until the end); judged when both sides held such a backlog for 2 s or more |
 | completions/s overall | more than 25% below base (runs completed over drain time) |
 | drain time | more than 25% and 1 s above base |
@@ -323,9 +351,11 @@ otherwise; they move with the engine, so read them as an order of size.
   and asks the run: about 0.38 `checkDispatch` and 0.36 extra starts per run
   in `flat`, 0.11 and 0.08 in `shard8`. Deployed, the engine reads none. (On
   the 14 December engine it was about 11 a run. With the short backlog of
-  the scenarios before #40 it read 0.2 and 0.2 in `flat`: the longer the
-  backlog lasts, the more of it there is, and rows written per run under
-  load read 8.7 against 8.2.) The verdicts compare against base
+  the scenarios before #40 it read 0.2 and 0.2 in `flat`. Two things raised
+  it, about equally: the harness's eviction of settled runs (0.19 to 0.23
+  extra starts over 3 s without it, 0.27 to 0.29 with it; see "Settled run
+  objects are evicted"), and the backlog lasting longer (0.36 over 15 s).
+  Rows written per run under load read 8.7 against 8.2.) The verdicts compare against base
   under the same distortion, so this shows as base's figure, not as a
   regression; do not quote an absolute request count from Layer 2 as a
   deployed cost.
@@ -336,7 +366,8 @@ otherwise; they move with the engine, so read them as an order of size.
   first second.
 - **Local throughput is not deployed throughput.** Locally one shard now
   completes about 600 runs a second over a few seconds and about 500 over a
-  held backlog of 15 s (150 to 400 on the 14 December engine, and the
+  held backlog of 15 s, about two thirds of the difference the harness's
+  own eviction (150 to 400 on the 14 December engine, and the
   incident's candidate 800 when healthy); deployed, about 200.
   Compare base and candidate, never a local number with a deployed one.
 
@@ -411,7 +442,7 @@ since given way to a held backlog, #40).
 - CPU time and duration charges, and anything that depends on several
   machines: locally every object shares one core.
 - A backlog held longer than 15 s, or more runs than one window offers
-  (about 4,000 to 12,000 a scenario): time compression stands in for longer
+  (about 4,200 to 12,300 a scenario): time compression stands in for longer
   runs, but not for anything that grows with run count rather than with
   time. And settled run objects are evicted sooner than deployed (see
   "Settled run objects are evicted"); the report counts any woken again.
