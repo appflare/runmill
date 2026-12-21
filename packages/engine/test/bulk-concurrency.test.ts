@@ -322,12 +322,20 @@ describe("bulk targets acted on at once", () => {
     const ids = unstarted(12);
     arm({ rate: 1, modes: ["overloaded"], roles: ["run"], methods: ["cancel"] });
     const bulkId = await startBulk(wide, "cancel", ids);
-    const record = (await bulkOf(wide, bulkId).kickBulk({ env: testEnv, bulkId }))!;
+    // Creating the action arms its alarm for now, and that alarm's tick is
+    // the one read here. A kick joins a tick in flight, but one that lands
+    // after the alarm's tick has finished is a second tick, four more calls
+    // (issue #24). The next tick is a second away.
+    const record = (await waitFor(
+      () => bulkOf(wide, bulkId).bulkRecord({ env: testEnv, bulkId }),
+      (r) => r?.retrying !== undefined,
+      5_000
+    ))!;
     expect([record.done, record.skipped, record.failed]).toEqual([0, 0, 0]);
     expect(record.retrying).toMatchObject({ runId: ids[0] });
     expect(record.retrying!.error.message).toContain("overloaded");
+    expect(await waitFor(() => alarmIn(wide, bulkId), (ms) => ms > 0, 5_000)).toBeGreaterThan(0);
     expect(chaosMethodCounts(testEnv)["run.cancel"]).toBe(4);
-    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(0);
     await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
     // Every other caller of retryDOCall sees such an error as it always has:
     // not one to retry, so it throws at once.
