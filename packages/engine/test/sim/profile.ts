@@ -225,7 +225,8 @@ const scaleDist = (d: Dist, k: number): Dist => ({
  *
  * - `flat`: one shard with 200 slots, a burst of 600 and then 800 triggers
  *   a second offered (open loop), more than one local shard completes, so a
- *   backlog of up to 2,000 waits through most of the run. Calibrated latency.
+ *   backlog forms. Calibrated latency. On the 21 December 2026 engine it
+ *   peaks near 800 and drains in about 4 s, which is short (#40).
  * - `flat-slow`: the same with every latency three times the calibration,
  *   standing in for objects that queue work under load, which the idle-object
  *   calibration does not see.

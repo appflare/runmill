@@ -123,13 +123,14 @@ With both, every single-run scenario (trivial, 5 steps, token wait, the
 warm parent and child, the schedule tick, the backlogs) measures the same
 row for row, run after run. Some still vary, by design or by chance:
 
-- `triggerAndWait (cold)`: the child's id is random, and one time in four it
-  lands on its parent's index shard, so the round makes one index object, not
-  two (6 rows written fewer). Sometimes, too, the child finishes before the
-  parent parks, and the parent never parks at all.
+- `triggerAndWait (cold)`: sometimes the child finishes before the parent
+  parks, and the parent never parks at all: 12 or 15 requests, 95 or 96 rows
+  written. (The child's id derives from its parent's, and one child in four
+  used to land on its parent's index shard, 6 rows written fewer; the harness
+  now picks a parent whose child lands on another shard, the common case.)
 - `batchTriggerAndWait 100`: how the children's finishes group into
-  coalesced index and batch writes depends on timing: 127 to 152 requests
-  warm, on one tree.
+  coalesced index and batch writes depends on timing: 127 to 172 requests
+  warm and 126 to 145 cold, on one tree.
 - `flood`: which runs wait in line and which buffered deletes ride an enqueue
   depends on timing; a mean over 200 runs moves its rows read by about 2%.
 - A run arms an alarm 200 ms out while its duties are in flight; on a slow
@@ -138,16 +139,33 @@ row for row, run after run. Some still vary, by design or by chance:
 So `compare` does not call a rise on one measurement. A scenario that rose
 is measured again on both sides, `--rounds` times (4), alternating, and each
 unit is judged on every measurement: it regresses only when the candidate's
-lowest is above base's highest by more than the threshold. A scenario that
-repeats exactly is still held to one row read; one that varies is held to a
-rise past what it varies by, and `compare.md` shows it as a range (`127–152
-→ ...`, "varies"). With 5 measurements a side, two of the same code fail
-only if every candidate measurement lands above every base one: for a cost
-that takes its dearer path half the time, 1 in 1,024. A unit that base
-measured the same every time and the candidate did not is listed under its
-own heading, not failed: read the change for a new race. The budget test
-measures a scenario over budget once more and keeps the cheaper before it
-fails.
+lowest is above base's highest by more than the threshold, or, where base
+measured it the same every time, when the candidate's median is above that
+by more than the threshold. `compare.md` shows a unit that varied as a range
+(`127–152 → ...`, "varies").
+
+- A scenario that repeats exactly is held to one row read, and a race the
+  candidate adds fails when it takes the dearer path on 3 of its 5
+  measurements or more. The race this section began with (4 rows read more,
+  about half the time) fails that way; dearer on fewer, it is listed under a
+  warning, not failed: read the change for a new race.
+- One that varies on base is held to a rise past what it varies by. Its
+  detection floor is its own range plus the threshold, so a smaller rise
+  passes; when the candidate's median is past base's by more than the
+  threshold, `compare.md` warns.
+- Two runs of the same code fail on a varying unit only if every candidate
+  measurement lands above every base one: with 5 a side and a cost that takes
+  its dearer path half the time, 1 in 1,024. On a unit base never varied on,
+  a cost the same code takes one time in five fails about 1% of the time
+  (base 5 of 5 cheap, the candidate dearer on its first and two of its next
+  four); nothing measured now varies that way on a single-run scenario.
+- Only a scenario whose first measurement rose is measured again, so a race
+  that is dearer half the time is seen at all only half the time, and then
+  fails 11 times in 16: one compare in three catches it. Run a change that
+  touches timing more than once.
+
+The budget test measures a scenario over budget once more and keeps the
+cheaper before it fails.
 
 ### Is the gate stable?
 

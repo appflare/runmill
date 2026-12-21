@@ -69,10 +69,13 @@ Its scenarios measure the same row for row from one run to the next, except
 where the cost depends on a race or a random id by design (a child's index
 shard, a batch's coalescing, the flood). `compare` therefore measures a
 scenario that rose again on both sides, four more times, and calls a
-regression only when the candidate's lowest measurement is above base's
-highest; one that repeats exactly is still held to a single row read. The
-README's "What repeats and what does not" has the detail and the race that
-made it otherwise until December 2026.
+regression when the candidate's lowest measurement is above base's highest,
+or, where base measured the same every time, when the candidate's median is
+above it; one that repeats exactly is still held to a single row read, and
+one that varies to a rise past its own range (a smaller rise in the median is
+a warning). The README's "What repeats and what does not" has the detail,
+the race that made it otherwise until December 2026, and how often each rule
+catches what.
 
 ## Layer 2: the load simulation
 
@@ -80,7 +83,7 @@ made it otherwise until December 2026.
 bun run sim                         # this checkout alone; limits only
 bun run sim:compare -- --base REF   # REF's engine against this working tree's
 bun run sim:compare -- --self       # this tree against itself (see "Checking that the gates are stable")
-bun run sim -- --only flat          # some scenarios: flat, flat-slow, shard8
+bun run sim -- --only flat          # some scenarios: flat, flat-slow, shard8, flat-cloud, shard8-cloud
 bun test/sim/cli.ts diff --from base.json --to candidate.json
 ```
 
@@ -112,15 +115,25 @@ base: ...". Read those diffs before trusting a pass.
 
 ### What it runs
 
-Three scenarios, the deployed A/B's two queue shapes, each in its own
+Five scenarios, the deployed A/B's two queue shapes, each in its own
 workerd and kept under 2,400 runs (local SQLite gives out near 2,800 live run
 objects, all of which stay live in one process):
 
 | scenario | queue | load | latency |
 |---|---|---|---|
-| `flat` | 1 shard, 200 slots | a burst of 600, then 800 triggers a second offered (open loop): more than a local shard completes, so a backlog of up to 2,000 waits through most of the run | calibrated |
+| `flat` | 1 shard, 200 slots | a burst of 600, then 800 triggers a second offered (open loop): more than a local shard completes, so a backlog forms | calibrated, time compressed 10x |
 | `flat-slow` | same | same | 3x calibrated, standing in for objects queueing work under load, which the idle-object calibration cannot see |
-| `shard8` | 8 shards, 200 slots each | a burst of 800, then 128 triggers in flight (closed loop) | calibrated |
+| `shard8` | 8 shards, 200 slots each | a burst of 800, then 128 triggers in flight (closed loop) | calibrated, 10x |
+| `flat-cloud` | 1 shard, 100 slots | 32 triggers in flight (closed loop) | calibrated, no compression, plus each object's output gate and Cloudflare's alarm floor |
+| `shard8-cloud` | 8 shards, 200 slots each | 1,000 triggers a second offered (open loop) | as `flat-cloud` |
+
+**The backlog is short now (#40).** The scenarios were sized when a local
+shard completed 150 to 400 runs a second. It now completes about 600, so on
+21 December 2026 `flat` had offered all 2,400 runs within 2.6 s, peaked at
+about 800 waiting and drained in 4.1 s; `shard8` peaked at 91 waiting on
+1,600 slots and never counted as backlogged; `flat-cloud` held one for
+about 10 s. Anything that only goes wrong after a backlog has lasted a while
+has 3 to 4 seconds to show in the one-shard scenarios.
 
 **Latency.** `setLatencyModel` (in `src/test-hooks.ts`) delays every call one
 engine object makes to another, at the seam every such call already passes
@@ -194,7 +207,7 @@ Each scenario, candidate against base (`test/sim/report.ts`):
 | check | fails when |
 |---|---|
 | drained | the candidate left runs unfinished or triggers failed where base did not |
-| completions/s under backlog | more than 25% below base: runs completed while a run waited for its first start, over the time one did, from event times; judged when both sides held a backlog for 2 s or more |
+| completions/s under backlog | more than 25% below base: runs completed while more runs waited for their first start than a tenth of the scenario's slots, over that time, from event times (a run that never starts waits until the end); judged when both sides held such a backlog for 2 s or more |
 | completions/s overall | more than 25% below base (runs completed over drain time) |
 | drain time | more than 25% and 1 s above base |
 | slot hold p99 vs lost-dispatch interval | the candidate's p99 is past the interval and base's is not, or both are and the candidate's is more than twice base's |
@@ -210,84 +223,113 @@ not drain, a slot hold p99 past the interval, or a gauge past its bound.
 
 Noise, base against base: see "Calibration of the thresholds" below.
 
-**A failing scenario is run again.** A run can fall into a slow mode now
-and then on unchanged code: in 1 of 16 `shard8` runs on one tree (December
-2026) the workerd thread stalled for seconds twice, slots outlived the
-lost-dispatch interval, and the run drained in 7.5 s against 3. So
-`compare` runs a scenario that failed again on both sides, `--rounds` times
-(default 2), alternating, and judges each side by its run with the median
-drain time; every run is kept in `compare.json` (`allBase`,
-`allCandidate`). One stray run on a side no longer decides the verdict; a
-change that is slow every time still fails.
+**A failing scenario is run again, and every run counts.** A run can fall
+into a slow mode now and then on unchanged code: in 1 of 16 `shard8` runs on
+one tree (December 2026) the workerd thread stalled for seconds twice, slots
+outlived the lost-dispatch interval, and the run drained in 7.5 s against 3.
+So `compare` runs a scenario that failed again on both sides, `--rounds`
+times (default 2), alternating, and judges each check on every run:
 
-**Throughput under backlog is timed from events.** Until December 2026 it
-was a mean over the whole seconds that began with a run waiting. Once the
-engine drained every scenario's backlog in one to four seconds, that count
-rested on whether one stray run was waiting at a second's turn: on one tree
-`shard8` read 915 and 570 completions a second, `flat` 605 and 470. Timed
-from each run's accept and first start, five runs of one tree stay within
-5%: `flat` 559 to 619, `flat-slow` 565 to 612, `shard8` 800 to 850.
+- a candidate run fails a check when it fails it against every base run;
+- a base run fails it when it fails it against every other base run;
+- the check fails when more candidate runs fail it than base runs.
+
+A stray slow run on base excuses one on the candidate, and nothing more. A
+candidate that collapses only some of the time fails whenever a collapsed
+run is among its runs and base showed no such run: no median votes it away.
+(An earlier version of this rule judged each side by its run with the median
+drain time; a candidate collapsing one run in five then failed about 7% of
+the time instead of 20%.) Each check is judged on its own runs, not on the
+run with the median drain. `compare.md` says on each row how many runs
+failed it a side ("candidate 1 of 3, base 0 of 3") and lists each run and
+what it failed; `compare.json` keeps every run.
+
+**Throughput under backlog is timed from events, past a floor.** Until
+December 2026 it was a mean over the whole seconds that began with a run
+waiting. Once the engine drained every scenario's backlog in one to four
+seconds, that count rested on whether one stray run was waiting at a
+second's turn: on one tree `shard8` read 915 and 570 completions a second,
+`flat` 605 and 470. It is now timed from each run's accept and first start.
+And a run waits for the length of a dispatch even on a queue that keeps up,
+so "waiting" alone made the backlog last nearly the whole drain on `shard8`
+and the figure read the same as completions a second overall. A backlog is
+therefore more runs waiting than a tenth of the scenario's slots
+(`backlogFloor`: 20 on one shard of 200, 160 on eight). In six
+runs of one tree (21 December 2026) it read: `flat` 597 to 637 completions a
+second over 3.7 to 3.9 s, `flat-slow` 604 to 614 over 3.8 s, `flat-cloud` 215
+to 239 over 9.7 to 10.8 s, `shard8-cloud` 490 to 527 over 4.0 to 4.2 s.
+`shard8` held one for 0.8 s and is not judged on it.
 
 ### Reading it, and what is not deployed behaviour
 
+Figures below are from one `bun run sim` on 21 December 2026 unless dated
+otherwise; they move with the engine, so read them as an order of size.
+
 - **Timers in a busy object fire late.** All objects share one thread, and a
-  busy object's timers run late, so latency the model asks for
-  in a busy caller is slept far longer: on the base engine at 10x, calls the
-  queue shard makes to runs ask about 9 ms and sleep about 350 ms, while
-  calls runs make to index shards sleep what they ask. The report prints
-  asked against slept, by callee role. Read the injected latency as a
-  minimum.
-- **Base itself re-reads dispatches at 10x.** Because the shard's own `start`
-  calls go out late, the base engine's lost-dispatch sweep finds leases older
-  than 500 ms and asks the run: about 11 `checkDispatch` per run and 0.13
-  extra starts in `flat`, 12 and 0.45 in `shard8`. Deployed base reads none.
-  The verdicts compare against base under the same distortion, so this
-  shows as base's figure, not as a regression; do not quote base's absolute
-  request count from Layer 2 as a deployed cost.
-- **Base stalls at the start of the one-shard scenarios.** For the first five to seven
-  seconds the base shard accepts and completes only 10 to 60 runs a second,
-  with almost no slot held, then drains at 250 to 340 a second; deployed
-  base showed nothing like it. It is the same late-timer distortion, and it
-  is why base's accept p50 reads 4 to 5 s. It repeats from run to run (see
-  the noise below), so the comparison stands, but base's absolute latencies
-  here are not deployed ones.
-- **Local throughput is not deployed throughput.** Locally one shard
-  completes 150 to 400 runs a second and the incident's candidate 800 when
-  healthy; deployed, 200. Compare base and candidate, never a local number
-  with a deployed one.
+  busy object's timers run late, so latency the model asks for in a busy
+  caller is slept far longer: in `flat`, calls the queue shard makes to runs
+  ask about 50 ms (most are first calls) and sleep about 260 ms, while calls
+  runs make to index shards sleep what they ask. The report prints asked
+  against slept, by callee role. Read the injected latency as a minimum.
+- **The shard re-reads some dispatches at 10x.** Because its own `start`
+  calls go out late, the lost-dispatch sweep finds leases older than 500 ms
+  and asks the run: about 0.2 `checkDispatch` and 0.2 extra starts per run in
+  `flat`, almost none in `shard8`. Deployed, the engine reads none. (On the
+  14 December engine it was about 11 a run.) The verdicts compare against base
+  under the same distortion, so this shows as base's figure, not as a
+  regression; do not quote an absolute request count from Layer 2 as a
+  deployed cost.
+- **Base used to stall at the start of the one-shard scenarios.** On the
+  14 December engine the shard completed only 10 to 60 runs a second for the
+  first five to seven seconds, and accept p50 read 4 to 5 s. On the
+  21 December engine it no longer does: `flat` completed about 600 in its
+  first second, and accept p50 was 58 ms.
+- **Local throughput is not deployed throughput.** Locally one shard now
+  completes about 600 runs a second (150 to 400 on the 14 December engine,
+  and the incident's candidate 800 when healthy); deployed, about 200.
+  Compare base and candidate, never a local number with a deployed one.
 
 ### What it cannot see
 
 **Read this before trusting a Layer 2 pass.** Every Layer 2 `compare.md`
 carries the same warning at its top.
 
-- **It catches the incident only some of the time.** The incident's candidate
-  against its base, five compares a scenario on one laptop (aarch64, tmpfs,
-  14 December 2026): `flat-slow` showed the collapse **5 times in 5**,
-  `flat` **1 in 5** (the other four ran healthy and four times faster than
-  base). Base against itself, every pairing of five runs: `flat` failed 0
-  of 20; `flat-slow` failed **4 of 20**, all against one base run that
-  happened to run fast (accept latency, `checkDispatch` and requests per
-  run past their thresholds). So a `flat-slow` failure on only those checks
-  may be noise: run it again.
+- **It catches an intermittent regression only as often as it happens.**
+  A scenario is run again only when its first comparison failed, so a
+  candidate that goes wrong in a fraction p of runs is caught about p of the
+  time per compare, whatever the re-run rule (the rule only keeps that from
+  dropping). Measured 21 December 2026 with a deliberately bad candidate that,
+  in about one workerd process in three, took a finished run's slot back
+  8 s late (800 ms at 10x, past the lost-dispatch interval), `flat` only:
+  in 12 compares against its base the first candidate run was slow in 2 and
+  both failed; 4 of its 16 runs were slow. Over every combination of those
+  real runs in which the first candidate run was slow (420), the current
+  rule failed all 420; judging each side by its median-drain run failed 156
+  (37%), only those where a second slow run happened to come up. Base triples
+  against base triples from the same runs failed 0 of 104. How often the incident's own candidate collapses
+  here on the current harness has not been re-measured; on the 14 December
+  engine and rules it collapsed in `flat-slow` 5 times in 5 and in `flat`
+  1 in 5 (see "Calibration of the thresholds").
 - **`shard8` did not reproduce the deployed eight-shard regression.** There
   the incident's candidate looks like a win (drain 2.5 s against 15 s). A
   candidate that is worse on eight shards deployed can look better here.
 - **Effective latency is timer lateness, not the latency model.** All
-  objects share one workerd thread, and a busy shard's timers fire late: on
-  base, calls the shard makes to runs asked about 9 ms and slept about
-  350 ms, and an open loop offering 800 triggers a second achieved about
-  280. `flat-slow`'s 3x barely moves that (27 ms asked, 330 slept); where it
-  shows is in the calls runs make to index and queue shards, which are not
-  busy and sleep what they ask (4 ms becomes 12, the finish path included).
-  That, not a tripled round trip everywhere, is the measured difference
-  between `flat` and `flat-slow`; that it is what tips the shard into the
+  objects share one workerd thread, and a busy shard's timers fire late:
+  calls the shard makes to runs asked about 50 ms and slept about 260 ms in
+  `flat` (21 December 2026; on the 14 December engine 9 ms asked and 350
+  slept, and an open loop offering 800 triggers a second achieved 280, where
+  it now achieves about 770). `flat-slow`'s 3x moves the calls to runs less
+  than 3x (160 ms asked, 250 slept); where it shows fully is in the calls
+  runs make to index and queue shards, which are not busy and sleep what
+  they ask (4 ms becomes 12, the finish path included). That, not a tripled
+  round trip everywhere, is the measured difference between `flat` and
+  `flat-slow`; that it is what tipped the 14 December shard into the
   collapse is the likeliest reading, not a proven one.
 - **A pass is necessary, not sufficient.** Layer 3 is the final word for
   anything going to `main`.
 
-Other settings tried, five or more compares each, none adopted because none
-kept base against base clean: `flat` at 20x compression showed the
+Other settings tried on the 14 December engine, five or more compares each,
+none adopted because none kept base against base clean: `flat` at 20x compression showed the
 collapse 8 times in 8, but base against itself failed 6 of 42 pairings (one
 base run's slot hold p99 crossed the 250 ms interval); `flat-slow` at 20x 5
 of 5, base against base 6 of 12; `shard8` at 20x caught the candidate's
@@ -334,13 +376,18 @@ lists each changed scenario by role and method; repeating one scenario with
 `--only` narrows it), then remove the race from the measurement or widen the
 gate with a measured reason, here.
 
-Measured 21 December 2026, one laptop (aarch64, tmpfs) shared with other
-work, each five times on one tree:
+Measured 21 December 2026, one laptop (aarch64, tmpfs), each three times on
+one tree, after the review fixes (the per-run sim rule, the backlog floor,
+the median ledger rule, the pinned `triggerAndWait` child):
 
 | self-check | result | runtime |
 |---|---|---|
-| `ledger:compare -- --self` | 5 of 5 passed; 2 measured `triggerAndWait` and the batch again (cold `triggerAndWait` rows written 89 to 96, batch requests 127 to 172 on both sides) and passed on the ranges | 2 to 4 min |
-| `sim:compare -- --self` | 5 of 5 passed, no warnings, no scenario run again | under 2 min |
+| `ledger:compare -- --self` | 3 of 3 passed. Two measured the batch again (warm requests 127 to 167, cold 126 to 145, on both sides) and passed on the ranges; one of those warned that the warm batch's median requests read 132 against 146, inside both ranges. Cold `triggerAndWait` read 95 rows written and 15 requests on all six measurements (in five standalone measurements one read 96 and 12: its child finished before the parent parked). | 2 to 4 min |
+| `sim:compare -- --self` | 3 of 3 passed, no warnings, no scenario run again | under 2 min |
+
+An earlier round of five of each, before the review fixes, also passed 5 of
+5 (then cold `triggerAndWait` read 89 to 96 rows written and the batch 127 to
+172 requests).
 
 Before the changes that made them stable, the same tree failed
 `ledger:compare` against itself on most runs (a warm trivial run read 12,
@@ -362,8 +409,12 @@ estimate` and `ab.ts run --dry-run` are free and touch nothing.
 
 ## Calibration of the thresholds
 
-Measured on 14 December 2026, one laptop (aarch64, storage on tmpfs). A full
-`sim:compare` took just under 2 minutes.
+Measured on 14 December 2026, one laptop (aarch64, storage on tmpfs), on the
+engine and the verdict rules of that day: a record of how the thresholds
+were set, not current catch rates. The engine has since become several
+times faster locally (see "The backlog is short now"), and the re-run rule
+and the backlog's definition have changed. A full `sim:compare` took just
+under 2 minutes.
 
 **Base against itself**, twice: both passed. The largest moves were
 completions a second under backlog 6% and 7%, drain time 5%, end-to-end p50
