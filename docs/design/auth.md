@@ -1,8 +1,8 @@
 # Authentication and authorization for the dashboard, HTTP API and CLI
 
 Design for [#53](https://github.com/appflare/runmill/issues/53). Status:
-proposed, revised after the first review round (§15). Nothing here is
-implemented yet.
+proposed, revised after two review rounds (§15). Nothing here is implemented
+yet.
 
 It covers every route the handler serves, the dashboard, the CLI, the deploy
 integrations (`runmill/alchemy`, `runmill/cf`) and the storage they need. Each
@@ -17,7 +17,7 @@ standards cite the sources listed at the end.
   route, redaction, sessions and CSRF, the audit trail, deploy integrations,
   compatibility, and cost.
 - §12 is the implementation plan, §13 the alternatives rejected, §14 the few
-  points left for review, and §15 how the first review round was answered.
+  points left for review, and §15 how the review rounds were answered.
 
 ## Decisions at a glance
 
@@ -26,24 +26,24 @@ standards cite the sources listed at the end.
 | Principal | `{ id, name?, role, source }`. Public tokens stay *grants* (a capability for one resource), not principals. | 3.1 |
 | Order | Internal entrypoint, then open mode (configuration and a loopback host), then an explicit credential (`Authorization: Bearer`, then `?token=`), then ambient ones (session cookie, `authorize`, `jwt`, Access). A `Bearer` decides the request alone: one that no method accepts is a 401, never a cookie's or Access's. | 3.3 |
 | Roles | `viewer` < `operator` < `admin`, declared per route in one table. Bulk actions over a filter are admin. | 5 |
-| Redaction | An allowlist applied by the handler for HTTP and by the run object for WebSockets, over every route's response. Per task, `dataRole` names the lowest role that sees run data (default `operator`). Each run is stamped with it, and minting a token for a run needs it. | 6 |
-| Sessions | An opaque id in `__Host-runmill-session-<mountHash>` (`Path=/`), stored hashed in a new per-environment `auth` object and cached in the isolate for at most 60 s. Browser sessions: 1 h idle, 24 h absolute (8 h from a Cloudflare login). Live sockets re-authenticate within 15 minutes. Only key logins, `runmill login` and the Access login path create a session. | 7 |
+| Redaction | An allowlist applied by the handler for HTTP and by the run object for WebSockets, over every route's response, writes included. Per task, `dataRole` names the lowest role that sees run data (default `operator`). Each run is stamped with it (a replay keeps its source's stamp when that is stricter), and minting a token for a run needs it. | 6 |
+| Sessions | An opaque id in `__Host-runmill-session-<mountHash>` (`Path=/`), stored hashed in a new per-environment `auth` object and cached in the isolate for at most 60 s; while the object can't be reached, lookups answer 503. Browser sessions last 24 h (8 h from a Cloudflare login), with no idle timeout. Live sockets re-authenticate within 15 minutes. Only key logins, `runmill login` and the Access login path create a session. | 7 |
 | CSRF | `SameSite=Strict`, plus an `Origin` / `Sec-Fetch-Site` check on every mutating request and WebSocket upgrade that relies on an ambient credential. Missing headers fail closed, except in open mode. | 7.6 |
-| Keys | `rmk_` + 30 random base62 + a 6-character CRC32 checksum, stored as SHA-256 in the `auth` object. Rotation by creating a key and expiring the old one; revocation takes effect everywhere within 60 s. An app grant isolates one app from another. `RUNMILL_API_KEY` stays an unnamed admin key. | 4.5, 5.4 |
-| `runmill login` | Proof by an existing key, or by Cloudflare credentials: the CLI finds the Worker and its `RUNMILL_LOGIN_KV` namespace through the Cloudflare API, and writes the hash of a secret beside a challenge the Worker signed for this mount. Cloudflare login stays open only until the environment has a lasting way in. It yields a single-use link in the URL fragment (2 min) and a CLI session. | 4.6 |
+| Keys | `rmk_` + 30 random base62 + a 6-character CRC32 checksum, stored as SHA-256 in the `auth` object. P1c ships admin keys, enough to close the bootstrap; P3 adds lower roles, app grants and expiry. Rotation by creating a key and expiring the old one; revocation takes effect everywhere within 60 s. An app grant isolates one app from another. `RUNMILL_API_KEY` stays an unnamed admin key. | 4.5, 5.4 |
+| `runmill login` | Proof by an existing key (P1b), or by Cloudflare credentials (P1c): the CLI finds the Worker and its `RUNMILL_LOGIN_KV` namespace through the Cloudflare API and writes `login:<sha256(verifier)>` naming the mount; the Worker reads it once and spends the hash. Cloudflare login is bootstrap-only, and closes for good at the first admin key, which ships with it. Either proof yields a single-use link in the URL fragment (2 min) and a CLI session. | 4.6 |
 | Access | Access protects only `{mount}/auth/access`, where a verified assertion creates a Runmill session; roles map from emails. The CLI route refuses anything a browser sends. Gate mode, service tokens and groups come later. Worker-level Access (`ctx.access`) is not used. | 4.3 |
 | `jwt` | `jose` and its remote key set, asymmetric algorithms only, keys only from an `https` `jwksUrl`, 60 s clock tolerance, claims mapped to roles. | 4.2 |
 | Internal | A named entrypoint, `RunmillInternal`, reached only through service bindings. Off unless `createRunmill` sets `auth.internal.role`, which caps what a binding's props may claim. | 4.4 |
 | Audit | Human-scale actions go to a per-environment `audit` object (90 days, never evicted for space). Who started and who canceled a run ride on writes the run already makes. | 8 |
-| Alchemy default | The generated key stays, plus a dedicated `RUNMILL_LOGIN_KV` namespace and a deploy-time message naming `runmill login`. Access is one option away. | 9 |
+| Alchemy default | The generated key stays. Because nobody can read it, a dedicated `RUNMILL_LOGIN_KV` namespace and a deploy-time message naming `runmill login` come with it; an owner who passes their own `apiKey` gets neither. Access is one option away. | 9 |
 | Compatibility | With no `auth`, behavior stays as today. The dashboard moves its stored key into a session by itself. Gaps in today's code that don't need this design are closed first, by a hardening pull request. | 1.8, 10 |
-| Phases | P1a `authenticate()` and the route table; P1b sessions and `runmill login` (fixes the locked-out owner); P2 roles, redaction and `authorize`; P3 keys and app isolation; P4 `jwt` and Access; P5 audit; P6 service bindings. | 12 |
+| Phases | P1a `authenticate()` and the route table; P1b sessions, CSRF and `runmill login` with a key; P1c the Cloudflare proof and admin keys (fixes the locked-out owner); P2 roles, redaction and `authorize`; P3 scoped keys and app isolation; P4 `jwt` and Access; P5 audit; P6 service bindings. | 12 |
 
 ## 1. What exists today
 
 This section describes `main` as of this revision. A hardening pull request
-lands before P1a and changes a few of the details below; §1.8 lists what it
-changes, and the rest of the design takes those changes as given.
+(#57) lands before P1a and changes a few of the details below; §1.8 lists what
+it changes, and the rest of the design takes those changes as given.
 
 ### 1.1 The handler's credential check
 
@@ -83,7 +83,9 @@ request in a few lines near the top of `route` (`handler.ts:410-429`):
 `RUNMILL_SIGNING_KEY`, or with `RUNMILL_API_KEY` when that is unset
 (`signingSecret`, `:68`), and last 15 minutes unless told otherwise. A trigger
 made with a `trigger:` token returns a `run:` token with the same expiry, so a
-browser can follow the run it started.
+browser can follow the run it started. An admin's trigger returns one lasting
+whatever `publicTokenExpiresIn` asks, with no limit (`handler.ts:593`,
+`task.ts:699-737`).
 
 `wait.createToken` (`ambient.ts:171-221`) mints a `waitpoint:` token (24 hours
 or the wait's timeout by default) and returns a completion URL,
@@ -177,9 +179,9 @@ nonce per response. The hardening pull request adds
 
 ### 1.8 Hardening that lands first
 
-A separate pull request hardens today's code before P1a. Its changes need
-nothing this design adds, so none of them waits for a phase. The design takes
-them as given:
+A separate pull request (#57) hardens today's code before P1a. Its changes
+need nothing this design adds, so none of them waits for a phase. The design
+takes them as given:
 
 - `force` on a trigger is honored for the env key only, not for a `trigger:`
   token.
@@ -204,7 +206,7 @@ them as given:
 | A2 | Control of runs: trigger with any payload, cancel, replay, bulk actions, completing waitpoints, pausing queues | Replay repeats side effects; completing a waitpoint can approve something. |
 | A3 | Schedule definitions | They persist and fire with stored payloads. |
 | A4 | The app registry and the runner pool | A registered app URL, or a connected runner, receives every pass of its tasks, payload included, and its answers become step results. Registering a URL is the most powerful write in the API. |
-| A5 | Credentials: the env key, the signing key, named keys, sessions, sign-in links, login challenges, CLI credentials, public tokens | Each one is a way into A1 to A4. |
+| A5 | Credentials: the env key, the signing key, named keys, sessions, sign-in links, Cloudflare-login verifiers, CLI credentials, public tokens | Each one is a way into A1 to A4. |
 | A6 | Environments | Destroying one wipes its state. |
 | A7 | The audit trail | Its value depends on nobody being able to rewrite it. |
 
@@ -248,25 +250,25 @@ them as given:
 | T5 | A forged identity header (`Cf-Access-Jwt-Assertion` sent straight to `workers.dev`, a made-up "internal" header) | Signature, `iss` and `aud` checked on every assertion; "internal" decided by entrypoint, never by a header; headers the objects trust are set by the handler, never passed through | 4.3, 4.4, 6.4 |
 | T6 | JWT algorithm confusion, `alg: none`, wrong key type, keys named by the token | Asymmetric allowlist; key type must match `alg`; keys only from the configured `jwksUrl`; `jose` | 4.2 |
 | T7 | JWKS unreachable, or keys rotated | Refetch on an unknown `kid` with a cooldown; with no usable keys, 503, never a fall-through to another method | 4.2, 3.3 |
-| T8 | A viewer reads personal data | Server-side allowlist on every route's response and every live frame; `dataRole` per task, stamped on each run; a missing view fails closed | 6 |
-| T9 | Privilege escalation by minting credentials | Public tokens need `operator` and an explicit credential, and `run:` and `trigger:` need the task's `dataRole`; tokens minted below admin last at most 24 h; runner tokens need the app's grant; sign-in links and CLI sessions need an explicit credential or a proof; the Access CLI route refuses anything a browser sends | 5.3, 4.3, 4.6 |
-| T10 | App registry hijack (redirects passes, exfiltrates payloads) | `admin`, or a key granted that app; the fetched manifest must name the same app; `https` and fetch limits on app URLs | 5.4 |
+| T8 | A viewer reads personal data | Server-side allowlist on every route's response, writes included, and every live frame; `dataRole` per task, stamped on each run and kept by its replays; a missing view fails closed | 6 |
+| T9 | Privilege escalation by minting credentials | Public tokens, from `POST /api/tokens` or a trigger's response, need an explicit credential and `operator`, and `run:` and `trigger:` need the effective `dataRole`; tokens minted below admin last at most 24 h; runner tokens need the app's grant; sign-in links and CLI sessions need an explicit credential or a proof; the Access CLI route refuses anything a browser sends | 5.3, 4.3, 4.6 |
+| T10 | App registry hijack (redirects passes, exfiltrates payloads) | `admin`, or a key granted that app; the fetched manifest must name the same app; `https` (or the app's own `connect:`) and fetch limits on app URLs | 5.4 |
 | T11 | Forcing a task its `enabled` predicate disables | Closed by the hardening pull request; `force` stays admin-only | 1.8, 5.2 |
 | T12 | A sign-in link or CLI token intercepted | Link token in the URL fragment, single use, 2 minutes; the CLI opens links only on the mount's origin; `no-referrer` | 4.6 |
 | T13 | Session fixation, or a sibling subdomain tossing a cookie | A `__Host-` cookie per mount: no `Domain`, so a sibling can't set it, and `Path=/`, so no longer-path copy is sent first; two values under the name are refused without a lookup; a new value at every login, and an unknown value is never adopted | 7.3 |
-| T14 | Anyone holding a token with Workers KV write in the account signs in through `runmill login` | KV write is account-wide [27], so this is a credential, not account control (B5). Cloudflare login is bootstrap-only by default and closes for good once there is a lasting way in; a dedicated namespace; shorter sessions; a login epoch admins can raise; standing use is opt-in with a role named in code | 4.6 |
-| T15 | Guessing, or cost amplification on login and lookup routes | Secrets of at least 178 bits; login challenges checked by MAC before any read; a per-isolate budget for lookups of unknown values; cached sessions served while the `auth` object is slow; a suggested WAF rule | 7.9 |
+| T14 | Anyone holding a token with Workers KV write in the account signs in through `runmill login` | KV write is account-wide [27], so this is a credential, not account control (B5). Cloudflare login exists only where Runmill generated the key, is bootstrap-only, and closes for good at the first admin key, which ships in the same release; a dedicated namespace; shorter sessions; closing ends every Cloudflare session | 4.6 |
+| T15 | Guessing, or cost amplification on login and lookup routes | Secrets of at least 178 bits; unknown values cached as unknown; no KV read once bootstrap is closed; a suggested WAF rule | 7.9 |
 | T16 | A shared cache stores an authenticated response | Closed by the hardening pull request: `Cache-Control: no-store` on `/api` | 1.8, 7.7 |
 | T17 | A website attacks a local development server in open mode | Closed by the hardening pull request: a loopback `Host` and a cross-site refusal | 1.8, 3.4 |
 | T18 | Rewriting or losing the audit trail | Append-only; no delete route; pruned by age only, never evicted for space; the entry for an environment's destruction survives it | 8 |
 | T19 | A CLI credential file is stolen | Mode `0600`, expiry, server-side revocation, `runmill logout --all`, admin revocation of any session | 4.6, 7.5 |
 | T20 | Untrusted code in the same account binds to the internal entrypoint | Off unless the target sets `auth.internal`, whose role caps any binding; not exporting the entrypoint | 4.4 |
-| T21 | Privileges outlive a role change or revocation | Every 60 s, a session re-derives its principal from current state; a live socket re-authenticates within 15 minutes | 7.2, 6.4 |
+| T21 | Privileges outlive a role change or revocation | Every 60 s, a session re-derives its principal from current state, and answers 503 rather than reuse an older answer; a live socket re-authenticates within 15 minutes; a runner's socket closes when its grant expires | 7.2, 6.4, 5.4 |
 | T22 | Open redirect through the Access login path's `return` | Parsed with `new URL` and limited to the mount | 4.3 |
 | T23 | XSS on the host origin acts as the signed-in user while their tab is open | Not preventable from inside the origin. Mint routes are closed to ambient principals (T9), the Access CLI route refuses browser requests, and the docs recommend a dashboard origin of its own where this matters. | 7.3 |
-| T24 | A look-alike URL relays an operator's login proof to the real mount | The CLI finds the Worker from the URL through the Cloudflare API, and the namespace from its bindings; the challenge is signed by the Worker and names the mount; the KV entry names the mount, and the Worker refuses an entry for another | 4.6 |
-| T25 | An `Authorization` header that no method accepts is answered by a cookie or an Access identity instead | A `Bearer` decides the request alone: 401 when nothing accepts it; `authorize` may accept it only by saying it read the header | 3.3 |
-| T26 | One app's credential acts for another app (registers it, takes its passes, reconfigures its queues) | Runner sockets bound to the authorized app and keyed by it; manifests checked against the principal's grants; queues and schedules owned | 5.4 |
+| T24 | A look-alike URL relays an operator's login proof to the real mount, or collects the key the CLI finds in its environment | The CLI finds the Worker from the URL through the Cloudflare API, and the namespace from its bindings; the KV entry names the mount, and the Worker refuses an entry for another; the CLI sends a key from the environment or the dev files only to the URL configured beside it | 4.6, 10.2 |
+| T25 | An `Authorization` header that no method accepts is answered by a cookie or an Access identity instead | A `Bearer` decides the request alone: 401 when nothing accepts it, and for an empty, repeated or scheme-less value; `authorize` may accept it only by saying it read the header | 3.3 |
+| T26 | One app's credential acts for another app (registers it, takes its passes, reconfigures its queues) | Runner sockets bound to the authorized app and keyed by it; manifests checked against the principal's grants; queues and schedules owned; parentage checked against the parent run's app | 5.4 |
 
 ### 2.5 Out of scope
 
@@ -328,8 +330,9 @@ data (§5.3).
 
 A principal is **ambient** when it came from a credential the browser attaches
 by itself: the Runmill session cookie, a host-app cookie read by `authorize`,
-a `jwt` read from a cookie or from a header a proxy adds because of a cookie,
-a Cloudflare Access user identity, or open mode. The CSRF and cross-site
+a `jwt` read from a cookie or from a header its config marks `ambient` (one a
+proxy fills because of a cookie, §4.2), a Cloudflare Access user identity, or
+open mode. The CSRF and cross-site
 WebSocket checks apply to ambient principals only (§7.6). The handler computes
 this; it is not stored.
 
@@ -339,12 +342,12 @@ this; it is not stored.
 | --- | --- | --- | --- | --- |
 | Internal (§4.4) | A request through the `RunmillInternal` entrypoint | `internal:<props.caller>`, `props.role` capped by `auth.internal.role` | No | P6 |
 | Env key | `Authorization: Bearer <RUNMILL_API_KEY>` | `env-key`, `admin`, apps `*` | No | P1a |
-| Named key (§4.5) | `Authorization: Bearer rmk_…` | `key:<id>`, the key's role and apps | No | P3 |
+| Named key (§4.5) | `Authorization: Bearer rmk_…` | `key:<id>`, the key's role and apps | No | P1c (admin keys), P3 |
 | CLI session (§4.6) | `Authorization: Bearer rmc_…` | The principal the login produced | No | P1b |
 | Public token | `Authorization: Bearer <jwt>` or `?token=` | None: a grant | No | today |
 | Session cookie (§7) | `__Host-runmill-session-<mountHash>` | The principal stored with the session, re-derived every 60 s | Yes | P1b |
 | `authorize` (§4.1) | Whatever the host app reads | `authorize:<id>`, the returned role | Yes, unless it returns `via: "header"` | P2 |
-| `jwt` (§4.2) | Bearer, a configured header, or a cookie | `jwt:<iss>#<sub>`, mapped role | Only from a cookie or a proxy header | P4 |
+| `jwt` (§4.2) | Bearer, a configured header, or a cookie | `jwt:<iss>#<sub>`, mapped role | From a cookie, or a header marked `ambient` | P4 |
 | Access (§4.3) | `Cf-Access-Jwt-Assertion`, on the login paths only | `access:<sub>`, through a session | Yes | P4 |
 | Open mode (§3.4) | Nothing, on a loopback host | `open`, `admin` | Yes | today |
 
@@ -356,7 +359,11 @@ this; it is not stored.
    the request's host alone, and, as today, nothing the request presents is
    checked.
 3. **`Authorization: Bearer <value>`** (the scheme in any case). The value
-   alone decides the request:
+   alone decides the request, and must be one token: an empty value, or a
+   second `Authorization` header (which `Headers` joins to the first with a
+   comma), is a 401. So is a bare token with no scheme
+   (`Authorization: rmk_…`): it is a credential missing its scheme, not one
+   of the schemes a browser sends by itself. Otherwise:
    1. `rmk_…`: a named key. Unknown, revoked or expired: 401.
    2. `rmc_…`: a CLI session. Unknown, revoked or expired: 401.
    3. `rms_…` or `rml_…`: 401. A browser session is accepted only as its
@@ -460,19 +467,19 @@ tokens only, as today), `authorize`, `jwt`, Access settings, or a
 one of these has let someone in. `auth.internal` is not on the list: it
 authenticates calls through `RunmillInternal`, which the lock doesn't cover
 (§4.4), and HTTP callers of a deployment that has only it still get the 403
-that says what to set. The message gains two sentences: run
-`npx runmill login --url <mount>` when the login namespace is bound, and the
-Access option.
+that says what to set. The message gains the Access option (P4). A
+`RUNMILL_LOGIN_KV` binding lifts the lock with no signing secret, as any
+method does: Cloudflare login needs none (§4.6), and what does fails as below.
 
-**The signing secret** signs public tokens, completion URLs, the app
-protocol, and login challenges. It is `RUNMILL_SIGNING_KEY`, else
-`RUNMILL_API_KEY` unless `auth.envKey` is `false`, else, in open mode only,
-the fixed fallback (§1.8). Otherwise there is none, and:
+**The signing secret** signs public tokens, completion URLs and the app
+protocol. It is `RUNMILL_SIGNING_KEY`, else `RUNMILL_API_KEY` unless
+`auth.envKey` is `false`, else, in open mode only, the fixed fallback (§1.8).
+Otherwise there is none, and:
 
-- minting a public token, `wait.createToken`, signing a pass, verifying an
-  app's signature and issuing a login challenge fail with a configuration
-  error that names `RUNMILL_SIGNING_KEY`, while the other methods that sign
-  people in keep working.
+- minting a public token, `wait.createToken`, signing a pass and verifying an
+  app's signature fail with a configuration error that names
+  `RUNMILL_SIGNING_KEY`, while every method that signs people in keeps
+  working, and a trigger still starts its run, with no `token` (§5.3).
   So a production deployment that signs people in with Access, `authorize`
   or named keys, and has no `RUNMILL_API_KEY`, sets `RUNMILL_SIGNING_KEY`
   before it uses apps or public tokens. The settings page and
@@ -482,11 +489,6 @@ the fixed fallback (§1.8). Otherwise there is none, and:
   still mint any public token and sign passes. Without it, the handler
   answers `/api` with a configuration error (500), as the production lock
   does.
-
-Login challenges are MACed with a key derived from the signing secret with
-HKDF (`info` = `runmill login challenge v1`), so a challenge can never pass
-for a public token or the other way round. Public tokens keep the secret as
-it is, for compatibility.
 
 ### 3.6 The mount's public URL
 
@@ -522,16 +524,15 @@ interface AuthConfig {
   jwt?: JwtConfig | JwtConfig[];                       // §4.2, P4
   cloudflareAccess?: AccessConfig | false;             // §4.3, P4
   internal?: { role: Role } | false;                   // §4.4, P6; createRunmill only; unset: RunmillInternal refuses every call
-  cloudflareLogin?: { role: Role } | false;            // §4.6; unset: bootstrap only; { role } from P2
   envKey?: boolean;                                    // §4.5, P3; false: RUNMILL_API_KEY neither authenticates nor signs
-  sessions?: { idle?: Duration; absolute?: Duration; cliIdle?: Duration; cliAbsolute?: Duration }; // §7.4
+  sessions?: { absolute?: Duration; cliIdle?: Duration; cliAbsolute?: Duration }; // §7.4
   dataRole?: Role;                                     // §6.3, P2; default "operator"
   allowedOrigins?: string[];                           // §3.6, §7.6
   audit?: { retention?: Duration; ip?: boolean } | false; // §8, P5
 }
 
 // Variables the deploy integrations set:
-// RUNMILL_LOGIN_KV             KV namespace binding, dedicated to `runmill login` (§4.6)
+// RUNMILL_LOGIN_KV             KV namespace binding, dedicated to `runmill login`; bound where Runmill generated the key (§4.6)
 // RUNMILL_PUBLIC_URL           (existing) the mount's public origin (§3.6)
 // RUNMILL_ACCESS_TEAM_DOMAIN   e.g. "acme" (§4.3)
 // RUNMILL_ACCESS_AUD           application audience tag(s), comma-separated
@@ -611,8 +612,8 @@ interface JwtConfig {
   /** Required. null only together with non-empty requiredClaims (e.g. Clerk session tokens, which carry azp instead). */
   audience: string | string[] | null;
   jwksUrl: string; // https only
-  /** Where the token is. Default: the Authorization bearer. */
-  from?: { header: string; scheme?: "Bearer" | null } | { cookie: string };
+  /** Where the token is. Default: the Authorization bearer. `ambient` defaults to false for Authorization, true for any other header. */
+  from?: { header: string; scheme?: "Bearer" | null; ambient?: boolean } | { cookie: string };
   algorithms?: JwsAlgorithm[]; // default: every asymmetric one Workers implements (below)
   clockTolerance?: Duration;   // default "60s"
   requiredClaims?: Record<string, string | string[]>; // e.g. { azp: "https://app.example.com" }
@@ -682,7 +683,7 @@ isolate without it fetches once.
   It happens at most once per isolate per 10 minutes, and the docs already
   tell a large `index.maxQueryTargets` to stay at half the account's limit.
 
-Rejected: a second layer in the Cache API, which the previous revision had.
+Rejected: a second layer in the Cache API, which the first revision had.
 It is shared by every Worker on the zone, so a mistake in its key or in what
 it stores becomes a poisoning surface, and the JWKS response's own
 `Cache-Control` (`no-store` from some issuers) needs handling of its own; it
@@ -698,9 +699,12 @@ not 401: the identity is fine, the authorization is missing. `defaultRole`
 lets an organization give every member a role, typically `viewer`.
 
 **Ambient or not.** A token from `Authorization` is explicit (step 3.6 in
-§3.3). One from a cookie, or from a header a proxy adds (the usual
-`X-Forwarded-Access-Token`), is ambient, because the browser's cookie is what
-put it there.
+§3.3), unless `from` marks that header `ambient: true`: a proxy that fills
+`Authorization` from the browser's cookie (oauth2-proxy's
+`--pass-authorization-header`) makes the token as ambient as the cookie, so
+the CSRF check must apply. One from a cookie, or from another header a proxy
+adds (the usual `X-Forwarded-Access-Token`), is ambient unless marked
+otherwise, because the browser's cookie is what put it there.
 
 ### 4.3 Cloudflare Access
 
@@ -809,7 +813,7 @@ token from `cloudflared access token -app=<mount>/auth/access` [29]. The CLI
 session it returns expires with the assertion, at its `exp`, however long CLI
 sessions otherwise last (§7.4). P4 confirms that Access passes
 `cf-access-token` through to the Worker; if it doesn't, the refusals above
-stand alone (§15.4).
+stand alone (§15.3).
 
 **Roles.** `roles: { admin: [...], operator: [...], viewer: [...] }`, each
 entry an email or `*@domain`, compared in lower case on both sides, since
@@ -897,7 +901,7 @@ A calling Worker binds to it by name:
 [24]. The prefix makes leaks findable by secret scanners, and the checksum
 lets a scanner, or the handler, reject a mistyped key without a storage read.
 The checksum is public, so it doesn't stop a made-up key from costing a
-lookup; §7.9 bounds that. CLI sessions (`rmc_`), which live for weeks in a
+lookup; §7.9 says what bounds that. CLI sessions (`rmc_`), which live for weeks in a
 file, carry 32 random bytes and the same checksum. Browser sessions (`rms_`)
 and sign-in links (`rml_`), short-lived and never typed or stored by a person,
 carry 32 random bytes and no checksum.
@@ -916,10 +920,16 @@ share one, which is what a rotation does for a while.
 Keys are per environment, as public tokens are: a key created in a preview
 environment does not open production.
 
+**Phases.** P1c ships what closing the Cloudflare-login bootstrap needs: admin
+keys, created, listed and revoked by an admin, from the CLI and the dashboard.
+Creating one closes the bootstrap (§4.6). P3 adds lower roles, app grants,
+expiry, `PATCH`, `lastUsedAt` and `envKey: false`.
+
 **Creating.**
 
 - CLI: `runmill keys create ci --role operator [--apps billing] [--expires 90d]`,
-  using an admin credential. The key is printed once.
+  using an admin credential (P1c: `runmill keys create <name>`, an admin key).
+  The key is printed once.
 - Dashboard: **Settings → API keys** (admins). The key is shown once. From
   P5, creation raises the `auth.key-created` alert event (§8.4), so a Slack
   rule can watch for it.
@@ -935,9 +945,9 @@ that began with the key end at their next recheck (§7.2).
 
 **Verifying a stored key.** Checksum, then the isolate cache (60 seconds;
 1,000 entries per isolate, LRU; unknown keys are cached for 60 seconds too),
-then one call to the `auth` object, within the lookup budget of §7.9.
-`lastUsedAt` is written only when the stored value is more than an hour old,
-so a busy key costs no write per request.
+then one call to the `auth` object. `lastUsedAt` is written only when the
+stored value is more than an hour old, so a busy key costs no write per
+request.
 
 **`RUNMILL_API_KEY`.** Stays the unnamed admin key, `env-key`, with every app
 grant. It is listed in `GET /api/keys` as a row that can't be revoked from
@@ -953,9 +963,14 @@ their next recheck.
   make the engine fetch a manifest);
 - mint `runner:<app>` tokens;
 - pass trigger parentage (`parentRunId`, `rootRunId`, `childKey`), which app
-  passes send.
+  passes send, when the parent run's task is that app's;
+- read the runs of that app's tasks whole: for them a grant meets the
+  `dataRole` (§6.3), since an app reads its own runs' outputs.
 
-§5.4 says what makes a grant hold between apps. An app given a named key
+A key with grants needs at least `operator`: registering an app is the most
+powerful write in the API (A4), and a viewer has no business doing it. An
+admin holds every grant. §5.4 says what makes a grant hold between apps, and
+what it doesn't do. An app given a named key
 still needs `RUNMILL_SIGNING_KEY` for the protocol (§1.3). A named app key
 therefore buys per-app revocation of API access, an audit identity, and
 isolation through the API, not containment of a compromised app. The docs say
@@ -983,18 +998,30 @@ already has. Every path ends in the same two outputs, minted by
 The CLI opens a link only if its origin is the `--url` origin, so a server can
 not point the browser elsewhere.
 
+**One input per login.** `POST /api/auth/login` takes exactly one of: an
+explicit credential as the `Bearer` (a key, the env key, or a CLI session), a
+link, or a Cloudflare proof (P1c) in the body. Two, or none, is a 400, and a
+grant is never one. A session cookie on the request plays no part: a login
+that sets a cookie replaces it and ends the session it named. Links and CLI
+sessions are minted only for an explicit credential or a proof (Cloudflare
+credentials, or an Access assertion on the CLI route of §4.3), never for an ambient
+principal, which would let a script on the host origin turn a victim's open
+tab into a credential it keeps (T23). A CLI session mints links but never
+another CLI session, so its absolute expiry holds. Pasting a key into the
+dashboard sends it as an explicit credential and asks for a cookie.
+
 **The proofs, tried in order:**
 
-1. **A key**: `--key`, `RUNMILL_API_KEY`, or the key files the CLI already
-   reads (§10.2). It is sent as the bearer, so the principal is whatever that
-   key is. A CLI session that is still valid counts too: `runmill login` then
-   just opens the dashboard.
-2. **Cloudflare credentials**, for a Worker that binds `RUNMILL_LOGIN_KV`,
-   while Cloudflare login is available (below).
-3. **Access**: when the methods include Access, the CLI uses `cloudflared`
-   and the CLI route of §4.3.
+1. **A key** (P1b): `--key`, or a key the CLI holds for this URL (§10.2). It
+   is sent as the bearer, so the principal is whatever that key is. A CLI
+   session that is still valid counts too: `runmill login` then just opens
+   the dashboard.
+2. **Cloudflare credentials** (P1c), for a Worker that binds
+   `RUNMILL_LOGIN_KV`, while its bootstrap is open (below).
+3. **Access** (P4): when the methods include Access, the CLI uses
+   `cloudflared` and the CLI route of §4.3.
 
-**The Cloudflare proof.**
+**The Cloudflare proof (P1c).**
 
 ```text
 CLI                                    Cloudflare API              Runmill (handler)
@@ -1002,15 +1029,13 @@ which Worker serves the --url host? ──▶ routes, custom domains,
                                         workers.dev subdomain
 which namespace is RUNMILL_LOGIN_KV? ─▶ bindings of the active
                                         deployment's versions
-POST {mount}/api/auth/login/challenge ───────────────────────────▶ rmh_<id, env, aud, exp>.<mac>
-check aud = --url
 verifier = 32 random bytes
-PUT login:<sha256(verifier)> = { challenge, aud: --url }, TTL 120 s ─▶
+PUT login:<sha256(verifier)> = { aud: --url, exp }, TTL 120 s ──────▶
 wait 2 s
-POST {mount}/api/auth/login { cloudflare: { challenge, verifier } } ─▶ mac, expiry, env, aud (no I/O);
-                                                                    available?; read the entry: same
-                                                                    challenge, same aud?; spend the
-                                                                    challenge id, create link + session
+POST {mount}/api/auth/login { cloudflare: { verifier, name } } ────▶ bootstrap open?; one KV read:
+                                                                    aud is this mount, exp ok?;
+                                                                    spend the hash, create link
+                                                                    and session (one auth call)
 ◀──────────────────────────────────── { link, session } ─────────
 ```
 
@@ -1026,80 +1051,93 @@ POST {mount}/api/auth/login { cloudflare: { challenge, verifier } } ─▶ mac, 
    Worker's active deployment and takes the namespace bound as
    `RUNMILL_LOGIN_KV`; every version must bind the same one [30]. The
    namespace never comes from the server, which a look-alike URL would
-   control.
-3. **The challenge.** `POST {mount}/api/auth/login/challenge` returns
-   `rmh_<claims>.<mac>`: an id of 16 random bytes, the environment, the
-   mount's public URL as `aud` (§3.6), and an expiry 2 minutes out, MACed
-   with HMAC-SHA-256 under the challenge key (§3.5). The Worker issues it
-   without any I/O. The CLI refuses a challenge whose `aud` isn't its
-   `--url`.
-4. **The entry.** The CLI picks a verifier of 32 random bytes and writes
+   control. A token that can write KV but can't read Workers settings passes
+   `--namespace-id <id>`; the CLI then skips steps 1 and 2, and the entry's
+   audience alone stops a relay (below).
+3. **The entry.** The CLI picks a verifier of 32 random bytes and writes
    `login:<base64url(SHA-256(verifier))>` =
-   `{ "v": 1, "challenge": "rmh_…", "aud": "<--url>" }` with a 120-second
+   `{ "v": 1, "aud": "<--url>", "exp": <now + 2 min> }` with a 120-second
    TTL. It uses `CLOUDFLARE_API_TOKEN` (with `CLOUDFLARE_ACCOUNT_ID`) when
    set, and otherwise the login of `wrangler` or `cf`. The verifier is the one
    secret: the entry's key is its hash, so someone who can read the namespace
    learns nothing that finishes the login.
-5. **Signing in.** Two seconds after the write is acknowledged, the CLI posts
-   the challenge, the verifier, and a display name (`--name`, else
-   `user@host`). The Worker checks, cheapest first:
-   - the challenge's MAC, expiry and environment, and that its `aud` is this
-     mount, with no I/O, so a made-up or expired challenge costs nothing;
-   - that Cloudflare login is available (below);
-   - one KV read of `login:<SHA-256(verifier)>`, within the per-isolate
-     lookup budget of §7.9, since a valid challenge is free to get: the entry
-     must exist, carry the same challenge, and name this mount as its `aud`
-     (§3.6);
-   - the challenge id, spent in the `auth` object by the same call that
-     creates the link and the session, so a challenge signs in once.
+4. **Signing in.** Two seconds after the write is acknowledged, the CLI posts
+   the verifier and a display name (`--name`, else `user@host`). The Worker
+   checks, cheapest first:
+   - that the bootstrap is open, from the isolate's cached state, so a closed
+     one costs no read (below);
+   - one KV read of `login:<SHA-256(verifier)>`: the entry must exist, its
+     `aud` must be this mount, and its `exp` must not have passed and be at
+     most three minutes away (two, and a minute for the CLI's clock);
+   - one `auth` call that checks the bootstrap again, spends the hash (kept
+     for ten minutes, longer than any entry can be accepted), and creates the
+     link and the session, so a verifier signs in once.
 
-   A failed check is a 401 that names it, with two exceptions: availability is
-   a 403 that says why Cloudflare login is closed, and an entry that isn't
-   there is the 409 under **Consistency** below. On success the Worker deletes
-   the entry (best effort; the TTL removes it anyway).
+   A failed check is a 401 that names it, with two exceptions: a closed
+   bootstrap is a 403 that says so, and an entry that isn't there is the 409
+   under **Consistency** below. On success the Worker deletes the entry (best
+   effort; the TTL removes it anyway). No step needs the signing secret.
 
-**A look-alike URL.** `runmill login --url https://jobs.examp1e.com/admin/runmill`
-stops at step 1, because no Worker in the operator's account serves that
-host. If `--worker` points at the real Worker anyway, the look-alike can only
-hand over a challenge it got from the real mount, which names the real mount
-and which the CLI therefore refuses, or one it made up, whose MAC the real
-Worker refuses. Whatever the CLI does, the entry it writes names the URL it
-was given, so relaying `{ challenge, verifier }` to the real mount gets a 401.
-The entry's audience is the check that holds even against an older or
-modified CLI.
+**Relay and replay.** `runmill login --url https://jobs.examp1e.com/admin/runmill`
+stops at step 1: no Worker in the operator's account serves that host. If
+`--worker` or `--namespace-id` points the CLI at the real namespace anyway,
+the entry names the URL the CLI was given, so a look-alike that relays the
+verifier to the real mount gets a 401, whatever the CLI's version. The Worker
+takes as its audience the mount's public URL or the request's own origin with
+`basePath` (§3.6). The second makes a direct `workers.dev` login work beside a
+`RUNMILL_PUBLIC_URL`, and is safe because Cloudflare hands a Worker only
+requests for hostnames routed to it, so a request's own origin is never a
+look-alike's. A verifier replayed to the real mount finds its hash spent.
 
 **Consistency.** KV promises no read-after-write across locations, and it
 caches a read that found nothing for the read's cache TTL: 60 seconds by
 default, 30 at least, and the caching can't be turned off [12][28]. The
 Worker reads each entry once, at sign-in, after the write was acknowledged
 and two seconds have passed, so it usually finds it. When it doesn't, the
-Worker answers 409 `{ "retry": "new-challenge" }` without spending the
-challenge, and the CLI starts over with a new verifier and challenge, which
-is a key no location has read, so no cached miss can hide it. It waits 2, 5,
-15 and then 45 seconds between attempts, and gives up after about 90 seconds
-with a message that names KV propagation.
+Worker answers 409 `{ "retry": "new-verifier" }` and spends nothing, and the
+CLI starts over with a new verifier, a key no location has read, so no cached
+miss can hide it. It waits 2, 5, 15 and then 45 seconds between attempts,
+and gives up after about 90 seconds with a message that names KV
+propagation.
 
-**When it is available.**
+**The bootstrap.** Cloudflare login exists only while the owner has no other
+way in:
 
-| `auth.cloudflareLogin` | Cloudflare login | Role |
-| --- | --- | --- |
-| unset (the default) | **Bootstrap**: open until the environment has a lasting way in for people, then closed for good | `admin` |
-| `{ role }` (from P2) | Standing: open whatever else is configured | the `role` given; there is no default |
-| `false` | Off | |
+- **Open** in an environment whose Worker binds `RUNMILL_LOGIN_KV` and whose
+  `auth` object holds no closure. `runmill/alchemy` binds the namespace only
+  when it generates the key, which is what leaves the owner unable to read
+  it (§9.1); an owner who passes their own `apiKey` gets none, and there is
+  nothing to close.
+- **Closed** by a row the `auth` object writes once, with who, when and why,
+  in the same call as the first of:
+  - creating an admin key (P1c, §4.5);
+  - **Close Cloudflare sign-in** in Settings → Sign-in (P1c);
+  - the first request on which `authorize` (P2), `jwt` or Access (P4) signs
+    an admin in while the namespace is bound: the handler closes it before
+    answering, at most once per isolate, and an Access login does it in the
+    call that creates the session.
 
-Bootstrap closes when an admin creates a key with the `admin` role (P3), when
-the configuration has `authorize`, `jwt` or Access, or when an admin closes
-it in **Settings → Sign-in** (P1b). A key with a lower role doesn't close it,
-because it isn't a way back in for the owner, who would otherwise be locked
-out again once their sessions end. The env key doesn't close it either:
-Runmill can't tell whether anyone can read it, and the generated one is why
-this proof exists. The closure is recorded in the `auth` object with who and
-why, and audited (P5). After it, only `cloudflareLogin: { role }`, a change in
-code, opens Cloudflare login again.
+  The same call deletes every session that began with a Cloudflare login,
+  the closer's own included. The dashboard and the CLI say so before they
+  close it, and sign in again with the new key when there is one.
+- **Final.** No route deletes the row, and no configuration reopens it:
+  removing `authorize`, `jwt` or Access later, or rotating the env key,
+  changes nothing, and a self-destroy keeps the `auth` object (§8.3). An
+  owner locked out after the closure sets a key of their own
+  (`env({ apiKey })`), which takes the deploy rights that are the root of
+  trust (B5).
+- **Cached per isolate**: closed for the isolate's life, since it never
+  reopens; open for 60 seconds. `/api/auth/methods` therefore makes no `auth`
+  call in steady state. The cache only decides what to show and whether to
+  read KV; the call that signs someone in checks the row itself.
 
-The role during bootstrap is `admin`, because the owner has to be able to
-create keys and set up Access. A standing Cloudflare login names its role in
-code, where the deployment's own review sees it.
+A key with a role below admin (P3) doesn't close it, because it isn't a way
+back in for the owner. The env key doesn't either: Runmill can't tell whether
+anyone can read it, and the generated one is why this proof exists. While
+the bootstrap is open, the dashboard shows admins a banner that says what it
+allows and how to close it. The role it gives is `admin`, because the owner
+has to be able to create keys and set up Access; a standing Cloudflare login,
+with a role named in code, is Later (§12).
 
 **What it proves, honestly.** Only a credential that can write KV in the
 Worker's account can create the entry, and the Worker never sees that
@@ -1107,13 +1145,9 @@ credential, so a mistyped or malicious `--url` learns nothing it can use. It
 is not proof of control of the Worker. Workers KV Storage Write is an
 account-level permission that can't be limited to one namespace [27], so an
 API token made for another project's KV, or for a KV-backed tool, can write
-`RUNMILL_LOGIN_KV` too, and while Cloudflare login is open its holder can
-sign in with the role above. That is why it is bootstrap-only by default, why
-its sessions are shorter (§7.4), and why admins can end every Cloudflare
-sign-in at once: **End all Cloudflare sign-ins** in Settings → Sign-in raises
-a login epoch kept in the `auth` object, and a session from an older epoch
-ends at its next recheck (§7.2). While bootstrap is open, the dashboard shows
-admins a banner that says this and how to close it.
+`RUNMILL_LOGIN_KV` too, and while the bootstrap is open its holder can sign
+in as admin. That is why it opens only where the owner has no other way in,
+ships with the admin keys that close it, and gives shorter sessions (§7.4).
 
 **A namespace of its own.** `RUNMILL_LOGIN_KV` must be dedicated: bound to
 this Worker only, under that name, and written by nothing but the CLI.
@@ -1123,28 +1157,24 @@ chosen key would sign someone in. `runmill/alchemy` creates one per stage
 (§9.1); the docs say how to create one by hand.
 
 **The principal** is `cloudflare`, named with the self-declared name, which
-the audit trail shows as self-declared. Its sessions re-derive the role from
-the current mode at each recheck, so closing Cloudflare login, or
-`cloudflareLogin: false`, ends them within a minute.
-
-**Which credentials can mint what.** Sign-in links and CLI sessions are minted
-only for an explicit credential (a key, the env key, a CLI session) or a proof
-(Cloudflare credentials, or an Access assertion on the CLI route). Never for
-an ambient principal: a script injected into the host origin could otherwise
-turn a tab the victim has open into a credential it keeps (T23). A CLI
-session mints sign-in links, but never another CLI session, so its absolute
-expiry holds. The dashboard has no use for minting either; pasting a key into
-it sends the key as an explicit credential and asks for a cookie.
+the audit trail shows as self-declared. Its sessions last while their rows
+do: closing the bootstrap deletes them, and a recheck that finds the
+namespace no longer bound ends them too.
 
 **Rejected proofs.**
 
-- *Reading the generated key from Alchemy state* (the previous revision's
+- *Reading the generated key from Alchemy state* (the first revision's
   second proof). The people who can read a stack's state store are, in
   practice, the people who deploy it and have Cloudflare credentials, so it
   duplicated the Cloudflare proof, and it put the production env key into a
   terminal.
-- *Taking the namespace id from the server* (the previous revision). A
+- *Taking the namespace id from the server* (the first revision). A
   look-alike URL could then aim the CLI's write.
+- *A challenge the Worker issues and the entry names* (the second revision).
+  Anyone could get one for free, so it bounded no cost, and the entry's
+  audience and the spent hash already close relay and replay. Without it
+  there is one route, one prefix (`rmh_`) and one derived key fewer, and
+  login doesn't need the signing secret.
 - *Reading a code from the Worker's logs through `wrangler tail`.* Workers
   Logs, Logpush and tail Workers would carry the code too, so anyone who can
   read logs in a third-party sink could sign in as admin.
@@ -1192,8 +1222,8 @@ as, the log.
 
 | Route | Today | Requirement | Redacted | Audit |
 | --- | --- | --- | --- | --- |
-| `POST /api/tokens` | admin | operator, explicit credential only; `run:` and `trigger:` need the task's `dataRole`; `runner:<app>` needs that app's grant; at most 24 h below admin (§5.3) | | log, for a CLI session or a token lasting over an hour |
-| `POST /api/tasks/:id/trigger` | admin or `trigger:<id>` | operator or `trigger:<id>`; `force` admin (§1.8); parentage needs an app grant | the `run:` token in the response | log (people) and run |
+| `POST /api/tokens` | admin | operator, explicit credential only (from P1b); `run:` and `trigger:` need the effective `dataRole`, and a run or task the environment doesn't know is 404 below admin; `runner:<app>` needs that app's grant; at most 24 h below admin (§5.3) | | log, for a CLI session or a token lasting over an hour |
+| `POST /api/tasks/:id/trigger` | admin or `trigger:<id>` | operator or `trigger:<id>`; `force` admin (§1.8); parentage needs the grant of the parent run's app (§5.4) | the `token`, as §5.3 says | log (people) and run |
 | `POST /api/tasks/:id/batch-trigger` | admin or `trigger:<id>` | operator or `trigger:<id>` | | log (people) and run |
 | `GET /api/runs` | admin, or `tag:<t>` with `tag=<t>` | viewer, or `tag:<t>` with `tag=<t>` | index rows carry no data | |
 | `GET /api/tags/:tag/stream` | admin or `tag:<t>` | viewer or `tag:<t>` | index rows | |
@@ -1201,7 +1231,7 @@ as, the log.
 | `GET /api/runs/:id/stream` | admin or `run:<id>` | viewer or `run:<id>` | yes, in the run object | |
 | `GET /api/runs/:id/trace` | admin or `run:<id>` | viewer or `run:<id>` | yes | |
 | `POST /api/runs/:id/cancel` | admin | operator | | log and run |
-| `POST /api/runs/:id/replay` | admin | operator | a validation error's issues, but their paths | log and run |
+| `POST /api/runs/:id/replay` | admin | operator; the new run keeps the source's stamp when it is stricter (§6.3) | | log and run |
 | `GET /api/waitpoints` | admin | viewer | | |
 | `GET /api/waitpoints/:id` | admin | viewer | | |
 | `POST /api/waitpoints/:id/complete` | admin or `waitpoint:<id>` | operator or `waitpoint:<id>` | | log (people) and run |
@@ -1212,19 +1242,19 @@ as, the log.
 | `POST /api/bulk` | admin | operator with `runIds`; admin with `filter` | | log |
 | `GET /api/bulk` | admin | viewer | | |
 | `GET /api/bulk/:id` | admin | viewer | per member: error messages; the action's `retrying.error.message` | |
-| `POST /api/bulk/:id/confirm` | admin | admin (only a filter action waits for it) | | log |
-| `POST /api/bulk/:id/abort`, `/kick` | admin | operator | | log |
+| `POST /api/bulk/:id/confirm` | admin | admin (only a filter action waits for it) | the record, as `GET /api/bulk/:id` | log |
+| `POST /api/bulk/:id/abort`, `/kick` | admin | operator | the record, as `GET /api/bulk/:id` | log |
 | `POST /api/alerts/test` | admin | operator | | log |
 | `GET /api/alerts/activity` | admin | viewer | `detail`, below admin | |
 | `GET /api/alerts/groups` | admin | viewer | per group: the last event's error message | |
-| `POST /api/alerts/groups/:key/ack`, `/snooze` | admin | operator | | log |
+| `POST /api/alerts/groups/:key/ack`, `/snooze` | admin | operator | the group, as `GET /api/alerts/groups` | log |
 | `GET /api/alerts/channels` | admin | viewer | | |
 | `GET /api/tasks` | admin | viewer | | |
 | `PUT /api/apps` | admin | admin, or a key granted `manifest.app` (§5.4) | | log, when the manifest changed |
-| Any `/api` request with app identity headers | admin | admin, or a key granted the header's app; the fetched manifest must name it (§5.4) | | log, when the manifest changed |
+| Any `/api` request with app identity headers | admin | admin, or a key granted the header's app; the fetched manifest must name it; a URL header without an app header is a 400 (§5.4) | | log, when the manifest changed |
 | `GET /api/apps` | admin | viewer (records say only whether a bypass secret is on file) | | |
-| `DELETE /api/apps/:name` | admin | admin | | log |
-| `GET /api/connect` | `runner:<app>` or admin | `runner:<app>`, or a principal with that app's grant; the socket is bound to `<app>` (§5.4) | | |
+| `DELETE /api/apps/:name` | admin | admin; frees the queues the app owned (§5.4) | | log |
+| `GET /api/connect` | `runner:<app>` or admin | `runner:<app>`, or a principal with that app's grant; the socket is bound to `<app>`, and closes when the grant expires (§5.4) | | |
 | `GET /api/runs/:id/execute` | pass ticket, checked by the run object | unchanged; outside `authenticate()` (§7.9) | | |
 | `GET /api/runners` | admin | viewer | | |
 | `POST /api/runs/:id/passes/:n/children`, `/batches`, `/starts` | pass ticket | unchanged | | |
@@ -1250,17 +1280,17 @@ New routes:
 
 | Route | Requirement | Phase |
 | --- | --- | --- |
-| `GET /api/auth/methods` | public: the environment, whether it is production, which sign-in methods exist, and whether Cloudflare login is open | P1b |
+| `GET /api/auth/methods` | public: the environment, whether it is production, which sign-in methods exist, and (from P1c) whether Cloudflare login is open | P1b |
 | `GET /api/auth/me` | any principal or grant | P1b |
-| `POST /api/auth/login/challenge` | public; answered without I/O (§4.6) | P1b |
-| `POST /api/auth/login` | a proof (§4.6) or an explicit credential; a cookie output is origin-checked | P1b |
+| `POST /api/auth/login` | one explicit credential, link or proof (§4.6); a cookie output is origin-checked | P1b |
 | `POST /api/auth/logout` | a session or CLI session; `{ "all": true }` ends every session of the same principal | P1b |
 | `GET /api/sessions`; `DELETE /api/sessions/:id` | admin; anyone for their own | P1b |
-| `POST /api/auth/cloudflare/close`, `/end-sessions` | admin | P1b |
 | `GET {mount}/login` | public (the SPA reads the fragment) | P1b |
+| `POST /api/auth/cloudflare/close` | admin | P1c |
+| `GET`, `POST /api/keys`; `DELETE /api/keys/:id` | admin; every key is admin until P3 | P1c |
+| `PATCH /api/keys/:id` | admin | P3 |
 | `GET {mount}/auth/access` | an Access assertion, on a top-level navigation | P4 |
 | `POST {mount}/auth/access/cli` | an Access assertion, from a request no browser sent | P4 |
-| `GET`, `POST /api/keys`; `PATCH`, `DELETE /api/keys/:id` | admin | P3 |
 | `GET /api/audit` | operator; viewer when the filter is one run | P5 |
 
 Answers: no credential, or a bad one, is 401 `{ "error": "unauthorized" }`
@@ -1273,31 +1303,44 @@ credential gets 503 (§3.3).
 
 The table lives in code beside the routes, and a test walks every route the
 handler matches and fails when one has no requirement. A second test calls
-every route as each role, against runs whose tasks have each `dataRole`, and
-fails when a response carries a field outside the projection for a principal
-below that `dataRole`. That keeps "every route's response" audited as routes
+every route as each role, writes included, against runs whose tasks have each
+`dataRole`, and fails when a response carries a field outside the projection
+for a principal below that `dataRole`. That keeps "every route's response" audited as routes
 are added, instead of once in this table.
 
 ### 5.3 Public tokens
 
 Token scopes, lifetimes and verification don't change, and neither does what a
-holder of each scope may do. Minting changes in P2:
+holder of each scope may do. Minting changes, through `POST /api/tokens` and
+the trigger route's `token` alike:
 
-- `POST /api/tokens` takes an explicit credential only. The dashboard stops
-  using it once its WebSockets authenticate by cookie (§7.8), and an ambient
+- **Explicit credentials only (P1b).** `POST /api/tokens` refuses an ambient
+  principal, and the trigger route returns it no `token`. The dashboard
+  follows runs over its cookie from the same phase (§7.8), and an ambient
   principal minting a long-lived token is the T23 escalation.
-- `run:<id>` and `trigger:<taskId>` need `operator` and at least the task's
-  `dataRole` (§6.3), because a `run:` token reads its run whole and a
-  `trigger:` token is exchanged for one. `tag:` and `waitpoint:` need
-  `operator`: a tag token lists index rows, and a waitpoint token completes
-  one wait.
-- Below admin, a token lasts at most 24 hours. Admins, as today, choose any
-  lifetime; the audit trail records long ones (§8.1).
+- **The data role (P2).** `run:<id>` and `trigger:<taskId>` need `operator`
+  and at least the effective `dataRole` (§6.3), because a `run:` token reads
+  its run whole and a `trigger:` token is exchanged for one. For `run:<id>`
+  that is the run's own, read with `runHeader()` (§6.4); a run with no object
+  yet (unknown, or not started) is a 404 below admin, as is a `trigger:` scope
+  for a task that neither the Worker nor the apps hub knows. `tag:` and
+  `waitpoint:` need `operator`: a tag token lists index rows, and a waitpoint
+  token completes one wait. Admins mint as today.
+- **Lifetime (P2).** Below admin, a token lasts at most 24 hours: an
+  `expiresIn` or `publicTokenExpiresIn` past that is a 400 naming the cap,
+  before anything starts. Admins choose any lifetime, and the audit trail
+  records tokens over an hour from either route (§8.1).
+- **The trigger's `token`** goes only to a caller who may read the new run:
+  never to an ambient principal; to a `trigger:` grant, as a `run:` token
+  with the grant's expiry, only when the call created the run (§1.8); below
+  admin, only with the task's `dataRole` and never for a `deduplicated` run,
+  whose idempotency key may have matched someone else's; to an admin, lasting
+  `publicTokenExpiresIn`. `routeStart` mints only when a token will be
+  returned and a signing secret exists, so a trigger never fails for the
+  lack of one: the response then has `runId` and no `token`. A `trigger:`
+  grant needed the `dataRole` when it was minted; a `dataRole` raised since
+  reaches it when it expires.
 - `runner:<app>` needs that app's grant (the env key has every grant).
-- The trigger route's response carries a `run:` token only when the caller
-  may read the new run: a principal below the task's `dataRole` gets
-  `runId` and no `token`. A `trigger:` grant needed the `dataRole` when it was
-  minted; a `dataRole` raised since reaches it when it expires.
 - `force` is admin-only (§1.8).
 
 ### 5.4 Apps and runners
@@ -1329,32 +1372,49 @@ word (§1.3); from P3 none does:
 - **Registration.** `PUT /api/apps` and the identity headers
   (`x-runmill-app`, `x-runmill-app-url`) need `admin` or a grant for the app
   they name. A manifest fetched from `x-runmill-app-url` must name that same
-  app: what the URL answers can't register an app the caller wasn't granted.
-- **App URLs.** `x-runmill-app-url` and `manifest.url` must be `https:` in
-  production (`http:` only for a loopback host outside production, as
+  app, and a URL header without `x-runmill-app` is a 400: what the URL
+  answers can't register an app the caller wasn't granted.
+- **App URLs.** `manifest.url` is either exactly `connect:` followed by
+  `manifest.app`, which a connected runner registers (`runner.ts:124`,
+  `CONNECT_URL_PREFIX`) and whose passes go to the pool, or an `https:` URL
+  in production (`http:` only for a loopback host outside production, as
   `next dev` uses), with no user name or password, and not an IP address in
-  a private, loopback or link-local range. The manifest fetch follows no
-  redirects, gives up after 5 seconds, and reads at most 1 MB. A manifest URL
-  receives every pass of its tasks, payloads included (A4), so the engine
-  doesn't send them anywhere a caller names without these checks.
+  a private, loopback or link-local range. `x-runmill-app-url` must be such
+  an `https:` URL, never `connect:`: the engine fetches a manifest from it.
+  The manifest fetch follows no redirects, gives up after 5 seconds, and
+  reads at most 1 MB. A manifest URL receives every pass of its tasks,
+  payloads included (A4), so the engine doesn't send them anywhere a caller
+  names without these checks.
 - **Queues and schedules.** The apps hub records who owns each queue: the
   Worker, for the queues its configuration declares, and otherwise the first
   app whose manifest declares it. A manifest that declares settings for a
   queue the Worker or another app owns is refused with 409; one app's
-  registration can't change another's limits, or the Worker's. A manifest arms
+  registration can't change another's limits, or the Worker's.
+  `DELETE /api/apps/:name` frees the queues the app owned. A manifest arms
   only the schedules of tasks it serves: a task id already belongs to one app
   (the hub refuses a clash today), and a manifest task id may not contain
   `::`, the separator of dynamic schedule keys, so no manifest reaches a
   schedule object that isn't its own.
+- **Parentage.** A trigger that passes `parentRunId` needs the grant of the
+  app that serves the parent run's task, read with `runHeader()` on the
+  parent: one app's key can't attach runs to another app's.
 - **Runner grants expire.** A runner's grant lasts 24 hours, and today a
   connected runner stays connected past that, so revoking an app's key
-  doesn't reach its runners. From P3, the pool keeps the grant's expiry in the
-  socket's attachment, a runner renews it over the open socket before it
-  expires (`{ "t": "renew", "token": "…" }`, a grant minted with its key), and
-  the pool closes a runner whose grant lapsed. Revoking the key therefore
-  disconnects its runners when their grant runs out, without dropping
-  in-flight passes before then. A runner that doesn't renew (an older SDK)
-  keeps today's behavior.
+  doesn't reach its runners. From P3, the pool keeps the grant's `exp` in the
+  socket's attachment, checks it on every message (runners send a heartbeat
+  every 15 seconds) and before every offer, and closes the socket with 4001
+  once it has passed. Every released runner reconnects after a close,
+  registering and minting a fresh token with its key (`runner.ts`, `dial`),
+  so a revoked key disconnects its runners within a day, with no new
+  protocol message. A pass already running keeps its executor socket. A
+  runner that connects with a key instead of a grant gets a principal's
+  15-minute deadline (§6.4).
+
+**What a grant doesn't do.** Roles are environment-wide: an `operator` key
+granted `billing` may cancel or replay any app's runs, as every operator may,
+and sees other apps' run data as its role allows. A grant isolates acting
+*as* an app (registering it, taking its passes, attaching children to its
+runs) and reading its own tasks' data. Roles per app are not in this design.
 
 ### 5.5 The dashboard
 
@@ -1362,9 +1422,7 @@ word (§1.3); from P3 none does:
 same role table the handler uses and hides what the role can't do: buttons,
 pages (**Settings → API keys** for admins, the audit log for operators), and
 the payload editor in a replay sheet. The handler enforces regardless. A
-redacted field reads "hidden for your role", not "empty". The dashboard's
-background polls carry `x-runmill-poll: 1`, which keeps them from extending a
-session (§7.4).
+redacted field reads "hidden for your role", not "empty".
 
 ## 6. Payload redaction
 
@@ -1384,22 +1442,23 @@ one needs that role (§5.3).
 
 | Shape | Kept | Withheld |
 | --- | --- | --- |
-| Run snapshot (`GET /api/runs/:id`) | id, task, status, attempts (times and error *name*), tags, queue, concurrency and idempotency keys, parent, root, batch, replay source, retry policy, timestamps, pending-version, session state, code versions, drift findings, interrupted passes (reasons), step list (key, id, kind, sequence, status, attempts, times, token id), metadata keys, stream names with chunk counts | payload, output, error message and stack, the session's `error`, step results, step error messages and stacks, metadata values, stream chunks |
+| Run snapshot (`GET /api/runs/:id`) | id, task, status, attempts (times and error *name*), tags, queue, concurrency and idempotency keys, parent, root, batch, replay source, retry policy, timestamps, pending-version, session state, code versions, drift findings, interrupted passes (pass, attempt, times), step list (key, id, kind, sequence, status, attempts, times, token id), metadata keys, stream names with chunk counts | payload, output, error message and stack, the session's `error`, step results, step error messages and stacks, metadata values, stream chunks |
 | `?logs=1` | the count of log lines | the lines |
 | Trace (`/trace`) | spans: id, parent, kind, name, times, attempt, status, child run, error *name*, and the `meta` keys `app`, `pass`, `session`, `deploymentId`, `region`, `codeVersion`, `memoKey`, `execution`, `resumeAt`, `tokenId` and `internal` | `resultJson`, error messages and stacks (a dispatch span's included), any other `meta` key, log lines |
-| Batch outcomes | per member, by that run's `dataRole`: ordinal, run id, status | outputs, error messages |
-| Bulk detail | per member, by its task's `dataRole` (a member with no task id is redacted): ordinal, run, task, state, outcome, reason, detail, created run, time, error *name*; the action's `retrying.error` name | members' error messages; `retrying.error.message`, below admin |
+| Batch outcomes (`BatchOutcomeRow`) | per member, by its stamped `dataRole` (§6.3): `ordinal`, `taskId`, `runId`, `ok`, the error's `name` | `outputJson`, the error's `message` |
+| Bulk detail, and the record `confirm`, `abort` and `kick` return | per member, by its task's `dataRole` (a member with no task id is redacted): ordinal, run, task, state, outcome, reason, detail, created run, time, error *name*; the action's `retrying.error` name | members' error messages; `retrying.error.message`, below admin |
 | Dynamic schedule (`GET`, `pause`, `resume`) | every field but the payload | `payload`, `payloadSuperjson` |
-| Alert groups | per group, by its event's task (an event with no task is redacted): the event's type, task, run, error *name*, counts | the event's error message |
+| Alert groups, and the group `ack` and `snooze` return | per group, by its event's task (an event with no task is redacted): the event's type, task, run, error *name*, counts | the event's error message |
 | Alert activity | every field but `detail` | `detail` (the channel's answer, which can quote the alert), below admin |
-| Trigger response | `runId`, `deduplicated` | `token` |
-| Replay validation error | which task failed, and each issue's `path` | the issues' messages, and the error text built from them |
+| Trigger response | `runId`, `deduplicated` | `token` (§5.3) |
 
-Run lists, tag streams, batch member rows, waitpoint rows, queues, metrics and
-preflight carry no run data, so they don't change. Alert channels list names
-and types, never secrets, as today. The replay row matters because an empty
-replay validates the *stored* payload against the task's current schema, and
-an issue's message can quote the value it refused.
+A shape is projected wherever a response carries it, writes included. Run
+lists, tag streams, batch member rows, bulk directory rows, waitpoint rows,
+queues, metrics and preflight carry no run data, so they don't change. Alert
+channels list names and types, never secrets, as today. A replay's validation
+error needs no row: a replay without a payload enqueues the stored one as
+recorded, unvalidated (`runs.ts:362-397`), and one with a payload validates
+only the caller's own value.
 
 Exports and downloads in the dashboard work from what the API returned, so
 redaction covers them. A bulk detail page shows redacted member errors.
@@ -1430,9 +1489,17 @@ createRunmill({ tasks, auth: { dataRole: "operator" } });  // the default for th
   at once; lowering it applies to runs created after; and a task removed from
   the code keeps its runs at their stamp. A run with neither, created before
   P2 by a task no longer deployed, is treated as `admin`.
+- **Replays keep the stricter stamp.** A replay, single or in bulk, copies
+  its source's payload, so it is stamped with the stricter of the source's
+  stamp (which `replaySource()` returns) and the task's current setting:
+  lowering a `dataRole` must not expose old payloads through a replay.
 - Where a response holds rows of several tasks (batch outcomes, bulk members,
   alert groups), each row is judged by its own run or task, and a row with no
-  task id is redacted.
+  task id is redacted. A batch outcome row carries its member's stamp,
+  written by the write that records the outcome, so a page of outcomes needs
+  no call per member; a row written before P2 goes by its task's current
+  setting.
+- A principal granted an app meets the `dataRole` of that app's tasks (§5.4).
 
 ### 6.4 Live updates over WebSockets
 
@@ -1444,13 +1511,18 @@ redaction has to happen in the run object:
   the run's task and stamp with a light call to the run object
   (`runHeader()`); an admin, or a `run:` token, which sees its run whole as
   today, needs no call.
-- **Headers the objects trust.** The handler builds a new request for every
+- **What the objects trust.** The handler builds a new request for every
   upgrade it forwards (run and tag streams, the pool's connect, the executor
-  socket) and removes any client-sent copy of the headers the objects trust
-  (`x-runmill-view`, `x-runmill-until`, `x-runmill-authorized-app`) before
-  setting its own. The objects are reachable only through the Worker. The run
-  object treats a missing or unknown view as `redacted`, so a forwarding path
-  that forgets the header fails closed.
+  socket). Its URL carries only the query parameters the handler sets itself:
+  `env`, `tag` and `pool` from the route, and, for the executor socket,
+  `ticket` and `pass` copied from the client, whose credential they are.
+  Today a client's `?env=`, `?tag=` or `?pool=1` on a run stream reaches the
+  run object, which reads all three (`handler.ts:813`, `runmill.ts:5151-5156`).
+  The request carries none of the client's copies of the headers the objects
+  trust (`x-runmill-view`, `x-runmill-until`, `x-runmill-authorized-app`),
+  only the handler's own. The objects are reachable only through the Worker.
+  The run object treats a missing or unknown view as `redacted`, so a
+  forwarding path that forgets the header fails closed.
 - The run object stores the view in the socket's attachment and redacts per
   socket. The snapshot uses the projection in §6.2. A `status` frame keeps
   status, time and the error name. `log`, `stream`, `stream-end`, `metadata`
@@ -1467,7 +1539,7 @@ redaction has to happen in the run object:
   minutes, with no alarm and nothing sent after the deadline. A socket opened
   with a public token has no deadline, as today: `runmill/react` doesn't
   reconnect (§1.2), and a token is a capability for its run that can't be
-  revoked anyway (§15.4).
+  revoked anyway (§15.3).
 - Tag streams carry index rows only, so they need no view. They take the
   same deadline, and still go through an allowlist so a field added later is
   caught.
@@ -1517,9 +1589,9 @@ through `logoutUrl` and Access's `/cdn-cgi/access/logout`, the upstream one.
 - **Store**: the environment's `auth` object, keyed by SHA-256 of the value.
   Each row holds a public id (`s_…`, for listing and revoking), the kind
   (browser or CLI), the principal, the *basis* (how it began: a key id, a
-  hash of the env key, a Cloudflare login with its epoch, or an Access
-  identity with its email), creation time, last-seen time, idle and absolute
-  deadlines, revocation, and the user agent.
+  hash of the env key, a Cloudflare login, or an Access identity with its
+  email), creation time, last-seen time, the absolute deadline (and a CLI
+  session's idle one), and the user agent.
 - **Per request**: the handler keeps a cache in the isolate (1,000 entries,
   LRU) of session to principal and deadlines. Within 60 seconds of the last
   check, it uses the cache and does no I/O. After that, one call to the
@@ -1532,26 +1604,23 @@ through `logoutUrl` and Access's `/cdn-cgi/access/logout`, the upstream one.
     key, or turning it off, ends its sessions;
   - an Access session maps its stored email through the current role
     settings;
-  - a Cloudflare-login session checks that Cloudflare login is still
-    available (§4.6) and that its epoch is current, and takes the role of the
-    current mode.
+  - a Cloudflare-login session is valid while its row exists, since closing
+    the bootstrap deletes them all (§4.6), and while the namespace is bound.
 
-  `lastSeenAt` is written only when it is more than five minutes old and the
-  request isn't a background poll (§7.4). That write is the whole of
-  "refreshed while in use": the idle deadline slides on the server, and
-  ordinary responses carry no `Set-Cookie`.
-- **When the `auth` object is slow or down**: a recheck that hasn't answered
-  within a second lets the request use the cached principal, and finishes in
-  the background to refresh it. A cached session stays usable this way for at
-  most five minutes past its 60-second check, logged. A session not in the
-  cache gets 503. So a flood of made-up values (§7.9) can't sign out people
-  who are already signed in, and revocation takes at most six minutes while
-  the object is struggling.
+  The recheck moves `lastSeenAt` when it is more than five minutes old, and a
+  CLI session's idle deadline with it, so being in use costs no call of its
+  own, and ordinary responses carry no `Set-Cookie`.
+- **When the `auth` object can't be reached**, a request that needs a lookup
+  or a recheck answers 503. A cached answer is never used past its 60
+  seconds, so revocation always takes effect within a minute.
 - **Rejected**: signed stateless cookies (logout would end nothing until
   expiry, and rotation would need its own key management); a lookup on every
   request (a storage round trip per dashboard call for no gain over a
   one-minute bound); KV or D1 as the store (eventual consistency, or a second
-  database, where the Durable Object is already there).
+  database, where the Durable Object is already there); serving cached
+  sessions while the object is slow (the previous revision), which took a
+  race, a background refresh and a grace period, and stretched revocation to
+  six minutes, for an outage a 503 reports honestly.
 
 ### 7.3 The cookie
 
@@ -1570,7 +1639,7 @@ Set-Cookie: __Host-runmill-session-k3f9a2qd=rms_…; Path=/; Secure; HttpOnly; S
 - **What `Path=/` costs.** The host app's routes receive the cookie too, so
   it can appear in the host's request logs. The host shares the origin
   already (B2, T23); the docs tell hosts not to log `Cookie` headers, and a
-  session's idle limit bounds a value that was logged. The previous revision
+  session's 24 hours bound a value that was logged. The first revision
   scoped a `__Secure-` cookie to the mount's path to avoid this, and the
   review showed why that doesn't hold: `__Secure-` allows `Domain=`, so a
   sibling subdomain could set a cookie of the same name with a longer
@@ -1599,25 +1668,23 @@ Set-Cookie: __Host-runmill-session-k3f9a2qd=rms_…; Path=/; Secure; HttpOnly; S
 
 | | Idle | Absolute | Why |
 | --- | --- | --- | --- |
-| Browser session from a key or the env key | 1 h | 24 h | NIST AAL2's reauthentication limits, as the OWASP sheet cites them [19]. |
-| Browser session from Access | 1 h | the earlier of 24 h and the assertion's `exp` | Never outlives the Access session that started it. |
-| Browser session from a Cloudflare login | 1 h | 8 h | A KV-write token is a weaker proof than a key (§4.6). |
+| Browser session from a key or the env key | | 24 h | NIST AAL2's overall limit, as the OWASP sheet cites it [19]; not its idle limit (below). |
+| Browser session from Access | | the earlier of 24 h and the assertion's `exp` | Never outlives the Access session that started it. |
+| Browser session from a Cloudflare login | | 8 h | A KV-write token is a weaker proof than a key (§4.6). |
 | CLI session from a key | 7 days | 30 days | A CLI that is used weekly stays signed in [23]. |
 | CLI session from a Cloudflare login | 1 day | 7 days | As above: shorter for the weaker proof. |
 | CLI session from Access | | the assertion's `exp` | Never outlives the Access session (§4.3). |
-| Sign-in link, login challenge | | 2 min, single use | Long enough to open a browser, or to write a KV entry. |
+| Sign-in link | | 2 min, single use | Long enough to open a browser. |
 
 All but the Access and Cloudflare caps are configurable under
 `auth.sessions`. The cookie's `Max-Age` is the absolute lifetime left at
-login. The idle deadline is enforced by the `auth` object at recheck, to
-within five minutes.
+login.
 
-**Background polls don't count.** The dashboard polls every 12 seconds while
-it is visible. Those requests carry `x-runmill-poll: 1` and don't move the
-idle deadline; requests a person causes (a navigation, a click, a live tail
-opened) do. Without that, an open tab would never be idle. The header can
-only shorten a session, so a client that sends it falsely harms nobody but
-itself.
+**No idle timeout in the browser.** An hourly sign-in would teach people to
+keep the key at hand, the habit this design removes, and the dashboard's
+polls would keep an open tab's session alive anyway, which took a header to
+tell them apart. A stolen cookie is bounded by its 24 hours and by
+revocation; a stale socket by its 15-minute deadline (§6.4).
 
 ### 7.5 Logout and revocation
 
@@ -1635,7 +1702,8 @@ All of this ships in P1b, with the 30-day CLI sessions it governs.
   session of everyone who signed in that way.
 - **Settings → Sessions.** Admins list sessions (who, how, created, last
   seen, user agent) and revoke any of them; anyone can end their own.
-  **End all Cloudflare sign-ins** raises the login epoch (§4.6).
+  Closing the Cloudflare-login bootstrap ends every Cloudflare session in
+  the same statement (§4.6).
 - **Revoking** a key ends the sessions that began with it at their next
   recheck.
 - Sessions and expired rows are pruned by the `auth` object's alarm, routed
@@ -1707,13 +1775,14 @@ authenticate. The SPA's assets keep their caching (§1.5).
   a sign-in that worked.
 - **Migration.** On load, the new dashboard looks for `runmill:apiKey` in
   `sessionStorage` and `localStorage`, the key name alpha.2 used. When one is
-  there it posts it to `/api/auth/login` (`want: ["cookie"]`), deletes it from
-  both stores whatever the answer, and continues with the cookie. People
-  signed in today stay signed in, and the first load leaves no key behind.
-  During a gradual deployment the new page can reach an isolate on the old
-  version, which answers `/api/auth/login` with 404; then, for that page load
-  only, the page uses the key from memory as a bearer, as before. That
-  fallback goes in the alpha after the one that adds it.
+  there it posts it to `/api/auth/login` (`want: ["cookie"]`). It deletes the
+  key from both stores on a 2xx (exchanged) or a 401 (the key no longer
+  works), and on nothing else: on a 503 while the `auth` object can't be
+  reached, a network error, or a 404 from an isolate still on the old version
+  during a gradual deployment, it keeps the key, uses it from memory as a
+  bearer for that page load, as before, and tries again on the next. People
+  signed in today stay signed in, and the key is gone after the first load
+  that can exchange it. The bearer fallback is removed one alpha later.
 - **The key prompt** becomes a sign-in screen built from
   `/api/auth/methods`: Access when configured, the exact `runmill login`
   command for this mount, and **Paste an API key**, which exchanges the key
@@ -1721,27 +1790,31 @@ authenticate. The SPA's assets keep their caching (§1.5).
 
 ### 7.9 Abuse of the unauthenticated routes
 
-`/api/auth/login`, `/api/auth/login/challenge`, and every lookup of a key or
-session can be reached by anyone. Their secrets are at least 178 bits, so
-guessing is hopeless; the concern is cost.
+`/api/auth/login` and every lookup of a key or session can be reached by
+anyone. Their secrets are at least 178 bits, so guessing is hopeless; the
+concern is cost.
 
-- **Login challenges** are checked by their MAC before anything is read, so a
-  made-up or expired challenge costs no KV read and no object call (§4.6).
 - **Lookups.** The checksum on `rmk_` and `rmc_` values rejects typos without
   I/O, but it is public: a made-up value with a valid checksum, or any
-  made-up `rms_` value, costs one `auth` object call. Each isolate therefore
-  spends at most 10 lookups a second on values it hasn't cached, and answers
-  past that budget with 503 and `Retry-After: 1`. Values it has cached are
-  unaffected, and so are cached sessions while the object is slow (§7.2).
-  Unknown values are cached as unknown for 60 seconds.
+  made-up `rms_` value, costs one `auth` object call. Unknown values are
+  cached as unknown for 60 seconds per isolate, so repeating one costs nothing
+  more. Nothing else limits them, by choice:
+  - a budget of lookups per isolate (the previous revision) let anyone deny
+    sign-in to everyone an isolate serves for a few requests a second;
+  - a MAC in session values would spare the lookup for made-up sessions but
+    not for made-up keys (§13), and needs a key every isolate holds: the
+    signing secret would make sessions depend on it, which login no longer
+    does, and a key of the `auth` object's own adds a fetch and a rotation
+    story, while a flood of made-up keys still needs a rate limit.
+
+  A flood of distinct made-up values is volumetric (§2.5): the deploy guide
+  suggests a WAF rate-limiting rule per client IP on `{mount}/api/*`.
+- **Cloudflare login** costs one KV read per attempt while the bootstrap is
+  open, and none once the isolate knows it is closed (§4.6).
 - **Pass routes** and the executor socket don't call `authenticate()`: their
   ticket is checked by the run object, so a pass callback costs no `auth`
-  lookup and meets neither the CSRF check nor the lookup budget. They already
-  let an anonymous caller reach a run object with a made-up ticket, so this
-  adds no new class of exposure.
-- The deploy guide suggests a WAF rate-limiting rule on
-  `{mount}/api/auth/*`. Floods beyond what these bounds absorb belong to the
-  WAF (§2.5).
+  lookup and meets no CSRF check. They already let an anonymous caller reach
+  a run object with a made-up ticket, so this adds no new class of exposure.
 
 ## 8. The audit trail
 
@@ -1767,7 +1840,7 @@ interface AuditEntry {
 Every action marked "log" in §5.2, plus:
 
 - logins, logouts, and session and key changes;
-- Cloudflare login closing, and the login epoch rising;
+- the Cloudflare-login bootstrap closing;
 - public tokens minted by a CLI session, or lasting longer than an hour,
   whoever minted them;
 - app manifest changes, whether through `PUT /api/apps` or the identity
@@ -1826,9 +1899,14 @@ ends early.
   audit and `auth` objects of the environment it destroys, in its last step
   with the other per-environment hubs, except when that environment is the
   one that served the request (a deployment destroying its own environment):
-  then the walk leaves `audit:hub` in place, so the entry that records the
-  destroy, and everything before it, survives. Its rows still age out with
-  retention, and the docs say how to remove the object by hand.
+  then the walk leaves both in place. The entry that records the destroy, and
+  everything before it, survives, and so do the keys, sessions and bootstrap
+  closure of a deployment that keeps running; wiping them would sign everyone
+  out and reopen Cloudflare login (§4.6). Audit rows still age out with
+  retention, and the docs say how to remove either object by hand. Another
+  environment's destroy wipes its `auth` object: its keys and sessions end,
+  and if its deployment binds `RUNMILL_LOGIN_KV`, its bootstrap is open again
+  until an admin key exists. The confirmation says so.
 
 ### 8.4 Shown
 
@@ -1849,7 +1927,7 @@ There is no route that deletes an entry. Pruning by age is the only removal.
 
 On `alchemy deploy`, `env()` (both Worker shapes) does what it does today
 (the environment is unnamed, `RUNMILL_API_KEY` is generated and kept in state)
-and two more things:
+and, when it generates the key, two more things (P1c):
 
 - creates a KV namespace for the stage with Alchemy's KV resource and binds it
   as `RUNMILL_LOGIN_KV`, and nowhere else, so `runmill login` works with the
@@ -1861,23 +1939,22 @@ and two more things:
 ```text
 Runmill: the dashboard is at https://jobs.example.workers.dev/admin/runmill
   Sign in:  npx runmill login --url https://jobs.example.workers.dev/admin/runmill
-            (uses your Cloudflare login; open until you create an admin key or set up Access)
+            (uses your Cloudflare login, until you create an admin key)
   Or sign in with Cloudflare Access: RunmillAlchemy.env({ access: { admins: ["you@example.com"] } })
 ```
 
-How Alchemy prints after a deploy (a stack output, or a log line once the
-Worker's URL resolves) is settled in P1b against Alchemy beta.87. The same
-lines appear on the dashboard's sign-in screen and in the production lock's
-403, so the owner finds them without the deploy log.
+An owner who passes their own key (`env({ apiKey })`) knows it, so gets
+neither: `runmill login` with that key signs them in (P1b), and nobody is
+locked out. How Alchemy prints after a deploy (a stack output, or a log line
+once the Worker's URL resolves) is settled in P1c against Alchemy beta.87.
+The same lines appear on the dashboard's sign-in screen, so the owner finds
+them without the deploy log.
 
-Cloudflare login starts in bootstrap (§4.6): the owner signs in once, then
-creates an admin key (P3) or sets up Access (P4), which closes it. Until
-then, any token in the account with KV write can sign in as admin, and the
-dashboard's banner says so. Between P1b and P3, only closing it by hand, or
-configuring `authorize` (from P2), ends bootstrap, and closing it by hand
-leaves an owner whose key is unreadable with no way back in once their
-sessions end; the banner says that too, and suggests `env({ apiKey })` from a
-secret of the owner's own.
+Cloudflare login starts in bootstrap (§4.6): the owner signs in once and
+creates an admin key, which P1c ships alongside and which closes it; from P4, the
+first admin to sign in through Access closes it too. Until then, any token in
+the account with KV write can sign in as admin, and the dashboard's banner
+says so.
 
 `alchemy dev` is unchanged: no key, `RUNMILL_OPEN=loopback`, no namespace.
 
@@ -1903,8 +1980,8 @@ env: { ...(yield* RunmillAlchemy.env({
   `{host}{basePath}/auth/access`, and an allow policy that includes everyone
   listed in any role.
 - Binds `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` (the application's
-  audience output) and `RUNMILL_ACCESS_ROLES`. Configuring Access closes the
-  Cloudflare-login bootstrap (§4.6).
+  audience output) and `RUNMILL_ACCESS_ROLES`. The first admin who signs in
+  through it closes the Cloudflare-login bootstrap (§4.6).
 - **Hostnames.** The Worker's `workers.dev` hostname and custom domains are
   outputs of the Worker, whose `env` this is, so taking them from there would
   be a cycle. P4 derives the `workers.dev` hostname from the Worker's script
@@ -1927,17 +2004,13 @@ env: { ...(yield* RunmillAlchemy.env({
 ```ts
 const jobs = runmill({
   environment: mode === "development" ? "development" : undefined,
-  login: true,     // declares RUNMILL_LOGIN_KV as { type: "kv" }, what bindings.kv() returns
   access: { teamDomain: "acme", aud: "…", roles: { admin: ["owner@example.com"] } }, // declares the three text variables
 });
 ```
 
-- `cf` requires its declared secret, so a `cf` owner already knows
-  `RUNMILL_API_KEY` and is not locked out. `login` is therefore off by
-  default here. With it on, the CLI finds the namespace through the Worker's
-  bindings, as it always does (§4.6). Whether `cf deploy` provisions a KV
-  namespace as it does an R2 bucket is checked in P1b; if not, `runmill init`
-  prints the command that creates one.
+- `runmill/cf` binds no login namespace: `cf` requires its declared secret,
+  so a `cf` owner already knows `RUNMILL_API_KEY`, and `runmill login` with
+  that key signs them in.
 - `cf` can't create Access applications, so
   `runmill access setup --url <mount> --admins you@example.com` does it with
   the Cloudflare API and the user's token, then prints the `access` block
@@ -1945,12 +2018,12 @@ const jobs = runmill({
 
 ### 9.4 Wrangler and `runmill init`
 
-`runmill init` keeps adding what it adds, and prints the optional
-`RUNMILL_LOGIN_KV` binding for `runmill login`, with the note that the
-namespace must serve nothing else. A Wrangler user sets their own key, so
-`runmill login` with that key (proof 1) already opens the dashboard signed in.
+`runmill init` keeps adding what it adds. A Wrangler user sets their own key,
+so `runmill login` with that key (proof 1) opens the dashboard signed in, with
+no namespace. A team whose key only CI can read may bind a dedicated
+namespace by hand; the docs say how, and what KV write then allows (§4.6).
 
-### 9.5 The locked-out owner, end to end (P1b)
+### 9.5 The locked-out owner, end to end (P1c)
 
 1. CI runs `alchemy deploy`. The Worker gets a generated key (in CI's state),
    the `RUNMILL_LOGIN_KV` namespace and the message.
@@ -1958,13 +2031,15 @@ namespace must serve nothing else. A Wrangler user sets their own key, so
    `npx runmill login --url <this mount>`.
 3. The owner runs it in a terminal signed in to Cloudflare
    (`wrangler login`). The CLI finds the Worker and its namespace through the
-   Cloudflare API, gets a challenge, writes the entry, signs in, opens the
-   sign-in link, and keeps its CLI session.
+   Cloudflare API, writes the entry, signs in, opens the sign-in link, and
+   keeps its CLI session.
 4. The dashboard exchanges the link and is signed in as admin, with a banner
-   saying Cloudflare login is open.
-5. From P3, the owner creates an admin key for themselves and keys for CI and
-   apps, which closes Cloudflare login. From P4, they can switch to Access
-   with one option instead.
+   saying Cloudflare login is open and what that allows.
+5. The owner creates an admin key for themselves (Settings → API keys, or
+   `runmill keys create`), which closes Cloudflare login for good and ends
+   the Cloudflare sessions; the dashboard and the CLI sign in again with the
+   new key. From P3 they create keys for CI and apps; from P4 they can switch
+   to Access with one option.
 
 ## 10. Compatibility and migration
 
@@ -1980,36 +2055,46 @@ a key is set. What changes regardless of configuration:
 | The dashboard keeps a session cookie instead of a stored key, and migrates the stored key on first load | P1b | Nobody has to do anything. **Remember on this device** goes away: sessions last 24 hours. |
 | Cross-site writes and upgrades that rely on a cookie are refused | P1b | Nobody: only the dashboard uses the cookie, from its own origin. |
 | A request whose `Bearer` no method accepts gets 401 even when it also carries a session cookie | P1b | A browser tool that sends a stale key while its user is signed in to the dashboard. |
-| The production lock's message mentions `runmill login` and Access | P1b | People reading it. |
-| `POST /api/tokens` refuses ambient principals | P2 | Nobody: only the dashboard was ambient, and it stops calling the route in P1b. |
+| `POST /api/tokens` and the trigger's `token` refuse ambient principals | P1b | Nobody: only the dashboard is ambient, and it stops relying on both in the same phase. |
+| The CLI sends a key from the environment or the dev files only to the URL configured beside it | P1b | A script that passes another `--url` with the key in the environment: it sets `RUNMILL_URL` or passes `--key` (§10.3). |
+| The Alchemy default binds a login namespace when it generates the key | P1c | A deploy token without Workers KV write; `login: false` leaves it out. |
+| Tokens minted below admin, by either route, last at most 24 hours | P2 | Nobody yet: today only admins mint. |
 | Run snapshots gain `initiator` and `canceledBy`, and redacted responses gain `redacted` | P5, P2 | Additive fields. |
-| App URLs must be `https:` in production; one queue's settings are declared in one place; task ids exclude `::` | P3 | An app served over plain HTTP in production, or one that declares settings for a queue the Worker declares too. |
+| App URLs must be `https:` in production, or a connected runner's own `connect:<app>`; one queue's settings are declared in one place; task ids exclude `::` | P3 | An app served over plain HTTP in production, or one that declares settings for a queue the Worker declares too. |
 
 ### 10.2 Each client
 
 - **`runmill/client`**: unchanged (bearer key). P6 adds an optional `fetch`
   for service bindings, and `apiKey` becomes optional only when `fetch` is
   given.
-- **The CLI**: `--url`, `--key` and the variables work as before. New:
-  `login`, `logout [--all]`, `whoami`, `keys`, `access setup`. A key is
-  chosen in this order: `--key`, then `RUNMILL_API_KEY` in the process
-  environment, then a CLI session stored for that exact mount URL, then
-  `RUNMILL_API_KEY` from the dev server's variable files. A stored login names
-  a URL explicitly; the dev files describe the local server.
+- **The CLI**: `--url`, `--key` and the variables work as before, except that
+  from P1b a key the CLI didn't get from `--key` goes only where it was
+  configured to go. Today `RUNMILL_API_KEY` goes to whatever `--url` names,
+  so a look-alike URL in a pasted command collects it (T24). From P1b, the
+  environment's key goes only to the environment's `RUNMILL_URL`, the dev
+  files' only to their `RUNMILL_URL` or the dev server the project implies,
+  and either to a loopback URL, compared as §3.6 normalizes them. Elsewhere
+  the CLI sends `--key` or a CLI session stored for that mount, or says how
+  to pass one. Precedence: `--key`, the environment's key, a stored CLI
+  session, the dev files' key. New commands: `login`, `logout [--all]`,
+  `whoami`, `keys`, `access setup`.
 - **The dashboard**: same URL. The sign-in screen replaces the key prompt.
 - **Apps and runners**: unchanged. They keep the env key for the API and the
   signing secret for the protocol. Named keys with app grants are optional
-  (P3). Runners from P3's SDK renew their grant over the socket; older ones
-  keep today's behavior (§5.4).
+  (P3). From P3 the pool closes a runner's socket when its grant expires, and
+  the runner reconnects with a fresh token, as every released runner already
+  does after a close (§5.4).
 - **Public tokens and signed completion URLs**: unchanged format, lifetime and
-  verification. From P2, minting needs operator, which the env key (admin)
-  exceeds.
+  verification. From P1b, ambient principals can't mint them; from P2,
+  minting needs operator, which the env key (admin) exceeds.
 - **`runmill/react`**: unchanged.
 
 ### 10.3 What breaks, and when
 
-Nothing that authenticates today stops authenticating, and no stored data
-changes shape: the run's `dataRole` stamp and the audit fields are additive,
+Nothing that authenticates today stops authenticating, except a CLI command
+that would send an environment key to a URL it wasn't configured for, and no
+stored data changes shape: the `dataRole` stamps and the audit fields are
+additive,
 and the pool's runner table, which P3 keys by app, holds only connected
 runners, which reconnect on any deploy anyway. The change to `force` is the
 hardening pull request's (§1.8). The deliberate changes in these phases, each
@@ -2018,9 +2103,13 @@ under **Upgrading** in the alpha that ships it:
 - **A `Bearer` decides alone (P1b).** A request that sends a credential
   Runmill doesn't accept is refused even if a cookie would have let it in.
   An Upgrading note, not `!`: no supported client depends on the fall-through.
-- **The Alchemy default gains a KV namespace (P1b)**, which needs a deploy
-  token with Workers KV write. The usual template has it [26], and
-  `login: false` is the way out. An Upgrading note.
+- **The CLI binds a key to its URL (P1b).** A script that sets
+  `RUNMILL_API_KEY` and passes another URL with `--url` sets `RUNMILL_URL`
+  instead, or passes `--key`. That breaks a working script, so P1b's commit
+  carries `!` and a `BREAKING CHANGE:` footer.
+- **The Alchemy default gains a KV namespace (P1c)**, only when it generates
+  the key, which needs a deploy token with Workers KV write. The usual
+  template has it [26], and `login: false` is the way out. An Upgrading note.
 - **App isolation (P3)** refuses `http:` app URLs in production, a manifest
   that declares settings for a queue the Worker or another app owns, and
   manifest task ids with `::`. Each can break a working setup, so P3's commit
@@ -2040,14 +2129,15 @@ alpha, in the order of §12.
 | Public token | an HMAC verify (key cached) | 0 | unchanged |
 | Stored key | a checksum and a SHA-256 | 0 when cached; 1 per key per isolate per 60 s | |
 | Session or CLI session | a SHA-256 | 0 when cached; 1 per session per isolate per 60 s | about 1 to 5 a minute for an open dashboard tab |
-| Login challenge | an HMAC | 0 to issue; at sign-in, 1 KV read and 1 `auth` call | |
+| Cloudflare login (P1c) | a SHA-256 | 1 `auth` call per sign-in | plus 1 KV read; none once the isolate knows the bootstrap is closed |
+| Bootstrap state (P1c) | | 0 in steady state; while open, 1 per isolate per 60 s | for `/api/auth/methods` and the banner |
 | `authorize` | whatever the app does | the app's | about 6 per 12 s poll per open tab |
 | `jwt`, Access | one signature verify (RS256, well under a millisecond) | 0 | one JWKS fetch per isolate per 10 min |
 | Internal | none | 0 | |
 | CSRF check | header comparisons | 0 | |
 | Redacted run read | an allowlist copy | 0 for a Worker task; for an app task, 1 apps-hub call per task per isolate per 60 s (the manifest's `dataRole`) | the stamp rides on the run read |
 | WebSocket upgrade below admin | | +1 light call to the run object being subscribed to | admins and token holders need none |
-| Socket deadline | a comparison per frame sent | 0 | |
+| Socket deadline | a comparison per frame sent | 0 | runner sockets too, from P3 |
 
 On the Workers Free plan, Durable Objects get 100,000 requests a day [12]. An
 open dashboard tab's session rechecks come to a few thousand a day, which is
@@ -2055,7 +2145,7 @@ worth knowing there and negligible on the paid plan.
 
 Caches in the isolate are bounded: sessions 1,000, keys 1,000, negative
 entries 1,000, JWKS key sets 8, app `dataRole`s 1,000, each LRU, plus the
-lookup budget's counter. They live in the Worker, not in an engine object, so
+bootstrap state. They live in the Worker, not in an engine object, so
 AGENTS.md's `noteGauge` rule doesn't apply to them. The `auth` and `audit`
 objects keep nothing in memory beyond a request.
 
@@ -2064,11 +2154,12 @@ objects keep nothing in memory beyond a request.
 | Action | Extra |
 | --- | --- |
 | An audited action | 1 call to the audit object, 3 rows written |
-| A trigger (`initiator`, the `dataRole` stamp) | bytes on the queue item and the run record; 0 rows |
+| A trigger or replay (`initiator`, the `dataRole` stamp) | bytes on the queue item and the run record; 0 rows |
+| A batch member's outcome (its stamp) | bytes on the outcome row; 0 rows |
 | A cancel (`canceledBy`) | bytes on the run's status write; 0 rows |
 | A completion (`completedBy`) | bytes on the token's and the run's existing writes; 0 rows |
 | A login | 1 to 2 `auth` calls; a few rows; a Cloudflare login adds 1 KV read and 1 KV delete |
-| A runner's renewal (P3) | 1 HMAC in the pool; 0 rows |
+| A runner's reconnect when its grant expires (P3) | 1 token mint and 1 registration per runner per 24 h, as on any reconnect |
 
 ### 11.3 What needs the local compares
 
@@ -2079,10 +2170,11 @@ output of `bun run ledger:compare` (Layer 1) and `bun run sim:compare`
 
 | Phase | Touches | Expected |
 | --- | --- | --- |
-| P1a | the handler's request path | no change to rows, requests or calls on any object |
+| P1a | the handler's request path; forwarded upgrades | no change to rows, requests or calls on any object |
 | P1b | a new `auth` object; the run and tag objects' socket code (the deadline) | no change to rows or requests on any object a run touches; Layer 2 confirms no memory growth (the deadline lives in the socket's attachment) |
-| P2 | run creation (the `dataRole` stamp); the run and tag objects' broadcast and upgrade code | **zero extra rows**: the stamp rides on the creation write; Layer 2 confirms no memory growth (a view per socket attachment, serialized once per view) |
-| P3 | the pool's runner table and placement; the `auth` object | no change to rows or requests per pass (the ledger's apps use the env key) |
+| P1c | the handler's request path (`rmk_` lookups); the `auth` object | no change to rows or requests on any object a run touches |
+| P2 | run creation and replay (the `dataRole` stamp); batch outcome rows; the run and tag objects' broadcast and upgrade code | **zero extra rows**: the stamps ride on existing writes; Layer 2 confirms no memory growth (a view per socket attachment, serialized once per view) |
+| P3 | the pool's runner table, placement and grant expiry; the `auth` object | no change to rows or requests per pass (the ledger's apps use the env key) |
 | P5 | run creation, cancel and token completion | **zero extra rows** in every scenario: the new fields must ride on existing rows. A new row here, more than a tenth of a warm run's writes, fails the design |
 
 P4 and P6 don't touch engine objects. No phase needs a deployed A/B; the
@@ -2091,11 +2183,11 @@ fields in P2 and P5 are verified by the ledger's exact row counts.
 ## 12. Implementation plan
 
 Each phase is one pull request with its tests and docs, and is merged before
-the next starts. The hardening pull request (§1.8) lands first. P1 is split in
-two so that the first pull request, the one every later phase builds on,
-changes no behavior and is small enough to review line by line. P1b is then
-the largest, because anything smaller either leaves the owner locked out or
-reworks the dashboard twice.
+the next starts. The hardening pull request (#57, §1.8) lands first. P1 is
+split in three. P1a, which every later phase builds on, changes no behavior
+and is small enough to review line by line. P1b brings sessions. P1c brings
+the Cloudflare proof together with the admin keys that close it, so no
+release opens the bootstrap without a way to close it.
 
 ### P1a: `authenticate()` and the route table
 
@@ -2103,74 +2195,121 @@ reworks the dashboard twice.
 
 - **Handler**: `authenticate()` returns `{ principal?, grant? }` by the order
   in §3.3, with what exists today: the env key, public tokens and open mode.
-  That includes the `Bearer` rule, the strict public-token parsing (three
-  parts, Runmill's header), the pass routes and executor socket outside
-  `authenticate()`, and the mount's public URL (§3.6). The route table of
-  §5.2, with each route's role declared; every principal is admin in P1a, so
-  nothing behaves differently, except that a malformed public token (four
-  parts, another header) is refused and the `Bearer` scheme matches in any
-  case, which the pull request says in its body. Every upgrade forwarded to
-  an object is rebuilt without client copies of the headers the objects
-  trust (§6.4).
+  That includes the `Bearer` rule and the one-token rule for `Authorization`,
+  the strict public-token parsing (three parts, Runmill's header), the pass
+  routes and executor socket outside `authenticate()`, and the mount's public
+  URL (§3.6). The route table of §5.2, with each route's role declared; every
+  principal is admin in P1a, so nothing behaves differently, except that a
+  malformed public token (four parts, another header) or `Authorization`
+  value (empty, repeated, no scheme) is refused and the `Bearer` scheme
+  matches in any case, which the pull request says in its body. Every upgrade
+  forwarded to an object is rebuilt with only the query parameters the
+  handler sets, and without client copies of the headers the objects trust
+  (§6.4).
 - **No** dashboard change, no new object, no new route.
-- **Tests**: precedence (each explicit credential, an invalid one never
-  falling through, `Basic` not stopping open mode or a token); route-table
-  coverage (every matched route has a requirement); public-token parsing (four
-  parts, another header); forwarded upgrades carrying no client copy of the
-  trusted headers.
+- **Tests**:
+  - precedence: each explicit credential; an invalid one never falling
+    through; `Basic` not stopping open mode or a token;
+  - `Authorization` values: empty, two headers, a bare token with no scheme,
+    the scheme in lower case;
+  - route-table coverage: every matched route has a requirement;
+  - public-token parsing: four parts, another header;
+  - forwarded upgrades: a client's `env`, `tag`, `pool` and trusted headers
+    never reach an object; the executor socket keeps its `ticket` and `pass`.
 - **Compares**: Layer 1 and Layer 2, expected unchanged.
 
-### P1b: sessions and `runmill login`
+### P1b: sessions, CSRF and `runmill login` with a key
 
-`feat(engine,sdk,dashboard,cli): sessions and runmill login, so the owner of a fresh deploy can sign in (#53)`
+`feat(engine,sdk,dashboard,cli)!: browser and CLI sessions, CSRF checks, and runmill login with a key (#53)`,
+with a `BREAKING CHANGE:` footer for the CLI's key binding (§10.3).
 
 - **Engine**: the `auth` role (`${env}:auth:hub`) in `naming.ts` and its
-  parse; sessions, sign-in links, spent challenge ids, the Cloudflare-login
-  state (bootstrap closure and epoch); the pruning alarm through `scaledMs`;
-  the destroy walk wipes it. The run and tag objects keep a deadline per
-  socket (§6.4).
+  parse; sessions and sign-in links; the pruning alarm through `scaledMs`;
+  the destroy walk wipes it, except on a self-destroy (§8.3). The run and tag
+  objects keep a deadline per socket (§6.4).
 - **Handler**: sessions and CLI sessions in the order; the cookie (§7.3); the
-  routes `/api/auth/methods`, `/me`, `/login/challenge`, `/login`, `/logout`,
-  `/api/sessions`, `/api/auth/cloudflare/close` and `/end-sessions`, and
-  `{mount}/login`; the Cloudflare proof's checks; the CSRF and upgrade checks
-  for the cookie (§7.6); the lookup budget and stale sessions (§7.2, §7.9);
-  the production lock's message.
-- **Dashboard**: the sign-in screen, the migration from stored keys, the link
-  exchange (once per page load), live tails over the cookie that reconnect on
-  4001, **Sign out** and **Sign out everywhere**, **Settings → Sessions** and
-  **Sign-in**, the poll header, the bootstrap banner, an open-mode banner.
-- **CLI**: `login` (a key; Cloudflare credentials, with the Worker and
-  namespace found through the API, the challenge, and the retry with a fresh
-  key), `logout [--all]`, `whoami`, and the credentials file.
-- **Integrations**: `runmill/alchemy` provisions and binds `RUNMILL_LOGIN_KV`
-  and prints the message; `runmill/cf` gets `login`; `runmill init` prints
-  the binding.
+  routes `/api/auth/methods`, `/me`, `/login` (one explicit credential or
+  link, §4.6), `/logout`, `/api/sessions`, and `{mount}/login`; the CSRF and
+  upgrade checks for the cookie (§7.6); 503 when the `auth` object can't be
+  reached (§7.2); `POST /api/tokens` and the trigger's `token` closed to
+  ambient principals (§5.3).
+- **Dashboard**: the sign-in screen with **Paste an API key**; the migration
+  from stored keys (§7.8); the link exchange, once per page load; live tails
+  over the cookie that reconnect on 4001; **Sign out** and **Sign out
+  everywhere**; **Settings → Sessions**; an open-mode banner.
+- **CLI**: `login` with a key, `logout [--all]`, `whoami`, the credentials
+  file, and keys bound to their URL (§10.2).
 - **Docs**: dashboard (sign-in, sessions, the cookie and host logs), deploy
-  (sessions, the login namespace and what KV write means, the WAF rule),
-  alchemy (locked-out owner), HTTP API (auth routes, 401, 403 and 503
-  bodies), CLI reference, CHANGELOG.
-- **Tests**: precedence with cookies (a `Bearer` nobody accepts beside a
-  valid cookie is 401; `Basic` beside a cookie uses the cookie); cookie name,
-  attributes and hash at a custom path, a root mount, behind
-  `RUNMILL_PUBLIC_URL`, and on `http://localhost`; two cookie values refused
-  without a lookup; idle and absolute expiry and the 60 s recheck with a fake
-  clock; background polls not extending idle; logout and logout `--all`
-  ending sessions in other isolates after the window; env-key rotation ending
-  its sessions; stale sessions while the object is slow, and their limit;
-  the lookup budget; CSRF (same origin, a foreign origin, `null`,
-  `Sec-Fetch-Site` only, neither header, a bearer from a foreign origin, a
-  cross-site upgrade); socket deadlines (no frame after the deadline, close
-  with 4001, the dashboard reconnecting); links (single use, expiry, the
-  fragment, a doubled exchange under StrictMode); the Cloudflare proof (valid;
-  a look-alike host refused before any write; a challenge from another
-  mount refused by the CLI; an entry for another audience refused by the
-  Worker; a made-up or expired challenge refused with no KV read; a replayed
-  challenge; a missing entry answered with a new-challenge retry; bootstrap
-  closing by hand; the epoch ending sessions; switched off); the dashboard's
-  migration (unit, and end to end in `test-e2e`); the CLI's proofs against a
-  mock server and a mock Cloudflare API, and the credentials file's mode and
-  precedence; `env()` binding the namespace on deploy only; the destroy walk
-  wiping the `auth` object.
+  (sessions, the WAF rule), HTTP API (auth routes, 401, 403 and 503 bodies),
+  CLI reference, CHANGELOG with the CLI's breaking change.
+- **Tests**:
+  - precedence with cookies: a `Bearer` nobody accepts beside a valid cookie
+    is 401; `Basic` beside a cookie uses the cookie;
+  - the cookie: name, attributes and hash at a custom path, a root mount,
+    behind `RUNMILL_PUBLIC_URL`, and on `http://localhost`; two values refused
+    without a lookup;
+  - lifetimes, with a fake clock: absolute expiry; the 60 s recheck; a
+    recheck against an unreachable `auth` object answering 503, never a
+    cached principal; unknown values cached as unknown;
+  - revocation: logout and `logout --all` reaching other isolates within the
+    window; env-key rotation ending its sessions; an admin revoking another's
+    session;
+  - `POST /api/auth/login`: two inputs at once refused; a link replacing an
+    existing cookie and ending its session; a grant refused;
+  - CSRF: same origin, a foreign origin, `null`, `Sec-Fetch-Site` only,
+    neither header, a bearer from a foreign origin, a cross-site upgrade;
+  - socket deadlines: no frame after the deadline, close with 4001, the
+    dashboard reconnecting;
+  - links: single use, expiry, the fragment, a doubled exchange under
+    StrictMode;
+  - tokens: `POST /api/tokens` and the trigger's `token` refused to a cookie;
+  - the migration: the key deleted on a 2xx and a 401, kept on a 503, a
+    network error and a 404 (unit, and end to end in `test-e2e`);
+  - the CLI: the key proof against a mock server; the credentials file's mode
+    and precedence; an environment key not sent to another `--url`, and sent
+    to its own `RUNMILL_URL` and to loopback;
+  - the destroy walk wiping the `auth` object, and keeping it on a
+    self-destroy.
+- **Compares**: Layer 1 and Layer 2, expected unchanged.
+
+### P1c: the Cloudflare proof and admin keys
+
+`feat(sdk,dashboard,cli): sign in with Cloudflare credentials on a fresh deploy, and admin keys that close it (#53)`
+
+- **Engine**, in the `auth` object: the bootstrap closure, spent verifier
+  hashes, and admin keys (hash, id, name, creator, times, revocation).
+- **Handler**: `rmk_` keys in the order, with the checksum and the isolate
+  cache; the Cloudflare proof in `POST /api/auth/login` (§4.6); `/api/keys`
+  (`GET`, `POST`, `DELETE`; every key admin); `POST /api/auth/cloudflare/close`;
+  the bootstrap state cached per isolate and reported by `/api/auth/methods`.
+- **Dashboard**: the bootstrap banner; **Settings → Sign-in**, to close it;
+  **Settings → API keys**: create an admin key, shown once, then sign in with
+  it; list; revoke. Both say first that closing ends every Cloudflare
+  session, the admin's own included.
+- **CLI**: `login` with Cloudflare credentials (the Worker and namespace
+  found through the API, `--worker`, `--namespace-id`, the retry with a new
+  verifier); `keys create|list|revoke`, where creating the first admin key
+  replaces the CLI's Cloudflare session with one from the new key.
+- **Integrations**: `runmill/alchemy` provisions and binds `RUNMILL_LOGIN_KV`
+  only when it generates the key, and prints the message (§9.1).
+- **Docs**: alchemy (the locked-out owner), deploy (the login namespace, and
+  what KV write allows while the bootstrap is open), CLI reference, HTTP API
+  (keys, closing), CHANGELOG.
+- **Tests**:
+  - the proof: a valid login; a look-alike host refused before any write; an
+    entry for another audience refused; the public URL and the request's own
+    `workers.dev` origin both accepted as the audience; an entry whose `exp`
+    has passed or is too far away; a replayed verifier; a missing entry
+    answered with a new-verifier retry; `--namespace-id`;
+  - the bootstrap: open only with the binding; closed by the first admin key
+    and by hand; closing deleting every Cloudflare session, the closer's
+    included; staying closed when the binding, the env key or the
+    configuration changes; a closed isolate making no KV read;
+    `/api/auth/methods` making no `auth` call once warm;
+  - keys: create, list, revoke (effective after the cache window); checksum
+    rejection without I/O; no secret at rest;
+  - the CLI against a mock Cloudflare API; `env()` binding the namespace only
+    on a deploy that generates the key.
 - **Compares**: Layer 1 and Layer 2, expected unchanged.
 
 ### P2: roles, redaction and `authorize`
@@ -2178,56 +2317,73 @@ reworks the dashboard twice.
 `feat(engine,sdk,dashboard): viewer, operator and admin roles, payload redaction, and the authorize hook (#53)`
 
 - Enforce the role table; filter bulk actions admin-only; the minting rules
-  of §5.3, including the trigger response's token and the 24-hour cap.
+  of §5.3 on both routes: the effective `dataRole`, a 404 below admin for an
+  unknown run or task, the 24-hour cap, no `token` for a deduplicated run
+  below admin, and minting only when a token is returned and a signing
+  secret exists.
 - `authorize` and `loginUrl`/`logoutUrl`, with the `Bearer` rule
   (`via: "header"`); `runmill/effect`'s `Authorizer` and `authorizer`; the
   Effect mount passes it through, and open mode is decided after it (§4.1).
-- `cloudflareLogin: { role }`, the standing mode, now that roles exist.
+  The first admin it signs in closes the bootstrap (§4.6).
 - Redaction (§6): projections in `@runmill/engine`; the handler applies them
-  to every route in §6.2; the `dataRole` stamp at run creation; `runHeader()`
-  and per-socket views in the run object, with a missing view redacted;
-  `dataRole` on `task`, `schedule`, Effect tasks and app manifests; `redacted`
-  in responses and in `runmill/client`.
+  to every route in §6.2, writes included; the `dataRole` stamp at run
+  creation, on replays (the stricter of the source's and the task's) and on
+  batch outcome rows; `runHeader()` and per-socket views in the run object,
+  with a missing view redacted; `dataRole` on `task`, `schedule`, Effect
+  tasks and app manifests; `redacted` in responses and in `runmill/client`.
 - The dashboard hides what a role can't do.
 - **Tests**: table-driven over every route for each role and each grant; the
-  response-shape test of §5.2 for each route, role and `dataRole`;
-  projection snapshots per shape, including a field added to the snapshot
-  type that must stay hidden (the allowlist test); a redacted socket receives
-  no output, log, stream or metadata frame while an admin socket on the same
-  run does; an upgrade forwarded without a view is redacted; `dataRole` for a
-  Worker task, an app task, a task no longer deployed, and a run created
-  before P2, with the stamp raised and lowered; a bulk member and an alert
-  group with no task; replay of a stored payload that fails the current
-  schema; schedule pause and resume; minting `run:` and `trigger:` below the
-  task's `dataRole`; the 24-hour cap; `authorize` returning null, throwing,
-  `via: "header"`, and a cookie answer beside a `Bearer`; the Effect layer in
-  and out of open mode.
-- **Compares**: Layer 1 (zero extra rows for the stamp) and Layer 2 (run and
+  response-shape test of §5.2 for each route, role and `dataRole`, the bulk
+  `confirm`, `abort` and `kick` and the alert `ack` and `snooze` responses
+  included; projection snapshots per shape, including a field added to the
+  snapshot type that must stay hidden (the allowlist test); a redacted socket
+  receives no output, log, stream or metadata frame while an admin socket on
+  the same run does; an upgrade forwarded without a view is redacted;
+  `dataRole` for a Worker task, an app task, a task no longer deployed, and a
+  run created before P2, with the stamp raised and lowered; a replay and a
+  bulk replay of a run stamped above its task's current role; batch outcomes
+  judged by their stamps; a bulk member and an alert group with no task;
+  schedule pause and resume; minting `run:` and `trigger:` below the
+  effective `dataRole`, for a run with no object, and for an unknown task;
+  the 24-hour cap on both routes; the trigger's `token` for a deduplicated
+  run, below the `dataRole`, and with no signing secret (the run still
+  starts); `authorize` returning null, throwing, `via: "header"`, and a
+  cookie answer beside a `Bearer`; its first admin closing the bootstrap; the
+  Effect layer in and out of open mode.
+- **Compares**: Layer 1 (zero extra rows for the stamps) and Layer 2 (run and
   tag object code).
 
-### P3: named keys and app isolation
+### P3: scoped keys and app isolation
 
-`feat(engine,sdk,dashboard,cli)!: named and scoped keys, isolation between apps, and envKey: false (#53)`,
+`feat(engine,sdk,dashboard,cli)!: scoped keys, isolation between apps, and envKey: false (#53)`,
 with a `BREAKING CHANGE:` footer for the app isolation rules (§10.3).
 
-- Stored keys in the `auth` object; the format and checksum; principal ids by
-  key id; create, expire and revoke (`/api/keys`); `runmill keys …`;
-  **Settings → API keys**; an admin key closing the Cloudflare-login
-  bootstrap; `envKey: false` with the signing-key requirement (§3.5).
+- Keys below admin, expiry, `PATCH /api/keys/:id` and `lastUsedAt`; app
+  grants, which need at least `operator`, with admins holding every grant;
+  `runmill keys` with `--role`, `--apps` and `--expires`; `envKey: false`
+  with the signing-key requirement (§3.5).
 - App grants and isolation (§5.4): the authorized app in the pool socket,
-  instances keyed by app and placement by the task's app; manifests checked
-  against the principal and the header; app URL rules and fetch limits;
-  queue ownership and the `::` rule; runner renewal.
-- **Tests**: create, list, expire, revoke (effective after the cache window);
-  checksum rejection without I/O; no secret at rest; two keys with one name;
-  app grants for registration, identity headers, runner tokens and
-  parentage; a runner registering as another app; a reused instance id from
-  another app; a pass offered only to its app's runners; a manifest naming
-  another app; app URLs (`http:` in production, a private address, a
-  redirect, a slow or oversized answer); a manifest declaring another
-  owner's queue; a task id with `::`; renewal, a lapsed grant, and an older
-  runner that doesn't renew; sessions ending when their key is revoked or
-  when `envKey` turns false; `envKey: false` without a distinct signing key;
+  instances keyed by app and placement by the task's app; the grant's `exp`
+  in the socket's attachment, closing with 4001; manifests checked against
+  the principal and the header, and a URL header without an app refused; app
+  URL rules (`https:`, or exactly `connect:<app>` in `PUT /api/apps`) and
+  fetch limits; queue ownership, freed by `DELETE /api/apps`, and the `::`
+  rule; parentage by the parent run's app; a grant as the data role of its
+  app's tasks.
+- **Tests**: create, list, expire and revoke below admin; two keys with one
+  name; a viewer key with grants refused; app grants for registration,
+  identity headers, runner tokens and parentage, with a parent run of another
+  app's task refused; a key granted an app reading that app's runs whole and
+  another app's redacted; a runner registering as another app; a reused
+  instance id from another app; a pass offered only to its app's runners; a
+  manifest naming another app; app URLs (`http:` in production, a private
+  address, a redirect, a slow or oversized answer, `connect:` for the
+  manifest's own app, for another app, and in the header); a manifest
+  declaring another owner's queue, and the queue free again after
+  `DELETE /api/apps`; a task id with `::`; a runner socket closed at its
+  grant's expiry, the runner reconnecting with a fresh token, and its pass in
+  flight unaffected; sessions ending when their key is revoked or when
+  `envKey` turns false; `envKey: false` without a distinct signing key;
   `lastUsedAt` throttling.
 - **Compares**: Layer 1 and Layer 2, expected unchanged.
 
@@ -2235,22 +2391,25 @@ with a `BREAKING CHANGE:` footer for the app isolation rules (§10.3).
 
 `feat(sdk,dashboard,cli): sign in with Cloudflare Access or any JWT issuer (#53)`
 
-- `jwt` with `jose`'s remote key set; the Access preset; the login path with
-  email roles; `/auth/access/cli` with its refusals; the `return` rules; the
-  navigation requirement; signing out of both; Alchemy `env({ access })`;
-  `runmill access setup`; the CLI through `cloudflared`; Access and `jwt`
-  closing the Cloudflare-login bootstrap.
+- `jwt` with `jose`'s remote key set, and `from.ambient` (§4.2); the Access
+  preset; the login path with email roles; `/auth/access/cli` with its
+  refusals; the `return` rules; the navigation requirement; signing out of
+  both; Alchemy `env({ access })`; `runmill access setup`; the CLI through
+  `cloudflared`; the first admin through Access or `jwt` closing the
+  Cloudflare-login bootstrap.
 - **Tests** against a local JWKS server (through an injected fetch) with
   RS256, ES256 and Ed25519 keys: `alg: none` and HS256 signed with a public
   key refused; a `jku`, `x5u` or `jwk` header ignored; a wrong `aud` or
   `iss`; `audience: null` without `requiredClaims` refused at load; a future
   `iat`; clock tolerance at both edges; an unknown `kid` refetched once, then
   the cooldown; no usable keys answered with 503 and no fall-through; role
-  claims with dots and `__proto__`; the Access path's session expiry capped
+  claims with dots and `__proto__`; a proxy-filled `Authorization` marked
+  `ambient` meeting the CSRF check; the Access path's session expiry capped
   by `exp`; `return` values (`//evil`, `/\evil`, `..`, another origin); a
   `fetch()` to the login path refused; the CLI route refusing `Origin`,
   `Referer`, `Sec-Fetch-*` and `CF_Authorization`, and capping its session at
-  `exp`; emails in mixed case; Alchemy's resource graph for `access`.
+  `exp`; emails in mixed case; the first admin through Access or `jwt`
+  closing the bootstrap; Alchemy's resource graph for `access`.
 
 ### P5: the audit trail
 
@@ -2290,10 +2449,13 @@ Not scheduled; each is its own pull request when it is wanted:
   between resources in one stack. Alchemy's `makeRandom` doesn't produce the
   `rmk_` format, so the integration would draw the random part from it and
   add the prefix and checksum itself.
-- A read audit for run data whose `dataRole` is admin (§15.4).
+- A standing Cloudflare login (`cloudflareLogin: { role }`), open whatever
+  else is configured, with its role named in code, where the deployment's own
+  review sees it (§4.6).
+- A read audit for run data whose `dataRole` is admin (§15.3).
 - `runmill/react` subscriptions that reconnect with a fresh token, after
   which token sockets get a deadline at the token's expiry (§6.4).
-- A protocol secret per app (§13).
+- A protocol secret per app, and roles per app (§13, §5.4).
 
 ## 13. Alternatives considered
 
@@ -2324,22 +2486,26 @@ Beyond those rejected in place above:
   dashboard). It wouldn't stop the persistence it targets: an admin script can
   also create a schedule or register an app. Origin separation does, and the
   docs recommend it.
-- **A session cookie scoped to the mount's path** (`__Secure-`, the previous
+- **A session cookie scoped to the mount's path** (`__Secure-`, the first
   revision). It kept the cookie away from the host app's routes, but a
   sibling subdomain could set a same-named cookie with `Domain=` and a longer
   path, which browsers send first, and telling the two apart needed lookups
   of every value and a rule for conflicts. `__Host-` with `Path=/` removes the
   problem (§7.3).
-- **A keyed MAC in every Runmill secret**, so the handler could reject a
-  made-up value without a lookup. It would tie every key and session to a
-  server secret whose rotation ends them all. The lookup budget and the WAF
-  bound the same cost (§7.9).
-- **A nonce beside the verifier** in the Cloudflare proof (the previous
-  revision). One secret does both jobs when the entry's key is its hash.
+- **A keyed MAC in Runmill secrets**, so the handler could reject a made-up
+  value without a lookup. In keys it would tie every key to a server secret
+  whose rotation ends them all; in sessions alone it would still leave
+  made-up keys costing a lookup, and need a key in every isolate (§7.9). The
+  negative cache and the WAF bound the cost instead.
+- **A nonce, or a Worker-issued challenge, beside the verifier** in the
+  Cloudflare proof (the first and second revisions). One secret does both
+  jobs when the entry's key is its hash, and the entry's audience and the
+  spent hash close relay and replay (§4.6).
 - **A Cloudflare login that yields `operator` by default.** It would close
   the KV-write risk for admin, but leave the locked-out owner unable to create
   keys or set up Access, which is what the proof is for. Bootstrap-only admin,
-  closing once there's a lasting way in, keeps the fix and bounds the risk.
+  closed by the first admin key, which ships with it, keeps the fix
+  and bounds the risk.
 
 ### How comparable tools do it
 
@@ -2365,115 +2531,111 @@ place:
 
 1. Explicit credentials before ambient ones, which reverses the issue's order
    between a session cookie and a key, and a `Bearer` that no method accepts
-   is a 401 rather than a fall-through (§3.3). Holds from the first revision,
-   with the no-fall-through rule added.
+   is a 401 rather than a fall-through (§3.3).
 2. Methods the browser presents on every request don't create a Runmill
    session (§7.1).
-3. Browser sessions last 1 hour idle and 24 hours absolute (8 hours from a
-   Cloudflare login), background polls don't count as use, and **Remember on
-   this device** goes away (§7.4).
+3. Browser sessions last 24 hours with no idle timeout (8 hours from a
+   Cloudflare login), and **Remember on this device** goes away (§7.4).
+   Changed in round 2: there was a 1-hour idle timeout.
 4. Bulk actions over a selection are operator; over a filter, admin (§5.1).
-   Changed: the first revision made both operator.
 5. Identifiers (tags, keys, `externalId`) stay visible to viewers (§6.5).
-6. The Alchemy default gains a dedicated `RUNMILL_LOGIN_KV` namespace rather
-   than becoming Access, and Cloudflare login is admin but open only until an
-   admin key, `authorize`, `jwt` or Access exists; a standing Cloudflare login
-   is opt-in with its role in code (§4.6, §9.1). Changed: the first revision
-   left it on, as admin, for good.
+6. The Alchemy default gains a dedicated `RUNMILL_LOGIN_KV` namespace, only
+   when it generates the key, rather than becoming Access. Cloudflare login
+   is admin and bootstrap-only, and P1c ships it with the admin keys that
+   close it for good (§4.6, §9.1). Changed in round 2: a standing Cloudflare
+   login moved to Later.
 7. The session cookie is `__Host-` with `Path=/`, so the host app's routes
-   receive it too (§7.3). Changed.
-8. Public tokens minted below admin last at most 24 hours (§5.3). New.
-9. Names: `dataRole`, `RunmillInternal`, the `rmk_`/`rmc_`/`rms_`/`rml_`/`rmh_`
-   prefixes, `RUNMILL_LOGIN_KV`.
+   receive it too (§7.3).
+8. Public tokens minted below admin, by `POST /api/tokens` or a trigger, last
+   at most 24 hours (§5.3).
+9. A flood of made-up credentials is left to the negative cache and a WAF
+   rule, with no budget per isolate and no MAC in session values (§7.9). New
+   in round 2.
+10. Roles stay environment-wide: an app grant isolates acting as that app and
+    reading its tasks' data, not operations on other apps' runs (§5.4). New
+    in round 2.
+11. The CLI sends a key from its environment only to the URL configured
+    beside it, which breaks a script that passes another `--url` (§10.2,
+    §10.3). New in round 2.
+12. Names: `dataRole`, `RunmillInternal`, the `rmk_`/`rmc_`/`rms_`/`rml_`
+    prefixes, `RUNMILL_LOGIN_KV`.
 
-## 15. Review round 1
+## 15. Review rounds
 
-Two reviewers, Fable and Gemini, reviewed the first revision independently.
-Their findings, merged, are answered here so the next round can check each
-one. Problems they confirmed in today's code are fixed by the hardening pull
-request (§1.8), not deferred to a phase.
+Two reviewers, Fable and Gemini, reviewed each revision independently. Their
+findings, merged, are answered here so the next round can check each one.
+Problems they confirmed in today's code are fixed by the hardening pull
+request (§1.8), not deferred to a phase. Resolutions are stated as the design
+now stands.
 
-### 15.1 Blockers
+### 15.1 Round 1
+
+| # | Finding | Now | § |
+| --- | --- | --- | --- |
+| 1 | `runmill login` could be relayed | The CLI finds the Worker and its namespace through the Cloudflare API; the entry names the mount, and its hash is spent once | 4.6 |
+| 2 | Any KV-write token became production admin | Bootstrap-only, only with a generated key, closed for good by the first admin key; a dedicated namespace; shorter sessions | 4.6, 9.1 |
+| 3 | The Access CLI route turned an ambient cookie into a bearer | Refuses browser requests; needs `cf-access-token`; ends at the assertion's `exp` | 4.3 |
+| 4 | `dataRole` could be bypassed through tokens and the schedule routes | Mints need the effective `dataRole`; every response, writes included, projected and tested | 5.2, 5.3, 6 |
+| 5 | An `Authorization` header fell through to cookies or Access | A `Bearer` decides alone; `authorize` takes one only `via: "header"`; 503 without keys | 3.3 |
+| 6 | Cookie tossing and session fixation | `__Host-` with `Path=/`; two values refused without a lookup | 7.3 |
+| 7 | WebSockets outlived logout and revocation | A 15-minute deadline per socket; Runmill's clients reconnect on 4001 | 6.4 |
+| 8 | App-scoped keys didn't isolate apps | Sockets bound to their app; manifests, URLs, queues and schedules checked; runner sockets close when their grant expires | 5.4 |
+| 9 | No signing secret without the env key, and `envKey: false` still signed | `RUNMILL_SIGNING_KEY` required then; the fixed fallback only in open mode | 3.5 |
+| 10 | The audit trail could lose entries | No eviction; the destroy's entry survives; mints and manifest changes audited | 8 |
+| 11 | Operators could act on an unbounded filter | Filter actions, and their confirmation, are admin | 5.1 |
+
+Round 1's follow-ups, nits and simplifications are folded into the sections
+they concern.
+
+### 15.2 Round 2
+
+Fable found P1a ready and one scope blocker in P1b. Gemini found P1 ready and
+five blockers in the P2 and P3 specs. Decisions D1 to D4 were made under the
+maintainer's direction to do it right. Each item, and its resolution:
 
 | # | Finding | Resolution | § |
 | --- | --- | --- | --- |
-| 1 | `runmill login` could be relayed: the CLI took the namespace from an unauthenticated route, and the challenge named no mount | The CLI finds the Worker from the URL, and the namespace from its bindings, through the Cloudflare API. The challenge is Worker-issued and MACed (2 min, single use, checked before any read); the KV entry names the mount and the Worker refuses another; a miss retries with a fresh key. | 4.6 |
-| 2 | Any token with KV write in the account became production admin | Bootstrap-only by default, closing for good once an admin key, `authorize`, `jwt` or Access exists or an admin closes it; standing use is opt-in with a role in code. Dedicated `RUNMILL_LOGIN_KV`, shorter sessions, a login epoch; T14 states the KV implication. | 4.6, 9.1 |
-| 3 | The Access CLI route turned an ambient cookie into a long-lived bearer | Refuses `Origin`, `Referer`, `Sec-Fetch-*` and a `CF_Authorization` cookie; requires `cf-access-token`; the CLI session ends at the assertion's `exp`. | 4.3 |
-| 4 | `dataRole` could be bypassed through tokens and the schedule routes | `run:`/`trigger:` mints need the task's `dataRole`; the trigger response drops its token below it; schedule pause/resume redacted. Every route's response audited, per row, closed without a task, replay issues included, and kept so by a test. | 5.2, 5.3, 6.2 |
-| 5 | An `Authorization` header fell through to cookies or Access | A `Bearer` decides alone: accepted, or 401; `authorize` may take it only `via: "header"`; a matched issuer without keys is 503. Scoped to `Bearer`: a browser's own `Basic` doesn't block cookies (§15.4). | 3.3 |
-| 6 | Cookie tossing and session fixation | `__Host-runmill-session-<mountHash>` with `Path=/`; two values are refused without a lookup; T13 corrected. | 7.3 |
-| 7 | WebSockets outlived logout, revocation and expiry | A deadline in each socket's attachment (the earlier of the session's expiry and 15 minutes), checked before every frame; Runmill's clients reconnect on 4001. | 6.4 |
-| 8 | App-scoped keys didn't isolate apps | Pool sockets bound to the authorized app, instances keyed by it; manifests must name the principal's app; `https` and fetch limits on app URLs; queues and schedules owned; runner grants renew and lapse. | 5.4 |
-| 9 | No signing secret without `RUNMILL_API_KEY`, and `envKey: false` left the env key signing | `RUNMILL_SIGNING_KEY` required for apps and public tokens when the env key doesn't sign, and always with `envKey: false`; the fixed fallback only in open mode. | 3.5 |
-| 10 | The audit trail could lose entries | No eviction at the cap (alert and stop); the destroy's entry survives; no `audit.machineTriggers`; mints and manifest changes audited; tokens below admin capped at 24 h. | 8, 5.3 |
-| 11 | Filter-based bulk actions had no size limit for operators | Filter actions, and their confirmation, are admin; selections stay operator. | 5.1 |
+| D1 | Nothing closed the bootstrap until P3, so any KV-write token was admin on every Alchemy default for two releases | Split: P1c ships the Cloudflare proof with the admin keys that close it. The namespace comes only with a generated key. The closure is a row, written by the first admin key, a click, or the first admin through `authorize`, `jwt` or Access, and nothing deletes it. | 4.6, 9.1, 12 |
+| D2 | The Worker-issued challenge was free to get, so it bounded no cost | Cut, with its route, `rmh_`, the HKDF key and login's need for a signing secret; the entry's `aud` and a single-use spend of its hash close relay and replay. Gemini's follow-ups: the audience is the public URL or the request's own origin, which covers `workers.dev` (2); the namespace lifts the lock and needs no secret (3). | 4.6, 3.5 |
+| D3 | A browser idle timeout teaches people to keep the key at hand | Cut, with the poll header; 24 h absolute and the 15-minute socket deadline remain. Moots Fable's F8. | 7.4 |
+| D4a | The runner `renew` frame and its older-SDK exemption | Cut: 4001 at the grant's `exp`, and runners reconnect with a fresh token, as every version already does. Fixes Gemini's 5b. | 5.4 |
+| D4b | Stale sessions while the `auth` object is slow | Cut: 503 while it can't be reached; revocation within 60 s. | 7.2 |
+| D4c | `loginEpoch` and `/end-sessions` | Cut: closing the bootstrap deletes the Cloudflare sessions in one statement. | 4.6 |
+| D4d | A standing Cloudflare login | Moved to Later; the `cloudflareLogin` field is gone. | 4.6, 12 |
+| D4e | The lookup budget, a cheap sign-in denial (Fable's F6) | Cut, for the negative cache and a WAF rule; no MAC in session values, which would still leave made-up keys costing a lookup. | 7.9 |
+| G1 | The trigger route minted `run.publicAccessToken` with any lifetime | No `token` to an ambient principal (P1b); below admin, the 24 h cap, the `dataRole`, and none for a deduplicated run, as #57 does for grants; tokens over 1 h audited; minted only when returned and signable, so a trigger never fails for lack of a secret. | 5.3 |
+| G2 | A replay took the task's current `dataRole` | Stamped with the stricter of the source's stamp and the current setting, single and bulk. | 6.3 |
+| G3 | Alert `ack`/`snooze` and bulk `confirm`/`abort`/`kick` returned unredacted records | Projected as their `GET`s are, and marked in §5.2; the shape test covers write responses. | 5.2, 6.2 |
+| G4 | `POST /api/tokens` judged `run:` by the task, and minted for ids nobody knows | The run's effective `dataRole` through `runHeader()`; a run with no object, or a task nobody serves, is a 404 below admin. | 5.3 |
+| G5a | `https:`-only app URLs broke connected runners' `connect:<app>` | `PUT /api/apps` accepts exactly `connect:` plus the manifest's app; the URL header never takes `connect:`. | 5.4 |
+| F2 | The migration deleted the key on any answer | Deleted on a 2xx or a 401 only. | 7.8 |
+| F3 | A self-destroy wiped `auth:hub`, reopening Cloudflare login | Kept, as `audit:hub` is; another environment's destroy says what it ends. | 8.3 |
+| F4, F5 | App grants and data roles; roles per app; parentage | A grant meets its app's tasks' `dataRole`; roles stay environment-wide, said plainly; parentage needs the grant of the parent run's app. | 4.5, 5.4 |
+| F7 | Forwarded upgrades passed the client's query to objects | Rebuilt with only the handler's own parameters, in P1a. | 6.4 |
+| F9 | A proxy-filled `Authorization` counted as explicit | `jwt.from.ambient`. | 4.2 |
+| Gemini 1 | `/api/auth/methods` called the `auth` object | Bootstrap state cached per isolate: closed for good, open for 60 s. | 4.6 |
+| Gemini 4 | Precedence in `POST /api/auth/login` | One input per request; a login that sets a cookie replaces the old one and ends its session; a grant never signs in. | 4.6 |
+| Gemini 5 | Batch outcomes carried no stamp | `BatchOutcomeRow` carries its member's stamp, and §6.2 lists its real fields. | 6.2, 6.3 |
+| Gemini 6 | App rules | A URL header needs the app header; admins hold every grant; grants need `operator`; `DELETE /api/apps` frees the app's queues. | 4.5, 5.4 |
+| Gemini 7 | Ambient principals could mint until P2 | Both token routes closed to them in P1b, when cookies arrive. | 5.3, 12 |
+| Nits | | A `Bearer` value must be one token, and a bare token without a scheme is a 401 (§3.3); the replay sentence was wrong: a replay's errors quote only the caller's payload (§6.2); interrupted passes have no reason (§6.2); closing tells the closer it ends their own session (§4.6); `--namespace-id` (§4.6); the CLI's environment key is bound to its URL, in T24 (§10.2). | |
 
-### 15.2 Follow-ups
-
-Incorporated:
-
-- Session revocation ships in P1b with the CLI sessions (§7.5).
-- Cloudflare-login sessions are shorter, with an epoch admins can raise
-  (§4.6, §7.4).
-- Every recheck of an env-key session checks `auth.envKey` (§7.2).
-- `auth.internal` only on `createRunmill`, with no default role; the
-  `ctx.props` caveat stated (§4.4, B4).
-- Access: the login path only on a navigation; `return` through `new URL`;
-  `get-identity` failures as 503 (when groups come); signing out of both;
-  assertions only on the login paths (§4.3).
-- JWT: `audience: null` only with `requiredClaims`; a future `iat` refused;
-  role paths through `Object.hasOwn`, whole claim names first; `jku`, `x5u`
-  and `jwk` ignored; `https` key sets only; `jose`'s remote key set (§4.2).
-- Redaction: the stamped `dataRole` and the stricter of the two; a missing
-  view header is redacted; the session's error, stacks, bulk retry messages
-  and alert activity details withheld (§6).
-- DNS rebinding: the hardening pull request's loopback `Host` (§3.4).
-- A rewriting proxy: the public URL drives the cookie, origin and audience
-  (§3.6).
-- Background polls don't extend sessions (§7.4).
-- Cost: challenge MACs, a lookup budget, cached sessions while the `auth`
-  object is slow, and the pass routes outside `authenticate()` (§7.9).
-- The Effect `Authorizer` and open mode (§4.1).
-- Nits: key entropy wording (§4.5); names are labels, so two keys may share
-  one during a rotation (§4.5); lower-cased Access emails (§4.3); the trace
-  `meta` keys by name (§6.2); public-token parsing (§3.3); the link exchange
-  under StrictMode (§7.8).
-
-Listed for later (§12): Access gate mode with the CLI, `makeRandom`'s format
-with declared keys, and a read audit.
-
-### 15.3 Simplifications adopted
-
-- `jose`'s remote key set instead of a two-layer JWKS cache (§4.2).
-- One secret (the verifier) instead of a nonce and a verifier (§4.6).
-- No Alchemy-state proof (§4.6).
-- Access ships the login path with emails first; gate mode, service tokens
-  and groups later (§4.3).
-- No `audit.machineTriggers`, no failed-sign-in rows, no `auth.login` alert
-  (§8).
-- One role setting on each side of a service binding instead of `props.role`,
-  `role` and `maxRole` (§4.4).
-- Create and expire instead of a `/rotate` route (§4.5).
-- No checksum on `rms_` and `rml_` values (§4.5).
-- Declared keys (`RUNMILL_KEYS`) moved out of P3 (§12, Later).
-
-### 15.4 Open items for the next round
+### 15.3 Open items
 
 - **Access and `cf-access-token`.** Cloudflare documents the header as how a
   CLI presents its token [29], not whether Access forwards it to the origin.
   P4 checks; if Access strips it, the CLI route relies on its refusals of
   browser requests alone.
 - **The bindings API.** The script settings endpoint that lists bindings is
-  marked deprecated [30]. P1b uses whichever current endpoint returns the
+  marked deprecated [30]. P1c uses whichever current endpoint returns the
   active deployment's versions with their bindings.
-- **Departures from the review's wording**, each argued in place:
+- **Departures from the reviews' wording**, each argued in place:
   - bootstrap closes on a key with the `admin` role, not on any named key,
     because a lower-role key isn't a way back in for the owner (§4.6);
-  - the no-fall-through rule covers `Authorization: Bearer`, not every
-    `Authorization` header, because a browser sends `Basic` by itself to a
-    site behind HTTP authentication, and a rule over every scheme would lock
-    such a site out of the dashboard (§3.3);
+  - the no-fall-through rule covers `Authorization: Bearer` and bare tokens,
+    not every `Authorization` header, because a browser sends `Basic` by
+    itself to a site behind HTTP authentication, and a rule over every scheme
+    would lock such a site out of the dashboard (§3.3);
   - the internal entrypoint needs `auth.internal` on the target, rather than
     accepting `props.role` alone, because any deployer in the account can set
     props (§4.4).
