@@ -2060,8 +2060,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         return { type: "failed" as const, error, aborted: true, runAttempts };
       }
       // Retrying these errors would produce the same result. Step and timeout
-      // failures are memoized, and EngineError reports invalid engine usage.
-      if (err instanceof StepError || err instanceof WaitpointTimeoutError || err instanceof EngineError) {
+      // failures and unknown step outcomes are memoized, and EngineError
+      // reports invalid engine usage.
+      if (
+        err instanceof StepError ||
+        err instanceof StepOutcomeUnknown ||
+        err instanceof WaitpointTimeoutError ||
+        err instanceof EngineError
+      ) {
         return { type: "failed" as const, error, aborted: false, runAttempts };
       }
       // A task body failure outside a step uses the task retry budget. The

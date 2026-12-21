@@ -124,8 +124,8 @@ export interface RetryOptions {
    * applies to the body and to every step that has no `onError` of its own.
    * It is not asked about a thrown `NonRetryableError` or `RetryAfterError`,
    * which decide by themselves, about failures that never retry
-   * (`AbortRunError`, an uncaught `StepError` or `WaitpointTimeoutError`,
-   * `EngineError`), or once the budget is spent. One that throws, or
+   * (`AbortRunError`, an uncaught `StepError`, `StepOutcomeUnknown` or
+   * `WaitpointTimeoutError`, `EngineError`), or once the budget is spent. One that throws, or
    * returns a delay that is not a valid duration, gets the normal backoff,
    * and the run log says so.
    */
