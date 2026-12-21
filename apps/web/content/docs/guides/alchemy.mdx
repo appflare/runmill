@@ -130,10 +130,15 @@ as a request handler does. `engine` gives it to every pass, beside
 `Bindings`, so Alchemy's runtime accessors resolve inside a run: a secret or
 variable bound through an `Output` (a `Random`'s text), an AI Gateway's id,
 a Turnstile widget's keys. The body and its steps see it, and so does the
-layer given to `Runmill.provide` while it builds on each pass. A
-`ManagedRuntime` is built outside any pass, so its own layer does not see
-it, but the bodies it serves do. A layer that provides its own
-`WorkerEnvironment` keeps it.
+layer given to `Runmill.provide` while it builds on each pass. A layer that
+provides its own `WorkerEnvironment` keeps it.
+
+**Don't read an accessor while a `ManagedRuntime` builds.** A
+`ManagedRuntime` is built once per isolate, outside any pass, so its own
+layer has no `WorkerEnvironment`: an accessor read there type-checks, reads
+`undefined`, and keeps it for the isolate's life. Read accessors in the task
+body, or in a `Layer` given to `Runmill.provide`, which builds on each pass;
+the bodies a `ManagedRuntime` serves do see the environment.
 
 An accessor exists once the Worker's construction effect yields the
 `Output`, so a task that reads one gets it from services built there. Build
@@ -161,6 +166,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
     return { fetch: http.pipe(runmill.mount) };
   }),
 ) {}
+
+// src/jobs/tasks.ts: the accessor is an Effect; read it in the body or a step.
+const key = yield* (yield* Webhooks).key;
 ```
 
 Up to 0.1.0-alpha.2, task bodies ran without `WorkerEnvironment`: those
