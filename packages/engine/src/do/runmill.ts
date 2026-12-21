@@ -4327,7 +4327,13 @@ export function defineRunmill<Env = unknown>(
       this.#adopt({ env: startOpts.env, role: "run", key: startOpts.runId });
       this.#assertRole("run", "start");
       this.#chain = startOpts.chain ?? 0;
-      return this.#asCaller(startOpts, (call) => this.#startBody(startOpts, call));
+      // A full (non-brief) reply awaits getState() after reading the run, so a
+      // settle in that gap could skip the finish this call would then not do:
+      // only a brief start takes the finish on.
+      return this.#asCaller(
+        { ...startOpts, callerFinishes: startOpts.callerFinishes === true && startOpts.brief === true },
+        (call) => this.#startBody(startOpts, call)
+      );
     }
 
     /**
@@ -4584,6 +4590,9 @@ export function defineRunmill<Env = unknown>(
     ): Promise<StartReply> {
       await this.#flushInline(call);
       if (brief) {
+        // Nothing may be awaited between this read and the reply while the run
+        // is unsettled: a settle in between would leave its finish to a reply
+        // that no longer says terminal (see #asCaller).
         const run = this.#loadRun();
         const status = run?.status ?? "running";
         const terminal = run !== undefined && isTerminalStatus(run.status);
@@ -4699,6 +4708,8 @@ export function defineRunmill<Env = unknown>(
         await this.#replayPass({ lease: args?.lease });
         if (before && isTerminalStatus(before.status) && !call.indexes) call.inlineIndex = true;
         await this.#flushInline(call);
+        // Read last, and await nothing after it while the run is unsettled
+        // (see #asCaller).
         const run = this.#loadRun();
         if (run && isTerminalStatus(run.status)) {
           const indexWrite = call.indexes ? this.#indexWriteSpec(run) : undefined;
