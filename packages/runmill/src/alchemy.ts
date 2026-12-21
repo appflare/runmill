@@ -61,15 +61,18 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Alchemy from "alchemy";
 import { WorkerEnvironment } from "alchemy/Workers/WorkerEnvironment";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import type * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import { type EngineInstance, rpcMethods, shapeOf } from "./alchemy-bridge";
 import { mount as mountHandler, type RunmillHttpHandler } from "./effect/http";
 import { SECURITY_HEADERS } from "./security-headers";
 import { Bindings } from "./effect/services";
+import { withHostServices } from "./effect/host";
 import type { RunmillConfig } from "./runmill";
 
 /** A secret as a Worker's `env` takes one: a `Redacted`, or an Alchemy `Output` of one. */
@@ -250,14 +253,35 @@ const RECONCILE_MAX_BACKOFF_MS = 600_000;
 const RECONCILE_ABANDONED_MS = 60_000;
 
 /**
+ * What every pass of an Effect task gets besides its layer's services: the
+ * Worker's environment as Alchemy's `WorkerEnvironment`, so Alchemy's
+ * runtime accessors (a `Random`'s text, an AI Gateway's id, any variable or
+ * secret bound through an `Output`) resolve in a task body as they do in a
+ * request. A pass runs in its own fiber, which does not inherit the Durable
+ * Object's context. `env` is the pass's `env`: a view of the very object the
+ * Durable Object was built with, through which the engine sees the body's
+ * calls to bindings (see `watchEnv` in `@runmill/engine`).
+ */
+const workerEnvironmentOf = (env: unknown): Context.Context<any> =>
+  Predicate.isObject(env)
+    ? Context.make(WorkerEnvironment, env as Record<string, any>)
+    : (Context.empty() as Context.Context<any>);
+
+/**
  * Host Runmill in an Effect-native Worker. `config` is what `createRunmill`
  * takes, `tasks` first: Effect tasks passed through `Runmill.provide`, and
  * core task handles. The engine is built once per isolate, when the first
  * request or Durable Object needs it. A failed build fails the calls that
  * need it, and only those, for the isolate's life.
+ *
+ * Every pass of an Effect task gets Alchemy's `WorkerEnvironment`, the
+ * Worker's `env`, alongside `Bindings`: the layer given to `Runmill.provide`
+ * builds with it, and the body sees it. A layer that provides its own
+ * `WorkerEnvironment` keeps it.
  */
 export function engine(config: EngineConfig): RunmillEngine {
-  const { basePath, ...runmillConfig } = config;
+  const { basePath, ...rest } = config;
+  const runmillConfig = { ...rest, tasks: withHostServices(rest.tasks, workerEnvironmentOf) };
   // The handler's own rule: the mount path itself, and everything below it.
   const mountPath = (basePath ?? "/admin/runmill").replace(/\/+$/, "");
   const isMounted = (pathname: string) => pathname === mountPath || pathname.startsWith(`${mountPath}/`);

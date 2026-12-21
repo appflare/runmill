@@ -123,6 +123,60 @@ import { runmill } from "./jobs/runmill.ts";
 const run = yield* helloRunmill.trigger({ name: "cron" }).pipe(Effect.provide(runmill.bindings));
 ```
 
+### Alchemy's services in task bodies
+
+A task body sees the Worker's environment as Alchemy's `WorkerEnvironment`,
+as a request handler does. `engine` gives it to every pass, beside
+`Bindings`, so Alchemy's runtime accessors resolve inside a run: a secret or
+variable bound through an `Output` (a `Random`'s text), an AI Gateway's id,
+a Turnstile widget's keys. The body and its steps see it, and so does the
+layer given to `Runmill.provide` while it builds on each pass. A layer that
+provides its own `WorkerEnvironment` keeps it.
+
+**Don't read an accessor while a `ManagedRuntime` builds.** A
+`ManagedRuntime` is built once per isolate, outside any pass, so its own
+layer has no `WorkerEnvironment`: an accessor read there type-checks, reads
+`undefined`, and keeps it for the isolate's life. Read accessors in the task
+body, or in a `Layer` given to `Runmill.provide`, which builds on each pass;
+the bodies a `ManagedRuntime` serves do see the environment.
+
+An accessor exists once the Worker's construction effect yields the
+`Output`, so a task that reads one gets it from services built there. Build
+the engine there too, and take the Worker's variables from `variables()`,
+which needs no engine:
+
+```ts
+// src/worker.ts
+export default class Api extends Cloudflare.Worker<Api>()(
+  "Api",
+  Effect.gen(function* () {
+    return {
+      main: import.meta.url,
+      compatibility: { date: "2026-11-01", flags: ["nodejs_compat"] },
+      env: { ...(yield* RunmillAlchemy.variables()) },
+    };
+  }),
+  Effect.gen(function* () {
+    const webhookKey = yield* (yield* Alchemy.makeRandom("WebhookKey"));
+    const runmill = RunmillAlchemy.engine({
+      tasks: Runmill.provide(tasks, Layer.succeed(Webhooks, { key: webhookKey })),
+    });
+    yield* runmill.durableObject;
+    const http = yield* HttpRouter.toHttpEffect(routes);
+    return { fetch: http.pipe(runmill.mount) };
+  }),
+) {}
+
+// src/jobs/tasks.ts: the accessor is an Effect; read it in the body or a step.
+const key = yield* (yield* Webhooks).key;
+```
+
+Up to 0.1.0-alpha.2, task bodies ran without `WorkerEnvironment`: those
+accessors read `undefined` there, and one Alchemy caches for the isolate (an
+AI Gateway's client) could keep that `undefined` for requests too. If you
+worked around it by building `WorkerEnvironment` from `Runmill.Bindings` in
+your layer, you can remove that layer: it gives the same environment.
+
 Alchemy evaluates the Worker's module, and so `src/jobs/runmill.ts` and
 every task module it imports, in Bun or Node.js when it plans the stack. A
 top-level import of `cloudflare:workers` in a task module therefore breaks

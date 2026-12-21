@@ -17,7 +17,9 @@ import * as Option from "effect/Option";
 import * as Scheduler from "effect/Scheduler";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import { WorkerEnvironment } from "alchemy/Workers/WorkerEnvironment";
 import * as Runmill from "../../src/effect/index";
+import { withHostServices } from "../../src/effect/host";
 
 /** What each run's passes saw, by payload key. */
 export const fx = {
@@ -940,6 +942,32 @@ export const fxOnce = Runmill.task({
   }),
 });
 
+// A host's services on every pass (`withHostServices`, which runmill/alchemy's
+// engine() uses to give Alchemy's WorkerEnvironment): read the way Alchemy's
+// runtime accessors read it, from the fiber, in the body and in a step,
+// across a sleep that parks the run. `own` provides one itself, which wins.
+const hostSecret = Effect.map(Effect.serviceOption(WorkerEnvironment), (env) =>
+  Option.isSome(env) ? (env.value.HOST_SECRET as string | undefined) : undefined
+);
+
+export const fxHostEnv = Runmill.task({
+  id: "fx-host-env",
+  payload: Schema.Struct({ key: Schema.String }),
+  run: ({ key }) =>
+    Effect.gen(function* () {
+      const env = yield* Effect.serviceOption(WorkerEnvironment);
+      const { env: runEnv } = yield* Runmill.CurrentRun;
+      const inStep = yield* Runmill.step("read", hostSecret);
+      yield* record(key, { body: yield* hostSecret, inStep, sameAsRunEnv: Option.getOrUndefined(env) === runEnv });
+      yield* Runmill.sleep("1 minute");
+      return yield* hostSecret;
+    }),
+});
+
+export const fxHostEnvOwn = Runmill.task({ id: "fx-host-env-own", run: () => hostSecret });
+
+const hostEnv = (env: unknown) => Context.make(WorkerEnvironment, env as Record<string, any>);
+
 /** The Effect fixtures the test app serves. */
 export const effectAppTasks = Runmill.provide([fxAppCharge, fxAppApproval]);
 
@@ -985,5 +1013,12 @@ export const effectTasks = [
   ...Runmill.provide([fxOutside], ProbeLive),
   ...Runmill.provide([fxFlakyLayer], FlakyLive),
   ...Runmill.provide([fxRuntime], sharedRuntime),
+  ...withHostServices(
+    [
+      ...Runmill.provide([fxHostEnv]),
+      ...Runmill.provide([fxHostEnvOwn], Layer.succeed(WorkerEnvironment, { HOST_SECRET: "own" })),
+    ],
+    hostEnv
+  ),
   fxUnprovided.handle,
 ];

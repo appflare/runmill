@@ -45,7 +45,17 @@ import {
 } from "./errors";
 import { runmillError, waitSpan, wrapWaitUntil, type Schema } from "./ops";
 import { changes as runChanges, namedStream } from "./realtime";
-import { bodyState, decodeStored, engineCall, outsideStep, runBody, settle, type BodyDef, type ServiceSource } from "./pass";
+import {
+  bodyState,
+  decodeStored,
+  engineCall,
+  outsideStep,
+  runBody,
+  settle,
+  type BodyDef,
+  type ServiceSource,
+} from "./pass";
+import { registerHostable, type HostServices } from "./host";
 import { Bindings, CurrentRun, PassStateKey, readyBindings } from "./services";
 import { bodyRetry, type RetryOptions } from "./retry";
 import { span } from "./tracing";
@@ -271,9 +281,9 @@ export class EffectTask<Id extends string, P, A, R, PI = never, AI = never> {
     return { task: this as EffectTask<string, any, A, any, any, any>, payload, options };
   }
 
-  /** @internal The handle that runs the body, with its services from `source`. */
-  [toHandle](source: ServiceSource): TaskHandle<any, any, Id> {
-    return new TaskHandle({ ...this.handle.def, run: runBody(this.body, source) });
+  /** @internal The handle that runs the body, with its services from `source` (and `host`). */
+  [toHandle](source: ServiceSource, host?: HostServices): TaskHandle<any, any, Id> {
+    return new TaskHandle({ ...this.handle.def, run: runBody(this.body, source, host) });
   }
 }
 
@@ -282,9 +292,9 @@ export class EffectSchedule<Id extends string, A, R> extends EffectTask<Id, Sche
   declare readonly handle: ScheduleHandle<any> & TaskHandle<any, any, Id>;
 
   /** @internal */
-  override [toHandle](source: ServiceSource): TaskHandle<any, any, Id> {
+  override [toHandle](source: ServiceSource, host?: HostServices): TaskHandle<any, any, Id> {
     const def = (this.handle as ScheduleHandle<any>).scheduleDef;
-    return new ScheduleHandle({ ...def, run: runBody(this.body, source) }) as unknown as TaskHandle<any, any, Id>;
+    return new ScheduleHandle({ ...def, run: runBody(this.body, source, host) }) as unknown as TaskHandle<any, any, Id>;
   }
 }
 
@@ -663,5 +673,10 @@ export function provide(
   } else {
     throw new TypeError("Runmill.provide: the second argument must be a Layer or a ManagedRuntime");
   }
-  return tasks.map((t) => (t instanceof EffectTask ? t[toHandle](source) : t));
+  return tasks.map((t) => {
+    if (!(t instanceof EffectTask)) return t;
+    const handle = t[toHandle](source);
+    registerHostable(handle, (host) => t[toHandle](source, host));
+    return handle;
+  });
 }
