@@ -137,6 +137,15 @@ export {
   batchIdentity,
   spawnMemoKey,
 } from "./replay/executor";
+export {
+  watchEnv,
+  watchFetch,
+  unwatched,
+  unwatchedFetch,
+  unwrapBinding,
+  provideAsyncLocalStorage,
+  type OutsideCall,
+} from "./replay/outside";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {
   batchDirectoryRow,

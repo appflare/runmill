@@ -11,7 +11,15 @@ import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
-import { EngineError, isRetryableDOError, isTerminalStatus, runDOName, type RunId, type TaskContext } from "@runmill/engine";
+import {
+  EngineError,
+  isRetryableDOError,
+  isTerminalStatus,
+  runDOName,
+  unwatched,
+  type RunId,
+  type TaskContext,
+} from "@runmill/engine";
 import { resolveAppConfig } from "../app";
 import { RunSubscription, type ConnectFn, type PublicRun, type RunSubscriptionState } from "../client/subscriptions";
 import { withTaskContext } from "../context";
@@ -139,7 +147,7 @@ function feedOf(
       token,
       connect:
         typeof vars.RUNMILL_FETCH === "function"
-          ? (url) => upgrade(app.fetch(url, { headers: { Upgrade: "websocket" } }))
+          ? (url) => upgrade(unwatched(() => app.fetch(url, { headers: { Upgrade: "websocket" } })))
           : (url) => new WebSocket(url.replace(/^http/, "ws")),
     }));
   }

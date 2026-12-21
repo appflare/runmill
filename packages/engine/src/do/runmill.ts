@@ -32,6 +32,7 @@ import {
   taskIdemKey,
 } from "../keys";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
+import { unwatchedFetch } from "../replay/outside";
 import {
   admitDueWithRows,
   anyDue,
@@ -3029,7 +3030,7 @@ export function defineRunmill<Env = unknown>(
   /** Shards configured for a queue, by its base name. */
   const shardsOf = (queue: string) => opts.queues?.[queue]?.shards ?? 1;
   const appFetch: (url: string, init: RequestInit) => Promise<Response> =
-    opts.apps?.fetch ?? ((url, init) => fetch(url, init));
+    opts.apps?.fetch ?? ((url, init) => unwatchedFetch(url, init));
   const sessionGraceMs = opts.apps?.sessionGraceMs ?? DEFAULT_SESSION_GRACE_MS; // scaled where used
   const alertChannels: Record<string, AlertChannel> = opts.alerts?.channels ?? {};
   validateAlertRules(opts.alerts?.rules ?? []);

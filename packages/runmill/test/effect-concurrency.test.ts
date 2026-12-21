@@ -15,6 +15,7 @@ import {
   fxConcurrent,
   fxDrift,
   fxHandoff,
+  fxOutside,
   fxParent,
   fxRace,
   fxBranchSleeps,
@@ -53,6 +54,57 @@ describe("runmill/effect concurrency", () => {
     expect(first).toBeDefined();
     expect(second).toBe(first);
   });
+
+  for (const mode of ["none", "in-step"] as const) {
+    it(`keeps the match by order with a Durable Object call ${mode === "none" ? "only in the layer's build" : "in a step"}`, async () => {
+      const engine = await createTestEngine();
+      const key = fresh();
+      const run = await engine.trigger(fxOutside.handle, { key, mode });
+      await engine.settle();
+      await engine.advance("1 minute");
+      await engine.settle();
+      expect(await run.result()).toBe("done");
+      const [first, second] = fx.of(key);
+      expect(first).toBeDefined();
+      expect(second).toBe(first);
+      const trace = await runs.trace(run.runId as never, { env: engine.bindings });
+      expect(trace!.logs.filter((l) => l.message.startsWith("the task body called "))).toEqual([]);
+    });
+  }
+
+  const seenThrough = {
+    "current-run": "CurrentRun.env",
+    "awaited-later": "CurrentRun.env and awaited after Runmill work",
+    service: "a service built from Bindings",
+    forked: "a forked fiber nothing waits on",
+  } as const;
+  for (const mode of ["current-run", "awaited-later", "service", "forked"] as const) {
+    it(`sees a Durable Object call that answers at once, made through ${seenThrough[mode]} (#45)`, async () => {
+      const engine = await createTestEngine();
+      const key = fresh();
+      const run = await engine.trigger(fxOutside.handle, { key, mode });
+      await engine.settle();
+      await engine.advance("1 minute");
+      await engine.settle();
+      const snap = await run.refresh();
+      const trace = await runs.trace(run.runId as never, { env: engine.bindings });
+      const warned = trace!.logs.filter((l) => l.message.startsWith("the task body called "));
+      if (snap!.status === "failed") {
+        // The executor's timer beat the answer, as it can on a busy isolate:
+        // the run fails as it did before calls were seen as they start.
+        expect(mode === "awaited-later" || mode === "forked").toBe(false);
+        expect(snap!.error?.message).toContain("after it called env.RUNMILL.get().fetch)");
+        expect(fx.of(key)).toHaveLength(1);
+      } else {
+        expect(await run.result()).toBe("done");
+        const [first, second] = fx.of(key);
+        expect(second).toBe(first);
+        expect(warned.length).toBeGreaterThan(0);
+        expect(warned[0]!.level).toBe("warn");
+        expect(warned[0]!.message).toContain("the task body called env.RUNMILL.get().fetch outside a step");
+      }
+    });
+  }
 
   for (const mode of ["default-scheduler", "timer"] as const) {
     it(`loses matching by order when fibers leave the microtask queue (${mode})`, async () => {

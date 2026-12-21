@@ -308,20 +308,66 @@ flight.
 Rule 3 only applies where Runmill can see that the body does one thing at a
 time, so some bodies that do lose it:
 
-- **Any await outside Runmill turns it off for the rest of the pass, and
-  checks that the body is deterministic.** A `fetch`, a timer, a Durable
-  Object call, or a database read made directly in the body, instead of in a
-  `step.do`, does. `wait.createToken`, which signs and registers its token on
-  every pass, and `handle.publicToken()`, which mints over HTTP in an app, are
-  Runmill calls and do not.
+- **An await outside Runmill that takes time turns it off for the rest of the
+  pass, and checks that the body is deterministic.** A `fetch`, a timer, a
+  Durable Object call, or a database read made directly in the body, instead
+  of in a `step.do`, does, once the body waits on it long enough that a timer
+  set before it fires. `wait.createToken`, which signs and registers its
+  token on every pass, and `handle.publicToken()`, which mints over HTTP in an
+  app, are Runmill calls and do not.
+
+- **A call outside a step that answers quickly, or that nothing awaits, is
+  warned about.** Runmill also sees a call the body starts through its
+  bindings (`ctx.env`, or a service built from them on each pass, such as an
+  Effect layer's) or the global `fetch`, as it starts, however fast it
+  answers. When the timer above did not see it (a cache or a Durable Object
+  that answers at once, loopback I/O, `void fetch(url)`, a call in a timer
+  or fiber the body left running) and the body then makes a Runmill call
+  that is still matched by order, the run goes on as before and the pass
+  logs one warning to the run's logs, which the dashboard and the API show.
+  Only calls through bindings and `fetch` are seen this way: a plain object
+  or function you put in `env` yourself (common in Node and Bun runners) is
+  handed to the body as is, so its calls are caught only by the timer.
+  The warning names the call (`env.KV.get`, `fetch https://api.example.com`)
+  and the step it came after. Before this release such a call went unseen,
+  and a call after it whose payload had changed could keep the child an
+  earlier pass started for another call. **A later release will treat these
+  calls as it treats one that takes time**, so read the warning as a run that
+  will fail then. The contract has not changed: do side effects and reads in
+  `step.do`.
+
+  Which calls count:
+
+  - **The body made it.** A call made inside a step, or by something a step
+    started (a timer it set, a promise it left running), is the step's, even
+    after the step returns. So is a call Runmill makes for you. A branch of
+    the body running beside a step, or a timer, microtask or fiber the body
+    started, is still the body.
+  - **It returns a promise.** Making an id, a stub or a prepared statement is
+    not a call. A client you cache across passes (`db ??= drizzle(ctx.env.DB)`)
+    is seen on every pass that uses it. A client whose own loop (a
+    connection's dispatch loop) started on an earlier pass makes its calls
+    for that pass, which is over, so Runmill sees them only once they take
+    time.
+  - **Something else Runmill sees only once it takes time:** a socket, a
+    client holding a binding it got elsewhere (`import { env } from
+    "cloudflare:workers"`, a `ManagedRuntime`), or a module that kept its own
+    reference to `fetch`. One of those that answers within the same turn is
+    missed (see the last item below).
+
+  The promise a call returns is the binding's or `fetch`'s own: Runmill
+  watches the call, not the promise.
 
   After such an await, a call that matches no recorded child by its key or
   payload would start a new one. If a call of the same task that an earlier
   pass of this attempt recorded, on the same code and with nothing else
   running beside it, is still unclaimed, the run fails instead, on its first
   replay. The new child could be a duplicate, such as a second charge. The
-  error names the task, says that this pass made a call the earlier pass did
-  not make at that point, or made it with a different payload, because
+  error names the task and, when the body called one before the time went
+  by, the call Runmill saw (`env.ORDERS.get().fetch`,
+  `fetch https://api.example.com`). It says that this pass made a call the
+  earlier pass did not make at that point, or made it with a different
+  payload, because
   something read or awaited outside a step came out differently or finished
   in another order, or a value computed in the body changed, and says to read
   or compute that value in a `step.do`. Three bodies that
@@ -389,9 +435,11 @@ time, so some bodies that do lose it:
   `parallel steps are not supported`. Use `batch.triggerAndWait`. Branches
   that call `trigger` without waiting are fine.
 - **A race that settles within the same tick is not seen.** Branches that race
-  on promises that are already resolved, such as a warm in-memory cache, look
-  like one thing at a time. A body that does its I/O in steps, as task bodies
-  must for replay, has no such races.
+  on promises that are already resolved, such as a warm in-memory cache, or on
+  I/O that answers before a timer would fire, look like one thing at a time.
+  When that I/O goes through `ctx.env` or the global `fetch`, the pass warns
+  (see the second item above). A body that does its I/O in steps, as task
+  bodies must for replay, has no such races.
 - **Engine work left running counts as running beside what follows.** An
   un-awaited `handle.publicToken()` in an app, or a Runmill call that never
   settles, turns rule 3 off for the rest of that pass.

@@ -590,6 +590,78 @@ export const fxSlowLayer = Runmill.task({
   }),
 });
 
+/** A call to the probe object through `env`: answered at once, the object refuses a request that is not the engine's. */
+const callProbe = (env: unknown) => {
+  const ns = (env as { RUNMILL: DurableObjectNamespace }).RUNMILL;
+  return ns
+    .get(ns.idFromName("fx-outside-probe"))
+    .fetch("https://probe/")
+    .then(async (r) => {
+      await r.arrayBuffer();
+      return r.status;
+    });
+};
+
+export class Probe extends Context.Service<Probe, { readonly ping: Effect.Effect<number> }>()("test/Probe") {}
+
+/**
+ * A service built on each pass from the run's bindings, as a database client
+ * is: it keeps the `env` that `Bindings` gave it. Its build calls the object
+ * too, as a connection check would; that is the pass's own work, which
+ * builds the body's services, not the body's.
+ */
+export const ProbeLive = Layer.effect(Probe)(
+  Effect.gen(function* () {
+    const { env } = yield* Runmill.Bindings;
+    yield* Effect.promise(() => callProbe(env));
+    return { ping: Effect.promise(() => callProbe(env)) };
+  })
+);
+
+/**
+ * Calls a Durable Object that answers at once (#45), in one of six places,
+ * then triggers a child with a payload that changes on every pass. Through
+ * `CurrentRun.env`, a service built from `Bindings` or a forked fiber, in
+ * the body, the call is work outside the engine, warned about unless the
+ * executor's timer sees it, when it fails the run; in a step (with a new id
+ * each pass, so it runs on the pass that matches the trigger), or nowhere,
+ * it is not the body's. Either way the trigger keeps its child by order.
+ */
+export const fxOutside = Runmill.task({
+  id: "fx-outside",
+  run: Effect.fn("fx-outside")(function* (payload: {
+    key: string;
+    mode: "none" | "current-run" | "awaited-later" | "service" | "in-step" | "forked";
+  }) {
+    const passes = fx.of(payload.key).length;
+    const probe = yield* Probe;
+    if (payload.mode === "current-run") {
+      const { env } = yield* Runmill.CurrentRun;
+      yield* Effect.promise(() => callProbe(env));
+    }
+    if (payload.mode === "awaited-later") {
+      // Awaited after Runmill work, by when the answer is back: no
+      // macrotask goes by with nothing in flight, on any isolate.
+      const { env } = yield* Runmill.CurrentRun;
+      const answer = callProbe(env);
+      yield* Runmill.createToken({ id: `fx-outside-${payload.key}` });
+      yield* Effect.promise(() => answer);
+    }
+    if (payload.mode === "service") yield* probe.ping;
+    if (payload.mode === "forked") {
+      // Fire-and-forget on a fiber of its own, as a telemetry call is.
+      const { env } = yield* Runmill.CurrentRun;
+      yield* Effect.forkDetach(Effect.promise(() => callProbe(env)));
+      yield* Effect.yieldNow;
+    }
+    if (payload.mode === "in-step") yield* Runmill.step(`ping-${passes}`, probe.ping);
+    const child = yield* fxLeaf.trigger({ n: passes });
+    yield* record(payload.key, child.runId);
+    yield* Runmill.sleep("1 minute");
+    return "done";
+  }),
+});
+
 export class Flaky extends Context.Service<Flaky, { readonly ok: true }>()("test/Flaky") {}
 
 /** A layer whose build fails once when a test arms it, as a connection that cannot be opened would. */
@@ -910,6 +982,7 @@ export const effectTasks = [
     CounterLive
   ),
   ...Runmill.provide([fxSlowLayer], SlowLive),
+  ...Runmill.provide([fxOutside], ProbeLive),
   ...Runmill.provide([fxFlakyLayer], FlakyLive),
   ...Runmill.provide([fxRuntime], sharedRuntime),
   fxUnprovided.handle,

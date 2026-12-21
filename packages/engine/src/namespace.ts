@@ -1,3 +1,5 @@
+import { unwrapBinding } from "./replay/outside";
+
 /**
  * Where a Runmill class finds its own Durable Object namespace, shared by
  * the engine and the SDK so both agree on the order and the error.
@@ -32,7 +34,10 @@ export function findRunmillNamespace(
   exports: Record<string, unknown> | undefined,
   source: NamespaceSource
 ): DurableObjectNamespace | undefined {
-  const bound = env?.[source.binding];
+  // Runmill's own calls to the engine are never work outside the engine: a
+  // task body's `env` hands its bindings out watched (see `watchEnv`), and
+  // the namespace found through it is the one it stands for.
+  const bound = unwrapBinding(env?.[source.binding]);
   if (bound) return bound as DurableObjectNamespace;
   if (source.className === undefined) return undefined;
   const own = exports?.[source.className];

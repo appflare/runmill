@@ -1,6 +1,13 @@
 /// <reference path="./types/node-async-hooks.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
-import { stepRecordTrigger, withoutEngineWork, type StepContext, type TaskContext } from "@runmill/engine";
+import {
+  provideAsyncLocalStorage,
+  stepRecordTrigger,
+  watchFetch,
+  withoutEngineWork,
+  type StepContext,
+  type TaskContext,
+} from "@runmill/engine";
 
 /**
  * Worker bindings and `waitUntil` for task handles called inside
@@ -38,6 +45,22 @@ export function ambientContext(): AmbientContext | undefined {
  */
 const taskAls = new AsyncLocalStorage<TaskContext>();
 
+/**
+ * A `fetch` a task body calls outside a step is work outside the engine.
+ * The engine sees it as it starts, however fast it answers, and warns about
+ * one the executor's timer did not see (see `outside.ts` and `outsideCalls`
+ * in the engine); the response promise is `fetch`'s own. Which pass's body
+ * made the call is read from the async context the engine keeps; it is
+ * handed this module's `AsyncLocalStorage` for a runtime that has no
+ * `process.getBuiltinModule`.
+ *
+ * Watched from when this module loads, so a library that captures `fetch`
+ * when it loads after the SDK captures the watched one. Both calls are once
+ * per isolate: evaluating this module again (a dev server's reload) adds
+ * nothing.
+ */
+provideAsyncLocalStorage(AsyncLocalStorage);
+watchFetch();
 /**
  * Run a task body with `ctx` as its ambient context, and each of its step
  * bodies with a context of its own.

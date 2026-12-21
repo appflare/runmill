@@ -51,6 +51,51 @@ dashboard would notice. Internal fixes that change no answer are left out.
   instead of signing it with the placeholder, and `POST /api/tokens` never
   signs with it outside open mode.
 
+### Child runs
+
+- **A call outside a step that answers quickly, or that nothing awaits, is
+  now warned about** (#45). Before, Runmill saw a body await work outside a
+  step only when a timer went by with nothing of its own in flight, so a
+  Durable Object, KV, D1 or R2 call or a `fetch` that answered sooner (an
+  object in the same isolate answering at once, loopback I/O in an app or
+  runner), or one nothing awaited, went unseen. A `trigger`,
+  `triggerAndWait` or batch after it whose payload changed then silently kept
+  the child an earlier pass started for another call. Runmill now sees a call
+  the body makes through a binding in `ctx.env` or the global `fetch` as it
+  starts (a plain object or function placed in `env` is passed through
+  unwatched). When the timer did not see it and a Runmill call that is still
+  matched by order follows, the run goes on as before, and the pass logs one
+  warning to the run's logs (shown by the dashboard and the API) naming the
+  call (`env.KV.get`, `fetch https://…`) and the step it came after.
+
+  Slow awaited I/O outside a step fails the run as before; its error now
+  names the call the body made before the time went by. **A later release
+  will fail the run for the warned calls too**, so a warning now is a run
+  that will fail then. The contract is unchanged: do side effects and reads
+  in a step. A body that already does is unaffected.
+
+  A call counts when the body made it in its own async context: not in a
+  step, nor in anything a step started, such as a timer it set. A timer,
+  microtask or Effect fiber the body started is the body's.
+
+  What else changes for task code:
+  - `ctx.env` is a view of `env`, the same object on every pass, so a cache
+    keyed by it keeps working, and a client cached from it
+    (`db ??= drizzle(ctx.env.DB)`) is seen on every pass that uses it. It
+    reads, writes, spreads, enumerates and freezes like `env`, and what you
+    write to it reads back as itself. But `ctx.env !== env` and
+    `ctx.env.DB !== env.DB`: each binding (not a plain object or function you put in `env`) is a proxy, the same one however you
+    reach it (`ctx.env.DB.self() === ctx.env.DB`). Proxies are unwrapped when
+    passed back into a binding call (at the top level, in arrays, in plain
+    objects), not inside a class instance.
+  - The promise a call returns is the binding's or `fetch`'s own, untouched.
+  - The global `fetch` is wrapped once per isolate wherever the SDK loads,
+    including a Next.js server, however often the module is loaded again. A
+    call outside a task body costs one async-context read and is returned
+    untouched.
+
+  See Child runs, "Where order matching stops".
+
 ### Apps
 
 - **A run whose app is down gives its queue slot back while it backs off.**
