@@ -2,56 +2,56 @@
   "measured": "caf59a6",
   "budgets": {
     "trivial run (cold)": {
-      "rowsWritten": 42,
-      "requests": 7
+      "rowsWritten": 49,
+      "requests": 8
     },
     "trivial run (warm)": {
       "rowsWritten": 8,
       "requests": 6
     },
     "5 steps (cold)": {
-      "rowsWritten": 47,
-      "requests": 7
+      "rowsWritten": 54,
+      "requests": 8
     },
     "5 steps (warm)": {
       "rowsWritten": 13,
       "requests": 6
     },
     "5 once steps (cold)": {
-      "rowsWritten": 50,
-      "requests": 5
+      "rowsWritten": 57,
+      "requests": 6
     },
     "5 once steps (warm)": {
       "rowsWritten": 16,
       "requests": 4
     },
     "token wait (cold)": {
-      "rowsWritten": 65,
-      "requests": 16
+      "rowsWritten": 72,
+      "requests": 17
     },
     "token wait (warm)": {
       "rowsWritten": 26,
       "requests": 15
     },
     "triggerAndWait (cold)": {
-      "rowsWritten": 97,
-      "requests": 18
+      "rowsWritten": 107,
+      "requests": 20
     },
     "triggerAndWait (warm)": {
       "rowsWritten": 31,
       "requests": 16
     },
     "batchTriggerAndWait 100 (cold)": {
-      "rowsWritten": 2224,
-      "requests": 522
+      "rowsWritten": 2235,
+      "requests": 526
     },
     "batchTriggerAndWait 100 (warm)": {
       "rowsWritten": 2140,
       "requests": 520
     },
     "schedule tick (cold)": {
-      "rowsWritten": 49,
-      "requests": 8
+      "rowsWritten": 56,
+      "requests": 9
     },
     "schedule tick (warm)": {
       "rowsWritten": 12,

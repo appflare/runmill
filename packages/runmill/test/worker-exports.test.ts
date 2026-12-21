@@ -36,9 +36,16 @@ describe("finding the Runmill namespace", () => {
 
     const vars = { ...unbound, RUNMILL_ENV: `exports-${crypto.randomUUID().slice(0, 8)}` };
     const run = await sendReceipt.trigger({ orderId: "x-1", to: "a@example.com" }, { env: vars });
-    // The run object answers through the same namespace.
-    const page = await runs.list({ env: vars, since: "1h" });
-    expect(page.runs.map((r) => r.runId)).toContain(run.runId);
+    // The run object answers through the same namespace. Its row reaches the
+    // index after the trigger returns, and the first row of a new index object
+    // waits for the object to join the index directory, so it is waited for.
+    const deadline = Date.now() + 10_000;
+    let listed: string[] = [];
+    while (!listed.includes(run.runId) && Date.now() < deadline) {
+      listed = (await runs.list({ env: vars, since: "1h" })).runs.map((r) => r.runId);
+      if (!listed.includes(run.runId)) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(listed).toContain(run.runId);
   });
 
   it("names both ways to fix it when neither is there", async () => {

@@ -120,6 +120,12 @@ export const DESTROY_DEFAULT_WINDOW = "90d";
  * - `index` wipes the bucket-shard objects whose hour the window covers, and
  *   deletes the window's rows from those of the one or two hours the window's
  *   edges fall in, up to eight objects with four shards.
+ *
+ * `runs` and `index` visit only the index objects that can hold a row: those
+ * the environment's index directory lists, and every object of the window's
+ * legacy range (see `legacyIndexRange`). A window is thousands of buckets and
+ * most of them were never written, so walking each one is what made a destroy
+ * of a small environment cost thousands of object wakes.
  * - `objects` wipes the alert hub last, because it holds the only enumeration
  *   of the environment's schedules, together with the waitpoint, batch, and
  *   bulk directories and the objects they list.
@@ -153,8 +159,8 @@ export interface DestroyCounts {
   /** Waitpoint token objects reached through the runs parked on them. */
   tokens: number;
   /**
-   * Index objects wiped: every bucket and shard whose hour the window covers,
-   * and one at the window's edge that is left with no row.
+   * Index objects wiped: every bucket and shard whose hour the window covers
+   * that held a row, and one at the window's edge that is left with no row.
    */
   indexBuckets: number;
   batches: number;
@@ -196,4 +202,106 @@ export interface DestroyHandle {
   status: DestroyStatus;
   /** True when this call started the walk rather than joining one in flight. */
   started: boolean;
+}
+
+/** One index object, by time bucket and run-id shard. */
+export interface IndexPlace {
+  bucket: number;
+  shard: number;
+}
+
+/** Order of two index objects in a walk: by bucket, then shard. */
+export function compareIndexPlace(a: IndexPlace, b: IndexPlace): number {
+  return a.bucket - b.bucket || a.shard - b.shard;
+}
+
+/** The index object a walk visits after `at`, whether or not it exists. */
+export function nextIndexPlace(at: IndexPlace, shards: number): IndexPlace {
+  return at.shard + 1 >= shards ? { bucket: at.bucket + 1, shard: 0 } : { bucket: at.bucket, shard: at.shard + 1 };
+}
+
+/**
+ * The buckets of a destroy's window that an index object the index directory
+ * does not list can be in, inclusive, or undefined when there are none.
+ *
+ * Every index object joins the directory before it creates its storage, so
+ * the directory lists every one an engine with the directory created. An
+ * older engine created index objects without joining, and those are found the
+ * old way, by visiting every bucket and shard where they can be.
+ *
+ * Where they can be is bounded on both sides. No run is listed before the
+ * environment's first queue admission, which the queue directory records
+ * (`firstAdmittedAt`), because every run starts from a queue shard and a shard
+ * joins the queue directory before it admits anything. No engine without the
+ * directory created an index object after the directory opened
+ * (`dirOpenedAt`), the first time an object joined it, except one still
+ * running alongside during a gradual deployment. One bucket of margin on each
+ * side covers a run on a virtual clock and a queue join that landed late.
+ *
+ * In an environment that started on an engine with the directory, the two
+ * times are the first run's dispatch and its first index write, so the range
+ * is about three buckets. In one that started earlier it covers its history
+ * up to the upgrade, for as long as the window reaches back that far.
+ *
+ * With no queue admission on record, the environment never started a run and
+ * no index object can exist outside the directory. With no directory, no
+ * engine that joins it ever wrote an index row, so every object is legacy.
+ */
+export function legacyIndexRange(args: {
+  firstBucket: number;
+  lastBucket: number;
+  bucketMs: number;
+  firstAdmittedAt?: number;
+  dirOpenedAt?: number;
+}): [number, number] | undefined {
+  if (args.firstAdmittedAt === undefined) return undefined;
+  const first = Math.max(args.firstBucket, Math.floor(args.firstAdmittedAt / args.bucketMs) - 1);
+  const last = Math.min(
+    args.lastBucket,
+    args.dirOpenedAt === undefined ? args.lastBucket : Math.floor(args.dirOpenedAt / args.bucketMs) + 1
+  );
+  return first <= last ? [first, last] : undefined;
+}
+
+/**
+ * The next index objects a destroy visits from `from` on, in walk order: the
+ * union of a page of the directory (`listed`, every listed object from `from`
+ * on, up to the window's end, or the first `limit` of them) and the legacy
+ * range's every object. At most `limit`.
+ *
+ * `end` is true when nothing comes after the returned objects. Otherwise the
+ * next call starts after the last one: a page is cut where either source was
+ * cut, so no object either one would have returned is stepped over.
+ */
+export function indexWalkPage(args: {
+  from: IndexPlace;
+  listed: IndexPlace[];
+  limit: number;
+  shards: number;
+  lastBucket: number;
+  legacy?: [number, number];
+}): { places: IndexPlace[]; end: boolean } {
+  const { from, limit, shards } = args;
+  const listedEnd = args.listed.length < limit;
+  const legacy: IndexPlace[] = [];
+  let legacyEnd = true;
+  if (args.legacy !== undefined) {
+    const [lo, hi] = args.legacy;
+    let at = from.bucket < lo ? { bucket: lo, shard: 0 } : from;
+    while (at.bucket <= Math.min(hi, args.lastBucket) && legacy.length < limit) {
+      legacy.push(at);
+      at = nextIndexPlace(at, shards);
+    }
+    legacyEnd = at.bucket > Math.min(hi, args.lastBucket);
+  }
+  const merged = [...args.listed, ...legacy].sort(compareIndexPlace);
+  const unique = merged.filter((p, i) => i === 0 || compareIndexPlace(p, merged[i - 1]!) !== 0);
+  // Past the last object a cut source returned, the other may have objects
+  // the cut one has not been asked for yet.
+  const bounds: IndexPlace[] = [];
+  if (!listedEnd) bounds.push(args.listed[args.listed.length - 1]!);
+  if (!legacyEnd) bounds.push(legacy[legacy.length - 1]!);
+  const bound = bounds.sort(compareIndexPlace)[0];
+  const kept = (bound === undefined ? unique : unique.filter((p) => compareIndexPlace(p, bound) <= 0)).slice(0, limit);
+  return { places: kept, end: bound === undefined && unique.length <= limit };
 }

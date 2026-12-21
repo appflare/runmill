@@ -86,7 +86,8 @@ from the same expression you pass as the name.
    dispatches. The known queues are the ones your code configures and every
    queue shard the environment's queue directory lists, which includes queues
    an earlier deploy used.
-2. `runs` walks the run index over the `since` window and destroys each run:
+2. `runs` walks the run index over the `since` window and destroys each run
+   (see "The since window" for which index objects it reads):
    its archive is written when `retention.archiveTo` is configured, and its
    spilled R2 objects are deleted. Its index and tag rows stay until steps 4
    and 7, so a walk cut off here still finds every run it has not finished.
@@ -100,12 +101,13 @@ from the same expression you pass as the name.
    deactivated before the queues they enqueue into are wiped.
 6. `queues` wipes every queue shard, after the runs, so no queue can
    re-dispatch a run that is halfway deleted.
-7. `index` wipes the run index objects whose hour the window covers. From
+7. `index` wipes the run index objects of the window that `runs` read. From
    those of the one or two hours a window edge falls in, up to eight index
    objects, it removes only the rows listed in the window, a bounded number
    per call.
 8. `objects` wipes the alert hub, the waitpoint directory, the batch and
-   bulk objects with their directories, and the queue directory. The hub goes last because step 5 reads
+   bulk objects with their directories, and the queue directory, and removes
+   the objects step 7 wiped from the index directory. The hub goes last because step 5 reads
    its registry, and each directory is read before it is wiped because it is
    the only enumeration of what it lists.
 
@@ -131,11 +133,18 @@ Runs listed before the window are not found, and they keep their index and
 tag rows; neither are the token directories of runs that retention already
 removed. Both age out on their own retention periods.
 
-The window decides how long the walk takes rather than whether it finishes.
 Runmill buckets the run index by hour across four shards, so a 90 day window
-visits about 8,600 index objects, spread over as many ticks as that needs. Pass
-a window close to your longest retention period; a narrower one is simply
-faster. Repeating the destroy with a different window is safe, with one
+spans about 8,600 index objects, and most of them were never written. The walk
+reads only the ones that can hold a row: every index object joins the
+environment's index directory when it is created, and the walk visits the
+ones the directory lists. An environment that ran on a Runmill from before the
+directory also has index objects that never joined it. For those, the walk
+visits every bucket between the environment's first queued run and the
+directory's creation, as far back as the window reaches. An environment with a
+few runs costs a few index objects to destroy, whatever the window.
+
+Pass a window close to your longest retention period. A narrower one is
+faster only where the window holds index objects. Repeating the destroy with a different window is safe, with one
 caveat: a destroy that failed after its `runs` phase leaves the index and tag
 rows of the runs it destroyed listed, until a destroy with the same window or
 a wider one finishes.

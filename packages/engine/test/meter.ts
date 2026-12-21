@@ -162,7 +162,7 @@ export type DdlRewrite = (sql: string) => string;
 const als = new AsyncLocalStorage<EntryContext>();
 /** An engine object name: environment, role, key (see `parseDOName`). */
 const DO_NAME =
-  /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/;
+  /^(.+?):(run|queuedir|queue|indexdir|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/;
 let entrySeq = 0;
 
 export interface ObjectInfo {

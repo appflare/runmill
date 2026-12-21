@@ -164,6 +164,24 @@ dashboard would notice. Internal fixes that change no answer are left out.
   run listed as waiting after it completed. Each call now keeps what it takes
   on to itself.
 
+### Environments
+
+- **Destroying an environment visits only the index objects that hold runs**
+  (#61). The walk used to read every hourly bucket of its window on every
+  index shard, about 8,600 Durable Objects for the default 90 days, twice,
+  even for an environment that ran a handful of runs: some 17,700 calls and a
+  minute of work locally, where it also ran workerd out of SQLite memory. Each
+  index object now joins an index directory when it is created, once per hour
+  per shard rather than once per run, and the walk reads the directory. Index
+  objects written before this release never joined it; for those the walk
+  visits every bucket from the environment's first queued run up to the
+  directory's creation, so they are still destroyed, and an environment that
+  started on this release pays about three buckets for them. A destroy of a
+  few runs over 90 days now makes about 50 calls. The first run listed in
+  each hour on each index shard waits one more call, the join, before its
+  row appears in listings; a run's row was never written before its trigger
+  returned, so a listing read right after a trigger could already miss it.
+
 ### Alchemy
 
 - **Task bodies see Alchemy's `WorkerEnvironment`** (#59). `engine()` gives it
