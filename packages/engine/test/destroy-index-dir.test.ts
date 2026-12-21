@@ -408,13 +408,15 @@ describe("the index directory over time", () => {
     const place = { bucket: at.bucket, shard: at.shard };
     // A row whose retention is up at once: the object's alarm prunes it,
     // finds itself empty, and reclaims itself.
-    await writeRow({ ...at, row: { ...at.row, pruneAt: Date.now() + 20 } });
+    await writeRow({ ...at, row: { ...at.row, pruneAt: Date.now() + 300 } });
     expect((await listed()).places).toContainEqual(place);
     await waitFor(listed, (dir) => dir.places.length === 0, 20_000);
     expect(await rowsIn([at.bucket])).toEqual([]);
 
-    await writeRow(rowAt(at.row.listedAt));
+    // The same run's row again, on the same object, now with no retention.
+    await writeRow({ ...at, row: { ...at.row, updatedAt: at.row.updatedAt + 1 } });
     expect((await listed()).places).toContainEqual(place);
+    expect(await rowsIn([at.bucket])).toHaveLength(1);
   });
 });
 
