@@ -1,7 +1,7 @@
 /// <reference path="./types/node-async-hooks.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  outsideCallOf,
+  provideAsyncLocalStorage,
   stepRecordTrigger,
   watchFetch,
   withoutEngineWork,
@@ -46,23 +46,20 @@ export function ambientContext(): AmbientContext | undefined {
 const taskAls = new AsyncLocalStorage<TaskContext>();
 
 /**
- * A `fetch` a task body calls outside a step is work outside the engine,
+ * A `fetch` a task body waits on outside a step is work outside the engine,
  * which turns order matching off for the rest of the pass, and the engine
- * sees it as the call is made rather than as time passing (see `outside.ts`
- * in the engine). The task context of the calling code names the pass to
- * tell: a run body's context has an `OutsideCall`, a step body's does not
- * (see `withoutEngineWork`), and code outside any task, such as a request
- * handler, has no context at all. Two passes running at once in this
- * isolate each see only their own calls.
+ * sees it as the body waits rather than as time passing (see `outside.ts`
+ * in the engine). Which pass's body made the call is read from the async
+ * context the engine keeps; it is handed this module's `AsyncLocalStorage`
+ * for a runtime that has no `process.getBuiltinModule`.
  *
  * Watched from when this module loads, so a library that captures `fetch`
- * when it loads after the SDK captures the watched one.
+ * when it loads after the SDK captures the watched one. Both calls are once
+ * per isolate: evaluating this module again (a dev server's reload) adds
+ * nothing.
  */
-watchFetch(() => {
-  const ctx = taskAls.getStore();
-  return ctx === undefined ? undefined : outsideCallOf(ctx);
-});
-
+provideAsyncLocalStorage(AsyncLocalStorage);
+watchFetch();
 /**
  * Run a task body with `ctx` as its ambient context, and each of its step
  * bodies with a context of its own.

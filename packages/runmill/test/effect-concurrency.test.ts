@@ -87,7 +87,7 @@ describe("runmill/effect concurrency", () => {
       expect(snap!.status).toBe("failed");
       expect(snap!.error?.name).toBe("EngineError");
       expect(snap!.error?.message).toContain("awaited something outside a step");
-      expect(snap!.error?.message).toContain("it called env.RUNMILL.get().fetch outside a step");
+      expect(snap!.error?.message).toContain("it awaited env.RUNMILL.get().fetch outside a step");
       expect(fx.of(key)).toHaveLength(1);
     });
   }

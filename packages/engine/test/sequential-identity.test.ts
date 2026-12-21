@@ -727,7 +727,7 @@ describe("a sequential body that awaits work outside a step, then a call whose p
         const message = failure(end);
         expect(message).toContain(`${kind} of "leaf"`);
         expect(message).toContain("awaited something outside a step");
-        expect(message).toContain(named !== undefined ? `it called ${named} outside a step` : "time went by");
+        expect(message).toContain(named !== undefined ? `it awaited ${named} outside a step` : "time went by");
         expect(message).toContain("made it with a different payload");
         expect(message).toContain("step.do");
         expect(message).toContain("idempotencyKey");
@@ -846,6 +846,25 @@ describe("calls through ctx.env that are not the body's work outside the engine"
     },
     "a plain variable read from env": async (ctx) =>
       (ctx.env as { CONFIG: { plans: string[] } }).CONFIG.plans.map((p) => p.toUpperCase()),
+    // Fire-and-forget: nothing the body does next waits on these, so its
+    // calls reach the engine in the same order whatever they do.
+    "a binding call nothing waits on": async (ctx) => {
+      void (ctx.env as BodyEnv).KV.get("telemetry");
+    },
+    "a binding call that is only caught": async (ctx) => {
+      (ctx.env as BodyEnv).KV.get("telemetry").catch(() => {});
+    },
+    "a Durable Object call nothing waits on": async (ctx) => {
+      void probe(ctx).fetch("https://probe/");
+    },
+    // Started by a timer the step set, after the step returned, while the
+    // trigger below waits its macrotask before it is matched by order: the
+    // step's by its async context, though no step is executing by then.
+    "a binding call a step left running": (ctx, pass) =>
+      ctx.step.do(`read-${pass}`, async () => {
+        setTimeout(() => void (ctx.env as BodyEnv).KV.get("late").then((v) => v.length), 0);
+        return 1;
+      }),
   };
   for (const [what, shape] of Object.entries(shapes)) {
     it(`${what}: one child, and the run completes`, async () => {
@@ -897,6 +916,69 @@ describe("calls through ctx.env that are not the body's work outside the engine"
     expect(failure(end)).toBe("");
     expect(end.type).toBe("completed");
     expect(d.ran()).toEqual([{ pass: 1 }, { x: 1 }]);
+  });
+});
+
+describe("the env a body is handed across passes", () => {
+  it("is the same object on every pass, so a cache keyed by it hits", async () => {
+    const cache = new WeakMap<object, number>();
+    const seen: (number | undefined)[] = [];
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const e = ctx.env as object;
+      seen.push(cache.get(e));
+      if (!cache.has(e)) cache.set(e, pass);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(seen).toEqual([undefined, 1]);
+  });
+
+  for (const kind of ["trigger", "triggerAndWait"] as const) {
+    it(`${kind} after a call through a client cached on an earlier pass: the call is this pass's, and the run fails`, async () => {
+      // The client keeps the binding it was built from on the first pass,
+      // as `db ??= drizzle(ctx.env.DB)` does. The call is told to the pass
+      // that makes it, not to the one that built the client.
+      let kv: InstantKv | undefined;
+      let pass = 0;
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        pass += 1;
+        kv ??= (ctx.env as BodyEnv).KV;
+        await kv.get("plan");
+        if (kind === "trigger") await d.fire(ctx, "leaf", { pass });
+        else await ctx.triggerAndWait("leaf", { pass });
+        await ctx.wait.for(100);
+        return "done";
+      });
+      const end = await d.finish();
+      expect(end.type).toBe("failed");
+      expect(failure(end)).toContain("it awaited env.KV.get outside a step");
+      expect(d.ran()).toEqual([{ pass: 1 }]);
+    });
+  }
+
+  it("can be frozen by the body, as the env itself could, and its calls are still seen", async () => {
+    const frozen = { RUNMILL: env.RUNMILL, KV: new InstantKv() };
+    let pass = 0;
+    const d = driver(
+      new MemoryMemoStore(),
+      async (_p, ctx) => {
+        pass += 1;
+        Object.freeze(ctx.env);
+        await (ctx.env as BodyEnv).KV.get("plan");
+        await d.fire(ctx, "leaf", { pass });
+        await ctx.wait.for(100);
+        return "done";
+      },
+      frozen
+    );
+    const end = await d.finish();
+    expect(Object.isFrozen(frozen)).toBe(true);
+    expect(end.type).toBe("failed");
+    expect(failure(end)).toContain("it awaited env.KV.get outside a step");
+    expect(d.ran()).toEqual([{ pass: 1 }]);
   });
 });
 

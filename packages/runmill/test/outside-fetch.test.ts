@@ -20,6 +20,7 @@ import {
   type RunId,
   type TaskContext,
 } from "@runmill/engine";
+import { engineFetch, resolveAppConfig } from "../src/app";
 import { runTaskBody } from "../src/context";
 
 const URL_ = "https://api.example.test/plan";
@@ -97,7 +98,7 @@ describe("a fetch in a task body", () => {
     const end = await d.finish();
     expect(end.type).toBe("failed");
     expect(d.ran()).toEqual([{ pass: 1 }]);
-    expect(failure(end)).toContain("it called fetch to https://api.example.test outside a step");
+    expect(failure(end)).toContain("it awaited fetch to https://api.example.test outside a step");
     expect(failure(end)).toContain("made it with a different payload");
   });
 
@@ -140,6 +141,99 @@ describe("a fetch in a task body", () => {
     expect(failure(end)).toBe("");
     expect(end.type).toBe("completed");
     expect(d.ran()).toEqual([{ pass: 1 }]);
+  });
+});
+
+/** A body that does `before`, then triggers with a payload that changes on every pass. */
+function changingTrigger(before: (ctx: TaskContext) => Promise<unknown>) {
+  let pass = 0;
+  const d = driver(async (ctx) => {
+    pass += 1;
+    await before(ctx);
+    await d.fire(ctx, { pass });
+    await ctx.wait.for(100);
+    await ctx.wait.for(100);
+    return "done";
+  });
+  return d;
+}
+
+describe("a fetch the body does not wait on", () => {
+  // Fire-and-forget, as telemetry is: nothing the body does next waits on
+  // it, so its calls reach the engine in the same order whatever it does.
+  const shapes: Record<string, () => unknown> = {
+    "void fetch(url)": () => void fetch(URL_),
+    "fetch(url).catch(() => {})": () => fetch(URL_).catch(() => {}),
+  };
+  for (const [what, call] of Object.entries(shapes)) {
+    it(`${what}: one child, and the run completes`, async () => {
+      const d = changingTrigger(async () => {
+        call();
+      });
+      const end = await d.finish();
+      expect(failure(end)).toBe("");
+      expect(end.type).toBe("completed");
+      expect(d.ran()).toEqual([{ pass: 1 }]);
+    });
+  }
+});
+
+describe("Runmill's own calls to the engine", () => {
+  it("through a RUNMILL_FETCH that calls the global fetch: not the body's", async () => {
+    const app = resolveAppConfig({
+      RUNMILL_URL: "https://api.example.test",
+      RUNMILL_FETCH: (url: string, init: RequestInit) => fetch(url, init),
+    })!;
+    const d = changingTrigger(async () => (await engineFetch(app, "/plan")).json());
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(end.type).toBe("completed");
+  });
+
+  it("through another wrapper of fetch that awaits before it calls Runmill's: not the body's", async () => {
+    // Installed after Runmill's, as Next.js patches fetch: the watched fetch
+    // is called after an await, past the synchronous part of the call. (A
+    // microtask, not a timer: a macrotask going by with nothing in flight
+    // is the executor's fallback, and would mark the pass by itself.)
+    const watched = globalThis.fetch;
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      for (let i = 0; i < 3; i++) await null;
+      return watched(input, init);
+    };
+    try {
+      const d = changingTrigger(async () => {
+        await (await unwatchedFetch(URL_)).json();
+        await (await engineFetch(resolveAppConfig({ RUNMILL_URL: "https://api.example.test" })!, "/plan")).json();
+      });
+      const end = await d.finish();
+      expect(failure(end)).toBe("");
+      expect(end.type).toBe("completed");
+      // The body's own fetch through that wrapper is still seen.
+      const own = changingTrigger(async () => (await fetch(URL_)).json());
+      const ownEnd = await own.finish();
+      expect(ownEnd.type).toBe("failed");
+      expect(failure(ownEnd)).toContain("it awaited fetch to https://api.example.test outside a step");
+    } finally {
+      globalThis.fetch = watched;
+    }
+  });
+});
+
+describe("the SDK loaded again, as a dev server reloads it", () => {
+  it("watches fetch once, and adds nothing per load", async () => {
+    const registry = () =>
+      (globalThis as { [k: symbol]: { scope?: unknown; fetchWatched?: boolean } })[Symbol.for("runmill.outside")]!;
+    const fetchBefore = globalThis.fetch;
+    const scopeBefore = registry().scope;
+    expect(registry().fetchWatched).toBe(true);
+    // A query makes each import a module of its own, evaluated afresh.
+    for (let i = 0; i < 50; i++) await import(/* @vite-ignore */ `../src/context?reload=${i}`);
+    expect(globalThis.fetch).toBe(fetchBefore);
+    expect(registry().scope).toBe(scopeBefore);
+    // Still one watch, still told to the pass that waits.
+    const d = changingTrigger(async () => (await fetch(URL_)).json());
+    const end = await d.finish();
+    expect(failure(end)).toContain("it awaited fetch to https://api.example.test outside a step");
   });
 });
 
@@ -188,7 +282,7 @@ describe("two passes running at once in one isolate", () => {
     const endB = await b.finish();
 
     expect(endA.type).toBe("failed");
-    expect(failure(endA)).toContain("it called fetch to https://api.example.test outside a step");
+    expect(failure(endA)).toContain("it awaited fetch to https://api.example.test outside a step");
     expect(a.ran()).toEqual([{ pass: 1 }]);
     expect(failure(endB)).toBe("");
     expect(endB.type).toBe("completed");

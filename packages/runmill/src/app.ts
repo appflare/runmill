@@ -10,7 +10,7 @@
  * own variables name the deployment. Explicit values passed to `serve()` take
  * precedence.
  */
-import { HEADERS, unwatchedFetch, unwrapBinding } from "@runmill/engine";
+import { HEADERS, unwatched, unwatchedFetch, unwrapBinding } from "@runmill/engine";
 
 export interface AppConfig {
   /** Engine mount, e.g. `https://jobs.example.workers.dev/admin/runmill`. */
@@ -96,7 +96,9 @@ export async function engineFetch(
     ...(init.headers ?? {}),
   };
   if (app.apiKey) headers.authorization = `Bearer ${app.apiKey}`;
-  return app.fetch(`${app.url}${path}`, { ...init, headers });
+  // Runmill's own call, whatever `app.fetch` is (a `RUNMILL_FETCH` that
+  // calls the global `fetch`): never the body's work outside the engine.
+  return unwatched(() => app.fetch(`${app.url}${path}`, { ...init, headers }));
 }
 
 /** Read an error message out of an engine response, whatever shape it has. */

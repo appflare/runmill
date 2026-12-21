@@ -133,7 +133,6 @@ export {
   passEndOf,
   markConcurrentOf,
   withoutEngineWork,
-  outsideCallOf,
   type EngineWork,
   batchIdentity,
   spawnMemoKey,
@@ -141,10 +140,11 @@ export {
 export {
   watchEnv,
   watchFetch,
+  unwatched,
   unwatchedFetch,
   unwrapBinding,
+  provideAsyncLocalStorage,
   type OutsideCall,
-  type OutsideResolver,
 } from "./replay/outside";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {

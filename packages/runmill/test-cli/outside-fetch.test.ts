@@ -72,7 +72,20 @@ describe("a pass under Bun", () => {
       return "done";
     });
     expect(outcome.type).toBe("failed");
-    expect(failure(outcome)).toContain("it called fetch to http://127.0.0.1");
+    expect(failure(outcome)).toContain("it awaited fetch to http://127.0.0.1");
+    expect(ran).toEqual([{ pass: 1 }]);
+  });
+
+  it("does not count a fetch the body never waits on", async () => {
+    const { outcome, ran } = await runToEnd(async (ctx, pass, fire) => {
+      void fetch(url);
+      fetch(url).catch(() => {});
+      await fire({ pass });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect(outcome.type).toBe("completed");
     expect(ran).toEqual([{ pass: 1 }]);
   });
 
