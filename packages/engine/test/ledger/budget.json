@@ -42,12 +42,12 @@
       "requests": 13
     },
     "batchTriggerAndWait 100 (cold)": {
-      "rowsWritten": 2032,
-      "requests": 137
+      "rowsWritten": 2075,
+      "requests": 180
     },
     "batchTriggerAndWait 100 (warm)": {
-      "rowsWritten": 1938,
-      "requests": 157
+      "rowsWritten": 1980,
+      "requests": 200
     },
     "schedule tick (cold)": {
       "rowsWritten": 54,
