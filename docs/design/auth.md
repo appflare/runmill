@@ -1086,8 +1086,11 @@ verifier to the real mount gets a 401, whatever the CLI's version. The Worker
 takes as its audience the mount's public URL or the request's own origin with
 `basePath` (§3.6). The second makes a direct `workers.dev` login work beside a
 `RUNMILL_PUBLIC_URL`, and is safe because Cloudflare hands a Worker only
-requests for hostnames routed to it, so a request's own origin is never a
-look-alike's. A verifier replayed to the real mount finds its hash spent.
+requests for hostnames routed to it, so a request from the internet never
+carries a look-alike's origin. (A request that reaches the Worker through a
+service binding or another Worker's `fetch` can carry any URL, but sending
+one takes deploy rights in the account, the root of trust, B5.) A verifier
+replayed to the real mount finds its hash spent.
 
 **Consistency.** KV promises no read-after-write across locations, and it
 caches a read that found nothing for the read's cache TTL: 60 seconds by
@@ -1120,9 +1123,19 @@ way in:
   The same call deletes every session that began with a Cloudflare login,
   the closer's own included. The dashboard and the CLI say so before they
   close it, and sign in again with the new key when there is one.
+- **Production only.** The bootstrap exists only in the production
+  environment. A branch or preview environment on the same Worker never
+  offers Cloudflare login, even with `RUNMILL_LOGIN_KV` bound: its people get
+  in with a key minted by a production admin, or their own `apiKey`. Each
+  environment has its own `auth` object, while the namespace belongs to the
+  Worker, so a per-environment bootstrap would open a fresh one in every
+  branch environment.
 - **Final.** No route deletes the row, and no configuration reopens it:
   removing `authorize`, `jwt` or Access later, or rotating the env key,
-  changes nothing, and a self-destroy keeps the `auth` object (§8.3). An
+  changes nothing, and a self-destroy keeps the `auth` object (§8.3). No other
+  environment can destroy production (only production destroys another
+  environment, since the handler hardening in §1.8), so nothing outside
+  production reaches its closure. An
   owner locked out after the closure sets a key of their own
   (`env({ apiKey })`), which takes the deploy rights that are the root of
   trust (B5).
@@ -1807,8 +1820,14 @@ concern is cost.
     does, and a key of the `auth` object's own adds a fetch and a rotation
     story, while a flood of made-up keys still needs a rate limit.
 
-  A flood of distinct made-up values is volumetric (§2.5): the deploy guide
-  suggests a WAF rate-limiting rule per client IP on `{mount}/api/*`.
+  A flood of distinct made-up values is volumetric (§2.5). Saturating the one
+  `auth` object then makes every session and named-key request answer 503
+  within 60 seconds (there is no stale serving), while the env key, which
+  never reaches the `auth` object, keeps working: it is the path that
+  survives. The deploy guide suggests a WAF rate-limiting rule scoped to
+  `{mount}/api/auth/*` and to responses with status 401, not to all of
+  `{mount}/api/*`, so an app server's triggers and pass callbacks from one
+  egress IP are not throttled.
 - **Cloudflare login** costs one KV read per attempt while the bootstrap is
   open, and none once the isolate knows it is closed (§4.6).
 - **Pass routes** and the executor socket don't call `authenticate()`: their
@@ -1904,9 +1923,10 @@ ends early.
   closure of a deployment that keeps running; wiping them would sign everyone
   out and reopen Cloudflare login (§4.6). Audit rows still age out with
   retention, and the docs say how to remove either object by hand. Another
-  environment's destroy wipes its `auth` object: its keys and sessions end,
-  and if its deployment binds `RUNMILL_LOGIN_KV`, its bootstrap is open again
-  until an admin key exists. The confirmation says so.
+  environment's destroy, which only production may run, wipes that
+  environment's `auth` object: its keys and sessions end. Because the
+  bootstrap is production-only (§4.6), this never opens one. The confirmation
+  says what ends.
 
 ### 8.4 Shown
 
@@ -2040,6 +2060,11 @@ namespace by hand; the docs say how, and what KV write then allows (§4.6).
    the Cloudflare sessions; the dashboard and the CLI sign in again with the
    new key. From P3 they create keys for CI and apps; from P4 they can switch
    to Access with one option.
+
+If the response that carries the first admin key is lost, the bootstrap is
+already closed and the Cloudflare sessions have ended, so the owner has no
+key. The recovery is the root of trust: set a key with `env({ apiKey })` and
+deploy.
 
 ## 10. Compatibility and migration
 
@@ -2191,7 +2216,7 @@ release opens the bootstrap without a way to close it.
 
 ### P1a: `authenticate()` and the route table
 
-`refactor(sdk): authenticate every request into a principal or a grant, against one route table (#53)`
+`fix(sdk): authenticate every request into a principal or a grant, against one route table (#53)` (a fix, not a refactor: it refuses a few inputs that pass today, such as a scheme-less `Authorization` beside a valid `?token=`)
 
 - **Handler**: `authenticate()` returns `{ principal?, grant? }` by the order
   in §3.3, with what exists today: the env key, public tokens and open mode.
@@ -2619,6 +2644,17 @@ maintainer's direction to do it right. Each item, and its resolution:
 | Gemini 6 | App rules | A URL header needs the app header; admins hold every grant; grants need `operator`; `DELETE /api/apps` frees the app's queues. | 4.5, 5.4 |
 | Gemini 7 | Ambient principals could mint until P2 | Both token routes closed to them in P1b, when cookies arrive. | 5.3, 12 |
 | Nits | | A `Bearer` value must be one token, and a bare token without a scheme is a 401 (§3.3); the replay sentence was wrong: a replay's errors quote only the caller's payload (§6.2); interrupted passes have no reason (§6.2); closing tells the closer it ends their own session (§4.6); `--namespace-id` (§4.6); the CLI's environment key is bound to its URL, in T24 (§10.2). | |
+
+### 15.2a Final check (before merge)
+
+| # | Finding | Resolution | Section |
+| --- | --- | --- | --- |
+| N1 | The closure was per environment while the namespace is per Worker, so a branch environment on the same Worker opened its own bootstrap, and (before the handler hardening) could destroy production and reopen its closure | The bootstrap is production-only; only production may destroy another environment (since §1.8's hardening); another environment's destroy never opens a bootstrap | 4.6, 8.3 |
+| N2 | A lost response carrying the first admin key leaves the owner with no key | Recovery stated: `env({ apiKey })` | 9.5 |
+| N3 | "Never a look-alike's origin" was absolute | Qualified: a service binding or another Worker's `fetch` can carry any URL, which needs deploy rights (B5) | 4.6 |
+| N4 | Saturating the `auth` object now ends sessions and named keys within 60 s | Stated; the env key survives | 7.9 |
+| N5 | A WAF rule over all of `{mount}/api/*` throttles app servers behind one IP | Scoped to `/api/auth/*` and 401 responses | 7.9 |
+| N6 | P1a refuses a few inputs that pass today | Titled `fix(sdk)` | 12 |
 
 ### 15.3 Open items
 
