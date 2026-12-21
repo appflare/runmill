@@ -6,9 +6,13 @@ and none of them sees everything.
 
 | layer | command (from `packages/engine`) | what it measures | cost | runtime |
 |---|---|---|---|---|
-| 1. Cost ledger | `bun run ledger:compare` | rows written and read, Durable Object requests, calls between objects, per run, on every object a run touches, healthy path | free, local | about 2 min |
+| 1. Cost ledger | `bun run ledger:compare` | rows written and read, Durable Object requests, calls between objects, per run, on every object a run touches, healthy path | free, local | about 2 min; about 4 when a scenario is measured again |
 | 2. Load simulation | `bun run sim:compare` | behaviour under a sustained backlog with calibrated latency and compressed recovery intervals: completions, slot hold, duplicate work, memory gauges, cost under load | free, local | about 2 min (1 for `sim`) |
 | 3. Deployed A/B | `bun packages/runmill/bench/ab.ts run` (repo root) | the real thing: both engines deployed side by side on Cloudflare under the same load, in both orders | real money; **only with the user's approval** | 30 to 90 min |
+
+Before trusting either local gate on a branch that touches the harness or
+anything timing-sensitive, check that it is stable: see "Checking that the
+gates are stable" below.
 
 Run them in that order. Layer 1 and Layer 2 are where a change is searched
 and fixed; a deployed A/B confirms a result that already holds locally, it
@@ -61,11 +65,21 @@ base against candidate, plus a budget the engine suite enforces
 It cannot see time: the counts are the same however fast or slow the runtime
 is, so it cannot see work that only happens when something waits too long.
 
+Its scenarios measure the same row for row from one run to the next, except
+where the cost depends on a race or a random id by design (a child's index
+shard, a batch's coalescing, the flood). `compare` therefore measures a
+scenario that rose again on both sides, four more times, and calls a
+regression only when the candidate's lowest measurement is above base's
+highest; one that repeats exactly is still held to a single row read. The
+README's "What repeats and what does not" has the detail and the race that
+made it otherwise until December 2026.
+
 ## Layer 2: the load simulation
 
 ```sh
 bun run sim                         # this checkout alone; limits only
 bun run sim:compare -- --base REF   # REF's engine against this working tree's
+bun run sim:compare -- --self       # this tree against itself (see "Checking that the gates are stable")
 bun run sim -- --only flat          # some scenarios: flat, flat-slow, shard8
 bun test/sim/cli.ts diff --from base.json --to candidate.json
 ```
@@ -73,7 +87,8 @@ bun test/sim/cli.ts diff --from base.json --to candidate.json
 Options for both: `--out DIR` (default `$TMPDIR/runmill-sim/`, outside the
 repo), `--compression N` (default 10), `--scale N` (multiplies every
 latency), `--no-latency`. For `compare`: `--base REF` (default
-`git merge-base HEAD origin/main`), `--base-dir PATH`, `--keep`. Output is
+`git merge-base HEAD origin/main`), `--base-dir PATH`, `--keep`, `--rounds N`
+(below), `--self`. Output is
 `sim.json`/`sim.md` or `compare.json`/`compare.md`. Exit code 0 is a pass, 1
 a regression (for `run`: a limit broken), 2 a measurement that could not be
 made: a side with no results, a file that is not a result, a scenario
@@ -179,7 +194,8 @@ Each scenario, candidate against base (`test/sim/report.ts`):
 | check | fails when |
 |---|---|
 | drained | the candidate left runs unfinished or triggers failed where base did not |
-| completions/s under backlog | more than 25% below base (mean over the seconds a backlog waited) |
+| completions/s under backlog | more than 25% below base: runs completed while a run waited for its first start, over the time one did, from event times; judged when both sides held a backlog for 2 s or more |
+| completions/s overall | more than 25% below base (runs completed over drain time) |
 | drain time | more than 25% and 1 s above base |
 | slot hold p99 vs lost-dispatch interval | the candidate's p99 is past the interval and base's is not, or both are and the candidate's is more than twice base's |
 | duplicate work per run | finish attempts, extra starts, `run.start`, `run.checkDispatch`, `run.resume`, `queue.finish`, `index.upsertIndexRun` and stale-lease or lost-dispatch events per run rise by more than 0.1 and 25% |
@@ -193,6 +209,24 @@ noise but past half a threshold. A lone `bun run sim` fails on a run that did
 not drain, a slot hold p99 past the interval, or a gauge past its bound.
 
 Noise, base against base: see "Calibration of the thresholds" below.
+
+**A failing scenario is run again.** A run can fall into a slow mode now
+and then on unchanged code: in 1 of 16 `shard8` runs on one tree (December
+2026) the workerd thread stalled for seconds twice, slots outlived the
+lost-dispatch interval, and the run drained in 7.5 s against 3. So
+`compare` runs a scenario that failed again on both sides, `--rounds` times
+(default 2), alternating, and judges each side by its run with the median
+drain time; every run is kept in `compare.json` (`allBase`,
+`allCandidate`). One stray run on a side no longer decides the verdict; a
+change that is slow every time still fails.
+
+**Throughput under backlog is timed from events.** Until December 2026 it
+was a mean over the whole seconds that began with a run waiting. Once the
+engine drained every scenario's backlog in one to four seconds, that count
+rested on whether one stray run was waiting at a second's turn: on one tree
+`shard8` read 915 and 570 completions a second, `flat` 605 and 470. Timed
+from each run's accept and first start, five runs of one tree stay within
+5%: `flat` 559 to 619, `flat-slow` 565 to 612, `shard8` 800 to 850.
 
 ### Reading it, and what is not deployed behaviour
 
@@ -276,6 +310,42 @@ of 6. The defaults stay at 10x and 800 a second.
 - Calls that bypass `#stubFor` (reported as coverage below 1), and durations
   not named `*_MS` that escape `scaledMs`.
 - Durable Object resets and evictions under memory pressure.
+
+## Checking that the gates are stable
+
+A gate that fails on unchanged code catches nothing: every change then
+argues its failure is noise. Both compares take `--self`, which measures
+this tree on both sides (no base checkout, same harness) through the same
+verdicts:
+
+```sh
+bun run ledger:compare -- --self    # from packages/engine; must exit 0
+bun run sim:compare -- --self       # must exit 0, warnings allowed
+```
+
+Run each a few times, not once: a race that lands one time in four passes a
+single run easily. Do it after changing the harness, a scenario, a
+threshold, or anything timing-sensitive in the engine (a window measured in
+milliseconds, a timer that batches work), and say in the pull request what
+you ran. When a self-check fails, the failing scenario varies by more than
+its gate absorbs, and a comparison against another tree says nothing about
+that scenario until it is fixed: find what varies (the ledger's `compare.md`
+lists each changed scenario by role and method; repeating one scenario with
+`--only` narrows it), then remove the race from the measurement or widen the
+gate with a measured reason, here.
+
+Measured 21 December 2026, one laptop (aarch64, tmpfs) shared with other
+work, each five times on one tree:
+
+| self-check | result | runtime |
+|---|---|---|
+| `ledger:compare -- --self` | 5 of 5 passed; 2 measured `triggerAndWait` and the batch again (cold `triggerAndWait` rows written 89 to 96, batch requests 127 to 172 on both sides) and passed on the ranges | 2 to 4 min |
+| `sim:compare -- --self` | 5 of 5 passed, no warnings, no scenario run again | under 2 min |
+
+Before the changes that made them stable, the same tree failed
+`ledger:compare` against itself on most runs (a warm trivial run read 12,
+16 or 20 queue rows), and `shard8` throughput under backlog read -39% and
+-19% on two `sim:compare` runs.
 
 ## Layer 3: the deployed A/B
 
