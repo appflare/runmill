@@ -116,8 +116,9 @@ export interface SimResult {
   /** The queue's lost-dispatch interval under this compression, ms. */
   lostDispatchMs: number;
   timeline: SimSecond[];
-  /** Completions per second over the seconds a backlog was waiting (pending > 0 at the second's start). */
+  /** Completions per second while a backlog was waiting (see `backlogOf`). */
   backlogCompletionRate: number;
+  /** Seconds, to the tenth, during which more accepted runs waited for their first start than `backlogFloor`. */
   backlogSeconds: number;
   /** ms, a run's first `start` call to its queue item's delete: how long it held its slot. */
   slotHold: Summary;
@@ -224,7 +225,8 @@ const scaleDist = (d: Dist, k: number): Dist => ({
  *
  * - `flat`: one shard with 200 slots, a burst of 600 and then 800 triggers
  *   a second offered (open loop), more than one local shard completes, so a
- *   backlog of up to 2,000 waits through most of the run. Calibrated latency.
+ *   backlog forms. Calibrated latency. On the 21 December 2026 engine it
+ *   peaks near 800 and drains in about 4 s, which is short (#40).
  * - `flat-slow`: the same with every latency three times the calibration,
  *   standing in for objects that queue work under load, which the idle-object
  *   calibration does not see.
@@ -300,4 +302,60 @@ export function defaultProfile(o: ProfileOptions): SimScenario[] {
       seed: 5,
     },
   ];
+}
+
+/**
+ * Runs waiting for their first start, per slot of the scenario, at or below
+ * which the queue does not count as backlogged (see `backlogFloor`).
+ */
+export const BACKLOG_FLOOR_PER_SLOT = 0.1;
+
+/**
+ * How many runs may wait before a scenario counts as backlogged: a tenth of
+ * its slots (20 on one shard of 200, 160 on eight). A run waits from its
+ * accept to its first start, so a queue that keeps up still has runs waiting
+ * for the length of a dispatch: on `shard8`, which drains a burst of 800 in
+ * under a second on 1,600 slots, one run or another was waiting for nearly
+ * all of its 3 s, and "completions a second under backlog" read the same as
+ * completions a second overall. A backlog is runs waiting for a slot, more
+ * than a dispatch's worth; the floor keeps the check to that.
+ */
+export const backlogFloor = (sc: Pick<SimScenario, "shards" | "slots">): number => Math.ceil(BACKLOG_FLOOR_PER_SLOT * sc.shards * sc.slots);
+
+/**
+ * How long a backlog waited, and the runs completed meanwhile, from event
+ * times in ms. `waits` holds each run's accept and first start; a run waits
+ * between the two (one the harness saw accepted only after it started never
+ * waited; one that never started waits until the measurement ends, which the
+ * caller passes as its start). The queue is backlogged while more than
+ * `floor` runs wait (see `backlogFloor`). Taken from the times themselves,
+ * not from whole seconds: a backlog of three or four seconds counted by the
+ * seconds that began with one read 605 and 470 completions a second on the
+ * same tree, as one stray item at a second's turn added a second.
+ */
+export function backlogOf(
+  waits: Array<[accepted: number, started: number]>,
+  completed: number[],
+  floor = 0
+): { ms: number; completions: number } {
+  const events: Array<[number, 1 | -1]> = [];
+  for (const [a, s] of waits) if (s > a) events.push([a, 1], [s, -1]);
+  events.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const intervals: Array<[number, number]> = [];
+  let waiting = 0;
+  let from = 0;
+  for (const [t, d] of events) {
+    const was = waiting;
+    waiting += d;
+    if (was <= floor && waiting > floor) from = t;
+    if (was > floor && waiting <= floor && t > from) intervals.push([from, t]);
+  }
+  const done = [...completed].sort((a, b) => a - b);
+  let completions = 0;
+  let i = 0;
+  for (const [a, b] of intervals) {
+    while (i < done.length && done[i]! < a) i++;
+    while (i < done.length && done[i]! < b) i++, completions++;
+  }
+  return { ms: intervals.reduce((n, [a, b]) => n + (b - a), 0), completions };
 }

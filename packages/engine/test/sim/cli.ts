@@ -4,7 +4,7 @@
  *
  *   bun test/sim/cli.ts run     [--only a,b] [--out DIR] [--tree PATH] [--compression N] [--scale N] [--no-latency]
  *   bun test/sim/cli.ts compare [--base REF] [--base-dir PATH] [--keep] [--only a,b] [--out DIR]
- *                               [--compression N] [--scale N] [--no-latency]
+ *                               [--compression N] [--scale N] [--no-latency] [--self] [--rounds N]
  *   bun test/sim/cli.ts diff    --from BASE.json --to CANDIDATE.json [--out DIR]
  *
  * Run from `packages/engine` (the package scripts do). Nothing here talks to
@@ -168,11 +168,12 @@ function run(opts: Opts): number {
   return checks.some((c) => c.verdict === "fail") ? 1 : 0;
 }
 
-function report(base: SimResult[], cand: SimResult[], out: string, harnessDiffers?: string[]): number {
+/** `base` and `cand` hold every run measured, several of a scenario that was run again. */
+function report(base: SimResult[], cand: SimResult[], out: string, harnessDiffers?: string[], note?: string): number {
   const result = compareResults(base, cand);
   const notice = harnessDiffers === undefined ? [] : [`**${harnessNotice(harnessDiffers)}**`, ""];
-  const md = [...notice, formatComparison(result, base, cand)].join("\n");
-  write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions, harnessDiffers }, md);
+  const md = [...notice, ...(note ? [note, ""] : []), formatComparison(result, base, cand)].join("\n");
+  write(out, "compare", { base, candidate: cand, checks: result.checks, regressions: result.regressions, runs: result.runs, harnessDiffers }, md);
   console.log(md);
   process.stderr.write(`wrote ${join(out, "compare.json")} and ${join(out, "compare.md")}\n`);
   // Could-not-measure wins over a regression found in what was measured: the
@@ -196,8 +197,47 @@ function checkHooks(base: string): void {
   }
 }
 
+/** Times `compare` runs a failing scenario again on each side (`--rounds`). */
+const ROUNDS = 2;
+
 function compare(opts: Opts): number {
   const list = scenarios(opts);
+  const rounds = opts.has("rounds") ? Number(str(opts, "rounds")) : ROUNDS;
+  if (!Number.isInteger(rounds) || rounds < 0) throw new Error("--rounds must be a whole number of at least 0");
+  const sides = (base: string, ref: string, differs: string[]) => {
+    // One side after the other, never together: both share the machine's
+    // cores, and a side measured while the other runs is measured slower.
+    const baseResults = measure(base, list, `base ${ref}`);
+    const candResults = measure(ROOT, list, "candidate (working tree)");
+    // A run can fall into a slow mode now and then on the same tree: in one
+    // of sixteen shard8 runs the one workerd thread stalled for seconds
+    // twice, slots outlived the lost-dispatch interval and drain took 7.5 s
+    // against 3. So a scenario that failed is run again on both sides,
+    // alternating, and each check is judged on every run (see
+    // `compareScenarioRuns`): a stray slow run on base excuses one on the
+    // candidate, but a candidate run that fails where no base run does still
+    // fails, so a change that collapses only sometimes is not voted away.
+    const failed = list.filter((sc) => compareResults(baseResults, candResults).regressions.some((c) => c.scenario === sc.name));
+    if (failed.length === 0 || rounds === 0) return report(baseResults, candResults, outOf(opts), differs);
+    process.stderr.write(`running again, ${rounds} times on both sides: ${failed.map((sc) => sc.name).join(", ")}\n`);
+    const allBase = [...baseResults];
+    const allCand = [...candResults];
+    for (let i = 1; i <= rounds; i++) {
+      allBase.push(...measure(base, failed, `base ${ref}, again (${i}/${rounds})`));
+      allCand.push(...measure(ROOT, failed, `candidate, again (${i}/${rounds})`));
+    }
+    const note =
+      `Run again on both sides: ${failed.map((sc) => sc.name).join(", ")} (${rounds + 1} runs a side). ` +
+      "Each check is judged on every run: it fails when more candidate runs fail it than base runs (see the runs table). " +
+      "Every run is in compare.json.";
+    return report(allBase, allCand, outOf(opts), differs, note);
+  };
+  // This tree against itself: the check that the verdicts are stable. A
+  // failure here is noise the thresholds do not absorb.
+  if (opts.has("self")) {
+    if (opts.has("base") || opts.has("base-dir")) throw new Error("--self compares this tree with itself; it takes no --base or --base-dir");
+    return sides(ROOT, `${git(ROOT, "describe", "--always", "--dirty")} (itself, --self)`, []);
+  }
   return withBaseTree(
     {
       root: ROOT,
@@ -208,13 +248,7 @@ function compare(opts: Opts): number {
       tag: "runmill-sim",
       check: checkHooks,
     },
-    (base, ref, differs) => {
-      // One side after the other, never together: both share the machine's
-      // cores, and a side measured while the other runs is measured slower.
-      const baseResults = measure(base, list, `base ${ref}`);
-      const candResults = measure(ROOT, list, "candidate (working tree)");
-      return report(baseResults, candResults, outOf(opts), differs);
-    }
+    sides
   );
 }
 

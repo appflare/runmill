@@ -100,34 +100,39 @@ const WAKE_RUN_ROW_READS = 12;
  * An index or tag object writes one row per status write of a run (its
  * `index_run` row, in place), and a scheduled run's first write one more,
  * its entry in `index_run_schedule`.
+ *
+ * The warm run starts on an idle queue (`warmIndexShards` fires the warm-up's
+ * alarm first), so each queue figure includes the alarm the run arms for its
+ * own lost-dispatch check. Before December 2026 the warm-up's alarm was
+ * often still armed and covered it, and whether it did was a race (#36).
  */
 const SHARED_BUDGET: Record<string, Record<string, number>> = {
   // Stored executing (the item and its lease entry), deleted when it settles.
-  "trivial run": { queue: 3, index: 2 },
+  "trivial run": { queue: 4, index: 2 },
   "5 steps": { queue: 4, index: 2 },
   // Parked on the queue for the sleep, and back.
   "wait.for sleep": { queue: 8, index: 3 },
   "token wait": { queue: 8, index: 3 },
   // Two runs, the parent parked while the child runs.
-  triggerAndWait: { queue: 13, index: 5 },
+  triggerAndWait: { queue: 14, index: 5 },
   // Two tags.
   "tags + metadata": { queue: 4, index: 2, tag: 4 },
-  "schedule tick": { queue: 5, index: 3, schedule: 2 },
+  "schedule tick": { queue: 6, index: 3, schedule: 2 },
   // A caller's idempotency key (its row and expiry entry) and a concurrency key.
-  "keyed run": { queue: 6, index: 2 },
+  "keyed run": { queue: 7, index: 2 },
   // Waits on the queue (its item in the line) until the alarm admits it.
   "delayed run": { queue: 7, index: 2 },
-  "rate-limited queue": { queue: 4, index: 2 },
+  "rate-limited queue": { queue: 5, index: 2 },
   // Waits while the queue is paused, and is admitted when it resumes.
-  "paused queue": { queue: 7, index: 2 },
+  "paused queue": { queue: 8, index: 2 },
   // Two runs on a one-slot queue on the default lane, enqueued together:
   // neither starts as it is stored. Each is stored waiting, in the line (2),
   // admitted into the lease index (2) and deleted (1); the dispatch that
   // admits them sets the shard's alarm.
-  "waits for a slot": { queue: 10, index: 4 },
+  "waits for a slot": { queue: 11, index: 4 },
   // A parent and the three children it awaits, admitted as they are enqueued.
-  batch: { queue: 23, index: 9 },
-  "bulk replay": { queue: 3, index: 2 },
+  batch: { queue: 24, index: 9 },
+  "bulk replay": { queue: 4, index: 2 },
 };
 
 /**

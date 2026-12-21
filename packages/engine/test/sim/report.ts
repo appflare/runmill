@@ -15,7 +15,7 @@
  * scenario measured on one side only, no check run at all) is never a pass:
  * `couldNotMeasure` says why, and the CLI exits 2.
  */
-import type { SimResult, Summary } from "./profile";
+import { backlogFloor, type SimResult, type Summary } from "./profile";
 
 export type Verdict = "pass" | "warn" | "fail";
 
@@ -32,6 +32,13 @@ export interface Check {
 export interface Thresholds {
   /** Completions per second under backlog, and drain time: relative. */
   throughputPct: number;
+  /**
+   * Seconds of backlog (more runs waiting than `backlogFloor`) both sides
+   * need before completions per second under backlog is judged. A rate over
+   * a moment shorter than that swings with where the moment falls, and
+   * completions a second overall and drain time judge throughput anyway.
+   */
+  minBacklogSeconds: number;
   /** Rows written per run under load: relative. */
   rowsWrittenPct: number;
   /** Durable Object requests per run under load: relative. */
@@ -48,6 +55,7 @@ export interface Thresholds {
 
 export const DEFAULT_THRESHOLDS: Thresholds = {
   throughputPct: 25,
+  minBacklogSeconds: 2,
   rowsWrittenPct: 10,
   requestsPct: 15,
   dupAbs: 0.1,
@@ -181,8 +189,17 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
     candidate: `${c.completed}/${c.accepted}, ${c.failed} failed`,
     detail: c.failures.slice(0, 2).join(" | "),
   });
-  if (b.backlogSeconds > 0 && c.backlogSeconds > 0) {
+  if (b.backlogSeconds >= t.minBacklogSeconds && c.backlogSeconds >= t.minBacklogSeconds) {
     checks.push(relative(s, "completions/s under backlog", b.backlogCompletionRate, c.backlogCompletionRate, t.throughputPct, false));
+  } else if (b.backlogSeconds > 0 || c.backlogSeconds > 0) {
+    checks.push({
+      scenario: s,
+      name: "completions/s under backlog",
+      verdict: "pass",
+      base: `${f1(b.backlogCompletionRate)} over ${b.backlogSeconds} s`,
+      candidate: `${f1(c.backlogCompletionRate)} over ${c.backlogSeconds} s`,
+      detail: `not judged: a backlog under ${t.minBacklogSeconds} s on a side is too short for a mean a second; completions/s overall and drain time judge throughput here`,
+    });
   }
   const overallRate = (r: SimResult) => r.completed / Math.max(0.001, r.drainSeconds);
   checks.push(relative(s, "completions/s overall", overallRate(b), overallRate(c), t.throughputPct, false));
@@ -277,28 +294,126 @@ export function compareScenario(b: SimResult, c: SimResult, t: Thresholds = DEFA
   return checks;
 }
 
+/**
+ * Of several runs of one scenario on one side, the one with the median drain
+ * time (the faster middle one of an even count). The whole run is kept, not
+ * a median of each figure, so its figures stay consistent with one another.
+ * Only what `compare.md` prints for a side; verdicts are `compareScenarioRuns`'.
+ */
+export function medianRun(runs: SimResult[]): SimResult {
+  if (runs.length === 0) throw new Error("medianRun of no runs");
+  const sorted = [...runs].sort((a, b) => a.drainSeconds - b.drainSeconds);
+  return sorted[Math.floor((sorted.length - 1) / 2)]!;
+}
+
+/**
+ * The checks `run` fails against every run of `refs` but itself: what is wrong
+ * with this run whichever of base's runs it is held to. Empty when `refs`
+ * holds no other run.
+ */
+export function failedAgainstAll(run: SimResult, refs: SimResult[], t: Thresholds = DEFAULT_THRESHOLDS): Set<string> {
+  let common: Set<string> | undefined;
+  for (const ref of refs) {
+    if (ref === run) continue;
+    const fails = new Set(compareScenario(ref, run, t).filter((c) => c.verdict === "fail").map((c) => c.name));
+    common = common === undefined ? fails : new Set([...common].filter((n) => fails.has(n)));
+  }
+  return common ?? new Set();
+}
+
+/** One run of a scenario that was run more than once a side, and the checks it failed (see `compareScenarioRuns`). */
+export interface RunVerdict {
+  scenario: string;
+  side: "base" | "candidate";
+  /** 1-based, in the order measured. */
+  run: number;
+  drainSeconds: number;
+  failed: string[];
+}
+
+/**
+ * One scenario's checks over every run of it on each side.
+ *
+ * Run once a side, it is `compareScenario`. Run more often (a scenario that
+ * failed is run again), each check is judged on its own runs: a candidate run
+ * fails a check when it fails it against every base run, a base run when it
+ * fails it against every other base run, and the check fails when more
+ * candidate runs fail it than base runs. So a candidate that collapses one
+ * time in five fails whenever a collapsed run is among its runs, unless base
+ * fell into the same mode as often: no median can vote a bad run away. A
+ * stray slow run on base excuses one on the candidate, and nothing more.
+ *
+ * Each row shows base's and the candidate's median runs (by drain time),
+ * except a failed check, which shows the first candidate run that failed it
+ * against base's median run. Every row says how many runs failed it a side.
+ */
+export function compareScenarioRuns(
+  base: SimResult[],
+  cand: SimResult[],
+  t: Thresholds = DEFAULT_THRESHOLDS
+): { checks: Check[]; runs: RunVerdict[] } {
+  if (base.length === 1 && cand.length === 1) return { checks: compareScenario(base[0]!, cand[0]!, t), runs: [] };
+  const refB = medianRun(base);
+  const ref = compareScenario(refB, medianRun(cand), t);
+  const candFails = cand.map((c) => failedAgainstAll(c, base, t));
+  const baseFails = base.map((b) => failedAgainstAll(b, base, t));
+  const names = [...new Set([...ref.map((c) => c.name), ...candFails.flatMap((f) => [...f]), ...baseFails.flatMap((f) => [...f])])];
+  const checks: Check[] = [];
+  for (const name of names) {
+    const k = candFails.filter((f) => f.has(name)).length;
+    const m = baseFails.filter((f) => f.has(name)).length;
+    const tally = `runs failing it: candidate ${k} of ${cand.length}, base ${m} of ${base.length}`;
+    const firstBad = cand[candFails.findIndex((f) => f.has(name))];
+    const shown =
+      (k > m && firstBad ? compareScenario(refB, firstBad, t).find((c) => c.name === name) : undefined) ??
+      ref.find((c) => c.name === name) ??
+      cand.map((c) => compareScenario(refB, c, t).find((x) => x.name === name)).find((x) => x !== undefined);
+    if (!shown) continue;
+    const verdict: Verdict = k > m ? "fail" : shown.verdict === "fail" ? "warn" : shown.verdict;
+    checks.push({ ...shown, verdict, detail: `${shown.detail ? `${shown.detail}; ` : ""}${tally}` });
+  }
+  const runs: RunVerdict[] = [
+    ...base.map((r, i) => ({ scenario: r.scenario.name, side: "base" as const, run: i + 1, drainSeconds: r.drainSeconds, failed: [...baseFails[i]!] })),
+    ...cand.map((r, i) => ({ scenario: r.scenario.name, side: "candidate" as const, run: i + 1, drainSeconds: r.drainSeconds, failed: [...candFails[i]!] })),
+  ];
+  return { checks, runs };
+}
+
 export interface SimComparison {
   checks: Check[];
   regressions: Check[];
+  /** Each run of a scenario run more than once a side, and what it failed. */
+  runs: RunVerdict[];
   /** Why the comparison is not a full one; non-empty means it can never pass. */
   couldNotMeasure: string[];
 }
 
+/**
+ * Every scenario, base against candidate. Either side may hold several runs
+ * of a scenario (`compare` runs a failing one again); see `compareScenarioRuns`.
+ */
 export function compareResults(base: SimResult[], cand: SimResult[], t: Thresholds = DEFAULT_THRESHOLDS): SimComparison {
   const checks: Check[] = [];
+  const runs: RunVerdict[] = [];
   const couldNotMeasure: string[] = [];
   if (base.length === 0) couldNotMeasure.push("no base results");
   if (cand.length === 0) couldNotMeasure.push("no candidate results");
-  for (const c of cand) {
-    const b = base.find((x) => x.scenario.name === c.scenario.name);
-    if (!b) couldNotMeasure.push(`${c.scenario.name} not measured on base`);
-    else checks.push(...compareScenario(b, c, t));
+  const names = (rs: SimResult[]) => [...new Set(rs.map((r) => r.scenario.name))];
+  const of = (rs: SimResult[], name: string) => rs.filter((r) => r.scenario.name === name);
+  for (const name of names(cand)) {
+    const bs = of(base, name);
+    if (bs.length === 0) couldNotMeasure.push(`${name} not measured on base`);
+    else {
+      const r = compareScenarioRuns(bs, of(cand, name), t);
+      checks.push(...r.checks);
+      runs.push(...r.runs);
+    }
   }
-  for (const b of base) {
-    if (!cand.some((x) => x.scenario.name === b.scenario.name)) couldNotMeasure.push(`${b.scenario.name} not measured on the candidate`);
+  for (const name of names(base)) {
+    if (of(cand, name).length === 0) couldNotMeasure.push(`${name} not measured on the candidate`);
   }
   if (checks.length === 0 && base.length > 0 && cand.length > 0) couldNotMeasure.push("no check ran");
-  return { checks, regressions: checks.filter((c) => c.verdict === "fail"), couldNotMeasure };
+  return { checks, regressions: checks.filter((c) => c.verdict === "fail"), runs, couldNotMeasure };
 }
 
 const mark = (v: Verdict) => (v === "fail" ? "FAIL" : v === "warn" ? "warn" : "ok");
@@ -321,7 +436,7 @@ export function formatResult(r: SimResult): string {
   const row = (k: string, v: string) => lines.push(`| ${k} | ${v} |`);
   row("completed / accepted", `${r.completed} / ${r.accepted}${r.drained ? "" : " (did not drain)"}`);
   row("drain time", `${f1(r.drainSeconds)} s (load offered over ${f1(r.loadSeconds)} s)`);
-  row("peak backlog (pending)", `${r.peakPending}, ${r.backlogSeconds} s with a backlog`);
+  row("peak backlog (pending)", `${r.peakPending}, ${r.backlogSeconds} s with more than ${backlogFloor(r.scenario)} waiting`);
   row("completions/s under backlog", f1(r.backlogCompletionRate));
   row("slot hold p50 / p99 / max", `${r.slotHold.p50} / ${r.slotHold.p99} / ${r.slotHold.max} ms (interval ${r.lostDispatchMs} ms)`);
   row("end-to-end p50 / p99", `${r.endToEnd.p50} / ${r.endToEnd.p99} ms`);
@@ -366,10 +481,11 @@ export function formatResult(r: SimResult): string {
  * as clearance.
  */
 export const LIMITS_BANNER = [
-  "> **What this is worth.** Measured 14 December 2026, one laptop; see docs/verification.md, \"What it cannot see\".",
-  "> - The incident's candidate collapsed here in `flat-slow` 5 of 5 times, in `flat` 1 of 5. Base against base, `flat-slow` still failed 4 of 20 pairings (accept latency, `checkDispatch`, requests per run): a `flat-slow` failure on only those may be noise.",
+  "> **What this is worth.** See docs/verification.md, \"What it cannot see\".",
+  "> - A scenario is run again only when its first comparison failed, so a change that goes wrong in one run out of five is caught in about one compare out of five. Compare a timing-sensitive change more than once.",
+  "> - The backlog is short (#40): on the 21 December 2026 engine the one-shard scenarios drained their 2,400 runs in about 4 s, so a fault that needs a long backlog to build may not show.",
   "> - `shard8` did not reproduce the deployed eight-shard regression; there a bad candidate can look like a win.",
-  "> - Effective latency is timer lateness on the one workerd thread, not the model: calls to runs asked about 9 ms and slept about 350 ms, and 800 triggers a second offered achieved about 280.",
+  "> - Effective latency is timer lateness on the one workerd thread, not the model: in `flat`, calls to runs asked about 50 ms and slept about 260 ms.",
   "> - A pass is necessary, not sufficient. Layer 3 (`packages/runmill/bench/ab.ts`, only with the user's approval) is the final word for anything going to main.",
 ];
 
@@ -413,9 +529,21 @@ export function formatComparison(r: SimComparison, base: SimResult[], cand: SimR
   }
   if (!r.regressions.length && !r.couldNotMeasure.length) lines.push("**PASS**: no check beyond its noise threshold.", "");
   lines.push(...checkTable(r.checks, true), "");
+  if (r.runs.length) {
+    lines.push(
+      "Each run of a scenario run more than once a side, and the checks it failed: a candidate run against every base run, " +
+        "a base run against every other base run. A check fails when more candidate runs fail it than base runs.",
+      ""
+    );
+    lines.push("| scenario | side | run | drain | failed |", "|---|---|---|---|---|");
+    for (const v of r.runs) lines.push(`| ${v.scenario} | ${v.side} | ${v.run} | ${f1(v.drainSeconds)} s | ${v.failed.join(", ") || "none"} |`);
+    lines.push("");
+  }
+  // One run a scenario a side: the median one where there are several (every run is in compare.json).
+  const shown = (rs: SimResult[]) => [...new Set(rs.map((x) => x.scenario.name))].map((n) => medianRun(rs.filter((x) => x.scenario.name === n)));
   lines.push("## Base", "");
-  for (const x of base) lines.push(formatResult(x), "");
+  for (const x of shown(base)) lines.push(formatResult(x), "");
   lines.push("## Candidate", "");
-  for (const x of cand) lines.push(formatResult(x), "");
+  for (const x of shown(cand)) lines.push(formatResult(x), "");
   return lines.join("\n");
 }

@@ -32,7 +32,7 @@ import {
 } from "../../src/index";
 import { costOf } from "../ledger/ledger";
 import { countingNamespace, meter, type MeterEvent } from "../meter";
-import { SIM_MARKER, type SimResult, type SimScenario, type SimSecond, type Summary } from "./profile";
+import { backlogFloor, backlogOf, SIM_MARKER, type SimResult, type SimScenario, type SimSecond, type Summary } from "./profile";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -266,17 +266,10 @@ it("simulates sustained load", async () => {
   let accBy = 0;
   let doneBy = 0;
   let dispBy = 0;
-  let backlogDone = 0;
-  let backlogSeconds = 0;
   for (let t = 0; t <= seconds; t++) {
-    const pendingBefore = accBy - dispBy;
     accBy += acc[t]!;
     doneBy += done[t]!;
     dispBy += disp[t]!;
-    if (pendingBefore > 0) {
-      backlogDone += done[t]!;
-      backlogSeconds++;
-    }
     timeline.push({
       t,
       accepts: acc[t]!,
@@ -324,6 +317,11 @@ it("simulates sustained load", async () => {
   const lat = latencyStats(e);
   const lagSummary = summary(lagSamples);
 
+  // A run that never started waited until the end: a candidate that loses
+  // runs must not shorten its own backlog by losing them.
+  const waits: Array<[number, number]> = [];
+  for (const [runId, at] of acceptedAt) waits.push([at, firstStart.get(runId) ?? end]);
+  const backlog = backlogOf(waits, [...completedAt.values()], backlogFloor(sc));
   const result: SimResult = {
     scenario: sc,
     env: e,
@@ -341,8 +339,8 @@ it("simulates sustained load", async () => {
     peakInSystem: Math.max(0, ...timeline.map((s) => s.inSystem)),
     lostDispatchMs: lostDispatchMs(sc.compression),
     timeline,
-    backlogCompletionRate: Math.round((backlogDone / Math.max(1, backlogSeconds)) * 10) / 10,
-    backlogSeconds,
+    backlogCompletionRate: backlog.ms > 0 ? Math.round((backlog.completions / (backlog.ms / 1000)) * 10) / 10 : 0,
+    backlogSeconds: Math.round(backlog.ms / 100) / 10,
     slotHold: summary(holds),
     endToEnd: summary(e2e),
     accept: summary(acceptMs),
