@@ -170,6 +170,15 @@ dashboard would notice. Internal fixes that change no answer are left out.
   tracked run reads as `"queued"` until it starts. `settle()` and
   `refresh()` now fail on any other error from that read, where they used
   to swallow it.
+- **`settle()` and `advance()` in `runmill/test` ask only the queue shards
+  that hold work.** They used to call every shard of every registered task's
+  queue in the test engine's environment, nearly all of them never
+  contacted. Each call instantiated a Durable Object, and each one held a
+  SQLite connection. workerd caps SQLite's memory at 512 MiB per process,
+  so a suite that makes an engine per test in one workerd could fail with
+  `SQLITE_NOMEM` once it registered enough tasks. They now ask the shards
+  the engine's own triggers reached and the ones the environment's queue
+  directory lists.
 
 ### Dashboard
 
