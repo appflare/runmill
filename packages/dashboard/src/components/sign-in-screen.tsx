@@ -1,0 +1,115 @@
+import { KeyRound, Terminal } from "lucide-react";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { CopyButton } from "@/components/shared/run-id";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { api, authStore, signInWithKey, type AuthMethods } from "@/lib/api";
+
+/**
+ * The sign-in screen, shown after Runmill answers 401. It is built from
+ * `GET /api/auth/methods`: the `runmill login` command for this mount, which
+ * opens the dashboard signed in, and **Paste an API key**, which exchanges the
+ * key for a session cookie and keeps nothing in the browser.
+ */
+export function SignInScreen() {
+  const auth = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
+  const [methods, setMethods] = useState<AuthMethods | undefined>(undefined);
+  const [methodsError, setMethodsError] = useState<string | undefined>(undefined);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | undefined>(undefined);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!auth.unauthorized) return;
+    let cancelled = false;
+    api.auth
+      .methods()
+      .then((m) => {
+        if (!cancelled) setMethods(m);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setMethodsError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth.unauthorized]);
+
+  if (!auth.unauthorized) return null;
+
+  const hasKey = methods === undefined || methods.methods.includes("key");
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm">
+      <div className="w-full max-w-md space-y-5 border border-border bg-popover p-6">
+        <div>
+          <h2 className="font-semibold">Sign in to Runmill</h2>
+          {methods && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              Environment <span className="font-mono">{methods.environment}</span>
+              {methods.isProduction ? " (production)" : ""}
+            </p>
+          )}
+        </div>
+
+        {auth.notice && <p className="text-sm text-muted-foreground">{auth.notice}</p>}
+        {methodsError && <p className="text-sm text-status-error">{methodsError}</p>}
+
+        {methods && (
+          <section className="space-y-2">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <Terminal className="h-4 w-4" />
+              From a terminal
+            </div>
+            <p className="text-sm text-muted-foreground">
+              Run this with the API key in <code className="font-mono">RUNMILL_API_KEY</code> or{" "}
+              <code className="font-mono">--key</code>. It opens this dashboard signed in.
+            </p>
+            <div className="group/id flex items-center gap-2 border border-border bg-muted px-2 py-1.5">
+              <code className="min-w-0 flex-1 truncate font-mono text-xs">{methods.login}</code>
+              <CopyButton value={methods.login} />
+            </div>
+          </section>
+        )}
+
+        {hasKey && (
+          <section className="space-y-2">
+            <div className="flex items-center gap-2 text-sm font-medium">
+              <KeyRound className="h-4 w-4" />
+              Paste an API key
+            </div>
+            <form
+              className="flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setBusy(true);
+                setError(undefined);
+                void signInWithKey(draft.trim()).then((result) => {
+                  setBusy(false);
+                  if (result.ok) setDraft("");
+                  else setError(result.error);
+                });
+              }}
+            >
+              <Input
+                type="password"
+                autoFocus
+                autoComplete="off"
+                placeholder="RUNMILL_API_KEY"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+              />
+              <Button type="submit" disabled={busy || draft.trim() === ""}>
+                Sign in
+              </Button>
+            </form>
+            <p className="text-xs text-muted-foreground">
+              The key is exchanged for a session that lasts 24 hours. The browser does not keep it.
+            </p>
+            {error && <p className="text-xs text-status-error">{error}</p>}
+          </section>
+        )}
+      </div>
+    </div>
+  );
+}

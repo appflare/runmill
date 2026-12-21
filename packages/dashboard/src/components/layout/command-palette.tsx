@@ -19,7 +19,7 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
-import { api, getApiKey, setApiKey, type TaskInfo } from "@/lib/api";
+import { api, signOut, type TaskInfo } from "@/lib/api";
 import { isDark, toggleTheme } from "@/lib/theme";
 
 interface CommandPaletteProps {
@@ -125,22 +125,30 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             Toggle theme
           </CommandItem>
         </CommandGroup>
-        {getApiKey() !== undefined && (
-          <CommandGroup heading="Session">
-            <CommandItem
-              value="sign out forget api key"
-              onSelect={() => {
-                // Forgets the key in this tab and on this device. The next
-                // request asks for it again.
-                setApiKey("");
-                onOpenChange(false);
-              }}
-            >
-              <LogOut className="h-4 w-4 mr-2" />
-              Sign out
-            </CommandItem>
-          </CommandGroup>
-        )}
+        <CommandGroup heading="Session">
+          <CommandItem
+            value="sign out session log out"
+            onSelect={() => {
+              // Ends this browser's session on the server; the next request
+              // shows the sign-in screen.
+              void signOut();
+              onOpenChange(false);
+            }}
+          >
+            <LogOut className="h-4 w-4 mr-2" />
+            Sign out
+          </CommandItem>
+          <CommandItem
+            value="sign out everywhere every session"
+            onSelect={() => {
+              void signOut({ everywhere: true });
+              onOpenChange(false);
+            }}
+          >
+            <LogOut className="h-4 w-4 mr-2" />
+            Sign out everywhere
+          </CommandItem>
+        </CommandGroup>
       </CommandList>
     </CommandDialog>
   );

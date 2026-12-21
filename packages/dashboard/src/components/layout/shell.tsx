@@ -15,9 +15,9 @@
  */
 import { Command, Menu, Moon, Sun } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { KeyGate } from "@/components/key-gate";
+import { SignInScreen } from "@/components/sign-in-screen";
 import { CommandPalette } from "@/components/layout/command-palette";
 import { DESTINATIONS } from "@/components/layout/destinations";
 import { Kbd } from "@/components/shared/kbd";
@@ -32,6 +32,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { api, authStore } from "@/lib/api";
 import { useEnvironments } from "@/lib/environments";
 import { isDark, toggleTheme } from "@/lib/theme";
 import { useKeyboardShortcut } from "@/lib/use-keyboard-shortcut";
@@ -151,6 +152,7 @@ export function Shell() {
         </aside>
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <OpenModeBanner />
           <Outlet />
         </main>
       </div>
@@ -176,8 +178,37 @@ export function Shell() {
       </Sheet>
 
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
-      <KeyGate />
+      <SignInScreen />
     </TooltipProvider>
+  );
+}
+
+/**
+ * A line across the top in open mode: a local environment with no API key,
+ * where every request is an admin and nobody signs in.
+ */
+function OpenModeBanner() {
+  const auth = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    api.auth
+      .me()
+      .then((me) => {
+        if (!cancelled) setOpen(me.principal?.source === "open");
+      })
+      .catch(() => {
+        if (!cancelled) setOpen(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth.version]);
+  if (!open) return null;
+  return (
+    <div className="shrink-0 border-b border-status-warning/40 bg-status-warning/10 px-3 py-1.5 text-xs text-status-warning sm:px-6">
+      Open mode: this environment has no API key, so anyone who can reach this local server is an admin.
+    </div>
   );
 }
 

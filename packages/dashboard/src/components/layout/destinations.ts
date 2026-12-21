@@ -16,6 +16,7 @@ import {
   ListChecks,
   type LucideIcon,
   Play,
+  Settings,
   SlidersHorizontal,
   Wand2,
 } from "lucide-react";
@@ -38,4 +39,5 @@ export const DESTINATIONS: Destination[] = [
   { to: "/tokens", label: "Tokens", icon: KeyRound },
   { to: "/alerts", label: "Alerts", icon: Bell },
   { to: "/metrics", label: "Metrics", icon: SlidersHorizontal },
+  { to: "/settings", label: "Settings", icon: Settings },
 ];
