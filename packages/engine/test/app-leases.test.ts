@@ -44,6 +44,7 @@ interface QueueStub {
 }
 interface RunStub {
   getState(): Promise<RunSnapshot>;
+  cancel(): Promise<{ canceled: boolean }>;
   checkDispatch(args: { lease: number }): Promise<boolean>;
   resume(args?: { lease?: number }): Promise<void>;
 }
@@ -72,6 +73,7 @@ const payload = (v: unknown) => superjson.stringify(v);
 beforeEach(async () => {
   testEnv = `appl${++uniq}`;
   appControl.mode = "normal";
+  appControl.rejectAll = false;
   appControl.deadlineOnce = undefined;
   appControl.deadlineAlways = false;
   // Every wait parks, so a pass gives its slot back the moment it waits.
@@ -337,5 +339,32 @@ describe("an app pass the parked sweep re-kicks", () => {
     hold.open();
     await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, LEASE_MS / 2);
     await finish(runId, token);
+  });
+});
+
+describe("an app that turns every pass away", () => {
+  it("is asked again on the retry backoff, not a session grace apart", { timeout: 60_000 }, async () => {
+    // The retries come 200 ms, 500 ms, 1 s and 5 s apart, then 15 s. Each
+    // pass also arms the session watchdog a grace (5 s) after it opens, so
+    // after the fifth failure the alarm that fires first is that watchdog's,
+    // ten seconds before the retry. It must not start a pass.
+    appControl.rejectAll = true;
+    const { runId } = await enqueue("app-n-steps", { n: 1 });
+    const passes = () => appControl.calls.filter((c) => c.runId === runId).length;
+    await waitFor(
+      async () => await runStub(runId).getState(),
+      (s) => s.session?.pass === 5 && s.session.state === "failed",
+      BEFORE_WATCHDOG_MS
+    );
+    const raw = runStub(runId) as unknown as DurableObjectStub;
+    expect(await runDurableObjectAlarm(raw)).toBe(true);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(passes()).toBe(5);
+    const next = await runInDurableObject(raw, async (_i, state) => state.storage.getAlarm());
+    expect(next! - Date.now()).toBeGreaterThan(10_000);
+
+    appControl.rejectAll = false;
+    await runStub(runId).cancel();
+    await waitFor(async () => await queue().stats(), (s) => s.executing === 0 && s.pending === 0);
   });
 });

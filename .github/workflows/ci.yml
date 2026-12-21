@@ -77,7 +77,10 @@ jobs:
   engine-shard:
     name: engine shard ${{ matrix.shard }}/6
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The slowest shard takes about 6 minutes, install included. Vitest's own
+    # timeouts cover tests and hooks but not the step between two files, where
+    # a stalled shard has waited out the whole job (issue #24), so stop here.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
