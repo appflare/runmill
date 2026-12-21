@@ -127,7 +127,9 @@ const comparison = (base: Ledger[], cand: Ledger[], opts: Map<string, string | t
 function report(base: Ledger[], cand: Ledger[], opts: Map<string, string | true>, out: string, harnessDiffers?: string[]): number {
   const result = comparison(base, cand, opts);
   const notice = harnessDiffers === undefined ? [] : [`**${harnessNotice(harnessDiffers)}**`, ""];
-  const text = [...notice, formatComparison(result, base[0]!, cand[0]!)].join("\n");
+  // The dollar and by-role tables show one ledger a side: each scenario's
+  // cheapest measurement, the same ledgers written to base.json and candidate.json.
+  const text = [...notice, formatComparison(result, base.reduce(cheaper), cand.reduce(cheaper))].join("\n");
   mkdirSync(out, { recursive: true });
   writeFileSync(join(out, "compare.md"), `${text}\n`);
   console.log(text);

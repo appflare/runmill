@@ -159,6 +159,8 @@ export const INFO_UNITS = ["alarmsSet", "kvOps", "callsOut", "depthRowsWritten"]
 export interface Range {
   lo: number;
   hi: number;
+  /** The middle measurement; of an even count, the mean of the middle two. */
+  median: number;
   /** Measurements. */
   n: number;
 }
@@ -176,7 +178,11 @@ export interface Change {
   candidateRange: Range;
   /** Percent change from `base` to `candidate`, or `null` from a base of 0. */
   pct: number | null;
-  /** A billed unit that rose by more than the threshold. */
+  /**
+   * A billed unit that rose by more than the threshold: the candidate's
+   * lowest above base's highest, or, where base measured the same every
+   * time, the candidate's median above it.
+   */
   regression: boolean;
   /** A regression the allowlist lets through. */
   allowed: boolean;
@@ -189,20 +195,43 @@ export interface Comparison {
   regressions: Change[];
   /**
    * Billed units base measured the same every time (more than once) and the
-   * candidate did not, above base: a race the candidate may have added. Not a
-   * regression on its own, as the candidate's cheapest is base's.
+   * candidate did not, reaching above base: a race the candidate may have
+   * added, on fewer than half its measurements, or it would be a regression.
    */
   newlyVaried: Change[];
+  /**
+   * Billed units, not regressions, whose candidate median is above base's by
+   * more than the threshold: within the ranges both sides vary by, but dearer
+   * in the middle. A warning, never a failure.
+   */
+  risen: Change[];
 }
 
-const NO_RANGE: Range = { lo: 0, hi: 0, n: 0 };
+const NO_RANGE: Range = { lo: 0, hi: 0, median: 0, n: 0 };
+
+const medianOf = (xs: number[]): number => {
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+};
+
+const pctOver = (from: number, to: number): number | null => (from === 0 ? (to === 0 ? 0 : null) : round(((to - from) / from) * 100));
+const above = (from: number, to: number, thresholdPct: number) => {
+  const p = pctOver(from, to);
+  return to > from && (p === null || p > thresholdPct);
+};
 
 /**
  * Each unit of each scenario, base against candidate, over every ledger each
  * side measured (the first measures every scenario; later ones, from
  * `compare`'s confirmation, only some). A billed unit (see `BILLED_UNITS`)
  * regresses when the candidate's lowest measurement is above base's highest
- * by more than `thresholdPct` percent, or above a base of 0 at all.
+ * by more than `thresholdPct` percent, or above a base of 0 at all. Where
+ * base measured a unit the same every time (more than once), it also
+ * regresses when the candidate's median is above that by the threshold: a
+ * race the candidate added, dearer on half its measurements or more, cannot
+ * hide behind its one cheap measurement. (The race #36 fixed read 4 more rows
+ * about half the time.)
  *
  * A scenario whose cost depends on a race or on a random id (see README.md,
  * "What repeats and what does not") measures differently from one run to the
@@ -231,11 +260,12 @@ export function compareLedgerRuns(
   const c = byKey(candidate);
   const range = (ss: ScenarioCost[], unit: BilledUnit | (typeof INFO_UNITS)[number]): Range => {
     const xs = ss.map((s) => s.total[unit]);
-    return { lo: Math.min(...xs), hi: Math.max(...xs), n: xs.length };
+    return { lo: Math.min(...xs), hi: Math.max(...xs), median: medianOf(xs), n: xs.length };
   };
   const changes: Change[] = [];
   const regressions: Change[] = [];
   const newlyVaried: Change[] = [];
+  const risen: Change[] = [];
   for (const key of new Set([...b.keys(), ...c.keys()])) {
     const bs = b.get(key);
     const cs = c.get(key);
@@ -261,18 +291,21 @@ export function compareLedgerRuns(
       const candidateRange = range(cs, unit);
       const bv = baseRange.hi;
       const cv = candidateRange.lo;
-      const pct = bv === 0 ? (cv === 0 ? 0 : null) : round(((cv - bv) / bv) * 100);
       const billed = (BILLED_UNITS as readonly string[]).includes(unit);
-      const regression = billed && cv > bv && (pct === null || pct > opts.thresholdPct);
+      const baseConstant = baseRange.n > 1 && baseRange.lo === baseRange.hi;
+      const regression =
+        billed && (above(bv, cv, opts.thresholdPct) || (baseConstant && above(bv, candidateRange.median, opts.thresholdPct)));
       const allowed =
         regression && [unit, key, scenario, `${key}:${unit}`, `${scenario}:${unit}`].some((a) => allow.has(a));
-      const change = { key, scenario, unit, base: bv, candidate: cv, baseRange, candidateRange, pct, regression, allowed };
+      const change = { key, scenario, unit, base: bv, candidate: cv, baseRange, candidateRange, pct: pctOver(bv, cv), regression, allowed };
       changes.push(change);
       if (regression && !allowed) regressions.push(change);
-      else if (billed && baseRange.n > 1 && baseRange.lo === baseRange.hi && candidateRange.hi > baseRange.hi) newlyVaried.push(change);
+      if (!billed || regression) continue;
+      if (baseConstant && candidateRange.lo < candidateRange.hi && candidateRange.hi > baseRange.hi) newlyVaried.push(change);
+      else if (above(baseRange.median, candidateRange.median, opts.thresholdPct)) risen.push(change);
     }
   }
-  return { thresholdPct: opts.thresholdPct, changes, regressions, newlyVaried };
+  return { thresholdPct: opts.thresholdPct, changes, regressions, newlyVaried, risen };
 }
 
 /** Two ledgers measured once each: `compareLedgerRuns` with one a side. */
@@ -282,6 +315,7 @@ export const compareLedgers = (base: Ledger, candidate: Ledger, opts: { threshol
 const signed = (n: number) => (n > 0 ? `+${fmt(n)}` : fmt(n));
 
 const varied = (ch: Change) => ch.baseRange.lo !== ch.baseRange.hi || ch.candidateRange.lo !== ch.candidateRange.hi;
+const medians = (ch: Change) => `median ${fmt(ch.baseRange.median)} → ${fmt(ch.candidateRange.median)}`;
 const span = (r: Range) => (r.lo === r.hi ? fmt(r.lo) : `${fmt(r.lo)}–${fmt(r.hi)}`);
 
 function cell(ch: Change | undefined): string {
@@ -365,12 +399,27 @@ export function formatComparison(r: Comparison, base: Ledger, candidate: Ledger)
     out.push(
       "",
       `Measured again on both sides: ${keys.join("; ")}. A range is the lowest–highest measured; a unit ` +
-        "regresses only when the candidate's lowest is above base's highest by more than the threshold."
+        "regresses when the candidate's lowest is above base's highest by more than the threshold, or, where base " +
+        "measured the same every time, when the candidate's median is above it by more than the threshold."
     );
   }
   if (r.newlyVaried.length) {
-    out.push("", "Varied on the candidate where base measured the same every time (not a regression; read the change for a new race):", "");
-    for (const ch of r.newlyVaried) out.push(`- ${ch.key}: ${ch.unit} ${cell(ch)}`);
+    out.push(
+      "",
+      "**Warning**: varied on the candidate where base measured the same every time, dearer on fewer than half the " +
+        "measurements (not a regression; read the change for a new race):",
+      ""
+    );
+    for (const ch of r.newlyVaried) out.push(`- ${ch.key}: ${ch.unit} ${cell(ch)}, ${medians(ch)}`);
+  }
+  if (r.risen.length) {
+    out.push(
+      "",
+      `**Warning**: the candidate's median is more than ${r.thresholdPct}% above base's, inside the ranges both sides vary ` +
+        "by (not a regression; a rise this size on a scenario that varies needs more measurements to call):",
+      ""
+    );
+    for (const ch of r.risen) out.push(`- ${ch.key}: ${ch.unit} ${cell(ch)}, ${medians(ch)}`);
   }
   out.push("");
   if (r.regressions.length === 0) {
@@ -378,7 +427,7 @@ export function formatComparison(r: Comparison, base: Ledger, candidate: Ledger)
   } else {
     out.push(`${r.regressions.length} regression${r.regressions.length === 1 ? "" : "s"}:`, "");
     for (const ch of r.regressions) {
-      out.push(ch.unit.startsWith("(") ? `- ${ch.key}: ${ch.unit}` : `- ${ch.key}: ${ch.unit} ${cell(ch)}`);
+      out.push(ch.unit.startsWith("(") ? `- ${ch.key}: ${ch.unit}` : `- ${ch.key}: ${ch.unit} ${cell(ch)}${varied(ch) ? `, ${medians(ch)}` : ""}`);
     }
     out.push("", "Allow one with `--allow \"<scenario> (<temp>):<unit>\"` if the rise is intended.");
   }
