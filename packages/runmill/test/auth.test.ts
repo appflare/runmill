@@ -179,18 +179,36 @@ describe("Authorization values", () => {
 
   it("reads one bearer credential, nothing for another scheme, and malformed otherwise", () => {
     expect(readAuthorization(null)).toBeUndefined();
-    expect(readAuthorization("Bearer abc.def-_~+/=")).toEqual({ bearer: "abc.def-_~+/=" });
-    expect(readAuthorization("bearer   abc")).toEqual({ bearer: "abc" });
+    expect(readAuthorization("Bearer abc.def-_~+/=")).toEqual({ bearer: "abc.def-_~+/=", oneToken: true });
+    expect(readAuthorization("bearer   abc")).toEqual({ bearer: "abc", oneToken: true });
+    // More than one token after Bearer: read, but only the env key may match it whole.
+    expect(readAuthorization("Bearer a,b")).toEqual({ bearer: "a,b", oneToken: false });
+    expect(readAuthorization("Bearer a, Bearer b")).toEqual({ bearer: "a, Bearer b", oneToken: false });
     expect(readAuthorization("Basic dXNlcjpwYXNz")).toBeUndefined();
     expect(readAuthorization('Digest username="a", realm="b", nonce="c"')).toBeUndefined();
     expect(readAuthorization("Basic a, Basic b")).toBeUndefined();
-    for (const value of ["", " ", "Bearer", "Bearer a,b", "Bearer a, Bearer b", "Basic a, Bearer b", "token", "a b"]) {
+    for (const value of ["", " ", "Bearer", "Basic a, Bearer b", "token", "a b"]) {
       if (value === "a b") {
         // A scheme the handler doesn't know, with a credential: not its business.
         expect(readAuthorization(value)).toBeUndefined();
         continue;
       }
       expect(readAuthorization(value), value).toBe("malformed");
+    }
+  });
+});
+
+describe("an env key with a space, a comma or a tab", () => {
+  it("is accepted as the whole Bearer value, as before", async () => {
+    for (const key of ["pass phrase key", "a,b", "x\ty"]) {
+      const vars = { ...keyed(), RUNMILL_API_KEY: key };
+      const ok = await call("/api/tasks", [["Authorization", `Bearer ${key}`]], vars);
+      expect(ok.status, JSON.stringify(key)).toBe(200);
+      // A part of it, or another value with the same shape, is still refused.
+      const part = await call("/api/tasks", [["Authorization", `Bearer ${key.slice(0, 1)}`]], vars);
+      expect(part.status, JSON.stringify(key)).toBe(401);
+      const joined = await call("/api/tasks", [["Authorization", "Bearer x, Bearer y"]], vars);
+      expect(joined.status, JSON.stringify(key)).toBe(401);
     }
   });
 });

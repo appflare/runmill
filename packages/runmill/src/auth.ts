@@ -84,10 +84,14 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
   const header = readAuthorization(input.req.headers.get("Authorization"));
   if (header === "malformed") return REFUSED;
   if (header !== undefined) {
-    if (isPublicTokenShaped(header.bearer)) return grantOf(header.bearer, input);
+    // The env key is compared with everything after the scheme before the
+    // one-token rule applies, so a key that holds a space or a comma (a
+    // generated passphrase) keeps working as it did.
     if (input.apiKey !== undefined && (await secretsEqual(header.bearer, input.apiKey))) {
       return { principal: ENV_KEY };
     }
+    if (!header.oneToken) return REFUSED;
+    if (isPublicTokenShaped(header.bearer)) return grantOf(header.bearer, input);
     return REFUSED;
   }
   const token = input.url.searchParams.get("token");
@@ -109,10 +113,13 @@ const JOINED_BEARER = /,[ \t]*bearer(?:[ \t]|$)/i;
 
 /**
  * Read an `Authorization` value: `undefined` when there is none or it uses
- * a scheme other than `Bearer`, the bearer credential when it is exactly one
- * token, and `"malformed"` otherwise.
+ * a scheme other than `Bearer`, the bearer credential (everything after the
+ * scheme, with whether it is exactly one token) when it is `Bearer`, and
+ * `"malformed"` otherwise.
  */
-export function readAuthorization(value: string | null): { bearer: string } | "malformed" | undefined {
+export function readAuthorization(
+  value: string | null
+): { bearer: string; oneToken: boolean } | "malformed" | undefined {
   if (value === null) return undefined;
   const trimmed = value.trim();
   if (trimmed === "") return "malformed";
@@ -120,7 +127,7 @@ export function readAuthorization(value: string | null): { bearer: string } | "m
   // One word with no scheme before it: a credential missing its scheme.
   if (m === null) return "malformed";
   if (m[1]!.toLowerCase() === "bearer") {
-    return /^[^\s,]+$/.test(m[2]!) ? { bearer: m[2]! } : "malformed";
+    return { bearer: m[2]!, oneToken: /^[^\s,]+$/.test(m[2]!) };
   }
   return JOINED_BEARER.test(trimmed) ? "malformed" : undefined;
 }
@@ -230,7 +237,8 @@ export const ROUTES = [
   },
   { id: "POST /api/batches/:id/kick", methods: ["POST"], path: /^\/api\/batches\/([^/]+)\/kick$/, need: { role: "operator" } },
   { id: "GET /api/batches/:id", methods: ["GET"], path: /^\/api\/batches\/([^/]+)$/, need: { role: "viewer" } },
-  // An action over a filter needs an admin; the route checks that itself.
+  // An action over a filter needs an admin from P2 (design §5.1); until then
+  // every principal is an admin, so the route does not check it yet.
   { id: "POST /api/bulk", methods: ["POST"], path: "/api/bulk", need: { role: "operator" } },
   { id: "GET /api/bulk", methods: ["GET"], path: "/api/bulk", need: { role: "viewer" } },
   // Only a filter action waits for confirmation, so confirming one is admin.

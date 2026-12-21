@@ -50,7 +50,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
   any case. An `Authorization` value that is empty, that is sent twice, or
   that holds a credential with no scheme (`Authorization: <key>`) returns
   `401`, even beside a valid `?token=`, which used to be read in its place.
-  Another scheme, such as `Basic`, is still ignored.
+  Another scheme, such as `Basic`, is still ignored. The env key is compared
+  with everything after `Bearer`, so a key holding a space or a comma keeps
+  working.
 - **A public token is accepted only in the form Runmill mints it.** A token
   with a fourth dot-separated part, or one signed with the right secret under
   another JWT header, returns `401`, and `verifyPublicToken` returns
