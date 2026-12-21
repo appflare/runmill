@@ -84,6 +84,12 @@ children on the same queue can execute.
 If the queue is full when a parked run wakes, the run waits at its original
 queue position until a slot becomes available.
 
+A run that gives its slot back because its app failed does not hand that slot
+to the next run of the same app forever: after failures of two runs, the queue
+holds that app's waiting runs in place and probes the app on a backoff, while
+every other task on the queue keeps its slots (see
+[When the app is down](/docs/guides/apps#when-the-app-is-down)).
+
 ## Dispatch order
 
 Each admitted run receives a dispatch time equal to its enqueue time plus any

@@ -314,13 +314,53 @@ bounds app-hosted passes the way it bounds Worker passes.
 
 A route that answers an error, or a pass that ends without an outcome, is
 retried on a backoff: 200 milliseconds, 500 milliseconds, 1 second, 5 seconds,
-15 seconds, 60 seconds, then every five minutes. The first pass that reaches
-the app starts the backoff over. While it waits, the run gives its queue slot
-back, as it does during a retry delay (see
+15 seconds, 60 seconds, then every five minutes. The first pass that makes
+progress in the app, a step or its outcome, starts the backoff over; a pass
+that says hello and then dies does not. While it waits, the run gives its
+queue slot back, as it does during a retry delay (see
 [When a run holds a slot](/docs/concepts/queues#when-a-run-holds-a-slot)), so
 an app that is down does not hold up the other runs on its queue. When the
 retry is due the run asks for a slot again, and waits at its original
-position if the queue is full.
+position if the queue is full. A completion that arrives meanwhile, from a
+token, a child run, or a batch, is taken at the retry too.
+
+### When the app is down
+
+A slot given back would let the queue start the next run of the same app at
+once, and that one would fail as fast, so a backlog would drain onto a dead or
+overloaded app as fast as it can answer errors. Each queue therefore keeps a
+breaker per app:
+
+- **It opens** when passes of two different runs of the app fail, with no
+  success between them. One run failing again and again is that run's own
+  backoff.
+- **While it is open**, the queue holds the waiting runs of the app's failing
+  tasks where they are in line. They take no slot, spend no
+  [rate limit](/docs/concepts/queues#rate-limits) start, and cost nothing per
+  run. A parked run of those tasks that wakes goes back in line instead of
+  getting a slot. Runs of other tasks on the same queue, whether this Worker
+  serves them, another app does, or the same app does and they work, keep
+  being admitted.
+- **One probe** goes through 15 seconds after it opens, then 60 seconds after
+  that, then every five minutes: the first held run in line, or a parked run
+  whose own retry asks first.
+- **It closes** when any run of a held task shows the app working: its pass
+  reaches a step, parks, or finishes. The held runs are then admitted as the
+  queue's concurrency allows, so the backlog resumes at the queue's pace
+  rather than all at once.
+
+The breaker covers every concurrency key of a queue: the app's health does not
+depend on the key, and a breaker per key would send a probe per tenant to the
+same dead app. It lives in the queue object's memory. If the object restarts,
+the queue behaves as one with no breaker until two runs fail again, a burst of
+about the queue's concurrency in passes; it never strands the held runs. A
+probe that is out for a whole lease (60 seconds by default) without failing is
+taken as served, and a breaker that hears of no failure for ten minutes
+closes, so a lost signal costs at most that burst.
+
+With concurrency keys and a deep backlog of a failing app, a run of another
+task that sits more than 256 held runs behind them in the same lane waits for
+the breaker to close, as it would behind a full lane.
 
 A pass the engine has replaced cannot write: its ticket is refused with `409`
 and the app stops. That is what keeps a frozen invocation that wakes up later
