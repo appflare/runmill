@@ -3118,6 +3118,14 @@ export function defineRunmill<Env = unknown>(
     #directDeleteTimer: ReturnType<typeof setTimeout> | undefined = undefined;
     #directDeleteResolve: (() => void) | undefined = undefined;
     #lastEnqueueAt = 0;
+    /**
+     * Items offered to `#admit` by this instance (one per item of
+     * `enqueueMany`), deduplicated ones included: a sign of traffic, not a
+     * count of stored items. A finish compares it with the count when its run
+     * was kicked, as a buffered delete only pays off when another enqueue is
+     * there to carry it.
+     */
+    #enqueues = 0;
     /** Earliest virtual time when a queue sweep (lost-dispatch, stale lease, parked, pv) is next due. */
     #queueSweepDueAt: number | undefined = undefined;
     /** Run ids currently queued or flushing in `#finishSettled` (deduplicates repeats, bounded by executing slots). */
@@ -9881,6 +9889,7 @@ export function defineRunmill<Env = unknown>(
     } {
       validateRunLabels(item.tags, item.concurrencyKey, item.idempotencyKey);
       this.#lastEnqueueAt = Date.now();
+      this.#enqueues += 1;
       const now = this.#now();
       // If buffered direct deletes would bring the default lane below limit,
       // flush them before `#startsAtOnce` checks slot capacity.
@@ -10130,6 +10139,7 @@ export function defineRunmill<Env = unknown>(
         }
       }
       const callerFinishes = !refreshIoCtx;
+      const enqueuesAtKick = this.#enqueues;
       // Compute start args once outside the retry callback when not resuming.
       const startPayload = resume
         ? undefined
@@ -10148,7 +10158,7 @@ export function defineRunmill<Env = unknown>(
           ? await stub.resume({ lease, chain: kicked, callerFinishes: true, callerIndexes })
           : await stub.start(startPayload!);
         const replyChain = flatRoot ? this.#chain : Math.max(this.#chain, kicked + 1);
-        await this.#finishSettled(runId, reply, replyChain, callerFinishes);
+        await this.#finishSettled(runId, reply, replyChain, callerFinishes, enqueuesAtKick);
       });
       this.ctx.waitUntil(
         kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
@@ -10866,7 +10876,8 @@ export function defineRunmill<Env = unknown>(
       runId: RunId,
       reply: { status?: RunStatus; indexWrite?: IndexWriteSpec; batchNotify?: BatchNotifySpec } | void,
       chain = 0,
-      direct = false
+      direct = false,
+      enqueuesAtKick?: number
     ): Promise<void> {
       const status = reply?.status;
       if (status !== "completed" && status !== "failed" && status !== "canceled") return;
@@ -10883,6 +10894,13 @@ export function defineRunmill<Env = unknown>(
           this.#defaultExecuting !== undefined &&
           this.#defaultExecuting < this.#concurrency() - 2 &&
           Date.now() - this.#lastEnqueueAt < scaledMs(DIRECT_DELETE_WINDOW_MS) &&
+          // Only when another enqueue has come in since this run was kicked:
+          // a run alone on its shard has nothing to piggyback on, and whether
+          // its finish fell inside the window or not was a race between its
+          // own enqueue and its own pass. Buffering it then cost a dispatch
+          // that the direct delete below skips, and left that dispatch's
+          // empty sweep state for the next enqueue to rebuild.
+          (enqueuesAtKick === undefined || this.#enqueues > enqueuesAtKick) &&
           this.#pendingDirectDeletes.length + 1 < DIRECT_DELETE_MAX
         ) {
           const now = this.#now();
