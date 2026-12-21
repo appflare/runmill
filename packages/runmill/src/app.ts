@@ -10,7 +10,7 @@
  * own variables name the deployment. Explicit values passed to `serve()` take
  * precedence.
  */
-import { HEADERS } from "@runmill/engine";
+import { HEADERS, unwatchedFetch, unwrapBinding } from "@runmill/engine";
 
 export interface AppConfig {
   /** Engine mount, e.g. `https://jobs.example.workers.dev/admin/runmill`. */
@@ -48,7 +48,10 @@ export const DEFAULT_APP_PATH = "/api/runmill";
  * app that talks to one.
  */
 export function resolveAppConfig(vars?: Record<string, unknown>): AppConfig | undefined {
-  const v = vars ?? processEnv();
+  // A task body's `ctx.env` is a watched view (see `watchEnv`); the engine
+  // is reached through what it stands for, so `RUNMILL_FETCH` is never a
+  // call outside the engine.
+  const v = unwrapBinding(vars) ?? processEnv();
   const url = str(v.RUNMILL_URL);
   if (!url) return undefined;
   const origin = str(v.RUNMILL_APP_ORIGIN) ?? (str(v.VERCEL_URL) ? `https://${v.VERCEL_URL}` : undefined);
@@ -68,7 +71,7 @@ export function resolveAppConfig(vars?: Record<string, unknown>): AppConfig | un
     fetch:
       typeof v.RUNMILL_FETCH === "function"
         ? (v.RUNMILL_FETCH as AppConfig["fetch"])
-        : (url, init) => fetch(url, init),
+        : (url, init) => unwatchedFetch(url, init),
   };
 }
 

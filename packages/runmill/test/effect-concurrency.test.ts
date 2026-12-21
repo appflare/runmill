@@ -15,6 +15,7 @@ import {
   fxConcurrent,
   fxDrift,
   fxHandoff,
+  fxOutside,
   fxParent,
   fxRace,
   fxBranchSleeps,
@@ -53,6 +54,43 @@ describe("runmill/effect concurrency", () => {
     expect(first).toBeDefined();
     expect(second).toBe(first);
   });
+
+  for (const mode of ["none", "in-step"] as const) {
+    it(`keeps the match by order with a Durable Object call ${mode === "none" ? "only in the layer's build" : "in a step"}`, async () => {
+      const engine = await createTestEngine();
+      const key = fresh();
+      const run = await engine.trigger(fxOutside.handle, { key, mode });
+      await engine.settle();
+      await engine.advance("1 minute");
+      await engine.settle();
+      expect(await run.result()).toBe("done");
+      const [first, second] = fx.of(key);
+      expect(first).toBeDefined();
+      expect(second).toBe(first);
+    });
+  }
+
+  const seenThrough = {
+    "current-run": "CurrentRun.env",
+    "awaited-later": "CurrentRun.env and awaited after Runmill work",
+    service: "a service built from Bindings",
+  } as const;
+  for (const mode of ["current-run", "awaited-later", "service"] as const) {
+    it(`sees a Durable Object call that answers at once, made through ${seenThrough[mode]} (#45)`, async () => {
+      const engine = await createTestEngine();
+      const key = fresh();
+      const run = await engine.trigger(fxOutside.handle, { key, mode });
+      await engine.settle();
+      await engine.advance("1 minute");
+      await engine.settle();
+      const snap = await run.refresh();
+      expect(snap!.status).toBe("failed");
+      expect(snap!.error?.name).toBe("EngineError");
+      expect(snap!.error?.message).toContain("awaited something outside a step");
+      expect(snap!.error?.message).toContain("it called env.RUNMILL.get().fetch outside a step");
+      expect(fx.of(key)).toHaveLength(1);
+    });
+  }
 
   for (const mode of ["default-scheduler", "timer"] as const) {
     it(`loses matching by order when fibers leave the microtask queue (${mode})`, async () => {

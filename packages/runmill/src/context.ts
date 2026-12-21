@@ -1,6 +1,13 @@
 /// <reference path="./types/node-async-hooks.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
-import { stepRecordTrigger, withoutEngineWork, type StepContext, type TaskContext } from "@runmill/engine";
+import {
+  outsideCallOf,
+  stepRecordTrigger,
+  watchFetch,
+  withoutEngineWork,
+  type StepContext,
+  type TaskContext,
+} from "@runmill/engine";
 
 /**
  * Worker bindings and `waitUntil` for task handles called inside
@@ -37,6 +44,24 @@ export function ambientContext(): AmbientContext | undefined {
  * explicit context argument.
  */
 const taskAls = new AsyncLocalStorage<TaskContext>();
+
+/**
+ * A `fetch` a task body calls outside a step is work outside the engine,
+ * which turns order matching off for the rest of the pass, and the engine
+ * sees it as the call is made rather than as time passing (see `outside.ts`
+ * in the engine). The task context of the calling code names the pass to
+ * tell: a run body's context has an `OutsideCall`, a step body's does not
+ * (see `withoutEngineWork`), and code outside any task, such as a request
+ * handler, has no context at all. Two passes running at once in this
+ * isolate each see only their own calls.
+ *
+ * Watched from when this module loads, so a library that captures `fetch`
+ * when it loads after the SDK captures the watched one.
+ */
+watchFetch(() => {
+  const ctx = taskAls.getStore();
+  return ctx === undefined ? undefined : outsideCallOf(ctx);
+});
 
 /**
  * Run a task body with `ctx` as its ambient context, and each of its step
