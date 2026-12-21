@@ -48,21 +48,23 @@ describe("the app breaker", () => {
     const b = opened();
     const gate = b.gate(DUE)!;
     // Another task, of this app or any other route, is never held.
-    expect(gate.holds("other")).toBe(false);
+    expect(gate.holds("other", "x")).toBe(false);
     // The probe is due: the first item read goes, the rest are held.
-    expect(gate.holds("t")).toBe(false);
-    expect(gate.holds("t")).toBe(true);
+    expect(gate.offering).toBe(true);
+    expect(gate.holds("t", "r5")).toBe(false);
+    expect(gate.holds("t", "r6")).toBe(true);
     // Before it is due, every item is held.
-    expect(opened().gate(DUE - 1)!.holds("t")).toBe(true);
+    expect(opened().gate(DUE - 1)!.offering).toBe(false);
+    expect(opened().gate(DUE - 1)!.holds("t", "r5")).toBe(true);
   });
 
   it("records the probe it let through, and holds everything while it is out", () => {
     const b = opened();
     const at = DUE;
-    b.gate(at)!.holds("t");
+    b.gate(at)!.holds("t", "r9");
     b.admitted([{ runId: "r9", taskId: "t" }], at);
     expect(b.state("a")?.probe).toBe("r9");
-    expect(b.gate(at + 1)!.holds("t")).toBe(true);
+    expect(b.gate(at + 1)!.holds("t", "r5")).toBe(true);
     expect(b.mayResume("t", "r5", at + 1)).toBe(false);
     // The probe asking again for its own slot is let in.
     expect(b.mayResume("t", "r9", at + 1)).toBe(true);
@@ -135,5 +137,47 @@ describe("the app breaker", () => {
     full.failed("late", "tl", "r", 1);
     expect(full.size).toBe(BREAKER_APPS_MAX);
     expect(full.state("late")).toBeDefined();
+  });
+
+  it("gives the next probe to another run than one whose probe failed, while there is one", () => {
+    // Review B1: the failed probe is back in line, oldest, before the next
+    // probe; it must not take that one too.
+    const b = opened();
+    expect(b.mayResume("t", "poison", DUE)).toBe(true);
+    b.failed("a", "t", "poison", DUE + 5);
+    const next = DUE + 5 + BREAKER_STEPS_MS[1];
+    const gate = b.gate(next)!;
+    expect(gate.offering).toBe(true);
+    expect(gate.holds("t", "poison")).toBe(true);
+    expect(gate.holds("t", "healthy")).toBe(false);
+    // A waking run is turned away the same way.
+    expect(b.mayResume("t", "poison", next)).toBe(false);
+    expect(b.mayResume("t", "healthy", next)).toBe(true);
+  });
+
+  it("lets a run that failed a probe take one again once a whole step passes with nobody else", () => {
+    const b = opened();
+    b.mayResume("t", "poison", DUE);
+    b.failed("a", "t", "poison", DUE + 5);
+    const due = DUE + 5 + BREAKER_STEPS_MS[1];
+    expect(b.mayResume("t", "poison", due)).toBe(false);
+    // The queue wakes when the step is over, and the run may go then.
+    expect(b.nextWake(due, LEASE)).toBe(due + BREAKER_STEPS_MS[1]);
+    expect(b.expire(due + BREAKER_STEPS_MS[1] - 1, LEASE)).toBe(false);
+    expect(b.mayResume("t", "poison", due + BREAKER_STEPS_MS[1] - 1)).toBe(false);
+    b.expire(due + BREAKER_STEPS_MS[1], LEASE);
+    expect(b.mayResume("t", "poison", due + BREAKER_STEPS_MS[1])).toBe(true);
+  });
+
+  it("moves its generation on whenever a held task is let go", () => {
+    const b = opened();
+    const g = b.generation;
+    b.failed("a", "t2", "r3", 20);
+    expect(b.generation).toBe(g);
+    // `t2` moves to app `b`: its items are no longer held.
+    b.failed("b", "t2", "r4", 30);
+    expect(b.generation).toBe(g + 1);
+    b.succeeded("t");
+    expect(b.generation).toBe(g + 2);
   });
 });

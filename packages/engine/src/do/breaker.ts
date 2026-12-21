@@ -28,6 +28,14 @@
  *   due, `BREAKER_STEPS_MS` after the breaker opened (15 s, 60 s, then every
  *   5 min): the first one in admission order, or a parked run whose own retry
  *   asks first. A probe that fails climbs the ladder.
+ * - **Rotation.** A run that failed a probe is passed over for the next ones
+ *   while another held run is there to take them. Otherwise a run whose
+ *   payload breaks the app would take every probe (it is the oldest held
+ *   item, and its own backoff never outlasts a step), each failure would keep
+ *   the breaker from failing open, and a working app's other runs would wait
+ *   for as long as that one run failed. The runs passed over are a small set
+ *   (`BREAKER_FAILED_PROBES_MAX`); it starts over when it fills, and when a
+ *   probe has been due for a whole step with nobody else to take it.
  * - **Closing.** Any run of a held task that shows the app working: its pass
  *   reached a step (the run says so with `renew`), it parked from a pass that
  *   ran (`release` without a failure), or it finished. Every held item is
@@ -48,7 +56,16 @@
  * One breaker covers every lane of the shard. An app's health does not depend
  * on the concurrency key, and a breaker per lane would let a queue keyed by
  * tenant send each tenant's `concurrency` passes and its own probe to the
- * same dead app.
+ * same dead app. A queue with `shards: N` has N shards, so N breakers per app,
+ * each opening on its own failures and sending its own probe each step.
+ *
+ * How much reaches the app before a breaker opens: every slot that starts a
+ * pass before the second failure lands. That is about `concurrency` passes
+ * on a queue without keys, but up to `lanes × concurrency` on a keyed queue,
+ * where every lane has its own slots. The same burst follows a reset, an
+ * eviction, and a close that was not earned (the quiet close, a probe out a
+ * lease). It is not bounded further: the breaker cannot hold what it has not
+ * seen fail.
  *
  * Times here are the shard's virtual time (`#now`), as the queue's other
  * clocks are.
@@ -67,11 +84,16 @@ export const BREAKER_QUIET_MS = 600_000;
 export const BREAKER_APPS_MAX = 64;
 /** Tasks one breaker holds. */
 export const BREAKER_TASKS_MAX = 64;
+/** Runs one breaker remembers as having failed a probe (see "Rotation" above). */
+export const BREAKER_FAILED_PROBES_MAX = 16;
 /**
- * Held items one lane read passes over at most, past the items it can take.
+ * Held items one lane read passes over at most, past the items it can take,
+ * in any lane: a concurrency key's, and the shared lane of items with no key.
  * An item of another task further behind them than this waits for the
- * breaker to close, as it would behind a full lane; the read stays bounded
- * however deep the held backlog is.
+ * breaker to close, however long the app stays down; the read stays bounded
+ * however deep the held backlog is. A lane whose read admits nothing is not
+ * read again until something could change that (`HeldLanes` in
+ * `admission.ts`).
  */
 export const BREAKER_SKIP_ROWS = 256;
 
@@ -87,21 +109,30 @@ interface Breaker {
   /** When the next probe may go, while open and no probe is out. */
   probeAt: number;
   probe: { runId: string; at: number } | undefined;
+  /** Runs whose probe failed, passed over for the next probe while another run is there. */
+  failedProbes: Set<string>;
 }
 
 /**
  * What admission asks for each waiting item it reads: whether to pass over
  * it. The first item of an app whose probe is due is let through, once per
- * gate; `AppBreakers.admitted` then records it as the probe if it was taken.
+ * gate, unless its run failed a probe already; `AppBreakers.admitted` then
+ * records it as the probe if it was taken.
  */
 export interface AdmissionGate {
-  holds(taskId: string): boolean;
+  holds(taskId: string, runId: string): boolean;
+  /**
+   * Whether a probe is due and none is out, so some held item may be let
+   * through: a lane known to admit nothing may hold it, and is read again.
+   */
+  readonly offering: boolean;
 }
 
 export class AppBreakers {
   #apps = new Map<string, Breaker>();
   #tasks = new Map<string, Breaker>();
   #open = 0;
+  #generation = 0;
 
   /** Apps tracked, open or counting. */
   get size(): number {
@@ -115,6 +146,22 @@ export class AppBreakers {
 
   get anyOpen(): boolean {
     return this.#open > 0;
+  }
+
+  /**
+   * Moves on whenever a held task stops being held (a breaker closes, a task
+   * moves to another app), so a reader that remembered which waiting items
+   * admission passes over knows to forget it.
+   */
+  get generation(): number {
+    return this.#generation;
+  }
+
+  /** Runs remembered across breakers as having failed a probe, for the gauge. */
+  get failedProbeCount(): number {
+    let n = 0;
+    for (const b of this.#apps.values()) n += b.failedProbes.size;
+    return n;
   }
 
   /** Whether an open breaker holds this task. */
@@ -137,7 +184,17 @@ export class AppBreakers {
     let b = this.#apps.get(app);
     if (!b) {
       if (this.#apps.size >= BREAKER_APPS_MAX && !this.#evictClosed()) return undefined;
-      b = { app, tasks: new Set(), open: false, lastRun: undefined, lastFailureAt: now, step: 0, probeAt: 0, probe: undefined };
+      b = {
+        app,
+        tasks: new Set(),
+        open: false,
+        lastRun: undefined,
+        lastFailureAt: now,
+        step: 0,
+        probeAt: 0,
+        probe: undefined,
+        failedProbes: new Set(),
+      };
       this.#apps.set(app, b);
     }
     const had = this.#tasks.get(taskId);
@@ -154,6 +211,8 @@ export class AppBreakers {
         b.step = Math.min(b.step + 1, TOP_STEP);
         b.probe = undefined;
         b.probeAt = now + scaledMs(BREAKER_STEPS_MS[b.step]!);
+        if (b.failedProbes.size >= BREAKER_FAILED_PROBES_MAX) b.failedProbes.clear();
+        b.failedProbes.add(runId);
       }
       b.lastFailureAt = now;
       return undefined;
@@ -194,7 +253,9 @@ export class AppBreakers {
   /**
    * Close what has failed open: a probe out for `probeTimeoutMs` with no
    * failure, and a breaker quiet for `BREAKER_QUIET_MS`. Forget counting
-   * breakers whose last failure is too old to open anything. Returns whether
+   * breakers whose last failure is too old to open anything. Let the runs
+   * that failed probes take one again once a probe has been due a whole step
+   * without going (nobody else was there to take it). Returns whether
    * anything closed.
    */
   expire(now: number, probeTimeoutMs: number): boolean {
@@ -206,6 +267,8 @@ export class AppBreakers {
         if (probeDone || now - b.lastFailureAt >= scaledMs(BREAKER_QUIET_MS)) {
           this.#remove(b);
           closed = true;
+        } else if (b.failedProbes.size > 0 && b.probe === undefined && now >= this.#rotationEnds(b)) {
+          b.failedProbes.clear();
         }
       } else if (now - b.lastFailureAt > scaledMs(BREAKER_OPEN_WINDOW_MS)) {
         this.#remove(b);
@@ -218,11 +281,14 @@ export class AppBreakers {
   gate(now: number): AdmissionGate | undefined {
     if (this.#open === 0) return undefined;
     const offered = new Set<Breaker>();
+    let offering = false;
+    for (const b of this.#apps.values()) if (b.open && b.probe === undefined && b.probeAt <= now) offering = true;
     return {
-      holds: (taskId) => {
+      offering,
+      holds: (taskId, runId) => {
         const b = this.#tasks.get(taskId);
         if (!b || !b.open) return false;
-        if (b.probe === undefined && b.probeAt <= now && !offered.has(b)) {
+        if (b.probe === undefined && b.probeAt <= now && !offered.has(b) && !b.failedProbes.has(runId)) {
           offered.add(b);
           return false;
         }
@@ -248,7 +314,7 @@ export class AppBreakers {
   mayResume(taskId: string, runId: string, now: number): boolean {
     const b = this.#tasks.get(taskId);
     if (!b || !b.open) return true;
-    if (b.probe === undefined && b.probeAt <= now) {
+    if (b.probe === undefined && b.probeAt <= now && !b.failedProbes.has(runId)) {
       b.probe = { runId, at: now };
       return true;
     }
@@ -257,9 +323,10 @@ export class AppBreakers {
 
   /**
    * When the shard next has to look: a probe coming due, a probe timing out,
-   * a quiet breaker closing. A probe already due is not a wake: admission
-   * just offered it, and whatever kept it out (a full lane, a spent rate
-   * window, a pause) brings its own dispatch.
+   * a quiet breaker closing, the runs that failed probes taking one again. A
+   * probe already due is not a wake: admission just offered it, and whatever
+   * kept it out (a full lane, a spent rate window, a pause) brings its own
+   * dispatch.
    */
   nextWake(now: number, probeTimeoutMs: number): number | undefined {
     let at: number | undefined;
@@ -269,19 +336,31 @@ export class AppBreakers {
     for (const b of this.#apps.values()) {
       if (!b.open) continue;
       if (b.probe !== undefined) take(b.probe.at + probeTimeoutMs);
-      else take(b.probeAt);
+      else {
+        take(b.probeAt);
+        if (b.failedProbes.size > 0) take(this.#rotationEnds(b));
+      }
       take(b.lastFailureAt + scaledMs(BREAKER_QUIET_MS));
     }
     return at;
   }
 
+  /** When a due probe nobody else took may go to a run that failed one: a step after it came due. */
+  #rotationEnds(b: Breaker): number {
+    return b.probeAt + scaledMs(BREAKER_STEPS_MS[b.step]!);
+  }
+
   #remove(b: Breaker): void {
-    if (b.open) this.#open--;
+    if (b.open) {
+      this.#open--;
+      this.#generation++;
+    }
     for (const t of b.tasks) if (this.#tasks.get(t) === b) this.#tasks.delete(t);
     this.#apps.delete(b.app);
   }
 
   #dropTask(b: Breaker, taskId: string): void {
+    if (b.open) this.#generation++;
     b.tasks.delete(taskId);
     this.#tasks.delete(taskId);
     if (b.tasks.size === 0) this.#remove(b);

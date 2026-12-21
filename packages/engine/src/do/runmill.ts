@@ -56,6 +56,7 @@ import {
   laneOf,
   waitingWake,
   type Lane,
+  HeldLanes,
 } from "./admission";
 import { itemKeys, itemKeysText, nextSeq } from "./queue-shape";
 import { AppBreakers } from "./breaker";
@@ -3130,6 +3131,12 @@ export function defineRunmill<Env = unknown>(
      * then admits as a queue with no breaker does until two runs fail again.
      */
     #breakers = new AppBreakers();
+    /**
+     * Lanes admission found to admit nothing while a breaker is open, so it
+     * skips them (see `HeldLanes`). In memory, like the breakers; forgotten
+     * when none is open.
+     */
+    #heldLanes = new HeldLanes();
     /**
      * Real time this instance was made. A dispatch leased before it was sent
      * by an earlier instance, which a reset may have cut off before the call
@@ -10222,6 +10229,8 @@ export function defineRunmill<Env = unknown>(
         // frees them all (see `itemKeys`).
         existed = inserted.rowsWritten === 0;
         if (!direct && !existed) this.#bumpPendingCount(1);
+        // A lane admission skipped as all held has something to admit now.
+        if (!direct && !existed && !this.#breakers.covers(item.taskId)) this.#heldLanes.drop(item.concurrencyKey);
         // A keyed item is something the lane check reads (see `#laneCheckEmpty`).
         if (item.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
         if (existed && keys.length > 0) this.#addItemKeys(runId, keys);
@@ -10289,6 +10298,11 @@ export function defineRunmill<Env = unknown>(
      * dispatch admits as it always did. So does a call too deep in its chain
      * to start a run (see `DISPATCH_CHAIN_MAX`).
      *
+     * Items a breaker holds are due but the dispatch passes over them, so
+     * they do not count as something else due when every one of them is in a
+     * lane admission knows admits nothing (`#onlyHeldDue`). An item of a
+     * held task is never started this way: it waits in line for its probe.
+     *
      * The saving is the waiting item's index entries and a second write of
      * the item: a run on a quiet queue is written once, already executing.
      */
@@ -10319,7 +10333,7 @@ export function defineRunmill<Env = unknown>(
       if (this.#paused()) return false;
       if (this.#pendingVersionCheckDue(now)) return false;
       if (this.#laneCheckDue()) return false;
-      if (anyDue(this.#sql, now)) return false;
+      if (anyDue(this.#sql, now) && !this.#onlyHeldDue(now)) return false;
       const wanted = new Map<string, { lane: Lane; n: number }>();
       for (const { lane } of items) {
         const key = laneKey(lane);
@@ -10333,6 +10347,27 @@ export function defineRunmill<Env = unknown>(
       }
       const rate = this.#rateLimit();
       return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
+    }
+
+    /**
+     * Whether every due waiting item is one admission would pass over, in a
+     * lane it knows admits nothing (see `HeldLanes`), so an enqueue of a task
+     * no breaker holds can start at once as it would on a queue with nothing
+     * due. Not while a probe is due: the dispatch may let one of them through.
+     */
+    #onlyHeldDue(now: number): boolean {
+      if (!this.#breakers.anyOpen || this.#heldLanes.size === 0) return false;
+      this.#expireBreakers(now);
+      const gate = this.#breakers.gate(now);
+      if (gate === undefined || gate.offering) return false;
+      this.#refreshHeldLanes(now);
+      const limit = this.#concurrency();
+      return this.#heldLanes.coversDue(this.#sql, now, () => this.#defaultLaneExecuting(limit));
+    }
+
+    /** Bring `#heldLanes` up to now (see `HeldLanes.refresh`). */
+    #refreshHeldLanes(now: number): void {
+      this.#heldLanes.refresh(this.#sql, now, this.#breakers.generation, (taskId) => this.#breakers.covers(taskId));
     }
 
     /**
@@ -10548,7 +10583,7 @@ export function defineRunmill<Env = unknown>(
         return lease;
       }
       // Keep the original score so a resumed run retains its queue position.
-      this.#setPending(runId);
+      this.#setPending(runId, concurrencyKey, String(raw.task_id));
       if (state === "parked") this.#bumpPendingCount(1);
       return false;
     }
@@ -10634,6 +10669,10 @@ export function defineRunmill<Env = unknown>(
           if (!appFailure.again) this.#breakerVerdict(runId, { failed: appFailure.app }, String(raw.task_id));
         } else if (!pendingVersion) {
           this.#breakerVerdict(runId, "succeeded", String(raw.task_id));
+        } else if (this.#breakers.anyOpen) {
+          // A probe that found its task missing says nothing of the app; the
+          // next probe may go.
+          this.#breakers.forget(runId);
         }
       }
       await this.#dispatch(chain);
@@ -10730,6 +10769,8 @@ export function defineRunmill<Env = unknown>(
         ...taskIds
       );
       this.#bumpPendingCount(n);
+      // Items back in line in any lane: what admission knew about held lanes goes.
+      this.#heldLanes.clear();
       this.#noteRequeued(moved, this.#now());
       this.#settlePendingVersionLadder();
       return n;
@@ -11138,6 +11179,9 @@ export function defineRunmill<Env = unknown>(
     ): Promise<void> {
       const status = reply?.status;
       if (status !== "completed" && status !== "failed" && status !== "canceled") return;
+      // A probe whose start found its run already settled (canceled before
+      // it began, say) ran no pass: the next probe may go.
+      if (this.#breakers.anyOpen) this.#breakers.forget(runId);
       if (reply?.indexWrite === undefined && reply?.batchNotify === undefined) {
         if (!direct) {
           if (this.#sql.exec(`SELECT 1 FROM queue_item WHERE run_id = ?`, runId).toArray().length === 0) return;
@@ -11877,13 +11921,17 @@ export function defineRunmill<Env = unknown>(
      * lost-dispatch scan a single read, however long it lives. A run that is
      * denied and waits in line is acknowledged here, and its admission
      * clears that again: the resume admission sends is a dispatch of its own.
+     *
+     * A lane admission skipped as all held (see `HeldLanes`) is read again
+     * once a run of a task no breaker holds is back in it.
      */
-    #setPending(runId: RunId): void {
+    #setPending(runId: RunId, lane: Lane, taskId: string): void {
       this.#sql.exec(
         `UPDATE queue_item SET state = 'pending', resume_at = NULL, pending_version = NULL, dispatch_ack = 1
            WHERE run_id = ? AND state <> 'executing'`,
         runId
       );
+      if (!this.#breakers.covers(taskId)) this.#heldLanes.drop(lane);
     }
 
     /**
@@ -12063,6 +12111,8 @@ export function defineRunmill<Env = unknown>(
       // recorded once the caller takes it (`take`).
       this.#expireBreakers(now);
       const gate = this.#breakers.gate(now);
+      if (gate === undefined) this.#heldLanes.clear();
+      else this.#refreshHeldLanes(now);
       const rows = admitDueWithRows(this.#sql, now, {
         limit,
         budget,
@@ -12072,7 +12122,9 @@ export function defineRunmill<Env = unknown>(
           this.#defaultReadFull = true;
         },
         gate,
+        held: this.#heldLanes,
       });
+      if (gate !== undefined) this.#gauge("heldLanes", this.#heldLanes.size);
       if (gate !== undefined && take) {
         this.#breakers.admitted(
           rows.map((r) => ({ runId: r.runId, taskId: String(r.raw.task_id) })),
@@ -12092,6 +12144,7 @@ export function defineRunmill<Env = unknown>(
     #gaugeBreakers(): void {
       this.#gauge("breakers", this.#breakers.size);
       this.#gauge("breakerTasks", this.#breakers.taskCount);
+      this.#gauge("breakerFailedProbes", this.#breakers.failedProbeCount);
     }
 
     /**

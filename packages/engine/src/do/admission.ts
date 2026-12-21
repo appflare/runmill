@@ -43,7 +43,13 @@
  * While an app's breaker is open (see `breaker.ts`), a lane's read passes
  * over the waiting items of the tasks it holds, where they stand, and reads
  * at most `BREAKER_SKIP_ROWS` of them past what it takes. They spend no rate
- * token and take no room, so the lane's other items go ahead of them. With no
+ * token and take no room, so the lane's other items go ahead of them. A lane
+ * whose read admitted nothing for that reason is remembered (`HeldLanes`)
+ * and not read again until something could change that, so an outage costs
+ * a dispatch a row per lane record, not a read of every held lane. With a
+ * rate budget, the lanes are walked in order of their record's head until
+ * as many lanes with something admissible have been found as the budget and
+ * no lane not yet read could come before them (see `admitDue`). With no
  * breaker open the reads are the ones above, row for row.
  *
  * Among equal scores a never-dispatched item comes first, then earlier
@@ -163,6 +169,8 @@ const LANE_HEADS = {
 interface RoomyLane {
   lane: Lane;
   executing: number;
+  /** The head the lane's record holds: its lowest waiting score (resumable, for a resumable read). */
+  head: number;
 }
 
 /**
@@ -188,13 +196,13 @@ function roomyLanes(
     const vals = Array.from({ length: limit }, (_, i) => i).join(", ");
     const rows = sql
       .exec(
-        `SELECT lane, executing FROM queue_lane INDEXED BY ${index}
+        `SELECT lane, executing, ${head} AS h FROM queue_lane INDEXED BY ${index}
            WHERE ${head} IS NOT NULL AND executing IN (${vals}) AND ${head} <= ? AND lane <> ''`,
         now
       )
       .toArray();
     const out: RoomyLane[] = [];
-    for (const r of rows) out.push({ lane: laneOfKey(r.lane), executing: Number(r.executing) });
+    for (const r of rows) out.push({ lane: laneOfKey(r.lane), executing: Number(r.executing), head: Number(r.h) });
     return out;
   }
   const counts = sql
@@ -229,7 +237,7 @@ function roomyLanes(
       const ties = sql.exec(`${range} AND ${head} = ?`, executing, last.h).toArray();
       rows = rows.concat(ties.filter((r) => !seen.has(String(r.lane))));
     }
-    for (const r of rows) out.push({ lane: laneOfKey(r.lane), executing });
+    for (const r of rows) out.push({ lane: laneOfKey(r.lane), executing, head: Number(r.h) });
   }
   return out;
 }
@@ -304,6 +312,7 @@ class DueLane {
   #taken = 0;
   #last: DueItem | undefined;
   #resumable: boolean;
+  #allHeld = false;
 
   constructor(
     private readonly sql: SqlStorage,
@@ -325,6 +334,16 @@ class DueLane {
     this.#last = this.#items![this.#at];
     this.#at++;
     this.#taken++;
+  }
+
+  /**
+   * Whether the lane's first read, of every waiting item, found due items
+   * and let none of them through the gate: the lane admits nothing until a
+   * waiting item of a task not held joins it, it comes due, its room
+   * changes, or a held task is let go (see `HeldLanes`).
+   */
+  get allHeld(): boolean {
+    return this.#allHeld;
   }
 
   resumableOnly(): void {
@@ -372,8 +391,9 @@ class DueLane {
     const out: DueItem[] = [];
     for (const r of later) {
       if (out.length >= want) break;
-      if (!this.gate.holds(String(r.raw.task_id))) out.push(r);
+      if (!this.gate.holds(String(r.raw.task_id), r.runId)) out.push(r);
     }
+    if (after === undefined && !this.#resumable && rows.length > 0 && out.length === 0) this.#allHeld = true;
     return out;
   }
 }
@@ -413,6 +433,7 @@ export function admitDue(
     keyedEmpty?: boolean;
     onDefaultFullDue?: () => void;
     gate?: AdmissionGate;
+    held?: HeldLanes;
   }
 ): Array<{ runId: RunId; fresh: boolean }> {
   return admitDueWithRows(sql, now, args).map(({ runId, fresh }) => ({ runId, fresh }));
@@ -429,9 +450,22 @@ export function admitDueWithRows(
     onDefaultFullDue?: () => void;
     /** Items to pass over, of apps whose breaker is open (see `breaker.ts`). */
     gate?: AdmissionGate;
+    /**
+     * Lanes known to admit nothing under `gate`, skipped and added to. The
+     * caller keeps it valid (see `HeldLanes`). Not skipped while the gate is
+     * offering a probe: one of them may hold it.
+     */
+    held?: HeldLanes;
   }
 ): Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> {
   const { limit, budget, gate } = args;
+  const held = gate === undefined ? undefined : args.held;
+  held?.useLimit(limit);
+  const skipHeld = held !== undefined && gate !== undefined && !gate.offering && held.size > 0;
+  const skips = (lane: Lane, executing: number) => skipHeld && held!.skips(lane, executing);
+  const noteHeld = (due: DueLane, executing: number) => {
+    if (held !== undefined && due.allHeld) held.note(due.lane, executing);
+  };
   // Fast path when the shard is known to hold no keyed lanes: only the
   // default lane can admit, so check its room first and read its due items
   // directly in one query instead of querying `anyDue` + `roomyLanes` +
@@ -443,12 +477,14 @@ export function admitDueWithRows(
       if (dueHead(sql, now, undefined, budget === 0) !== undefined) args.onDefaultFullDue?.();
       return [];
     }
+    if (skips(undefined, running)) return [];
     const lane = new DueLane(sql, now, undefined, room, budget === 0, gate);
     const admitted: Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> = [];
     let spent = 0;
     for (;;) {
       if (spent >= budget) lane.resumableOnly();
       const item = lane.peek();
+      if (admitted.length === 0) noteHeld(lane, running);
       if (item === undefined) return admitted;
       admitted.push({ runId: item.runId, fresh: item.fresh, raw: item.raw });
       if (item.fresh) spent++;
@@ -459,14 +495,29 @@ export function admitDueWithRows(
   // one seek here.
   if (!anyDue(sql, now)) return [];
   let found: RoomyLane[];
+  /** With a rate budget and a gate: lanes walked in head order after `found`, as far as they can matter. */
+  let walk: { lanes: RoomyLane[]; enough: number } | undefined;
   if (budget === 0) found = roomyLanes(sql, now, limit, true);
   else if (budget === Number.POSITIVE_INFINITY) found = roomyLanes(sql, now, limit, false);
   else {
     const resumable = roomyLanes(sql, now, limit, true);
     const keys = new Set(resumable.map((l) => laneKey(l.lane)));
-    found = resumable.concat(
-      roomyLanes(sql, now, limit, false, budget + resumable.length).filter((l) => !keys.has(laneKey(l.lane)))
-    );
+    if (gate === undefined) {
+      found = resumable.concat(
+        roomyLanes(sql, now, limit, false, budget + resumable.length).filter((l) => !keys.has(laneKey(l.lane)))
+      );
+    } else {
+      // A lane's record head may be an item the gate holds, so the first
+      // lanes by record head are not the first by what they can admit. All
+      // of them are found (a row each) and walked below instead.
+      found = resumable;
+      walk = {
+        lanes: roomyLanes(sql, now, limit, false)
+          .filter((l) => !keys.has(laneKey(l.lane)) && !skips(l.lane, l.executing))
+          .sort((a, b) => a.head - b.head),
+        enough: budget + resumable.length,
+      };
+    }
   }
   // The default lane is one more lane to consider whatever the budget: a lane
   // read that admits nothing changes nothing (see above). Check room first so
@@ -475,23 +526,45 @@ export function admitDueWithRows(
   const candidates: Array<{ due: DueLane; head: Position }> = [];
   const defaultRunning = Math.min(args.defaultExecuting(), limit);
   if (defaultRunning < limit) {
-    const due = new DueLane(sql, now, undefined, limit - defaultRunning, budget === 0, gate);
-    const head = due.peek();
-    if (head !== undefined) {
-      executing.set(undefined, defaultRunning);
-      candidates.push({ due, head });
+    if (!skips(undefined, defaultRunning)) {
+      const due = new DueLane(sql, now, undefined, limit - defaultRunning, budget === 0, gate);
+      const head = due.peek();
+      noteHeld(due, defaultRunning);
+      if (head !== undefined) {
+        executing.set(undefined, defaultRunning);
+        candidates.push({ due, head });
+      }
     }
   } else if (dueHead(sql, now, undefined, budget === 0) !== undefined) {
     args.onDefaultFullDue?.();
   }
   // Read each roomy keyed lane once via DueLane and use its first item as the
   // sort head, eliminating the redundant `dueHead` query per lane.
-  for (const l of found) {
+  const readLane = (l: RoomyLane): Position | undefined => {
     const due = new DueLane(sql, now, l.lane, limit - l.executing, budget === 0, gate);
     const head = due.peek();
+    noteHeld(due, l.executing);
     if (head !== undefined) {
       executing.set(l.lane, l.executing);
       candidates.push({ due, head });
+    }
+    return head;
+  };
+  for (const l of found) if (!skips(l.lane, l.executing)) readLane(l);
+  if (walk !== undefined) {
+    // The first `enough` lanes in admission order are the ones that can
+    // spend a token (see above). A lane's first admissible item is never
+    // before its record's head, so once `enough` lanes have been found and
+    // the next record's head is past the latest of the first `enough` found,
+    // no lane left could be among them. Ties on score are read.
+    const heads: number[] = [];
+    for (const l of walk.lanes) {
+      if (heads.length >= walk.enough && l.head > heads[walk.enough - 1]!) break;
+      const head = readLane(l);
+      if (head === undefined) continue;
+      let at = heads.length;
+      while (at > 0 && heads[at - 1]! > head.score) at--;
+      heads.splice(at, 0, head.score);
     }
   }
   if (candidates.length > 1) {
@@ -520,6 +593,112 @@ export function admitDueWithRows(
       progressed = true;
     }
     if (!progressed) return admitted;
+  }
+}
+
+/**
+ * Lanes whose read admitted nothing because every due item in it is one a
+ * breaker holds (or past `BREAKER_SKIP_ROWS` of them), with the executing
+ * count the lane had then. `admitDue` skips them, so while an app is held a
+ * dispatch reads a row per lane record and the lanes that can admit, not
+ * every held lane up to `room + BREAKER_SKIP_ROWS` rows each.
+ *
+ * Held in a shard's memory, so a reset forgets it and the next dispatch reads
+ * every lane once. What it says stays true until one of these, each of which
+ * forgets the lane or all of them:
+ * - its room moves, and with it how far its read reaches: its executing
+ *   count is checked against the record's on every use, and a new
+ *   concurrency limit forgets every lane;
+ * - a waiting item of a task no breaker holds joins it: the shard calls
+ *   `drop` where it writes one (an enqueue, a run put back in line) and
+ *   `clear` for a bulk move (`pending-version` items put back);
+ * - such an item comes due: `refresh` reads the items that came due since
+ *   the last look;
+ * - a held task is let go (a breaker closes, a task moves app): `refresh`
+ *   sees the breakers' `generation` move.
+ * A probe that is due is not one of these: the lanes are read anyway while
+ * the gate offers one (see `AdmissionGate.offering`).
+ */
+export class HeldLanes {
+  #lanes = new Map<string, number>();
+  #at = Number.NEGATIVE_INFINITY;
+  #generation = -1;
+  #limit = 0;
+
+  get size(): number {
+    return this.#lanes.size;
+  }
+
+  skips(lane: Lane, executing: number): boolean {
+    return this.#lanes.get(laneKey(lane)) === executing;
+  }
+
+  note(lane: Lane, executing: number): void {
+    this.#lanes.set(laneKey(lane), executing);
+  }
+
+  /** The concurrency limit admission reads under: a new one forgets every lane. */
+  useLimit(limit: number): void {
+    if (limit === this.#limit) return;
+    this.#limit = limit;
+    this.#lanes.clear();
+  }
+
+  drop(lane: Lane): void {
+    if (this.#lanes.size > 0) this.#lanes.delete(laneKey(lane));
+  }
+
+  clear(): void {
+    this.#lanes.clear();
+  }
+
+  /**
+   * Bring it up to `now`: forget everything if a held task was let go since
+   * the last look (`generation`), and forget the lanes where an item of a
+   * task not held (`held` says false) came due. Reads the items that came
+   * due since the last look, each once: a seek on `queue_item_due` and one on
+   * the default lane when none did.
+   */
+  refresh(sql: SqlStorage, now: number, generation: number, held: (taskId: string) => boolean): void {
+    if (generation !== this.#generation) {
+      this.#generation = generation;
+      this.#lanes.clear();
+    }
+    const since = this.#at;
+    this.#at = now;
+    if (this.#lanes.size === 0 || !(since < now)) return;
+    const rows = sql
+      .exec(
+        `SELECT concurrency_key, task_id FROM ${KEYED_WAITING} AND score > ?1 AND score <= ?2
+         UNION ALL
+         SELECT concurrency_key, task_id FROM ${DEFAULT_WAITING} AND score > ?1 AND score <= ?2`,
+        since,
+        now
+      )
+      .toArray();
+    for (const r of rows) if (!held(String(r.task_id))) this.#lanes.delete(laneKey(laneOf(r.concurrency_key)));
+  }
+
+  /**
+   * Whether every waiting item due at `now` is in a lane known to admit
+   * nothing, at the executing count it has: then a run enqueued into any
+   * lane competes with nothing admission would take, which is what the
+   * enqueue decision asks (see `#allStartAtOnce` in `runmill.ts`). A row per
+   * keyed lane with a due head and a seek on the default lane.
+   */
+  coversDue(sql: SqlStorage, now: number, defaultExecuting: () => number): boolean {
+    if (this.#lanes.size === 0) return false;
+    if (dueHead(sql, now, undefined, false) !== undefined && !this.skips(undefined, defaultExecuting())) return false;
+    for (const r of sql
+      .exec(
+        `SELECT lane, executing FROM queue_lane INDEXED BY ${LANE_HEADS.all[0]}
+           WHERE head IS NOT NULL AND head <= ? AND lane <> ''`,
+        now
+      )
+      .toArray()) {
+      if (this.#lanes.get(String(r.lane)) !== Number(r.executing)) return false;
+    }
+    return true;
   }
 }
 

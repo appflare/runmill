@@ -13,7 +13,16 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { admitDue, countDefaultExecuting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "../src/do/admission";
+import {
+  admitDue,
+  countDefaultExecuting,
+  HeldLanes,
+  laneExecuting,
+  laneOf,
+  repairLanes,
+  waitingWake,
+  type Lane,
+} from "../src/do/admission";
 import { createLayout } from "../src/do/layout";
 import type { RunId } from "../src/index";
 import { expectLanesInStep, recomputeAllLanes, recomputeLanes, storedLanes } from "./lanes";
@@ -42,19 +51,22 @@ function referenceAdmit(
   now: number,
   limit: number,
   budget: number,
-  executingIn: Map<Lane, number>
+  executingIn: Map<Lane, number>,
+  heldTasks: ReadonlySet<string> = new Set()
 ): Array<{ runId: RunId; fresh: boolean }> {
   const executing = new Map(executingIn);
   const waiting = new Map<Lane, Array<{ runId: RunId; fresh: boolean }>>();
   for (const raw of sql
     .exec(
-      `SELECT run_id, concurrency_key, started, metered FROM queue_item
+      `SELECT run_id, task_id, concurrency_key, started, metered FROM queue_item
          WHERE state = 'pending' AND score <= ?${budget === 0 ? " AND started = 1 AND metered IS NULL" : ""}
        ORDER BY score ASC, dispatch_ack, leased_at, seq`,
       now
     )
     .toArray()) {
     const r = raw as Record<string, unknown>;
+    // An item a breaker holds is passed over where it stands.
+    if (heldTasks.has(String(r.task_id))) continue;
     const lane = laneOf(r.concurrency_key);
     let items = waiting.get(lane);
     if (!items) waiting.set(lane, (items = []));
@@ -205,6 +217,109 @@ describe("admission against the reference implementation", () => {
     // The cases exercised admission, not just empty queues.
     expect((outcome as { admitted: number }).admitted).toBeGreaterThan(400);
     expect((outcome as { noneDue: number }).noneDue).toBeGreaterThan(0);
+  });
+});
+
+describe("admission with a breaker holding some tasks", () => {
+  it("admits what the reference admits with those tasks' items left out, and again from the lanes it learned hold nothing", async () => {
+    // Review B2: with a rate budget, the lanes read used to be the first by
+    // record head, which held items fill. Review B3: lanes that admit
+    // nothing are remembered (`HeldLanes`) and skipped on the next pass.
+    const ns = env.RUNMILL;
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-gate-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      const seen = { cases: 0, admitted: 0, remembered: 0, budgeted: 0 };
+      for (let seed = 1; seed <= 600; seed++) {
+        const c = randomState(sql, seed);
+        const heldTasks = new Set(seed % 3 === 0 ? ["t0", "t1"] : ["t1"]);
+        // Half the cases put the held items first in their lanes, as an
+        // outage does (the held runs are the oldest), so they fill the lanes
+        // a read by record head would take.
+        if (seed % 2 === 0) {
+          for (const t of heldTasks) sql.exec(`UPDATE queue_item SET score = score - 50 WHERE task_id = ?`, t);
+        }
+        const gate = { offering: false, holds: (taskId: string) => heldTasks.has(taskId) };
+        const expected = referenceAdmit(sql, c.now, c.limit, c.budget, c.executing, heldTasks);
+        const held = new HeldLanes();
+        const args = { limit: c.limit, budget: c.budget, defaultExecuting: () => countDefaultExecuting(sql), gate, held };
+        const first = admitDue(sql, c.now, args);
+        if (JSON.stringify(first) !== JSON.stringify(expected)) {
+          return { label: `seed ${seed} first`, expected, first, c: { ...c, executing: [...c.executing] } };
+        }
+        if (held.size > 0) seen.remembered++;
+        // Nothing changed, so skipping the lanes it remembered admits the same.
+        const second = admitDue(sql, c.now, args);
+        if (JSON.stringify(second) !== JSON.stringify(expected)) {
+          return { label: `seed ${seed} second`, expected, second, c: { ...c, executing: [...c.executing] } };
+        }
+        if (Number.isFinite(c.budget) && c.budget > 0) seen.budgeted++;
+        seen.admitted += first.length;
+        seen.cases++;
+      }
+      return seen;
+    });
+    expect(outcome).toMatchObject({ cases: 600 });
+    expect((outcome as { admitted: number }).admitted).toBeGreaterThan(200);
+    expect((outcome as { remembered: number }).remembered).toBeGreaterThan(50);
+    expect((outcome as { budgeted: number }).budgeted).toBeGreaterThan(100);
+  });
+
+  it("reads a row per lane record, not every held lane, once it knows which lanes hold nothing", async () => {
+    // Review B3: every held keyed lane stayed roomy with a due head, so each
+    // dispatch read each of them, up to `room + 256` rows apiece.
+    const ns = env.RUNMILL;
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-held-cost-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      const now = 1_000_000;
+      const lanes = 500;
+      let s = 0;
+      for (let i = 0; i < lanes; i++) {
+        for (let j = 0; j < 3; j++) {
+          sql.exec(
+            `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, seq)
+               VALUES (?, 'dead', 'null', ?, 'pending', 0, ?, ?, 0, ?)`,
+            `run_h${i}_${j}`,
+            now - 100 + j,
+            now - 100,
+            `k${i}`,
+            ++s * 1024
+          );
+        }
+      }
+      const gate = { offering: false, holds: (taskId: string) => taskId === "dead" };
+      const held = new HeldLanes();
+      const measure = () => {
+        let rows = 0;
+        let statements = 0;
+        const exec = sql.exec.bind(sql);
+        const counting = new Proxy(sql, {
+          get(target, prop) {
+            if (prop !== "exec") return Reflect.get(target, prop);
+            return (query: string, ...bindings: unknown[]) => {
+              const cursor = exec(query, ...(bindings as SqlStorageValue[]));
+              const out = cursor.toArray();
+              rows += cursor.rowsRead;
+              statements++;
+              return { toArray: () => out, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten } as never;
+            };
+          },
+        });
+        const admitted = admitDue(counting, now, { limit: 2, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0, gate, held });
+        return { admitted: admitted.length, rows, statements };
+      };
+      const cold = measure();
+      const warm = measure();
+      return { cold, warm, remembered: held.size };
+    });
+    expect(outcome.remembered).toBe(500);
+    expect(outcome.cold.admitted).toBe(0);
+    expect(outcome.warm.admitted).toBe(0);
+    // Cold: a read of each lane. Warm: the lane records, and no lane read.
+    expect(outcome.cold.statements).toBeGreaterThan(500);
+    expect(outcome.warm.statements).toBeLessThan(10);
+    expect(outcome.warm.rows).toBeLessThan(outcome.cold.rows / 2);
   });
 });
 

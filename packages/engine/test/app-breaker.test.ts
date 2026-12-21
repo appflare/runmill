@@ -19,6 +19,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
   queueDOName,
+  queueShardDOName,
+  queueShardKey,
   runDOName,
   setTimeCompression,
   type AppManifest,
@@ -30,14 +32,24 @@ import { appControl, appHold, appRegistry, passHold } from "./fixtures/worker";
 import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 
 interface QueueStub {
-  enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+    concurrencyKey?: string;
+  }): Promise<{ runId: RunId }>;
   enqueueMany(args: {
     env: string;
     queue: string;
-    items: Array<{ taskId: string; payload: string }>;
+    items: Array<{ taskId: string; payload: string; concurrencyKey?: string }>;
   }): Promise<{ runIds: RunId[] }>;
   stats(): Promise<QueueStats>;
-  configureQueue(args: { env: string; queue: string; config: { concurrency: number } }): Promise<void>;
+  configureQueue(args: {
+    env: string;
+    queue: string;
+    config: { concurrency: number; rateLimit?: { max: number; per: number }; shards?: number };
+  }): Promise<void>;
 }
 interface RunStub {
   getState(): Promise<RunSnapshot>;
@@ -305,6 +317,156 @@ describe("a queue whose app keeps failing", () => {
       expect(callsOf("app-hang")[before + 1]!.now - probeAt).toBeGreaterThanOrEqual(LEASE_MS * 0.9);
     } finally {
       await cleanUp(runIds);
+    }
+  });
+  it("gives the next probe to another run when one run keeps failing its probes", { timeout: 60_000 }, async () => {
+    // Review B1: the probe goes to the oldest held item, and a run that
+    // fails its probe is back in line, oldest again, before the next one.
+    // One run whose payload breaks the app would then take every probe, and
+    // the breaker would hold a working app's runs for as long as it failed.
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      runIds.push(...(await backlog("app-n-steps", 1)));
+      const healthy = await backlog("app-steps", 6, null);
+      runIds.push(...healthy);
+      await breakerOpen("app-steps");
+      // Only the first run fails from here; the app serves the rest.
+      appControl.rejectAll = false;
+      appControl.rejectTask = "app-n-steps";
+      await waitFor(() => completedOf(healthy), (n) => n === 6, PROBE_MS + SECOND_PROBE_MS + 5_000);
+    } finally {
+      await cleanUp(runIds);
+    }
+  });
+
+  it("admits a run in a lane of its own on a rate-limited queue with many held lanes", { timeout: 60_000 }, async () => {
+    // Review B2: with a rate limit, admission reads only the first lanes by
+    // head, as many as there are tokens (and resumable lanes). Held lanes
+    // have the oldest heads and spend no token, so they never leave that
+    // window, and a run in a lane behind them never starts.
+    await queue().configureQueue({
+      env: testEnv,
+      queue: "wide",
+      config: { concurrency: 1, rateLimit: { max: 3, per: 2_000 } },
+    });
+    appControl.rejectTask = "app-n-steps";
+    const runIds: RunId[] = [];
+    try {
+      runIds.push(
+        ...(
+          await queue().enqueueMany({
+            env: testEnv,
+            queue: "wide",
+            items: Array.from({ length: 12 }, (_, i) => ({
+              taskId: "app-n-steps",
+              payload: payload({ n: 1 }),
+              concurrencyKey: `held-${i}`,
+            })),
+          })
+        ).runIds
+      );
+      await breakerOpen("app-n-steps");
+      const { runId } = await queue().enqueue({
+        env: testEnv,
+        queue: "wide",
+        taskId: "simple",
+        payload: payload({ n: 4 }),
+        concurrencyKey: "own",
+      });
+      runIds.push(runId);
+      // Two rate windows at most: a token is free by then.
+      await waitFor(() => statusOf(runId), (s) => s === "completed", 5_000);
+    } finally {
+      await cleanUp(runIds);
+    }
+  });
+  it("holds every lane of a keyed queue with one breaker: one probe a step, after a burst of up to a slot per lane", { timeout: 60_000 }, async () => {
+    // Every lane has its own slots, so the burst before the breaker opens is
+    // up to `lanes × concurrency` passes. From then on one breaker covers
+    // all of them, so the app sees one probe a step, not one per lane.
+    const lanes = 8;
+    await queue().configureQueue({ env: testEnv, queue: "wide", config: { concurrency: 1 } });
+    appControl.rejectTask = "app-n-steps";
+    const runIds: RunId[] = [];
+    try {
+      runIds.push(
+        ...(
+          await queue().enqueueMany({
+            env: testEnv,
+            queue: "wide",
+            items: Array.from({ length: lanes * 3 }, (_, i) => ({
+              taskId: "app-n-steps",
+              payload: payload({ n: 1 }),
+              concurrencyKey: `tenant-${i % lanes}`,
+            })),
+          })
+        ).runIds
+      );
+      const { burst, at: openedAt } = await breakerOpen("app-n-steps");
+      expect(burst).toBeLessThanOrEqual(lanes + 3);
+      await waitFor(async () => callsOf("app-n-steps").length, (n) => n >= burst + 1, PROBE_MS + 3_000);
+      // Nothing else until the second probe is nearly due.
+      await sleep(Math.max(0, openedAt + PROBE_MS + SECOND_PROBE_MS * 0.8 - Date.now()));
+      expect(callsOf("app-n-steps")).toHaveLength(burst + 1);
+      // A run of another task in a held lane is not held with it.
+      const { runId } = await queue().enqueue({
+        env: testEnv,
+        queue: "wide",
+        taskId: "simple",
+        payload: payload({ n: 4 }),
+        concurrencyKey: "tenant-0",
+      });
+      runIds.push(runId);
+      await waitFor(() => statusOf(runId), (st) => st === "completed", 3_000);
+    } finally {
+      await cleanUp(runIds);
+    }
+  });
+
+  it("has a breaker per shard of a sharded queue, each sending its own probe", { timeout: 60_000 }, async () => {
+    // A queue with `shards: N` has N breakers per app: each opens on its own
+    // failures and probes on its own ladder.
+    const shards = [0, 1].map((i) => touchQueue(queueShardDOName(testEnv, "wide", i), ns()));
+    const shardStub = (name: string) => stub<QueueStub>(name);
+    for (const [i, name] of shards.entries()) {
+      await shardStub(name).configureQueue({
+        env: testEnv,
+        queue: queueShardKey("wide", i),
+        config: { concurrency: 2, shards: 2 },
+      });
+    }
+    appControl.rejectTask = "app-n-steps";
+    const byShard: RunId[][] = [];
+    try {
+      for (const [i, name] of shards.entries()) {
+        byShard.push(
+          (
+            await shardStub(name).enqueueMany({
+              env: testEnv,
+              queue: queueShardKey("wide", i),
+              items: Array.from({ length: 10 }, () => ({ taskId: "app-n-steps", payload: payload({ n: 1 }) })),
+            })
+          ).runIds
+        );
+      }
+      const { burst } = await breakerOpen("app-n-steps");
+      await waitFor(async () => callsOf("app-n-steps").length, (n) => n >= burst + 2, PROBE_MS + 3_000);
+      await sleep(500);
+      const probes = callsOf("app-n-steps").slice(burst);
+      expect(probes).toHaveLength(2);
+      // One from each shard's backlog.
+      for (const ids of byShard) expect(probes.filter((c) => ids.includes(c.runId as RunId))).toHaveLength(1);
+      // Each shard holds its own: once its probe has failed, nothing runs.
+      for (const name of shards) await waitFor(() => shardStub(name).stats(), (st) => st.executing === 0, 3_000);
+    } finally {
+      appControl.rejectTask = undefined;
+      for (const id of byShard.flat()) await runStub(id).cancel();
+      for (const [i, name] of shards.entries()) {
+        await resetObject(shardStub(name) as unknown as DurableObjectStub);
+        await shardStub(name).enqueue({ env: testEnv, queue: queueShardKey("wide", i), taskId: "simple", payload: payload({ n: 1 }) });
+        await waitFor(async () => await shardStub(name).stats(), (st) => st.executing === 0 && st.pending === 0 && st.parked === 0, 30_000);
+      }
     }
   });
 });

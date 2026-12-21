@@ -81,3 +81,29 @@ describe("the default lane's executing count", () => {
     expect([...new Set(outside.map((w) => w.method))].sort()).toEqual(Object.keys(NOT_MOVING).sort());
   });
 });
+
+describe("the lanes admission remembers as held", () => {
+  it("are forgotten by every write in runmill.ts that puts an item in line", () => {
+    // `HeldLanes` (admission.ts) remembers lanes whose due items a breaker
+    // all holds, and admission skips them. A write that puts an item of a
+    // task no breaker holds in line without forgetting its lane would leave
+    // that item waiting until the breaker closed. So every statement that
+    // writes `state = 'pending'`, or inserts an item, is in a method that
+    // forgets the lane (`#heldLanes.drop` or `.clear`).
+    const text = code(source);
+    const writes: Array<{ at: number }> = [];
+    for (const m of text.matchAll(/\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+queue_item\b/gi)) writes.push({ at: m.index! });
+    for (const m of text.matchAll(/\bUPDATE\s+(?:OR\s+\w+\s+)?queue_item\s+SET\b([\s\S]*?)(?:\bWHERE\b|`)/gi)) {
+      if (/(?:^|[\s,])state\s*=\s*'pending'/i.test(m[1]!)) writes.push({ at: m.index! });
+    }
+    const methods = [...new Set(writes.map((w) => methodAt(text, w.at)))].sort();
+    // The enqueue, a run put back in line, and `pending-version` items put back.
+    expect(methods).toEqual(["#admit", "#requeuePendingVersion", "#setPending"]);
+    for (const method of methods) {
+      const start = text.search(new RegExp(`^ {4}(?:async\\s+)?${method.replace("#", "\\#")}\\s*\\(`, "m"));
+      const next = text.slice(start + 1).search(/^ {4}(?:async\s+|static\s+|get\s+)*#?\w+\s*(?:<[^>\n]*>)?\(/m);
+      const body = text.slice(start, next < 0 ? undefined : start + 1 + next);
+      expect(body, method).toMatch(/this\.#heldLanes\.(?:drop|clear)\(/);
+    }
+  });
+});
