@@ -213,8 +213,8 @@ dashboard would notice. Internal fixes that change no answer are left out.
   from the list. It now sits in a collapsed **Removed** group below the list
   with its id, task, last recurrence and when it was removed. The first page
   of `GET /api/schedules` carries them in a new `removed` array, rows with
-  `removedAt`. The alert hub remembers the 100 most recent; one the code
-  defines again leaves the group. Schedules retired before this release are
+  `removedAt`. The alert hub remembers the 100 most recent, in at most
+  64 KiB; one the code defines again leaves the group. Schedules retired before this release are
   not in it.
 
 ## 0.1.0-alpha.1

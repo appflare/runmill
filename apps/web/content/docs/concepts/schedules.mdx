@@ -182,7 +182,7 @@ in a collapsed **Removed** group with its last recurrence and the time it was
 removed, and `GET /api/schedules` returns it under
 [`removed`](/docs/reference/http-api#get-apischedules). The environment's
 alert hub keeps that record when the schedule stops: the 100 most recent
-removals, the oldest forgotten first. A schedule added back leaves the list.
+removals in at most 64 KiB, the oldest forgotten first. A schedule added back leaves the list.
 Schedules deactivated before this record existed are not on it.
 
 A reconcile finds these schedules among the active schedules of its

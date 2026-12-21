@@ -445,6 +445,36 @@ describe("retiring a schedule the code no longer defines", () => {
     expect(list.map((r) => r.key)).not.toContain("gone-000");
   });
 
+  it("keeps the retirement record within its byte bound, dropping the oldest", async () => {
+    await code();
+    const hub = hubStub() as unknown as {
+      unregisterSchedule(a: Record<string, unknown>): Promise<void>;
+    };
+    // Ten retirements of about 10 KiB each: more than the 64 KiB the row may hold.
+    for (let i = 0; i < 10; i++) {
+      await hub.unregisterSchedule({
+        env: testEnv,
+        key: `big-${i}`,
+        version: 1,
+        removed: { taskId: "t".repeat(10_000), removedAt: 1_000 + i },
+      });
+    }
+    const rowBytes = await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'schedules_retired'`).toArray()[0];
+      return new TextEncoder().encode(String(row?.value)).length;
+    });
+    expect(rowBytes).toBeLessThanOrEqual(64 * 1024);
+    expect(await storedRetired()).toEqual(["big-9", "big-8", "big-7", "big-6", "big-5", "big-4"]);
+    // One retirement too large on its own is not remembered, and takes nothing else with it.
+    await hub.unregisterSchedule({
+      env: testEnv,
+      key: "huge",
+      version: 1,
+      removed: { taskId: "t".repeat(70_000), removedAt: 2_000 },
+    });
+    expect(await storedRetired()).toEqual(["big-9", "big-8", "big-7", "big-6", "big-5", "big-4"]);
+  });
+
   it("is refused, storing nothing, by code on another Worker version than the object runs", async () => {
     runs("v2");
     await code("v2");

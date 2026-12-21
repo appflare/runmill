@@ -2841,6 +2841,13 @@ const SCHEDULE_KICK_TIMEOUT_MS = 15_000;
  * holds months of them, in one `_rm_meta` row.
  */
 const RETIRED_SCHEDULES_MAX = 100;
+/**
+ * Most bytes of that `_rm_meta` row. A retirement carries an id, a task id,
+ * a cron and a time zone from the code, so the entry cap alone does not
+ * bound the row; past this the oldest retirements are forgotten too. 100
+ * ordinary retirements take about 12 KiB.
+ */
+const RETIRED_SCHEDULES_MAX_BYTES = 64 * 1024;
 
 /**
  * The class `defineRunmill` returns. The Durable Object's RPC methods are
@@ -15576,13 +15583,27 @@ export function defineRunmill<Env = unknown>(
 
     /**
      * Remember that a reconcile retired `key` (`listRetiredSchedules`): the
-     * `RETIRED_SCHEDULES_MAX` most recent retirements, newest first.
+     * most recent retirements, newest first, at most `RETIRED_SCHEDULES_MAX`
+     * of them in at most `RETIRED_SCHEDULES_MAX_BYTES`. One retirement larger
+     * than that alone is not remembered.
      */
     #rememberRetired(key: string, removed: Omit<RetiredSchedule, "key">): void {
-      const kept = this.#retiredSchedules().filter((r) => r.key !== key);
-      kept.push({ ...removed, key });
-      kept.sort((a, b) => b.removedAt - a.removedAt);
-      this.#setMeta("schedules_retired", JSON.stringify(kept.slice(0, RETIRED_SCHEDULES_MAX)));
+      const all = this.#retiredSchedules().filter((r) => r.key !== key);
+      all.push({ ...removed, key });
+      all.sort((a, b) => b.removedAt - a.removedAt);
+      const kept: RetiredSchedule[] = [];
+      // The brackets, then each entry and the comma before it.
+      let bytes = 2;
+      for (const r of all) {
+        if (kept.length === RETIRED_SCHEDULES_MAX) break;
+        const size = byteLength(JSON.stringify(r)) + 1;
+        // One that could never fit is left out rather than ending the list.
+        if (size + 2 > RETIRED_SCHEDULES_MAX_BYTES) continue;
+        if (bytes + size > RETIRED_SCHEDULES_MAX_BYTES) break;
+        bytes += size;
+        kept.push(r);
+      }
+      this.#setMeta("schedules_retired", JSON.stringify(kept));
     }
 
     /**
