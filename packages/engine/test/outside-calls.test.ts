@@ -1,14 +1,22 @@
 /**
  * The watched `env` a task body is handed (`watchEnv`), against the real
  * bindings of this workerd: which calls it reports as work outside the
- * engine the body waited on, to which pass, and that everything else reads
- * and behaves as the raw `env` does. What the executor does with a report
- * is `sequential-identity`'s subject.
+ * engine the body started, to which pass, and that everything else, the
+ * promises its calls return among it, reads and behaves as the raw `env`
+ * does. What the executor does with a report is `sequential-identity`'s
+ * subject.
  */
 import { env } from "cloudflare:test";
+import { types } from "node:util";
 import { describe, expect, it } from "vitest";
 import { findRunmillNamespace, unwatched, unwrapBinding, watchEnv } from "../src/index";
-import { runAsBody } from "../src/replay/outside";
+import { runAsBody, watchFetch, type BodyScope } from "../src/replay/outside";
+
+/** A scope that reports to `calls`, as a pass's does. */
+const scopeOf = (calls: string[]): BodyScope => ({ note: (what) => void calls.push(what) });
+
+/** A promise of a class of its own, as a library's is. */
+class Deferred<T> extends Promise<T> {}
 
 /** A thenable that does its work only once something calls its `then`, as a query builder does. */
 class LazyQuery {
@@ -34,6 +42,17 @@ class Db {
     return new ReadableStream({ start: (c) => (c.enqueue(new TextEncoder().encode("row")), c.close()) });
   }
   log(_line: string): void {}
+  /** The same promise every time, as a client's cached answer is. */
+  readonly cached = Promise.resolve("cached");
+  cachedAnswer(): Promise<string> {
+    return this.cached;
+  }
+  subclassed(): Deferred<string> {
+    return Deferred.resolve("subclassed") as Deferred<string>;
+  }
+  async failing(): Promise<string> {
+    throw new Error("refused");
+  }
 }
 class Session {
   async first(sql: string): Promise<string> {
@@ -56,7 +75,7 @@ function watched() {
   const calls: string[] = [];
   const base = raw();
   const view = watchEnv(base);
-  const body = <T>(fn: () => T): T => runAsBody((what) => calls.push(what), fn);
+  const body = <T>(fn: () => T): T => runAsBody(scopeOf(calls), fn);
   return { base, view, calls, body };
 }
 
@@ -128,7 +147,7 @@ describe("a body's env", () => {
     expect(Object.isFrozen(view)).toBe(true);
     expect(view.DB).not.toBe(base.DB);
     expect(view.DB).toBe(view.DB);
-    await runAsBody((w) => calls.push(w), () => view.DB.session().first("q"));
+    await runAsBody(scopeOf(calls), () => view.DB.session().first("q"));
     expect(calls).toEqual(["env.DB.session().first"]);
   });
 
@@ -139,7 +158,7 @@ describe("a body's env", () => {
     expect(calls).toEqual(["env.DB.session().first"]);
   });
 
-  it("Durable Objects: an id and a stub are not calls, an awaited fetch and RPC are", async () => {
+  it("Durable Objects: an id and a stub are not calls, a fetch and an RPC are", async () => {
     const { view, calls, body } = watched();
     await body(async () => {
       const id = view.RUNMILL.idFromName("outside-calls-probe");
@@ -151,12 +170,14 @@ describe("a body's env", () => {
       await res.arrayBuffer();
       expect(calls).toEqual(["env.RUNMILL.get().fetch"]);
       // An RPC method, which the stub answers for any name: its promise is
-      // not a native one, and is watched all the same.
-      await (stub as unknown as { peekState(): Promise<unknown> }).peekState().then(
+      // not a native one, is seen as it is made, and is the stub's own.
+      const rpc = (stub as unknown as { peekState(): Promise<unknown> }).peekState();
+      expect(calls).toEqual(["env.RUNMILL.get().fetch", "env.RUNMILL.get().peekState"]);
+      expect(unwrapBinding(rpc)).toBe(rpc);
+      await rpc.then(
         () => undefined,
         () => undefined
       );
-      expect(calls).toEqual(["env.RUNMILL.get().fetch", "env.RUNMILL.get().peekState"]);
     });
   });
 
@@ -187,56 +208,100 @@ describe("a body's env", () => {
   });
 });
 
-describe("what counts: a call the body waits on", () => {
-  it("a call nothing waits on, or only catches, is fire-and-forget", async () => {
-    const { view, calls, body } = watched();
-    await body(async () => {
-      void view.DB.session().first("telemetry");
-      view.DB.session().first("telemetry").catch(() => {});
-      void view.DB.session().first("telemetry").finally(() => {});
-      void (view.RUNMILL.get(view.RUNMILL.idFromName("outside-calls-probe")) as unknown as { peekState(): Promise<unknown> })
-        .peekState()
-        .catch(() => undefined);
-      await new Promise((r) => setTimeout(r, 5));
-    });
-    expect(calls).toEqual([]);
-  });
-
-  it("awaited, given a fulfilment handler, put in Promise.all, or awaited after a catch: each counts", async () => {
-    for (const wait of [
+describe("what counts: a call the body starts", () => {
+  it("as it starts, however it is waited on or not: each counts once", async () => {
+    for (const shape of [
       (p: Promise<string>) => p,
       (p: Promise<string>) => p.then((v) => v.length),
       (p: Promise<string>) => Promise.all([p]),
-      (p: Promise<string>) => Promise.race([p]),
       (p: Promise<string>) => p.catch(() => "none"),
-      (p: Promise<string>) => (async () => p)(),
+      (p: Promise<string>) => void p,
+      (p: Promise<string>) => void p.finally(() => {}),
+      (p: Promise<string>) => void Promise.allSettled([p]),
     ]) {
       const { view, calls, body } = watched();
       await body(async () => {
-        await wait(view.DB.session().first("q"));
+        const p = view.DB.session().first("q");
+        expect(calls).toEqual(["env.DB.session().first"]);
+        await shape(p);
       });
       expect(calls).toEqual(["env.DB.session().first"]);
     }
   });
 
-  it("a watched promise is still a Promise", async () => {
-    const { view, body } = watched();
-    await body(async () => {
-      const p = view.DB.session().first("q");
-      expect(p instanceof Promise).toBe(true);
-      expect(Object.prototype.toString.call(p)).toBe("[object Promise]");
-      expect(await p).toBe("first of q");
-    });
-  });
-
-  it("a thenable that does its work only once awaited counts when awaited, not when built", async () => {
+  it("a thenable that does its work only once awaited counts when it is made", async () => {
     const { view, calls, body } = watched();
     await body(async () => {
       const q = view.DB.query("select 1");
-      expect(calls).toEqual([]);
+      expect(calls).toEqual(["env.DB.query"]);
       expect(await q).toEqual(["select 1"]);
     });
     expect(calls).toEqual(["env.DB.query"]);
+  });
+});
+
+describe("what a call returns is the binding's own", () => {
+  it("the same promise, with its own prototype and constructor", async () => {
+    const { base, view, body } = watched();
+    await body(async () => {
+      const p = view.DB.cachedAnswer();
+      expect(p).toBe(base.DB.cached);
+      expect(Object.getPrototypeOf(p)).toBe(Promise.prototype);
+      expect(p.constructor).toBe(Promise);
+      expect(types.isPromise(p)).toBe(true);
+      expect(await Promise.prototype.then.call(p, (v) => v)).toBe("cached");
+    });
+  });
+
+  it("a promise subclass stays itself", async () => {
+    const { view, body } = watched();
+    await body(async () => {
+      const p = view.DB.subclassed();
+      expect(p).toBeInstanceOf(Deferred);
+      expect(Object.getPrototypeOf(p)).toBe(Deferred.prototype);
+      expect(types.isPromise(p)).toBe(true);
+      expect(p.then((v) => v)).toBeInstanceOf(Deferred);
+      expect(await Promise.prototype.then.call(p, (v) => v)).toBe("subclassed");
+    });
+  });
+
+  it("a fetch's response promise is fetch's own", async () => {
+    watchFetch();
+    const calls: string[] = [];
+    let p!: Promise<Response>;
+    await runAsBody(scopeOf(calls), async () => {
+      p = fetch("https://outside-calls.invalid/").catch(() => new Response(null, { status: 599 }));
+    });
+    expect(calls).toEqual(["fetch https://outside-calls.invalid"]);
+    expect(Object.getPrototypeOf(p)).toBe(Promise.prototype);
+    expect((await p).status).toBe(599);
+    expect(fetch.name).toBe("fetch");
+    expect(fetch.length).toBe(1);
+  });
+
+  it("an awaited, caught call that rejected at once leaves no unhandled rejection", async () => {
+    const { view, calls, body } = watched();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: Event) => unhandled.push((e as PromiseRejectionEvent).reason);
+    addEventListener("unhandledrejection", onUnhandled);
+    try {
+      await body(async () => {
+        // Already rejected when it is returned, as a refused call is, and
+        // awaited in the same turn.
+        await expect(view.DB.failing()).rejects.toThrow("refused");
+        await view.DB.failing().catch(() => undefined);
+        try {
+          await view.DB.failing();
+        } catch {
+          // handled
+        }
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      removeEventListener("unhandledrejection", onUnhandled);
+    }
+    expect(calls).toEqual(["env.DB.failing", "env.DB.failing", "env.DB.failing"]);
+    expect(unhandled).toEqual([]);
   });
 });
 
@@ -253,6 +318,7 @@ describe("whose call it is: the async context", () => {
       await unwatched(async () => {
         await view.DB.session().first("in step");
         setTimeout(() => void view.DB.session().first("left running").then((v) => v.length), 0);
+        queueMicrotask(() => void view.DB.session().first("left running"));
       });
       await new Promise((r) => setTimeout(r, 5));
     });
@@ -264,8 +330,14 @@ describe("whose call it is: the async context", () => {
     const a: string[] = [];
     const b: string[] = [];
     await Promise.all([
-      runAsBody((w) => a.push(w), () => watchEnv(base).DB.session().first("a")),
-      runAsBody((w) => b.push(w), () => watchEnv(base).R2_ARCHIVE.head("none")),
+      runAsBody(scopeOf(a), async () => {
+        await new Promise((r) => setTimeout(r, 2));
+        await watchEnv(base).DB.session().first("a");
+      }),
+      runAsBody(scopeOf(b), async () => {
+        await watchEnv(base).R2_ARCHIVE.head("none");
+        await new Promise((r) => setTimeout(r, 4));
+      }),
     ]);
     expect([a, b]).toEqual([["env.DB.session().first"], ["env.R2_ARCHIVE.head"]]);
   });
@@ -275,14 +347,28 @@ describe("whose call it is: the async context", () => {
     const first: string[] = [];
     const second: string[] = [];
     let session: Session | undefined;
-    await runAsBody(
-      (w) => first.push(w),
-      async () => {
-        session ??= watchEnv(base).DB.session();
-      }
-    );
-    await runAsBody((w) => second.push(w), () => session!.first("q"));
+    await runAsBody(scopeOf(first), async () => {
+      session ??= watchEnv(base).DB.session();
+    });
+    await runAsBody(scopeOf(second), () => session!.first("q"));
     expect([first, second]).toEqual([[], ["env.DB.session().first"]]);
+  });
+
+  it("a timer an ended pass's body left keeps only its emptied scope, and reports to no one", async () => {
+    const { view, calls } = watched();
+    const scope = scopeOf(calls);
+    let fired!: () => void;
+    const done = new Promise<void>((r) => (fired = r));
+    await runAsBody(scope, async () => {
+      setTimeout(() => {
+        void view.DB.session().first("late");
+        fired();
+      }, 1);
+    });
+    // What the executor does when the pass ends.
+    scope.note = undefined;
+    await done;
+    expect(calls).toEqual([]);
   });
 
   it("Runmill finds its own namespace unwatched, so its calls to the engine are never reported", () => {

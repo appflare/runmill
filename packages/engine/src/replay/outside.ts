@@ -1,23 +1,22 @@
 /**
- * Seeing a task body wait on work outside the engine as it does so: a call
- * through one of its bindings (`ctx.env`), or a `fetch`.
+ * Seeing a task body start work outside the engine: a call through one of
+ * its bindings (`ctx.env`), or a `fetch`.
  *
  * The executor turns order matching off for the rest of a pass once the body
  * has waited on work outside the engine (see `opaque` in `executor.ts`). It
- * used to see that only as time passing: a macrotask going by while nothing
- * of the engine's was in flight. I/O that settles before that macrotask (a
- * Durable Object in the same isolate answering at once, sub-millisecond I/O
- * in a Node runner) went unseen, and a call after it could keep a child that
- * an earlier pass started for another call (issue #45). What is seen here is
- * the wait itself, however fast the I/O settles. The macrotask stays as the
- * fallback for I/O nothing here wraps: sockets, a client that holds a
- * binding it got from somewhere other than `ctx.env`, a module that keeps
- * its own reference to `fetch`.
+ * sees that as time passing: a macrotask going by while nothing of the
+ * engine's was in flight. I/O that settles before that macrotask (a Durable
+ * Object in the same isolate answering at once, sub-millisecond I/O in a
+ * Node runner) goes unseen, and a call after it can keep a child that an
+ * earlier pass started for another call (issue #45). What is seen here is
+ * the call starting, however fast it settles and whether or not anything
+ * waits on it. For this release that is a warning, not a failure (see
+ * `outsideCalls` and `warnOutside` in `executor.ts`).
  *
  * **Who made the call.** One async context (an `AsyncLocalStorage`, shared
  * by every copy of this module through a registered symbol) says, for the
  * code running now, which pass's body it belongs to, if any. The executor
- * runs the body with its pass's `OutsideCall` there (`runAsBody`), and each
+ * runs the body with its pass's `BodyScope` there (`runAsBody`), and each
  * step, each piece of engine work and each of Runmill's own requests with
  * none (`unwatched`). Everything a piece of code starts inherits its
  * context, so a call a step leaves running (a timer it set) stays the
@@ -25,18 +24,18 @@
  * once in one isolate never see each other's calls. Bindings and `fetch`
  * read the same context: there is no other attribution.
  *
+ * The scope is a small holder the executor empties when its pass ends, so a
+ * timer or client the body left behind keeps only the holder alive, not the
+ * pass. A call that code of an ended pass makes reports to no one. That
+ * includes a client whose own loop (a connection's dispatch loop) started in
+ * an earlier pass's context: its calls belong to that pass, which is over,
+ * so only the executor's timer can see them.
+ *
  * **What counts.** A call made in a body's context that returns a promise
- * (or any thenable) has started I/O. It counts once code *waits* on it:
- * attaches a fulfilment handler to it, or to a promise made from it by
- * `then`, `catch` or `finally`. `await`, `.then(f)`, `Promise.all` (and
- * `race`, `any`, `allSettled`), and returning it from an async function or a
- * `then` callback all do. A call nothing waits on (`void fetch(url)`,
- * `env.QUEUE.send(m).catch(() => {})`) is fire-and-forget: the body's calls
- * after it reach the engine in the same order whatever it does, so it does
- * not count. A rejection handler alone (`catch`) or a `finally` is not a
- * wait; the promise either returns is watched the same way. The pass that
- * counts it is the one whose body made the call, and only while that pass
- * is still running.
+ * (or any thenable) has started I/O. It counts as it starts. Making an id,
+ * a stub or a prepared statement returns no promise, and is not a call. The
+ * promise the call returned is handed back untouched: nothing here changes
+ * a promise, its prototype or its identity.
  *
  * **Bindings.** `watchEnv(env)` is a view of the host's `env`, made once per
  * `env` object, so `ctx.env` is the same object on every pass, and a client
@@ -44,21 +43,30 @@
  * pass is calling it. Every binding, and every object a binding's method
  * returns synchronously (a Durable Object stub, a D1 statement, an id), is a
  * proxy: one per object, so `env.DB.self() === env.DB`. Primitives, plain
- * objects, arrays, well-known data classes, and anything the body wrote
- * through the view are handed out as they are.
+ * objects, arrays, well-known data classes, promises, and anything the body
+ * wrote through the view are handed out as they are.
  *
  * **`fetch`.** `watchFetch` replaces the global `fetch` once per isolate,
- * with one that watches the promise of a call made in a body's context and
- * returns any other call's untouched.
+ * with one that tells a body's pass about a call made in its context, and
+ * returns every call's response promise untouched.
  *
  * Runmill's own calls to the engine never count: the SDK and engine reach
  * the Runmill namespace unwrapped (`findRunmillNamespace`), and the engine's
  * HTTP API inside `unwatched`, which also covers whatever another wrapper of
- * `fetch` awaits before it calls the watched one.
+ * `fetch` does after an `await` before it calls the watched one.
  */
 
-/** Told that the body waited on a call outside the engine; `what` names it for a message. */
+/** Told that the body started a call outside the engine; `what` names it for a message. */
 export type OutsideCall = (what: string) => void;
+
+/**
+ * What the async context holds while a pass's body runs: whom to tell about
+ * a call outside the engine. The executor sets `note` to `undefined` when
+ * the pass ends (see the top of this file).
+ */
+export interface BodyScope {
+  note: OutsideCall | undefined;
+}
 
 /** The part of `AsyncLocalStorage` used here: the engine does not import `node:async_hooks` itself. */
 interface AsyncStorage<T> {
@@ -80,7 +88,7 @@ interface Shared {
    * The context that names the pass whose body the running code belongs to;
    * `null` once it was looked for and this runtime has none.
    */
-  scope?: AsyncStorage<OutsideCall | undefined> | null;
+  scope?: AsyncStorage<BodyScope | undefined> | null;
   /** Set once the global `fetch` is watched. */
   fetchWatched?: boolean;
 }
@@ -108,7 +116,7 @@ const shared: Shared = (() => {
  * (with `nodejs_compat`) give it through `process.getBuiltinModule`. A
  * runtime with neither sees outside work only as time passing.
  */
-function scopeStorage(): AsyncStorage<OutsideCall | undefined> | undefined {
+function scopeStorage(): AsyncStorage<BodyScope | undefined> | undefined {
   if (shared.scope !== undefined) return shared.scope ?? undefined;
   let Als: unknown;
   try {
@@ -118,26 +126,31 @@ function scopeStorage(): AsyncStorage<OutsideCall | undefined> | undefined {
   } catch {
     Als = undefined;
   }
-  shared.scope = typeof Als === "function" ? (new (Als as AsyncStorageClass)() as AsyncStorage<OutsideCall | undefined>) : null;
+  shared.scope = typeof Als === "function" ? (new (Als as AsyncStorageClass)() as AsyncStorage<BodyScope | undefined>) : null;
   return shared.scope ?? undefined;
 }
 
 /** Give the engine `AsyncLocalStorage`, for a runtime where `process.getBuiltinModule` does not. Once is enough. */
 export function provideAsyncLocalStorage(Als: AsyncStorageClass): void {
   if (shared.scope) return;
-  shared.scope = new Als() as AsyncStorage<OutsideCall | undefined>;
+  shared.scope = new Als() as AsyncStorage<BodyScope | undefined>;
 }
 
-/** The `OutsideCall` of the pass whose body the running code belongs to, if any. */
-function currentOutsideCall(): OutsideCall | undefined {
+/** The scope of the pass whose body the running code belongs to, if any. */
+function currentScope(): BodyScope | undefined {
   const s = shared.scope === undefined ? scopeStorage() : shared.scope;
   return s?.getStore();
 }
 
-/** Run `fn` as a pass's body: a call it makes outside the engine and waits on is told to `note`. */
-export function runAsBody<T>(note: OutsideCall, fn: () => T): T {
+/** Tell the pass whose body the running code belongs to, if any, that it started `what`. */
+function noteHere(what: string): void {
+  currentScope()?.note?.(what);
+}
+
+/** Run `fn` as a pass's body: a call it starts outside the engine is told to `scope.note`. */
+export function runAsBody<T>(scope: BodyScope, fn: () => T): T {
   const s = scopeStorage();
-  return s ? s.run(note, fn) : fn();
+  return s ? s.run(scope, fn) : fn();
 }
 
 /**
@@ -251,95 +264,6 @@ function unwrapDeep(v: unknown, depth: number): unknown {
 }
 
 /**
- * A call a body made outside the engine, waiting to be waited on. Shared by
- * every promise made from the call's, so it is told once.
- */
-interface Wait {
-  readonly what: string;
-  readonly note: OutsideCall;
-  waited?: boolean;
-}
-
-/** `w` was waited on: tell its pass, the first time. */
-function waitedOn(w: Wait): void {
-  if (w.waited) return;
-  w.waited = true;
-  w.note(w.what);
-}
-
-/** `{ what, note }` for the body the running code belongs to, or undefined outside one. */
-function waitHere(what: string): Wait | undefined {
-  const note = currentOutsideCall();
-  return note === undefined ? undefined : { what, note };
-}
-
-/** The call each watched promise stands for (see `Pending`). */
-const waits = new WeakMap<object, Wait>();
-
-/**
- * The prototype a native promise of a body's outside call is given: still a
- * `Promise` in every way (`instanceof`, `Promise.all`), but no
- * longer one whose `constructor` is `Promise`, so `await` asks its `then`
- * like any thenable's rather than reading its state directly. A `then` with
- * a fulfilment handler is a wait, and counts; what `then`, `catch` and
- * `finally` return is watched the same way, so `await p.catch(f)` counts and
- * `void p.catch(f)` does not. Never constructed: `pending` reparents the
- * promise the call returned.
- */
-class Pending<T> extends Promise<T> {
-  static override get [Symbol.species](): PromiseConstructor {
-    return Promise;
-  }
-  override then<A = T, B = never>(
-    onFulfilled?: ((value: T) => A | PromiseLike<A>) | null,
-    onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null
-  ): Promise<A | B> {
-    const w = waits.get(this);
-    if (w !== undefined && typeof onFulfilled === "function") waitedOn(w);
-    return pending(super.then(onFulfilled, onRejected), w);
-  }
-  override catch<B = never>(onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<T | B> {
-    return pending(super.then(undefined, onRejected), waits.get(this));
-  }
-  override finally(onFinally?: (() => void) | null): Promise<T> {
-    // `Promise.prototype.finally` calls `this.then` with two handlers, which
-    // would count as a wait: the same steps, through the native `then`.
-    const f = onFinally;
-    const derived =
-      typeof f !== "function"
-        ? super.then(f, f)
-        : super.then(
-            (v) => Promise.resolve(f()).then(() => v),
-            (e) =>
-              Promise.resolve(f()).then(() => {
-                throw e;
-              })
-          );
-    return pending(derived, waits.get(this)) as Promise<T>;
-  }
-}
-
-/**
- * `result`, what a call `w` names returned, watched: a native promise is
- * given `Pending`'s prototype, any other thenable (a Durable Object RPC's
- * promise, which also pipelines calls) is handed out behind a proxy that
- * watches its `then`. Anything else, or with no `w`, is `result` itself.
- */
-function pending<T>(result: T, w: Wait | undefined): T {
-  // Once its pass was told, nothing made from the call needs watching.
-  if (w === undefined || w.waited || result === null || (typeof result !== "object" && typeof result !== "function")) {
-    return result;
-  }
-  const proto = Object.getPrototypeOf(result);
-  if (proto === Promise.prototype || proto === Pending.prototype) {
-    if (proto === Promise.prototype) Object.setPrototypeOf(result, Pending.prototype);
-    waits.set(result as object, w);
-    return result;
-  }
-  return isThenable(result) ? (watch(result as object, w.what, w) as T) : result;
-}
-
-/**
  * The proxies one parent handed out, by property, with the value each was
  * made for: a getter that returns another object gets another proxy.
  */
@@ -372,32 +296,25 @@ function handOut(children: Children, p: PropertyKey, v: unknown, label: string):
 }
 
 /**
- * A proxy for a binding, for something a binding made, or (with `wait`) for
- * the thenable a call returned, named `label` in a message.
+ * A proxy for a binding, or for something a binding made, named `label` in
+ * a message.
  *
  * Reading a property hands out its value, behind a proxy of its own when it
  * is watchable. Calling it (when it is a function) calls what it stands
- * for, with `this` and the arguments unwrapped; a thenable it returns in a
- * body's context is watched (see `pending`). On a thenable, `then`, `catch`
- * and `finally` are watched as `Pending`'s are: for `wait`, or else for the
- * body reading them (`await stub.someProperty` on a Durable Object stub).
+ * for, with `this` and the arguments unwrapped. A call that returns a
+ * thenable has started I/O: made in a body's context, it is told to that
+ * body's pass (see `noteHere`). What it returns is handed back untouched,
+ * the original promise. A Durable Object stub's property awaited without a
+ * call (`await stub.someProperty`) is a call of its `then`, so it is seen
+ * the same way.
  */
-function watch(raw: object, label: string, wait?: Wait): object {
+function watch(raw: object, label: string): object {
   const children: Children = new Map();
   const handler: ProxyHandler<object> = {
     get(target, p) {
       // Getters run against the object itself: a native one checks `this`.
       const v = Reflect.get(target, p, target);
       if (p === "constructor" || v === null || (typeof v !== "object" && typeof v !== "function")) return v;
-      if ((p === "then" || p === "catch" || p === "finally") && typeof v === "function" && isThenable(target)) {
-        const w = wait ?? waitHere(label);
-        if (w !== undefined) {
-          return (...args: unknown[]) => {
-            if (p === "then" && typeof args[0] === "function") waitedOn(w);
-            return pending(Reflect.apply(v as (...a: unknown[]) => unknown, target, args), w);
-          };
-        }
-      }
       const hit = children.get(p);
       if (hit !== undefined && hit.raw === v) return hit.proxy;
       if (!watchable(v)) return v;
@@ -412,9 +329,14 @@ function watch(raw: object, label: string, wait?: Wait): object {
     },
   };
   if (typeof raw === "function") {
+    // `await stub.someProperty` calls the property's `then`: name the property.
+    const what = label.endsWith(".then") ? label.slice(0, -".then".length) : label;
     handler.apply = (target, thisArg, args: unknown[]) => {
       const result = Reflect.apply(target as (...a: unknown[]) => unknown, unwrapBinding(thisArg), unwrapArgs(args));
-      if (isThenable(result)) return pending(result, waitHere(label));
+      if (isThenable(result)) {
+        noteHere(what);
+        return result;
+      }
       return watchable(result) ? objectProxy(result, `${label}()`) : result;
     };
   }
@@ -507,9 +429,9 @@ function originOf(input: unknown): string {
 }
 
 /**
- * Watch the global `fetch`: from now on the promise of a call made in a
- * body's context is watched (see `pending`), and any other call is passed
- * through untouched. Once per isolate, however many times this module is
+ * Watch the global `fetch`: from now on a call made in a body's context is
+ * told to its pass as it starts, and every call's promise is returned
+ * untouched. Once per isolate, however many times this module is
  * evaluated or copied. Something that wraps `fetch` after this wraps the
  * watched one, and something that captured `fetch` before this keeps the
  * original, which the engine then sees only as time passing. A runtime
@@ -524,9 +446,10 @@ export function watchFetch(): void {
   // A method, so like the native one it has no `prototype` and is no constructor.
   const watched = {
     fetch(this: unknown, ...args: unknown[]): unknown {
-      const note = currentOutsideCall();
       const result = Reflect.apply(raw, this, args);
-      return note === undefined ? result : pending(result, { what: `fetch to ${originOf(args[0])}`, note });
+      const scope = currentScope();
+      scope?.note?.(`fetch ${originOf(args[0])}`);
+      return result;
     },
   }.fetch;
   Object.defineProperty(watched, "name", { value: "fetch", configurable: true });

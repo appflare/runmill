@@ -46,12 +46,13 @@ export function ambientContext(): AmbientContext | undefined {
 const taskAls = new AsyncLocalStorage<TaskContext>();
 
 /**
- * A `fetch` a task body waits on outside a step is work outside the engine,
- * which turns order matching off for the rest of the pass, and the engine
- * sees it as the body waits rather than as time passing (see `outside.ts`
- * in the engine). Which pass's body made the call is read from the async
- * context the engine keeps; it is handed this module's `AsyncLocalStorage`
- * for a runtime that has no `process.getBuiltinModule`.
+ * A `fetch` a task body calls outside a step is work outside the engine.
+ * The engine sees it as it starts, however fast it answers, and warns about
+ * one the executor's timer did not see (see `outside.ts` and `outsideCalls`
+ * in the engine); the response promise is `fetch`'s own. Which pass's body
+ * made the call is read from the async context the engine keeps; it is
+ * handed this module's `AsyncLocalStorage` for a runtime that has no
+ * `process.getBuiltinModule`.
  *
  * Watched from when this module loads, so a library that captures `fetch`
  * when it loads after the SDK captures the watched one. Both calls are once

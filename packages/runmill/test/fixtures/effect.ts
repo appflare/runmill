@@ -619,18 +619,19 @@ export const ProbeLive = Layer.effect(Probe)(
 );
 
 /**
- * Calls a Durable Object that answers at once (#45), in one of five places,
+ * Calls a Durable Object that answers at once (#45), in one of six places,
  * then triggers a child with a payload that changes on every pass. Through
- * `CurrentRun.env` or a service built from `Bindings`, in the body, the call
- * is work outside the engine and the second pass fails the run; in a step
- * (with a new id each pass, so it runs on the pass that matches the
- * trigger), or nowhere, the trigger keeps its child by order.
+ * `CurrentRun.env`, a service built from `Bindings` or a forked fiber, in
+ * the body, the call is work outside the engine, warned about unless the
+ * executor's timer sees it, when it fails the run; in a step (with a new id
+ * each pass, so it runs on the pass that matches the trigger), or nowhere,
+ * it is not the body's. Either way the trigger keeps its child by order.
  */
 export const fxOutside = Runmill.task({
   id: "fx-outside",
   run: Effect.fn("fx-outside")(function* (payload: {
     key: string;
-    mode: "none" | "current-run" | "awaited-later" | "service" | "in-step";
+    mode: "none" | "current-run" | "awaited-later" | "service" | "in-step" | "forked";
   }) {
     const passes = fx.of(payload.key).length;
     const probe = yield* Probe;
@@ -647,6 +648,12 @@ export const fxOutside = Runmill.task({
       yield* Effect.promise(() => answer);
     }
     if (payload.mode === "service") yield* probe.ping;
+    if (payload.mode === "forked") {
+      // Fire-and-forget on a fiber of its own, as a telemetry call is.
+      const { env } = yield* Runmill.CurrentRun;
+      yield* Effect.forkDetach(Effect.promise(() => callProbe(env)));
+      yield* Effect.yieldNow;
+    }
     if (payload.mode === "in-step") yield* Runmill.step(`ping-${passes}`, probe.ping);
     const child = yield* fxLeaf.trigger({ n: passes });
     yield* record(payload.key, child.runId);

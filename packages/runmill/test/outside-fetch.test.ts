@@ -1,7 +1,9 @@
 /**
  * A `fetch` a task body calls outside a step, as the SDK's watched global
  * `fetch` reports it (see `watchFetch` in `context.ts`): to the pass whose
- * body made the call, read from the async context, and to no other.
+ * body made the call, read from the async context, and to no other. A call
+ * the executor's timer does not see is warned about, once per pass, and the
+ * run goes on as before (see `outsideCalls` in the engine).
  *
  * The passes run in process, the way the engine's `sequential-identity`
  * suite drives the executor, with each body run through `runTaskBody` as
@@ -84,9 +86,12 @@ function driver(body: Body) {
 }
 
 const failure = (o: ReplayOutcome) => (o as { error?: { message: string } }).error?.message ?? "";
+/** Warnings that the body called something outside a step. */
+const outside = (warnings: string[]) => warnings.filter((w) => w.startsWith("the task body called "));
+const FETCH_WARNING = "the task body called fetch https://api.example.test outside a step";
 
 describe("a fetch in a task body", () => {
-  it("outside a step, then a trigger whose payload changes: no second child, and the run fails naming the fetch", async () => {
+  it("outside a step, answered at once, then a trigger whose payload changes: warned naming the fetch, and the run completes", async () => {
     let pass = 0;
     const d = driver(async (ctx) => {
       pass += 1;
@@ -96,10 +101,29 @@ describe("a fetch in a task body", () => {
       return "done";
     });
     const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(end.type).toBe("completed");
+    expect(d.ran()).toEqual([{ pass: 1 }]);
+    expect(outside(d.warnings)).toHaveLength(2);
+    expect(outside(d.warnings)[0]).toContain(`${FETCH_WARNING} (before any step)`);
+  });
+
+  it("outside a step, then a timer before the trigger: the run fails as it did, naming the fetch", async () => {
+    let pass = 0;
+    const d = driver(async (ctx) => {
+      pass += 1;
+      await (await fetch(URL_)).json();
+      await new Promise((r) => setTimeout(r, 1));
+      await d.fire(ctx, { pass });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    const end = await d.finish();
     expect(end.type).toBe("failed");
     expect(d.ran()).toEqual([{ pass: 1 }]);
-    expect(failure(end)).toContain("it awaited fetch to https://api.example.test outside a step");
+    expect(failure(end)).toContain("after it called fetch https://api.example.test)");
     expect(failure(end)).toContain("made it with a different payload");
+    expect(outside(d.warnings)).toEqual([]);
   });
 
   it("in a step, and one a step leaves running after it returns: one child, and the run completes", async () => {
@@ -125,6 +149,7 @@ describe("a fetch in a task body", () => {
     expect(failure(end)).toBe("");
     expect(end.type).toBe("completed");
     expect(d.ran()).toEqual([{ pass: 1 }]);
+    expect(outside(d.warnings)).toEqual([]);
   });
 
   it("Runmill's own call to the engine (unwatchedFetch) is not one", async () => {
@@ -141,6 +166,7 @@ describe("a fetch in a task body", () => {
     expect(failure(end)).toBe("");
     expect(end.type).toBe("completed");
     expect(d.ran()).toEqual([{ pass: 1 }]);
+    expect(outside(d.warnings)).toEqual([]);
   });
 });
 
@@ -159,14 +185,16 @@ function changingTrigger(before: (ctx: TaskContext) => Promise<unknown>) {
 }
 
 describe("a fetch the body does not wait on", () => {
-  // Fire-and-forget, as telemetry is: nothing the body does next waits on
-  // it, so its calls reach the engine in the same order whatever it does.
+  // Fire-and-forget, as telemetry is: warned about, and the run completes.
+  /** An app's wrapper of `fetch` that awaits the call inside. */
+  const getJson = async (url: string) => (await fetch(url)).json();
   const shapes: Record<string, () => unknown> = {
     "void fetch(url)": () => void fetch(URL_),
     "fetch(url).catch(() => {})": () => fetch(URL_).catch(() => {}),
+    "a wrapper that awaits the fetch inside, not waited on": () => void getJson(URL_),
   };
   for (const [what, call] of Object.entries(shapes)) {
-    it(`${what}: one child, and the run completes`, async () => {
+    it(`${what}: one child, warned, and the run completes`, async () => {
       const d = changingTrigger(async () => {
         call();
       });
@@ -174,6 +202,8 @@ describe("a fetch the body does not wait on", () => {
       expect(failure(end)).toBe("");
       expect(end.type).toBe("completed");
       expect(d.ran()).toEqual([{ pass: 1 }]);
+      expect(outside(d.warnings).length).toBeGreaterThan(0);
+      expect(outside(d.warnings)[0]).toContain(FETCH_WARNING);
     });
   }
 });
@@ -188,6 +218,7 @@ describe("Runmill's own calls to the engine", () => {
     const end = await d.finish();
     expect(failure(end)).toBe("");
     expect(end.type).toBe("completed");
+    expect(outside(d.warnings)).toEqual([]);
   });
 
   it("through another wrapper of fetch that awaits before it calls Runmill's: not the body's", async () => {
@@ -208,11 +239,12 @@ describe("Runmill's own calls to the engine", () => {
       const end = await d.finish();
       expect(failure(end)).toBe("");
       expect(end.type).toBe("completed");
+      expect(outside(d.warnings)).toEqual([]);
       // The body's own fetch through that wrapper is still seen.
       const own = changingTrigger(async () => (await fetch(URL_)).json());
       const ownEnd = await own.finish();
-      expect(ownEnd.type).toBe("failed");
-      expect(failure(ownEnd)).toContain("it awaited fetch to https://api.example.test outside a step");
+      expect(ownEnd.type).toBe("completed");
+      expect(outside(own.warnings)[0]).toContain(FETCH_WARNING);
     } finally {
       globalThis.fetch = watched;
     }
@@ -230,10 +262,12 @@ describe("the SDK loaded again, as a dev server reloads it", () => {
     for (let i = 0; i < 50; i++) await import(/* @vite-ignore */ `../src/context?reload=${i}`);
     expect(globalThis.fetch).toBe(fetchBefore);
     expect(registry().scope).toBe(scopeBefore);
-    // Still one watch, still told to the pass that waits.
+    // Still one watch, still told to the pass that calls.
     const d = changingTrigger(async () => (await fetch(URL_)).json());
     const end = await d.finish();
-    expect(failure(end)).toContain("it awaited fetch to https://api.example.test outside a step");
+    expect(end.type).toBe("completed");
+    expect(outside(d.warnings)).toHaveLength(3);
+    expect(outside(d.warnings)[0]).toContain(FETCH_WARNING);
   });
 });
 
@@ -281,11 +315,13 @@ describe("two passes running at once in one isolate", () => {
     expect(secondB.type).toBe("suspended");
     const endB = await b.finish();
 
-    expect(endA.type).toBe("failed");
-    expect(failure(endA)).toContain("it awaited fetch to https://api.example.test outside a step");
+    expect(endA.type).toBe("completed");
+    expect(outside(a.warnings)).toHaveLength(1);
+    expect(outside(a.warnings)[0]).toContain(FETCH_WARNING);
     expect(a.ran()).toEqual([{ pass: 1 }]);
     expect(failure(endB)).toBe("");
     expect(endB.type).toBe("completed");
+    expect(outside(b.warnings)).toEqual([]);
     expect(b.ran()).toEqual([{ pass: 1 }]);
   });
 });

@@ -35,6 +35,7 @@ import {
   type TaskContext,
   type TriggeredChild,
 } from "../src/index";
+import { outsideCalls } from "../src/replay/executor";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -68,6 +69,8 @@ function driver(store: MemoStore, body: Body, bindings: unknown = bodyEnv) {
   const children = new Map<string, unknown>();
   const batches = new Map<BatchId, unknown[]>();
   const warnings: string[] = [];
+  /** What each pass wrote to the run's logs, as the dashboard shows them. */
+  const logs: { level: string; message: string }[] = [];
   const outcomes: ReplayOutcome[] = [];
   let resident: ((entry: MemoEntry) => Promise<ResidentWaitResult> | undefined) | undefined;
   let codeVersion: string | undefined;
@@ -103,6 +106,7 @@ function driver(store: MemoStore, body: Body, bindings: unknown = bodyEnv) {
       codeVersion,
       retry: { maxAttempts: 3, minDelay: 10 },
       warn: (m) => warnings.push(m),
+      emitLog: (level, message) => logs.push({ level, message }),
       residentWait: resident,
       runInfo: { id: PARENT, taskId: "parent", queue: "parent", createdAt: 0, tags: [], env: "test" },
       spawnChildren: async (items) => {
@@ -153,6 +157,8 @@ function driver(store: MemoStore, body: Body, bindings: unknown = bodyEnv) {
     finish,
     fire,
     warnings,
+    logs,
+    passes: () => outcomes.length,
     children,
     ran: () => [...children.values()],
     batchesRan: () => [...batches.values()],
@@ -166,6 +172,8 @@ function driver(store: MemoStore, body: Body, bindings: unknown = bodyEnv) {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const changed = (warnings: string[]) => warnings.filter((w) => w.includes("from what an earlier pass recorded"));
+/** Warnings that the body called something outside a step the timer did not see (see `warnOutside`). */
+const outsideWarnings = (warnings: string[]) => warnings.filter((w) => w.startsWith("the task body called "));
 
 describe("a sequential body whose payload changes between passes", () => {
   it("a deploy that adds a field keeps the recorded trigger and batch", async () => {
@@ -699,13 +707,16 @@ const rpcAwaitedLater = async (ctx: TaskContext): Promise<void> => {
 };
 
 describe("a sequential body that awaits work outside a step, then a call whose payload changes", () => {
+  // What the timer sees, as before calls were seen as they start: the body
+  // waited until a macrotask went by with nothing of the engine's in flight.
   const outside: Record<string, { wait: (ctx: TaskContext) => Promise<unknown>; named?: string }> = {
     timer: { wait: () => sleep(1) },
-    "Durable Object call": { wait: rpc, named: "env.RUNMILL.get().fetch" },
-    "Durable Object call answered at once": { wait: instantRpc, named: "env.RUNMILL.get().fetch" },
-    "Durable Object call already answered when awaited": { wait: rpcAwaitedLater, named: "env.RUNMILL.get().fetch" },
-    "binding call that settles within the turn": {
-      wait: (ctx) => (ctx.env as BodyEnv).KV.get("plan"),
+    "Durable Object call that takes a while": { wait: rpc, named: "env.RUNMILL.get().fetch" },
+    "binding call that takes a while": {
+      wait: async (ctx) => {
+        await (ctx.env as BodyEnv).KV.get("plan");
+        await sleep(1);
+      },
       named: "env.KV.get",
     },
   };
@@ -727,12 +738,15 @@ describe("a sequential body that awaits work outside a step, then a call whose p
         const message = failure(end);
         expect(message).toContain(`${kind} of "leaf"`);
         expect(message).toContain("awaited something outside a step");
-        expect(message).toContain(named !== undefined ? `it awaited ${named} outside a step` : "time went by");
+        expect(message).toContain("time went by with no step or Runmill call in flight");
+        expect(message).toContain(named !== undefined ? `after it called ${named})` : ": a timer");
         expect(message).toContain("made it with a different payload");
         expect(message).toContain("step.do");
         expect(message).toContain("idempotencyKey");
         // Terminal: the body attempt was not retried.
         expect(end.runAttempts).toBe(0);
+        // The timer saw it: failed, not warned about.
+        expect(outsideWarnings(d.warnings)).toEqual([]);
       });
     }
   }
@@ -796,6 +810,7 @@ describe("a sequential body that awaits work outside a step, then a call whose p
       expect((await d.finish()).type).toBe("completed");
       expect(d.ran()).toEqual([{ url: "https://example.test/complete?token=1" }]);
       expect(changed(d.warnings).length).toBeGreaterThan(0);
+      expect(outsideWarnings(d.warnings)).toEqual([]);
     });
   }
 
@@ -827,12 +842,225 @@ describe("a sequential body that awaits work outside a step, then a call whose p
   });
 });
 
+/**
+ * A body that awaits a call outside a step that answers before the timer
+ * fires, then triggers with a payload that changes on every pass. Before
+ * #45 the trigger kept the child an earlier pass started, silently. The
+ * call is seen as it starts now, and for this release that is a warning:
+ * the run still completes as it did (see `outsideCalls` in `executor.ts`).
+ */
+describe("a call outside a step that the timer does not see: a warning, and the run completes", () => {
+  const unseen: Record<string, { wait: (ctx: TaskContext) => Promise<unknown>; named: string }> = {
+    // #45's instant reply, on any isolate: the answer is back by the time
+    // the body awaits it.
+    "Durable Object call already answered when awaited": { wait: rpcAwaitedLater, named: "env.RUNMILL.get().fetch" },
+    "binding call that settles within the turn": {
+      wait: (ctx) => (ctx.env as BodyEnv).KV.get("plan"),
+      named: "env.KV.get",
+    },
+  };
+  for (const [what, { wait, named }] of Object.entries(unseen)) {
+    for (const kind of ["trigger", "triggerAndWait"] as const) {
+      it(`${kind} after a ${what}: warned on every pass, once, naming the call`, async () => {
+        let pass = 0;
+        const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+          pass += 1;
+          await wait(ctx);
+          if (kind === "trigger") await d.fire(ctx, "leaf", { pass });
+          else await ctx.triggerAndWait("leaf", { pass });
+          await ctx.wait.for(100);
+          await ctx.wait.for(100);
+          return "done";
+        });
+        const end = await d.finish();
+        expect(failure(end)).toBe("");
+        expect(end.type).toBe("completed");
+        expect(d.ran()).toEqual([{ pass: 1 }]);
+        const warned = outsideWarnings(d.warnings);
+        expect(warned).toHaveLength(d.passes());
+        expect(warned[0]).toContain(`the task body called ${named} outside a step (before any step)`);
+        expect(warned[0]).toContain("a later release will fail the run");
+        expect(warned[0]).toContain("step.do");
+        expect(warned[0]).toContain("https://runmill.dev/docs/concepts/child-runs#where-order-matching-stops");
+        // In the run's logs, where the dashboard and the API show it.
+        expect(d.logs.filter((l) => l.level === "warn" && l.message === warned[0])).toHaveLength(d.passes());
+      });
+    }
+  }
+
+  it("says which step the call came after", async () => {
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      await ctx.step.do("charge", () => 1);
+      await (ctx.env as BodyEnv).KV.get("plan");
+      await d.fire(ctx, "leaf", { pass });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(outsideWarnings(d.warnings)[0]).toContain('called env.KV.get outside a step (after step "charge")');
+  });
+
+  it("a Durable Object call answered at once: failed when the timer sees it, warned when it does not, never silent", async () => {
+    // Whether the timer beats the answer depends on how busy the isolate is.
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      await instantRpc(ctx);
+      await d.fire(ctx, "leaf", { pass });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    const end = await d.finish();
+    expect(d.ran()).toEqual([{ pass: 1 }]);
+    if (end.type === "failed") {
+      expect(failure(end)).toContain("after it called env.RUNMILL.get().fetch)");
+    } else {
+      expect(end.type).toBe("completed");
+      expect(outsideWarnings(d.warnings)[0]).toContain("called env.RUNMILL.get().fetch outside a step");
+    }
+  });
+
+  it("enforced (outsideCalls.enforce, for a later release): the same call fails the run, naming it", async () => {
+    outsideCalls.enforce = true;
+    try {
+      let pass = 0;
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        pass += 1;
+        void (ctx.env as BodyEnv).KV.get("plan");
+        await d.fire(ctx, "leaf", { pass });
+        await ctx.wait.for(100);
+        return "done";
+      });
+      const end = await d.finish();
+      expect(end.type).toBe("failed");
+      expect(failure(end)).toContain("which called something outside a step before this call (it called env.KV.get)");
+      expect(d.ran()).toEqual([{ pass: 1 }]);
+      expect(outsideWarnings(d.warnings)).toEqual([]);
+    } finally {
+      outsideCalls.enforce = false;
+    }
+  });
+});
+
+describe("fire-and-forget calls outside a step: a warning, and the run completes", () => {
+  // Each body below starts a call outside a step and goes on without
+  // waiting for it, then triggers with a payload that changes on every
+  // pass. These completed before calls were seen as they start, and still
+  // do: they are warned about, as the calls above are.
+  const kv = (ctx: TaskContext) => (ctx.env as BodyEnv).KV;
+  /** Telemetry in a helper of the app's, as a logging library does it. */
+  const report = (ctx: TaskContext) => {
+    void kv(ctx).get("telemetry").then(() => {});
+  };
+  /** A `waitUntil` written in JavaScript, as a framework keeps one. */
+  const kept: Promise<unknown>[] = [];
+  const waitUntil = (p: Promise<unknown>) => {
+    kept.push(p.then(() => undefined, () => undefined));
+  };
+  /** A `fetch`-like wrapper of an app's that awaits the call inside. */
+  const cachedGet = async (ctx: TaskContext, key: string) => {
+    const value = await kv(ctx).get(key);
+    return value.toUpperCase();
+  };
+  const shapes: Record<string, { start: (ctx: TaskContext, pass: number) => Promise<unknown>; named: string }> = {
+    "a binding call nothing waits on": { start: async (ctx) => void kv(ctx).get("telemetry"), named: "env.KV.get" },
+    "a binding call that is only caught": {
+      start: async (ctx) => void kv(ctx).get("telemetry").catch(() => {}),
+      named: "env.KV.get",
+    },
+    "a Durable Object call nothing waits on": {
+      start: async (ctx) => void probe(ctx).fetch("https://probe/"),
+      named: "env.RUNMILL.get().fetch",
+    },
+    "an async function nothing waits on that awaits a call": {
+      start: async (ctx) => {
+        void (async () => {
+          await kv(ctx).get("x");
+        })();
+      },
+      named: "env.KV.get",
+    },
+    "a helper that attaches a handler and returns nothing": { start: async (ctx) => report(ctx), named: "env.KV.get" },
+    "a timer the body set, calling while a step runs": {
+      start: (ctx, pass) => {
+        setTimeout(() => void kv(ctx).get("x").then((v) => v.length), 0);
+        return ctx.step.do(`work-${pass}`, () => sleep(5));
+      },
+      named: "env.KV.get",
+    },
+    "a queued microtask": {
+      start: (ctx, pass) => {
+        queueMicrotask(() => void kv(ctx).get("x"));
+        return ctx.step.do(`work-${pass}`, () => 1);
+      },
+      named: "env.KV.get",
+    },
+    "Promise.allSettled nothing waits on": {
+      start: async (ctx) => void Promise.allSettled([kv(ctx).get("a"), kv(ctx).get("b")]),
+      named: "env.KV.get",
+    },
+    "a JavaScript waitUntil": { start: async (ctx) => waitUntil(kv(ctx).get("x")), named: "env.KV.get" },
+    "a wrapper that awaits the call inside, not waited on": {
+      start: async (ctx) => void cachedGet(ctx, "x"),
+      named: "env.KV.get",
+    },
+  };
+  for (const [what, { start, named }] of Object.entries(shapes)) {
+    it(`${what}: one child, warned, and the run completes`, async () => {
+      let pass = 0;
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        pass += 1;
+        await start(ctx, pass);
+        await d.fire(ctx, "leaf", { pass });
+        await ctx.wait.for(100);
+        await ctx.wait.for(100);
+        return "done";
+      });
+      const end = await d.finish();
+      expect(failure(end)).toBe("");
+      expect(end.type).toBe("completed");
+      expect(d.ran()).toEqual([{ pass: 1 }]);
+      const warned = outsideWarnings(d.warnings);
+      expect(warned.length).toBeGreaterThan(0);
+      expect(warned.length).toBeLessThanOrEqual(d.passes());
+      for (const w of warned) expect(w).toContain(`the task body called ${named} outside a step`);
+    });
+  }
+
+  it("two passes at once in one isolate: each is warned about its own body's calls only", async () => {
+    let passA = 0;
+    const a = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      passA += 1;
+      // Called while B's body is running its own step.
+      setTimeout(() => void kv(ctx).get("a"), 2);
+      await ctx.step.do(`work-${passA}`, () => sleep(10));
+      await a.fire(ctx, "leaf", { pass: passA });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    let passB = 0;
+    const b = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      passB += 1;
+      await ctx.step.do(`work-${passB}`, () => sleep(10));
+      await b.fire(ctx, "leaf", { pass: passB });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    const [endA, endB] = await Promise.all([a.finish(), b.finish()]);
+    expect([endA.type, endB.type]).toEqual(["completed", "completed"]);
+    expect(outsideWarnings(a.warnings).length).toBeGreaterThan(0);
+    expect(outsideWarnings(b.warnings)).toEqual([]);
+  });
+});
+
 describe("calls through ctx.env that are not the body's work outside the engine", () => {
   // Each body below reaches its trigger with a payload that changes on every
   // pass, after a call through its bindings that is not the body's own: the
-  // trigger keeps its child by order, with a warning, and the run completes.
-  // Counted against the body, the same call would fail the run on its first
-  // replay, as above.
+  // trigger keeps its child by order, with the changed-payload warning, and
+  // the run completes, with no warning about a call outside a step.
   const shapes: Record<string, (ctx: TaskContext, pass: number) => Promise<unknown>> = {
     // A new id on every pass, so the step runs for real on the replay pass
     // that matches the trigger, as a step a deploy adds would.
@@ -846,17 +1074,6 @@ describe("calls through ctx.env that are not the body's work outside the engine"
     },
     "a plain variable read from env": async (ctx) =>
       (ctx.env as { CONFIG: { plans: string[] } }).CONFIG.plans.map((p) => p.toUpperCase()),
-    // Fire-and-forget: nothing the body does next waits on these, so its
-    // calls reach the engine in the same order whatever they do.
-    "a binding call nothing waits on": async (ctx) => {
-      void (ctx.env as BodyEnv).KV.get("telemetry");
-    },
-    "a binding call that is only caught": async (ctx) => {
-      (ctx.env as BodyEnv).KV.get("telemetry").catch(() => {});
-    },
-    "a Durable Object call nothing waits on": async (ctx) => {
-      void probe(ctx).fetch("https://probe/");
-    },
     // Started by a timer the step set, after the step returned, while the
     // trigger below waits its macrotask before it is matched by order: the
     // step's by its async context, though no step is executing by then.
@@ -886,6 +1103,7 @@ describe("calls through ctx.env that are not the body's work outside the engine"
       expect(end.type).toBe("completed");
       expect(d.ran()).toEqual([{ pass: 1 }]);
       expect(changed(d.warnings).length).toBeGreaterThan(0);
+      expect(outsideWarnings(d.warnings)).toEqual([]);
     });
   }
 
@@ -916,6 +1134,7 @@ describe("calls through ctx.env that are not the body's work outside the engine"
     expect(failure(end)).toBe("");
     expect(end.type).toBe("completed");
     expect(d.ran()).toEqual([{ pass: 1 }, { x: 1 }]);
+    expect(outsideWarnings(d.warnings)).toEqual([]);
   });
 });
 
@@ -937,7 +1156,7 @@ describe("the env a body is handed across passes", () => {
   });
 
   for (const kind of ["trigger", "triggerAndWait"] as const) {
-    it(`${kind} after a call through a client cached on an earlier pass: the call is this pass's, and the run fails`, async () => {
+    it(`${kind} after a call through a client cached on an earlier pass: the call is this pass's, and is warned about`, async () => {
       // The client keeps the binding it was built from on the first pass,
       // as `db ??= drizzle(ctx.env.DB)` does. The call is told to the pass
       // that makes it, not to the one that built the client.
@@ -953,8 +1172,9 @@ describe("the env a body is handed across passes", () => {
         return "done";
       });
       const end = await d.finish();
-      expect(end.type).toBe("failed");
-      expect(failure(end)).toContain("it awaited env.KV.get outside a step");
+      expect(end.type).toBe("completed");
+      expect(outsideWarnings(d.warnings)).toHaveLength(d.passes());
+      expect(outsideWarnings(d.warnings)[0]).toContain("the task body called env.KV.get outside a step");
       expect(d.ran()).toEqual([{ pass: 1 }]);
     });
   }
@@ -976,8 +1196,8 @@ describe("the env a body is handed across passes", () => {
     );
     const end = await d.finish();
     expect(Object.isFrozen(frozen)).toBe(true);
-    expect(end.type).toBe("failed");
-    expect(failure(end)).toContain("it awaited env.KV.get outside a step");
+    expect(end.type).toBe("completed");
+    expect(outsideWarnings(d.warnings)[0]).toContain("the task body called env.KV.get outside a step");
     expect(d.ran()).toEqual([{ pass: 1 }]);
   });
 });
