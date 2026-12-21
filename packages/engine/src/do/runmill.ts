@@ -56,8 +56,10 @@ import {
   laneOf,
   waitingWake,
   type Lane,
+  HeldLanes,
 } from "./admission";
 import { itemKeys, itemKeysText, nextSeq } from "./queue-shape";
+import { AppBreakers } from "./breaker";
 import type {
   MemoEntry,
   MemoStore,
@@ -1607,6 +1609,18 @@ interface QueueReleaseReply {
   pendingVersion: boolean;
 }
 
+/**
+ * What a release says about a pass that failed in its app: the app's name,
+ * which is the identity its queue's breaker counts under (see `breaker.ts`).
+ * `again` marks the same failure released a second time, after the first
+ * release did not land, which counts nothing. A queue that predates the
+ * field ignores it.
+ */
+interface AppFailure {
+  app: string;
+  again?: boolean;
+}
+
 interface QueueStubApi {
   /**
    * The lease number of the slot granted, or false for a denial. A queue
@@ -1619,7 +1633,8 @@ interface QueueStubApi {
     pendingVersion: boolean,
     pass: QueuePassReport,
     lease?: number,
-    chain?: number
+    chain?: number,
+    appFailure?: AppFailure
   ): Promise<QueueReleaseReply>;
   requeuePendingVersion(runId: RunId, chain?: number): Promise<{ tracked: boolean }>;
   finish(
@@ -1628,7 +1643,7 @@ interface QueueStubApi {
     chain?: number,
     indexWrite?: IndexWriteSpec
   ): Promise<void>;
-  renew(runId: RunId): Promise<void>;
+  renew(runId: RunId, appOk?: string): Promise<void>;
 }
 
 interface AppsStubApi {
@@ -3108,6 +3123,20 @@ export function defineRunmill<Env = unknown>(
      * with the deep pass's alarm in place.
      */
     #handedOff = false;
+    /** The app pass `#appProgressed` last ran for, so it reads storage once a pass. */
+    #progressedPass = -1;
+    /**
+     * A queue shard's breakers for apps whose passes keep failing (see
+     * `breaker.ts`). In memory by design: a reset loses them, and the shard
+     * then admits as a queue with no breaker does until two runs fail again.
+     */
+    #breakers = new AppBreakers();
+    /**
+     * Lanes admission found to admit nothing while a breaker is open, so it
+     * skips them (see `HeldLanes`). In memory, like the breakers; forgotten
+     * when none is open.
+     */
+    #heldLanes = new HeldLanes();
     /**
      * Real time this instance was made. A dispatch leased before it was sent
      * by an earlier instance, which a reset may have cut off before the call
@@ -4775,6 +4804,11 @@ export function defineRunmill<Env = unknown>(
       // when it does: in its poll if it stays, or in its settle if it parks.
       // A pass now would run alongside it.
       if (this.#activeSession()) return answer;
+      // A run backing off after a failed app pass takes the completion at its
+      // retry, on the alarm `#sessionFailed` armed, whatever completed it: a
+      // token, a child, or a batch. Run now, the pass would go to an app
+      // that just failed, ahead of the backoff and of the queue's breaker.
+      if (this.#sessionRetryAt() !== undefined) return answer;
       // A token object is answered once the completion is committed, and the
       // pass it owes starts from this run's alarm, as a sleep's does. Its
       // offers then take as long as a write, not a pass, and a reset after
@@ -7996,7 +8030,6 @@ export function defineRunmill<Env = unknown>(
       const drift = outcome.drift ?? [];
       if (drift.length > 0) this.#recordDrift(run, pass, drift);
 
-      const queue = this.#queueStub();
       switch (outcome.type) {
         case "completed": {
           let stored: string;
@@ -8147,26 +8180,47 @@ export function defineRunmill<Env = unknown>(
           }
           if (dirTask !== undefined) parkOps.push(dirTask());
           parkOps.push(this.#indexWrite());
-          if (queue) {
-            // From here the slot is the queue's again, and a dispatch the
-            // queue sends this run is one this pass will not serve.
-            if (this.#localPass) this.#passReleased = true;
-            const lease = this.#passLease(pass) ?? heldLease;
-            const report = this.#passReport();
-            const nextChain = this.#chain + 1;
-            parkOps.push(
-              retryDOCall(() =>
-                this.#queueStub()!.release(run.id, resumeAt, false, report, lease, nextChain)
-              ).catch((err) => {
-                console.error(`[runmill] slot release for ${run.id} failed`, err);
-              })
-            );
-          }
+          parkOps.push(this.#releaseSlot(run, resumeAt, this.#passLease(pass) ?? heldLease));
           await Promise.all(parkOps);
           return false;
         }
       }
       return false;
+    }
+
+    /**
+     * Give this run's queue slot back until `resumeAt` (virtual time), for a
+     * pass that ends without the run being done: a suspension, or an app pass
+     * that failed and waits out its retry backoff. `lease` is the lease the
+     * slot is held under, so the queue can set aside a copy of this release
+     * that arrives after it let the run in again.
+     *
+     * The run's own alarm brings it back at `resumeAt` through `#wake`, which
+     * asks for a slot again; a full queue puts it back in line at its
+     * original position. A release that does not get through leaves the item
+     * executing, and the lease watchdog's next dispatch finds the run again.
+     *
+     * `appFailure` names the app whose pass failed, for the queue's breaker
+     * (see `breaker.ts`); a release without it says the pass ran.
+     */
+    async #releaseSlot(
+      run: RunRow,
+      resumeAt: number | undefined,
+      lease: number | undefined,
+      appFailure?: AppFailure
+    ): Promise<void> {
+      if (!this.#queueStub()) return;
+      // From here the slot is the queue's again, and a dispatch the queue
+      // sends this run is one this pass will not serve. Set before anything
+      // here waits.
+      if (this.#localPass) this.#passReleased = true;
+      const report = this.#passReport();
+      const nextChain = this.#chain + 1;
+      await retryDOCall(() =>
+        this.#queueStub()!.release(run.id, resumeAt, false, report, lease, nextChain, appFailure)
+      ).catch((err) => {
+        console.error(`[runmill] slot release for ${run.id} failed`, err);
+      });
     }
 
     /**
@@ -8453,6 +8507,17 @@ export function defineRunmill<Env = unknown>(
      * for a pass after it. A dispatch that arrives while an ended session's
      * release is still out finds no live session and opens a pass of its
      * own, which is the rewake `#replayPass` keeps for a local pass.
+     *
+     * A run whose latest pass failed waits out its retry backoff parked, with
+     * its slot given back (see `#sessionFailed`). A queue dispatch that finds
+     * it before the retry is due means that release did not land, and the
+     * item is still executing: the lease watchdog re-dispatched it, or the
+     * lost-dispatch sweep resumed it. Opening a pass for it would retry the
+     * app once per lease instead of on the backoff, so the release is sent
+     * again, under this dispatch's lease, marked as the same failure sent
+     * again so the queue's breaker does not count it twice. A requested pass
+     * (a wake) is not held back: it comes through `acquire`, which the
+     * breaker gates.
      */
     async #remotePass(
       run: RunRow,
@@ -8465,6 +8530,18 @@ export function defineRunmill<Env = unknown>(
         else if (lease !== undefined) this.#raisePassLease(lease);
         this.#noteDispatch(lease);
         return true;
+      }
+      if (!requested && lease !== undefined) {
+        const retryAt = this.#sessionRetryAt();
+        if (retryAt !== undefined) {
+          // Not awaited: the queue waits on nothing from it, and a queue call
+          // held open across the release is one another queue call can
+          // interleave with, which leaves `#callerFinishes` set on an idle
+          // instance (each restores the flag it found when it began).
+          const app = this.#sessionRow()?.app ?? route.app;
+          this.ctx.waitUntil(this.#releaseSlot(run, retryAt, lease, { app, again: true }));
+          return true;
+        }
       }
       const who = this.#who();
       const { pass, attempt } = this.#openPass(run, lease);
@@ -8638,20 +8715,92 @@ export function defineRunmill<Env = unknown>(
     /**
      * Record that a pass request did not produce an outcome and arm the retry.
      * A session that had attached is `lost`; one that never did is `failed`.
-     * The run keeps its slot: the queue item stays executing, and the alarm
-     * armed here brings the run back through `#wake` for another pass.
+     *
+     * The run waits out the backoff (15 s, 60 s, then 5 min once it has
+     * climbed) parked, with its slot given back, as a step retry delay does:
+     * a slot is held only while task code runs, and an app that is down runs
+     * none. The alarm armed here brings the run back through `#wake`, which
+     * asks for a slot again and waits at its original position when the
+     * queue is full. Parked, the item is out of the lease watchdog's reach, so
+     * nothing retries the app sooner than the backoff.
+     *
+     * The release names the app, so the queue's breaker can count the
+     * failure: once runs of two different passes fail, the queue holds the
+     * app's other runs and probes it on a backoff of its own instead of
+     * starting them one after another into the same failure (see
+     * `breaker.ts`).
+     *
+     * Only the run's current pass counts and releases. A pass that a newer
+     * one replaced, or one whose failure lands while a local pass holds the
+     * slot, has nothing of the run's to give back.
+     *
+     * The release is not awaited. A failure can be found inside a queue's
+     * own call (a start whose pool assignment failed), and a queue call held
+     * open across the release is one another queue call can interleave with
+     * (issue #50); the alarm armed first is the run's way back either way.
      */
     async #sessionFailed(pass: number, error: string): Promise<void> {
       const session = this.#sessionRow(pass);
       if (!session || !isLiveSessionState(session.state)) return;
       const state: RunSessionState = session.state === "attached" ? "lost" : "failed";
-      this.#markSession(pass, { state, endedAt: this.#now(), error });
+      const endedAt = this.#now();
+      this.#markSession(pass, { state, endedAt, error });
       console.warn(`[runmill] run ${this.#who().key}: app pass ${pass} ${state}: ${error}`);
+      if (this.#sessionRow()?.pass !== pass || this.#localPass) return;
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return;
       const failures = Number(this.#meta("session_failures") ?? 0) + 1;
       this.#setMeta("session_failures", String(failures));
-      await this.#armAlarmAt(Date.now() + runRetryBackoff(failures));
+      const retryAt = endedAt + runRetryBackoff(failures);
+      this.#setMeta("session_retry_at", `${pass}:${retryAt}`);
+      await this.#armAlarmAt(retryAt - this.#clockOffset);
+      this.ctx.waitUntil(this.#releaseSlot(run, retryAt, this.#passLease(pass), { app: session.app }));
+    }
+
+    /**
+     * When the retry `#sessionFailed` armed for the latest pass is due, in
+     * virtual time, or undefined when no retry is pending: the latest pass is
+     * live, it ended some other way (a silent pass the watchdog replaces at
+     * once), or its retry time has passed. Stored with the pass it is for,
+     * not derived from the failure count: a later pass's end, however that
+     * pass ended, never reads as the retry of an earlier one.
+     */
+    #sessionRetryAt(): number | undefined {
+      const session = this.#sessionRow();
+      if (!session || (session.state !== "failed" && session.state !== "lost")) return undefined;
+      const stored = this.#meta("session_retry_at");
+      if (stored === undefined) return undefined;
+      const [forPass, at] = stored.split(":");
+      if (Number(forPass) !== session.pass) return undefined;
+      const retryAt = Number(at);
+      return retryAt > this.#now() ? retryAt : undefined;
+    }
+
+    /**
+     * The app has served a pass that made progress: a step, or its outcome.
+     * Only then does the failure count start over. Dropped at `hello`, an app
+     * that attaches and then dies retried every 200 ms forever, since each
+     * pass started the ladder again.
+     *
+     * After failed passes, a step also tells the queue the app is serving
+     * again (`renew` with the app's name), which closes the breaker that held
+     * its other runs while this one was the probe. An outcome needs no call
+     * of its own: the release or finish it settles into says as much.
+     */
+    #appProgressed(run: RunRow, pass: number, signal: boolean): void {
+      // Once a pass: its later steps have nothing to add.
+      if (this.#progressedPass === pass) return;
+      this.#progressedPass = pass;
+      if (this.#meta("session_failures") === undefined) return;
+      this.#dropMeta("session_failures", "session_retry_at");
+      if (!signal || !this.#queueStub()) return;
+      const app = this.#sessionRow(pass)?.app;
+      if (app === undefined) return;
+      this.ctx.waitUntil(
+        retryDOCall(() => this.#queueStub()!.renew(run.id, app)).catch((err) => {
+          console.warn(`[runmill] telling the queue ${run.id}'s app is back failed`, err);
+        })
+      );
     }
 
     /**
@@ -8676,7 +8825,8 @@ export function defineRunmill<Env = unknown>(
             frame.instance ?? null,
             pass
           );
-          this.#dropMeta("session_failures");
+          // The failure count stays until the pass makes progress (see
+          // `#appProgressed`): an app that attaches and dies is still down.
           // The body runs in the app, so the code it runs is the app's
           // deployment, not this Worker. The first frame is where the app
           // says which one; a pass that never sends it never ran any code.
@@ -8686,6 +8836,7 @@ export function defineRunmill<Env = unknown>(
           );
           return false;
         case "step": {
+          this.#appProgressed(run, pass, true);
           // An app's errors are cut as this engine cuts its own (see `boundError`).
           const entry: MemoEntry = { ...frame.entry };
           if (entry.error !== undefined) entry.error = boundError(entry.error);
@@ -8777,6 +8928,7 @@ export function defineRunmill<Env = unknown>(
           await this.#indexWrite();
           return false;
         case "outcome": {
+          this.#appProgressed(run, pass, false);
           const rewake = await this.#passHere(pass, async () => {
             this.#markSession(pass, { state: "ended", endedAt: now });
             // A failure and a body retry both carry the app's error.
@@ -8835,7 +8987,7 @@ export function defineRunmill<Env = unknown>(
     async #sessionWatchdog(): Promise<boolean> {
       const session = this.#sessionRow();
       if (!session) return false;
-      if (!isLiveSessionState(session.state)) return this.#holdForSessionRetry(session);
+      if (!isLiveSessionState(session.state)) return this.#holdForSessionRetry();
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
       const now = this.#now();
@@ -8863,15 +9015,12 @@ export function defineRunmill<Env = unknown>(
      * often the app had failed, forever. The alarm goes back to the retry's
      * time instead. A run settled meanwhile has nothing to retry.
      */
-    async #holdForSessionRetry(session: SessionRow): Promise<boolean> {
-      if ((session.state !== "failed" && session.state !== "lost") || session.endedAt === undefined) return false;
+    async #holdForSessionRetry(): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
-      const failures = Number(this.#meta("session_failures") ?? 0);
-      if (failures === 0) return false;
-      const retryAt = session.endedAt - this.#clockOffset + runRetryBackoff(failures);
-      if (Date.now() >= retryAt) return false;
-      await this.#armAlarmAt(retryAt);
+      const retryAt = this.#sessionRetryAt();
+      if (retryAt === undefined) return false;
+      await this.#armAlarmAt(retryAt - this.#clockOffset);
       return true;
     }
 
@@ -9438,8 +9587,14 @@ export function defineRunmill<Env = unknown>(
       this.#queueConfigCache = args.config;
     }
 
-    /** Refresh an executing item's lease while an app pass is still reporting. */
-    async renew(runId: RunId): Promise<void> {
+    /**
+     * Refresh an executing item's lease while an app pass is still reporting.
+     *
+     * `appOk` names the run's app when the renewal is also the run saying its
+     * pass reached a step after failed ones: the app is serving again, so its
+     * breaker closes and the runs it held are admitted (see `breaker.ts`).
+     */
+    async renew(runId: RunId, appOk?: string): Promise<void> {
       this.#assertRole("queue", "renew");
       this.#ensure();
       // Only a pass that is running renews, so a renewal acknowledges the
@@ -9449,6 +9604,7 @@ export function defineRunmill<Env = unknown>(
         this.#now(),
         runId
       );
+      if (appOk !== undefined && this.#breakerVerdict(runId, "succeeded")) await this.#dispatch();
     }
 
     /**
@@ -9750,7 +9906,11 @@ export function defineRunmill<Env = unknown>(
         args.items.length > 1 &&
         !anySpill &&
         this.#allStartAtOnce(
-          args.items.map((item) => ({ lane: item.concurrencyKey, score: now + (item.delay ?? 0) - (item.priority ?? 0) })),
+          args.items.map((item) => ({
+            lane: item.concurrencyKey,
+            score: now + (item.delay ?? 0) - (item.priority ?? 0),
+            taskId: item.taskId,
+          })),
           now,
           args.chain
         );
@@ -10003,7 +10163,7 @@ export function defineRunmill<Env = unknown>(
       // `#startsAtOnce` for when that holds. The caller starts its run.
       const direct =
         admitNow !== undefined &&
-        (admitNow.checked === true || this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain));
+        (admitNow.checked === true || this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain, item.taskId));
       const rate = direct ? this.#rateLimit() : undefined;
       let lease: number | undefined;
       let existed = false;
@@ -10079,6 +10239,8 @@ export function defineRunmill<Env = unknown>(
         // frees them all (see `itemKeys`).
         existed = inserted.rowsWritten === 0;
         if (!direct && !existed) this.#bumpPendingCount(1);
+        // A lane admission skipped as all held may have something to admit now.
+        if (!direct && !existed) this.#lineJoined(item.concurrencyKey, item.taskId);
         // A keyed item is something the lane check reads (see `#laneCheckEmpty`).
         if (item.concurrencyKey !== undefined) this.#laneEmptyUntil = 0;
         if (existed && keys.length > 0) this.#addItemKeys(runId, keys);
@@ -10146,11 +10308,16 @@ export function defineRunmill<Env = unknown>(
      * dispatch admits as it always did. So does a call too deep in its chain
      * to start a run (see `DISPATCH_CHAIN_MAX`).
      *
+     * Items a breaker holds are due but the dispatch passes over them, so
+     * they do not count as something else due when every one of them is in a
+     * lane admission knows admits nothing (`#onlyHeldDue`). An item of a
+     * held task is never started this way: it waits in line for its probe.
+     *
      * The saving is the waiting item's index entries and a second write of
      * the item: a run on a quiet queue is written once, already executing.
      */
-    #startsAtOnce(lane: Lane, score: number, now: number, chain: number | undefined): boolean {
-      return this.#allStartAtOnce([{ lane, score }], now, chain);
+    #startsAtOnce(lane: Lane, score: number, now: number, chain: number | undefined, taskId: string): boolean {
+      return this.#allStartAtOnce([{ lane, score, taskId }], now, chain);
     }
 
     /**
@@ -10162,14 +10329,21 @@ export function defineRunmill<Env = unknown>(
      * one would wait, they all wait and the dispatch admits them as it
      * always did.
      */
-    #allStartAtOnce(items: ReadonlyArray<{ lane: Lane; score: number }>, now: number, chain: number | undefined): boolean {
+    #allStartAtOnce(
+      items: ReadonlyArray<{ lane: Lane; score: number; taskId: string }>,
+      now: number,
+      chain: number | undefined
+    ): boolean {
       if ((chain ?? 0) >= DISPATCH_CHAIN_MAX) return false;
       if (directStartIsOff(this.#who().env)) return false;
+      // A run of an app whose breaker is open waits in line, where admission
+      // holds it or lets it through as the probe (see `breaker.ts`).
+      if (this.#breakers.anyOpen && items.some((item) => this.#breakers.covers(item.taskId))) return false;
       if (items.some((item) => item.score > now)) return false;
       if (this.#paused()) return false;
       if (this.#pendingVersionCheckDue(now)) return false;
       if (this.#laneCheckDue()) return false;
-      if (anyDue(this.#sql, now)) return false;
+      if (anyDue(this.#sql, now) && !this.#onlyHeldDue(now)) return false;
       const wanted = new Map<string, { lane: Lane; n: number }>();
       for (const { lane } of items) {
         const key = laneKey(lane);
@@ -10183,6 +10357,48 @@ export function defineRunmill<Env = unknown>(
       }
       const rate = this.#rateLimit();
       return rate === undefined || this.#rateWindow(now, rate.per).length + items.length <= rate.max;
+    }
+
+    /**
+     * Whether every due waiting item is one admission would pass over, in a
+     * lane it knows admits nothing (see `HeldLanes`), so an enqueue of a task
+     * no breaker holds can start at once as it would on a queue with nothing
+     * due. Not for a lane holding items of an app whose probe is due: the
+     * dispatch may let one of them through.
+     */
+    #onlyHeldDue(now: number): boolean {
+      if (!this.#breakers.anyOpen || this.#heldLanes.size === 0) return false;
+      this.#expireBreakers(now);
+      const gate = this.#breakers.gate(now);
+      if (gate === undefined) return false;
+      this.#refreshHeldLanes(now);
+      const limit = this.#concurrency();
+      return this.#heldLanes.coversDue(this.#sql, now, limit, () => this.#defaultLaneExecuting(limit), gate);
+    }
+
+    /** Bring `#heldLanes` up to now (see `HeldLanes.refresh`). */
+    #refreshHeldLanes(now: number): void {
+      this.#heldLanes.refresh(this.#sql, now, this.#breakers.generation, (taskId) => this.#breakers.holder(taskId));
+    }
+
+    /**
+     * A waiting item of `taskId` was put in `lane`. A lane admission skipped
+     * as all held (see `HeldLanes`) is read again from now on when the task
+     * is not held, and when its app's probe is due when it is.
+     */
+    #lineJoined(lane: Lane, taskId: string): void {
+      const app = this.#breakers.holder(taskId);
+      if (app === undefined) this.#heldLanes.drop(lane);
+      else this.#heldLanes.join(lane, app);
+    }
+
+    /**
+     * Waiting items were deleted from their lanes. A lane admission skipped
+     * as all held may have had an item it can take past its read's reach,
+     * which the delete brings within it, so the lane is read again.
+     */
+    #lineLeft(rows: ReadonlyArray<Record<string, SqlStorageValue>>): void {
+      for (const r of rows) if (r.state === "pending") this.#heldLanes.drop(laneOf(r.concurrency_key));
     }
 
     /**
@@ -10352,7 +10568,10 @@ export function defineRunmill<Env = unknown>(
       this.#flushPendingDirectDeletes();
       this.#ensure("queue");
       const raw = this.#sql
-        .exec(`SELECT state, concurrency_key, dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
+        .exec(
+          `SELECT state, concurrency_key, dispatch_lease, task_id, score, seq FROM queue_item WHERE run_id = ?`,
+          runId
+        )
         .toArray()[0] as Record<string, unknown> | undefined;
       if (!raw) return true; // An untracked run does not need a queue lease.
       const state = String(raw.state) as QueueRow["state"];
@@ -10371,9 +10590,21 @@ export function defineRunmill<Env = unknown>(
         );
         return lease;
       }
-      // A resuming run competes only inside its own lane.
+      // A resuming run competes only inside its own lane. A run of a task
+      // whose app's breaker is open waits in line with the rest of that
+      // app's runs, unless it is the probe (see `breaker.ts`).
       const limit = this.#concurrency();
-      if (this.#laneExecuting(concurrencyKey, limit) < limit) {
+      if (this.#breakers.anyOpen) this.#expireBreakers(this.#now());
+      if (
+        this.#laneExecuting(concurrencyKey, limit) < limit &&
+        (!this.#breakers.anyOpen ||
+          this.#breakers.mayResume(
+            String(raw.task_id),
+            runId,
+            { score: Number(raw.score), seq: Number(raw.seq) },
+            this.#now()
+          ))
+      ) {
         const now = this.#now();
         const lease = dispatchLease !== undefined && dispatchLease >= now ? dispatchLease + 1 : now;
         this.#moving(
@@ -10392,7 +10623,7 @@ export function defineRunmill<Env = unknown>(
         return lease;
       }
       // Keep the original score so a resumed run retains its queue position.
-      this.#setPending(runId);
+      this.#setPending(runId, concurrencyKey, String(raw.task_id));
       if (state === "parked") this.#bumpPendingCount(1);
       return false;
     }
@@ -10448,14 +10679,15 @@ export function defineRunmill<Env = unknown>(
       pendingVersion: boolean,
       pass: QueuePassReport,
       lease?: number,
-      chain?: number
+      chain?: number,
+      appFailure?: AppFailure
     ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
       this.#flushPendingDirectDeletes();
       this.#ensure("queue");
       this.#chain = chain ?? 0;
       const raw = this.#sql
-        .exec(`SELECT state, concurrency_key, dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
+        .exec(`SELECT state, concurrency_key, dispatch_lease, task_id FROM queue_item WHERE run_id = ?`, runId)
         .toArray()[0] as Record<string, unknown> | undefined;
       const tracked = raw !== undefined;
       const itemState = raw === undefined ? undefined : (String(raw.state) as QueueRow["state"]);
@@ -10470,6 +10702,18 @@ export function defineRunmill<Env = unknown>(
         );
       } else if (raw !== undefined && itemState !== "pending") {
         this.#park(runId, resumeAt, pendingVersion, pass, itemState === "executing" && itemKey === undefined);
+        // What the park says about the run's app (see `breaker.ts`): a pass
+        // that failed, or a pass that ran and parked. A failure sent again
+        // (`again`) and a pending-version park say nothing either way.
+        if (appFailure !== undefined) {
+          if (!appFailure.again) this.#breakerVerdict(runId, { failed: appFailure.app }, String(raw.task_id));
+        } else if (!pendingVersion) {
+          this.#breakerVerdict(runId, "succeeded", String(raw.task_id));
+        } else if (this.#breakers.anyOpen) {
+          // A probe that found its task missing says nothing of the app; the
+          // next probe may go.
+          this.#breakers.forget(runId);
+        }
       }
       await this.#dispatch(chain);
       // A `pending-version` release that found the item in line is confirmed
@@ -10565,6 +10809,8 @@ export function defineRunmill<Env = unknown>(
         ...taskIds
       );
       this.#bumpPendingCount(n);
+      // Items back in line in any lane: what admission knew about held lanes goes.
+      this.#heldLanes.clear();
       this.#noteRequeued(moved, this.#now());
       this.#settlePendingVersionLadder();
       return n;
@@ -10769,6 +11015,12 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("queue", "finish");
       this.#ensure("queue");
       this.#chain = chain ?? 0;
+      // A run that finished ran its body, so its app is serving; a canceled
+      // probe says nothing, and the next probe may go (see `breaker.ts`).
+      if (this.#breakers.size > 0) {
+        if (status === "canceled") this.#breakers.forget(runId);
+        else this.#breakerVerdict(runId, "succeeded");
+      }
       if (indexWrite !== undefined) {
         await this.#finishSettled(runId, { status, indexWrite }, chain ?? 0, true);
         await this.#dispatch(chain);
@@ -10813,6 +11065,7 @@ export function defineRunmill<Env = unknown>(
         );
         if (deleted.length === 0) return;
         if (deleted[0]!.state === "pending") this.#bumpPendingCount(-1);
+        this.#lineLeft(deleted);
         deletedAny = true;
         if (
           this.#joinedQueueDir &&
@@ -10943,6 +11196,7 @@ export function defineRunmill<Env = unknown>(
       let pendingDeleted = 0;
       for (const r of deleted) if (r.state === "pending") pendingDeleted++;
       if (pendingDeleted > 0) this.#bumpPendingCount(-pendingDeleted);
+      this.#lineLeft(deleted);
     }
 
     /** Flush any buffered direct-admit deletes synchronously in a single `#tx`. */
@@ -10967,6 +11221,9 @@ export function defineRunmill<Env = unknown>(
     ): Promise<void> {
       const status = reply?.status;
       if (status !== "completed" && status !== "failed" && status !== "canceled") return;
+      // A probe whose start found its run already settled (canceled before
+      // it began, say) ran no pass: the next probe may go.
+      if (this.#breakers.anyOpen) this.#breakers.forget(runId);
       if (reply?.indexWrite === undefined && reply?.batchNotify === undefined) {
         if (!direct) {
           if (this.#sql.exec(`SELECT 1 FROM queue_item WHERE run_id = ?`, runId).toArray().length === 0) return;
@@ -11296,6 +11553,7 @@ export function defineRunmill<Env = unknown>(
             );
             if (deleted.length > 0) {
               if (deleted[0]!.state === "pending") this.#bumpPendingCount(-1);
+              this.#lineLeft(deleted);
               anyDeleted = true;
               if (item.chain < minChain) minChain = item.chain;
             }
@@ -11706,13 +11964,17 @@ export function defineRunmill<Env = unknown>(
      * lost-dispatch scan a single read, however long it lives. A run that is
      * denied and waits in line is acknowledged here, and its admission
      * clears that again: the resume admission sends is a dispatch of its own.
+     *
+     * A lane admission skipped as all held (see `HeldLanes`) is read again
+     * once a run of a task no breaker holds is back in it (`#lineJoined`).
      */
-    #setPending(runId: RunId): void {
+    #setPending(runId: RunId, lane: Lane, taskId: string): void {
       this.#sql.exec(
         `UPDATE queue_item SET state = 'pending', resume_at = NULL, pending_version = NULL, dispatch_ack = 1
            WHERE run_id = ? AND state <> 'executing'`,
         runId
       );
+      this.#lineJoined(lane, taskId);
     }
 
     /**
@@ -11826,9 +12088,13 @@ export function defineRunmill<Env = unknown>(
         if (taskId !== undefined && marked.length === 0) this.#markPendingVersion(taskId, runId, this.#now());
       }
       // `metered` follows the park: a run waiting for its task owes a token
-      // when it comes back, and any other park proves a pass ran. What the
-      // run reports about its pass goes in the same statement, so a park is
-      // one write of the item.
+      // when it comes back, because the dispatch that found the task missing
+      // gave its token back. Any other park is of a run whose dispatch kept
+      // its token, so it comes back without spending another: a wait, a retry
+      // delay, and an app pass that failed (which ran on a dispatch that was
+      // metered, whether or not the app ran the body). What the run reports
+      // about its pass goes in the same statement, so a park is one write of
+      // the item.
       this.#moving(
         runId,
         () =>
@@ -11874,7 +12140,8 @@ export function defineRunmill<Env = unknown>(
      */
     #admitDue(
       now: number,
-      keyedEmpty = false
+      keyedEmpty = false,
+      take = true
     ): Array<{ runId: RunId; fresh: boolean; raw: Record<string, SqlStorageValue> }> {
       const limit = this.#concurrency();
       const rate = this.#rateLimit();
@@ -11882,7 +12149,14 @@ export function defineRunmill<Env = unknown>(
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
       this.#defaultReadFull = false;
-      return admitDueWithRows(this.#sql, now, {
+      // Items of an app whose breaker is open are passed over where they
+      // stand, and spend no token; the one let through as its probe is
+      // recorded once the caller takes it (`take`).
+      this.#expireBreakers(now);
+      const gate = this.#breakers.gate(now);
+      if (gate === undefined) this.#heldLanes.clear();
+      else this.#refreshHeldLanes(now);
+      const rows = admitDueWithRows(this.#sql, now, {
         limit,
         budget,
         keyedEmpty,
@@ -11890,7 +12164,65 @@ export function defineRunmill<Env = unknown>(
         onDefaultFullDue: () => {
           this.#defaultReadFull = true;
         },
+        gate,
+        held: this.#heldLanes,
       });
+      if (gate !== undefined) this.#gauge("heldLanes", this.#heldLanes.size);
+      if (gate !== undefined && take) {
+        this.#breakers.admitted(
+          rows.map((r) => ({
+            runId: r.runId,
+            taskId: String(r.raw.task_id),
+            score: Number(r.raw.score),
+            seq: Number(r.raw.seq),
+          })),
+          now
+        );
+      }
+      return rows;
+    }
+
+    /** Close the breakers that have failed open (see `AppBreakers.expire`). */
+    #expireBreakers(now: number): void {
+      if (this.#breakers.size === 0) return;
+      this.#breakers.expire(now, scaledMs(opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS));
+      this.#gaugeBreakers();
+    }
+
+    #gaugeBreakers(): void {
+      this.#gauge("breakers", this.#breakers.size);
+      this.#gauge("breakerTasks", this.#breakers.taskCount);
+    }
+
+    /**
+     * Apply what a run's call says about its app to the app's breaker: a
+     * failed pass (`failed`), or a pass that showed the app working
+     * (`succeeded`). Reads the item's task only when there is a breaker to
+     * apply it to, or a failure to count, so a shard with none pays nothing.
+     * Returns whether a breaker closed, which makes its held items
+     * admissible.
+     */
+    #breakerVerdict(runId: RunId, verdict: { failed: string } | "succeeded", taskId?: string): boolean {
+      if (verdict === "succeeded" && this.#breakers.size === 0) return false;
+      const task =
+        taskId ??
+        (this.#sql.exec(`SELECT task_id FROM queue_item WHERE run_id = ?`, runId).toArray()[0]?.task_id as
+          | string
+          | undefined);
+      if (task === undefined || task === null) return false;
+      const now = this.#now();
+      let closed = false;
+      if (verdict === "succeeded") {
+        closed = this.#breakers.succeeded(String(task)) === "closed";
+        if (closed) console.warn(`[runmill] queue ${this.#who().key}: task ${task} is served again; admitting its runs`);
+      } else if (this.#breakers.failed(verdict.failed, String(task), runId, now) === "opened") {
+        console.warn(
+          `[runmill] queue ${this.#who().key}: app ${verdict.failed} keeps failing passes; holding its runs ` +
+            `and probing it on a backoff`
+        );
+      }
+      this.#gaugeBreakers();
+      return closed;
     }
 
     /**
@@ -12282,7 +12614,8 @@ export function defineRunmill<Env = unknown>(
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
       if (this.#pendingDirectDeletes.length > 0) this.#flushPendingDirectDeletes();
-      const admissible = paused || fastDirect || fastBacklogFull ? [] : this.#admitDue(now, keyedEmpty);
+      if (paused) this.#expireBreakers(now);
+      const admissible = paused || fastDirect || fastBacklogFull ? [] : this.#admitDue(now, keyedEmpty, !deep);
       // Taken before anything is awaited, so another pass's admission cannot
       // stand in for this one's (see the recount's wake below).
       const defaultFull = !paused && !fastDirect && (fastBacklogFull || this.#defaultReadFull);
@@ -12456,6 +12789,7 @@ export function defineRunmill<Env = unknown>(
         this.#queueDirRetryAt,
         laneCheck,
         defaultRecount,
+        this.#breakers.anyOpen ? this.#breakers.nextWake(now, leaseTimeout) : undefined,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         const targetAlarm = Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset);

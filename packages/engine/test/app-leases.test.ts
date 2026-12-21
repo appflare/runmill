@@ -22,6 +22,7 @@ import {
   queueDOName,
   runDOName,
   setChaosInjector,
+  setTimeCompression,
   tokenDOName,
   type AppManifest,
   type QueueStats,
@@ -34,6 +35,7 @@ import { readRun } from "./fixtures/run-record";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
+    RUNMILL_APPS: DurableObjectNamespace;
     RUNMILL_APPS_LOST: DurableObjectNamespace;
   }
 }
@@ -70,21 +72,9 @@ const queue = () => stub<QueueStub>(queueName());
 const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 const payload = (v: unknown) => superjson.stringify(v);
 
-beforeEach(async () => {
-  testEnv = `appl${++uniq}`;
-  appControl.mode = "normal";
-  appControl.rejectAll = false;
-  appControl.deadlineOnce = undefined;
-  appControl.deadlineAlways = false;
-  // Every wait parks, so a pass gives its slot back the moment it waits.
-  appControl.residentMs = 0;
-  appControl.calls = [];
-  appControl.ns = ns();
-  passHold.holdPass = 0;
-  passHold.passes = new Map();
-  passHold.release = undefined;
-  passHold.reached = undefined;
-  await stub<AppsStub>(appsDOName(testEnv)).registerApp({
+/** Register the fake app's tasks for this test's environment in `namespace`. */
+const registerApp = (namespace: DurableObjectNamespace) =>
+  (namespace.get(namespace.idFromName(appsDOName(testEnv))) as unknown as AppsStub).registerApp({
     env: testEnv,
     bypass: "byp",
     manifest: {
@@ -102,6 +92,24 @@ beforeEach(async () => {
       queues: { solo: { concurrency: 1 } },
     },
   });
+
+beforeEach(async () => {
+  testEnv = `appl${++uniq}`;
+  appControl.mode = "normal";
+  appControl.rejectAll = false;
+  appControl.rejectTask = undefined;
+  appControl.dieAfterHello = false;
+  appControl.deadlineOnce = undefined;
+  appControl.deadlineAlways = false;
+  // Every wait parks, so a pass gives its slot back the moment it waits.
+  appControl.residentMs = 0;
+  appControl.calls = [];
+  appControl.ns = ns();
+  passHold.holdPass = 0;
+  passHold.passes = new Map();
+  passHold.release = undefined;
+  passHold.reached = undefined;
+  await registerApp(ns());
 });
 afterEach(() => expectTouchedQueuesInStep());
 afterEach(() => setChaosInjector(testEnv, undefined));
@@ -368,3 +376,303 @@ describe("an app that turns every pass away", () => {
     await waitFor(async () => await queue().stats(), (s) => s.executing === 0 && s.pending === 0);
   });
 });
+
+/**
+ * A failed app pass backs off 200 ms, 500 ms, 1 s, 5 s, 15 s, 60 s, then
+ * 5 min (`RUN_RETRY_BACKOFF_MS`), and the run waits it out parked, with its
+ * slot given back, as a step retry delay does. Held in its slot instead, the
+ * run's lease ran out mid-backoff and the lease watchdog opened a pass for it
+ * (issue #43): with a 12 s lease, passes began at 0.05, 0.25, 0.8, 1.8, 6.8,
+ * 18.8, 30.8, 42.8 and 54.9 s, so the ladder never climbed past one lease.
+ */
+describe("an app that is down", () => {
+  /** The gap after each failed pass, in the order the failures come. */
+  const STEPS_MS = [200, 500, 1_000, 5_000, 15_000, 60_000];
+
+  const nsOf = (binding: "RUNMILL_APPS" | "RUNMILL_APPS_LOST") => env[binding];
+  const stubIn = <T>(namespace: DurableObjectNamespace, name: string) =>
+    namespace.get(namespace.idFromName(name)) as unknown as T;
+  const passTimes = (runId: RunId) => appControl.calls.filter((c) => c.runId === runId).map((c) => c.now);
+  const sessionOf = async (namespace: DurableObjectNamespace, runId: RunId) =>
+    (await stubIn<RunStub>(namespace, runDOName(testEnv, runId)).getState()).session;
+  /** Wait for the run's latest pass to be `pass` and to have failed. */
+  const failedPass = (namespace: DurableObjectNamespace, runId: RunId, pass: number, ms = 30_000) =>
+    waitFor(
+      () => sessionOf(namespace, runId),
+      (s) => s?.pass === pass && s.state === "failed",
+      ms
+    );
+  /** Each gap between passes is at least the backoff step it follows. */
+  const expectOnTheLadder = (times: number[], compression: number) => {
+    for (let i = 1; i < times.length; i++) {
+      const step = STEPS_MS[i - 1]! / compression;
+      expect(times[i]! - times[i - 1]!, `gap before pass ${i + 1}`).toBeGreaterThanOrEqual(step * 0.95 - 5);
+    }
+  };
+  /** Cancel what a test left running, and wait for its queue to let it go. */
+  const cleanUp = async (namespace: DurableObjectNamespace, runIds: RunId[]) => {
+    appControl.rejectAll = false;
+    appControl.rejectTask = undefined;
+    appControl.dieAfterHello = false;
+    setTimeCompression(1);
+    for (const runId of runIds) await stubIn<RunStub>(namespace, runDOName(testEnv, runId)).cancel();
+    const q = stubIn<QueueStub>(namespace, queueDOName(testEnv, "solo"));
+    await waitFor(
+      async () => await q.stats(),
+      (s) => s.executing === 0 && s.pending === 0 && s.parked === 0
+    );
+  };
+
+  // Several leases against the same ladder: a 12 s lease, which the 15 s step
+  // outlasts; a 1 s lease, which runs out a dozen times inside the 5 s and
+  // 15 s steps; and a 12 s lease with time compressed tenfold (1.2 s), which
+  // reaches the 60 s step (6 s) with five leases running out inside it.
+  const LADDERS = [
+    { name: "a 12 s lease", binding: "RUNMILL_APPS_LOST", compression: 1, passes: 6 },
+    { name: "a 1 s lease", binding: "RUNMILL_APPS", compression: 1, passes: 6 },
+    { name: "a 12 s lease, time compressed 10x", binding: "RUNMILL_APPS_LOST", compression: 10, passes: 7 },
+  ] as const;
+
+  it.each(LADDERS)(
+    "is asked again on the backoff with $name, and no lease runs a pass in between",
+    { timeout: 60_000 },
+    async (c) => {
+      const namespace = nsOf(c.binding);
+      const leaseMs = (c.binding === "RUNMILL_APPS" ? 1_000 : LEASE_MS) / c.compression;
+      if (c.binding !== "RUNMILL_APPS_LOST") await registerApp(namespace);
+      appControl.ns = namespace;
+      const queueName = touchQueue(queueDOName(testEnv, "solo"), namespace);
+      const q = stubIn<QueueStub>(namespace, queueName);
+      setTimeCompression(c.compression);
+      appControl.rejectAll = true;
+      const runIds: RunId[] = [];
+      try {
+        const { runId } = await q.enqueue({ env: testEnv, queue: "solo", taskId: "app-n-steps", payload: payload({ n: 1 }) });
+        runIds.push(runId);
+        await failedPass(namespace, runId, c.passes, 40_000);
+        // Backed off, the run holds no slot: its item is parked.
+        expect(await q.stats()).toMatchObject({ executing: 0, parked: 1 });
+        // Half again a lease later, nothing has run another pass: the next
+        // step is 60 s or 5 min away.
+        await new Promise((r) => setTimeout(r, Math.min(1.5 * leaseMs, 3_000)));
+        const times = passTimes(runId);
+        expect(times).toHaveLength(c.passes);
+        expectOnTheLadder(times, c.compression);
+        if (c.compression === 1) expect(times[5]! - times[0]!).toBeGreaterThanOrEqual(21_000);
+      } finally {
+        await cleanUp(namespace, runIds);
+      }
+    }
+  );
+
+  it("starts the ladder over after a pass gets through", { timeout: 60_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-gate-hold", { token });
+      runIds.push(runId);
+      await failedPass(ns(), runId, 3, BEFORE_WATCHDOG_MS);
+      // Pass 4 reaches the app, which says hello and parks on the token.
+      appControl.rejectAll = false;
+      await waitFor(
+        async () => await runStub(runId).getState(),
+        (s) => s.session?.pass === 4 && s.status === "waiting"
+      );
+      await waitFor(async () => await itemOf(runId), (i) => i?.state === "parked");
+      // The token's wake runs pass 5, which fails. Counted from four, its
+      // retry would come 5 s later; counted from one, 200 ms later.
+      appControl.rejectAll = true;
+      await complete(token);
+      await failedPass(ns(), runId, 6, BEFORE_WATCHDOG_MS);
+      const times = passTimes(runId);
+      expect(times[5]! - times[4]!).toBeGreaterThanOrEqual(190);
+      expect(times[5]! - times[4]!).toBeLessThan(2_000);
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("climbs the ladder when the app says hello and then dies", { timeout: 60_000 }, async () => {
+    // A hello is not progress. Counted from hello, every pass started the
+    // ladder over, and the run was retried 200 ms apart forever.
+    setTimeCompression(10);
+    appControl.dieAfterHello = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      await waitFor(
+        async () => (await runStub(runId).getState()).session,
+        (s) => s?.pass === 6 && s.state === "lost",
+        10_000
+      );
+      expectOnTheLadder(passTimes(runId), 10);
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("lets the next run on its queue in while it backs off", { timeout: 60_000 }, async () => {
+    // `solo` runs one at a time, so the second run can start only in the
+    // slot the first gave back.
+    appControl.rejectTask = "app-gate-hold";
+    const runIds: RunId[] = [];
+    try {
+      const { runId: down } = await enqueue("app-gate-hold", { token: `tok-${testEnv}` });
+      runIds.push(down);
+      // After its fourth failure, its next pass is 5 s away.
+      await failedPass(ns(), down, 4, BEFORE_WATCHDOG_MS);
+      expect(await queue().stats()).toMatchObject({ executing: 0, parked: 1 });
+      const { runId: next } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(next);
+      const done = await waitFor(
+        async () => await runStub(next).getState(),
+        (s) => s.status === "completed",
+        4_000
+      );
+      expect(done.output).toBe(payload(1));
+      expect(passTimes(down)).toHaveLength(4);
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("sends its park again, not a pass, when its queue re-dispatches it before the retry", { timeout: 60_000 }, async () => {
+    // Pass 4's release never lands, so its item stays executing under the
+    // lease of the dispatch pass 4 ran on, with the retry 5 s away. When that
+    // lease runs out, the queue's re-dispatch reaches a run whose retry is
+    // still pending: it must release again under the new lease, and open no
+    // pass before the retry.
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      await failedPass(ns(), runId, 3, BEFORE_WATCHDOG_MS);
+      setChaosInjector(testEnv, {
+        seed: 11,
+        rate: 1,
+        methods: ["release"],
+        targets: [queueName()],
+        modes: ["before"],
+        maxFaults: 3,
+      });
+      await failedPass(ns(), runId, 4, BEFORE_WATCHDOG_MS);
+      await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3, 5_000);
+      expect((await itemOf(runId))?.state).toBe("executing");
+      const fourth = passTimes(runId)[3]!;
+      await expireLease(runId);
+      await waitFor(async () => (await itemOf(runId))?.state, (s) => s === "parked", 2_000);
+      // Until the 5 s step is nearly up, still four passes.
+      await new Promise((r) => setTimeout(r, Math.max(0, fourth + 4_500 - Date.now())));
+      expect(passTimes(runId)).toHaveLength(4);
+      // And the retry comes on its own alarm.
+      await failedPass(ns(), runId, 5, 5_000);
+      expect(passTimes(runId)[4]! - fourth).toBeGreaterThanOrEqual(5_000 * 0.95);
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("is let go by a cancel while it backs off, and asked nothing more", { timeout: 60_000 }, async () => {
+    setTimeCompression(10);
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      // Pass 6 is 1.5 s away (the 15 s step, compressed).
+      await failedPass(ns(), runId, 5);
+      expect(await runStub(runId).cancel()).toMatchObject({ canceled: true });
+      await waitFor(
+        async () => await queue().stats(),
+        (s) => s.executing === 0 && s.pending === 0 && s.parked === 0,
+        1_000
+      );
+      await new Promise((r) => setTimeout(r, 2_000));
+      expect(passTimes(runId)).toHaveLength(5);
+      expect((await runStub(runId).getState()).status).toBe("canceled");
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("comes back on its own alarm after its object resets", { timeout: 60_000 }, async () => {
+    setTimeCompression(10);
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      // Pass 7 is 6 s away (the 60 s step, compressed).
+      await failedPass(ns(), runId, 6);
+      await resetObject(runStub(runId) as unknown as DurableObjectStub);
+      appControl.rejectAll = false;
+      const done = await waitFor(
+        async () => await runStub(runId).getState(),
+        (s) => s.status === "completed",
+        15_000
+      );
+      expect(done.output).toBe(payload(1));
+      const times = passTimes(runId);
+      expect(times).toHaveLength(7);
+      expectOnTheLadder(times, 10);
+      await waitFor(
+        async () => await queue().stats(),
+        (s) => s.executing === 0 && s.pending === 0 && s.parked === 0
+      );
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+
+  it("is started again by its queue's parked sweep after its storage is lost", { timeout: 60_000 }, async () => {
+    // The run's alarm goes with its storage, so only its queue can bring it
+    // back: the item is parked until the retry, and the parked sweep starts
+    // it once it is a grace (60 s, 6 s compressed) past that.
+    setTimeCompression(10);
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      const { runId } = await enqueue("app-n-steps", { n: 1 });
+      runIds.push(runId);
+      // Pass 6 is 1.5 s away.
+      await failedPass(ns(), runId, 5);
+      const raw = runStub(runId) as unknown as DurableObjectStub;
+      await runInDurableObject(raw, async (_i, state) => {
+        await state.storage.deleteAlarm();
+        await state.storage.deleteAll();
+        await state.storage.sync();
+      });
+      await resetObject(raw);
+      const lostAt = Date.now();
+      expect((await itemOf(runId))?.state).toBe("parked");
+      appControl.rejectAll = false;
+      await waitFor(
+        async () => await queue().stats(),
+        (s) => s.executing === 0 && s.pending === 0 && s.parked === 0,
+        20_000
+      );
+      const times = passTimes(runId);
+      expect(times).toHaveLength(6);
+      // A pass of a new run, not the lost one's sixth, and not before the sweep.
+      expect(appControl.calls.filter((call) => call.runId === runId).at(-1)!.pass).toBe(1);
+      expect(times[5]! - lostAt).toBeGreaterThanOrEqual(6_000);
+      expect((await runStub(runId).getState()).status).toBe("completed");
+    } finally {
+      await cleanUp(ns(), runIds);
+    }
+  });
+});
+
+/** Reset the object: its instance goes, and every call after it gets a new one. */
+async function resetObject(raw: DurableObjectStub): Promise<void> {
+  await runInDurableObject(raw, async (_i, state) => {
+    try {
+      state.abort("reset while backed off");
+    } catch {
+      // abort() throws by design once it has scheduled the reset.
+    }
+  }).catch(() => {});
+}
