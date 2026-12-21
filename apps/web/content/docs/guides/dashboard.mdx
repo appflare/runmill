@@ -504,10 +504,12 @@ were created and last seen, the client) and ends any of them. Ending a session
 reaches every isolate of the Worker within a minute.
 
 A dashboard from before sessions kept the key in the browser. The first time
-this version loads, it exchanges a stored key for a session and deletes it.
-When it can't (the server answers `503`, or can't be reached, or is a
-deployment that predates sessions during a gradual rollout), it keeps the key,
-uses it for that page load as before, and tries again on the next.
+this version loads, it exchanges a stored key for a session and deletes it
+once `GET /api/auth/me` shows the browser kept the session. When it can't (the
+server answers `503`, or can't be reached, or is a deployment that predates
+sessions during a gradual rollout, or the browser didn't keep the cookie), it
+keeps the key, uses it for that page load as before, and tries again on the
+next.
 **Remember on this device** is gone: a session lasts its 24 hours.
 
 ### The cookie
@@ -524,8 +526,15 @@ __Host-runmill-session-<mountHash>=rms_…; Path=/; Secure; HttpOnly; SameSite=S
   come from the mount's own origin (`Origin`, or `Sec-Fetch-Site: same-origin`)
   or they are refused with `403`. `auth.allowedOrigins` on `createRunmill`
   or the handler adds origins.
-- On `http://localhost` the cookie is `runmill-session-<mountHash>`, without
-  `Secure` or the prefix.
+- On `http://localhost`, when the public URL is too, the cookie is
+  `runmill-session-<mountHash>`, without `Secure` or the prefix. A TLS proxy
+  on the same host that forwards `http://localhost` for a public `https` URL
+  set in `RUNMILL_PUBLIC_URL` still gets the `Secure` cookie.
+- On plain `http` at any other address (a dev server reached by LAN address,
+  a Tailscale name or a container's), browsers drop a `Secure` cookie, so
+  there is no session. The dashboard there keeps using a stored key, or a
+  pasted one for that tab only, and the sign-in screen says so. Serve it over
+  `https` or reach it at `localhost` for sessions.
 - `Path=/` means your app's own routes receive the cookie too. Don't log
   `Cookie` headers; a value that reached a log works for at most its 24 hours,
   and ends with **Sign out**.

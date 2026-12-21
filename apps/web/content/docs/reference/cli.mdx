@@ -442,12 +442,13 @@ but a `--task` id is unknown.
 ## runmill login
 
 ```bash
-npx runmill login --url https://example.com/admin/runmill --key <key>
+RUNMILL_URL=https://example.com/admin/runmill RUNMILL_API_KEY=<key> npx runmill login
 ```
 
 Opens the dashboard signed in, in your default browser, and signs the CLI in
-for the commands on this page. The key is the Worker's `RUNMILL_API_KEY`:
-`--key`, or one [configured for this URL](#which-key-goes-where).
+for the commands on this page. The key is the Worker's `RUNMILL_API_KEY`: one
+[configured for this URL](#which-key-goes-where), or `--key`, which leaves the
+key in your shell history.
 
 | Flag | Default | Description |
 |---|---|---|
@@ -459,17 +460,26 @@ for the commands on this page. The key is the Worker's `RUNMILL_API_KEY`:
 The CLI posts the key to `POST /api/auth/login` and gets back:
 
 - a **sign-in link**, `<mount>/login#rml_…`, which works once, within two
-  minutes. It is opened only when it is on the mount's own origin, so a
-  server can't point your browser elsewhere, and printed only with
-  `--no-open`. The secret rides in the URL fragment, which never reaches a
-  server or a log;
+  minutes. It is opened only when it is exactly the mount's own `/login`
+  page with an `rml_` fragment, so a server can't point your browser
+  elsewhere, and it is handed to the browser without a shell. It is printed
+  with `--no-open`, or when no browser could be started. The secret rides in
+  the URL fragment, which never reaches a server or a log;
 - a **CLI session**, `rmc_…`, stored in `credentials.json` under
   `$XDG_CONFIG_HOME/runmill` (else `~/.config/runmill`, or
-  `%APPDATA%\runmill` on Windows), mode `0600`, keyed by mount URL. It ends
-  after 7 days unused, or 30 days after login.
+  `%APPDATA%\runmill` on Windows, where the folder's ACLs protect it), keyed
+  by mount URL. The directory is mode `0700` and the file `0600`, written to
+  a new file and renamed into place. It ends after 7 days unused, or 30 days
+  after login. A login with a key replaces the CLI session stored for the
+  mount, and ends the old one on the server.
 
 With a CLI session for the mount still valid, `runmill login` needs no key:
 it just opens the dashboard signed in.
+
+Under `wrangler dev` with a `routes` entry, Wrangler shows the Worker the
+route's host instead of `localhost`, so the sign-in link names that host and
+the CLI refuses it. Set `RUNMILL_PUBLIC_URL=http://localhost:8787` in
+`.dev.vars` first.
 
 ## runmill logout
 
@@ -479,7 +489,9 @@ npx runmill logout [--url <mount>] [--all]
 
 Ends the CLI session on the server and forgets it. `--all` ends every
 session that began the same way: for the env key, every browser and CLI
-session anyone opened with it.
+session anyone opened with it. A session Runmill answers `401` for has ended
+already and is forgotten; on any other failure, a proxy's `401` included, it
+stays stored.
 
 ## runmill whoami
 

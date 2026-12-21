@@ -25,6 +25,23 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **A `Bearer` Runmill doesn't accept is refused even beside a session
   cookie.** A browser tool that sends a stale key while its user is signed in
   to the dashboard gets `401`, as it would without the cookie.
+- **A dashboard on plain `http` at an address other than this machine keeps
+  using its key.** A dev server reached by LAN address, a Tailscale name, a
+  container or a devcontainer can't hold the session cookie, which is
+  `Secure`, so the dashboard there doesn't move its stored key into a session
+  and goes on sending it, as before; a pasted key is used for that tab only.
+  The sign-in screen says so. Serve it over `https` or reach it at
+  `localhost` for sessions. Everywhere else the dashboard deletes a stored key
+  only once `GET /api/auth/me` shows the browser kept the new session.
+- **A `runmill/client` subscription opened with a CLI session can end with
+  `SubscriptionClosedError`** (`code` `4001`), which was not thrown before:
+  the stream closes within 15 minutes so a sign out reaches it. Catch it and
+  subscribe again. A subscription opened with the API key or a public token
+  never gets it.
+- **Under `wrangler dev` with a `routes` entry, set `RUNMILL_PUBLIC_URL`** to
+  the local origin (`http://localhost:8787`) in `.dev.vars` before
+  `runmill login`. Wrangler shows the Worker the route's host, so the sign-in
+  link would name that host, which the CLI refuses to open.
 
 ### Signing in
 
@@ -44,11 +61,13 @@ dashboard would notice. Internal fixes that change no answer are left out.
   origin, or an origin in `auth.allowedOrigins`. It can't mint public tokens:
   `POST /api/tokens` refuses it, and a trigger made with it returns no
   `token`.
-- **`runmill login`, `logout` and `whoami`.** `runmill login --url <mount>
-  --key <key>` opens the dashboard signed in through a link in the URL
-  fragment, opened only on the mount's own origin, and keeps a CLI session in
-  `~/.config/runmill/credentials.json` (mode `0600`) for the commands after
-  it.
+- **`runmill login`, `logout` and `whoami`.** `runmill login --url <mount>`,
+  with the key in `RUNMILL_API_KEY` or `--key`, opens the dashboard signed in
+  through a link in the URL fragment. The link is opened only when it is
+  exactly the mount's own `/login` page, and without a shell. The command
+  keeps a CLI session in `~/.config/runmill/credentials.json` (mode `0600`,
+  written atomically) for the commands after it, and ends the one it
+  replaces.
 - **The dashboard's sign-in screen** shows the `runmill login` command for the
   mount and takes a pasted key, which it exchanges and doesn't keep. Settings
   lists sessions, with **Sign out** and **Sign out everywhere**. Open mode

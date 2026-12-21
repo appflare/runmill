@@ -242,11 +242,14 @@ With `"cookie"`, the response sets the session cookie and carries
 mount's own origin, as any cookie write must, so another site can't sign a
 browser in. A cookie the request already carried names a session that the new
 one replaces, which ends. A CLI session may ask for a link or a cookie, never
-another CLI session (`400`), so its 30-day limit holds. Links and CLI sessions
-are created only for a bearer, never for a cookie.
+another CLI session (`400`), so its 30-day limit holds: a browser session it
+creates, directly or through a link, ends when the CLI session does at the
+latest. Links and CLI sessions are created only for a bearer, never for a
+cookie.
 
 A wrong key, an unknown or ended CLI session, or a link that is unknown,
-used or expired returns `401`.
+used, expired, or minted with an API key the Worker no longer has returns
+`401`, sets no cookie, and leaves the session the browser already had alone.
 
 ### POST /api/auth/logout
 
@@ -254,7 +257,7 @@ Ends the session or CLI session that authenticated the request, and clears
 the cookie. `{ "all": true }` ends every session that began the same way: for
 the env key, every browser and CLI session anyone opened with it. Answers
 `{ "ended": <count> }`. A request with no session (the API key, a token, open
-mode) returns `400`.
+mode) returns `400`, as does a body that is not a JSON object.
 
 ### GET /api/sessions
 
@@ -1177,8 +1180,10 @@ each one is parked on also checks on a timer, at most an hour apart. See
 ### GET /api/connect
 
 WebSocket upgrade for a connected runner, authenticated with a `runner:<app>`
-scoped token from `POST /api/tokens`. The runner sends a `register` message
-naming its instance, capacity, and tasks, and receives `assign` messages.
+scoped token from `POST /api/tokens`, or the API key. The session cookie is
+refused with `403`: a runner is a process, never a browser tab. The runner
+sends a `register` message naming its instance, capacity, and tasks, and
+receives `assign` messages.
 
 ### GET /api/runs/:id/execute
 
