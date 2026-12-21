@@ -8,13 +8,25 @@
  * session leaks between them or from the machine.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error the CLI ships plain ESM without type declarations
-import { chooseCredential, credentialsPath, normalizeMount, storedSession, storeSession } from "../bin/credentials.mjs";
+import {
+  chooseCredential,
+  credentialsPath,
+  normalizeMount,
+  readCredentials,
+  storedSession,
+  storeSession,
+} from "../bin/credentials.mjs";
+// @ts-expect-error the CLI ships plain ESM without type declarations
+import { browserCommand, checkSignInLink, openInBrowser } from "../bin/browser.mjs";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
+/** A link secret shaped as the handler mints one: `rml_` and 43 base64url characters. */
+const LINK = `rml_${"Ab3-_".repeat(8)}xyz`;
 
 describe("which credential goes where", () => {
   const remote = "https://jobs.example.com/admin/runmill";
@@ -87,9 +99,16 @@ interface Seen {
 }
 
 let server: ReturnType<typeof Bun.serve>;
+let minted = 0;
+/** The CLI sessions this server minted and has not seen logged out, as `Bearer` values. */
+const live = new Set<string>();
 let base = "";
 let seen: Seen[] = [];
 let linkOrigin = "";
+/** When set, the login route answers with this link instead. */
+let linkOverride: string | undefined;
+/** When set, the logout route answers with this response instead. */
+let logoutOverride: (() => Response) | undefined;
 let config = "";
 
 beforeAll(() => {
@@ -109,21 +128,23 @@ beforeAll(() => {
       const auth = req.headers.get("Authorization");
       const mount = `http://127.0.0.1:${server.port}/admin/runmill`;
       if (url.pathname === "/admin/runmill/api/auth/login") {
-        if (auth !== "Bearer the-key" && auth !== "Bearer rmc_live") {
+        if (auth !== "Bearer the-key" && !live.has(auth ?? "")) {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }
         const want = (JSON.parse(text) as { want: string[] }).want;
+        const cli = want.includes("cli") ? `rmc_live${++minted}` : undefined;
+        if (cli !== undefined) live.add(`Bearer ${cli}`);
         return Response.json({
           principal: { id: "env-key", role: "admin", source: "cli-session", login: "env-key" },
-          link: `${linkOrigin || new URL(mount).origin}/admin/runmill/login#rml_test`,
+          link: linkOverride ?? `${linkOrigin || new URL(mount).origin}/admin/runmill/login#${LINK}`,
           linkExpiresAt: Date.now() + 120_000,
-          ...(want.includes("cli") ? { cli: { token: "rmc_live", id: "s_1", expiresAt: Date.now() + 86_400_000 } } : {}),
+          ...(cli === undefined ? {} : { cli: { token: cli, id: `s_${minted}`, expiresAt: Date.now() + 86_400_000 } }),
         });
       }
       if (url.pathname === "/admin/runmill/api/auth/me") {
-        if (auth === "Bearer rmc_live") {
+        if (live.has(auth ?? "")) {
           return Response.json({
-            principal: { id: "env-key", name: "me@box", role: "admin", source: "cli-session", login: "env-key" },
+            principal: { id: "env-key", name: "me\u0007@box\u202e\u001b", role: "admin", source: "cli-session", login: "env-key" },
             session: { id: "s_1", kind: "cli", expiresAt: Date.parse("2027-01-20T00:00:00.000Z") },
           });
         }
@@ -131,7 +152,9 @@ beforeAll(() => {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       if (url.pathname === "/admin/runmill/api/auth/logout") {
-        if (auth !== "Bearer rmc_live") return Response.json({ error: "unauthorized" }, { status: 401 });
+        if (logoutOverride !== undefined) return logoutOverride();
+        if (!live.has(auth ?? "")) return Response.json({ error: "unauthorized" }, { status: 401 });
+        live.delete(auth!);
         return Response.json({ ended: (JSON.parse(text) as { all?: boolean }).all ? 3 : 1 });
       }
       if (url.pathname === "/admin/runmill/api/queues") return Response.json({ queues: [] });
@@ -146,6 +169,10 @@ afterAll(() => {
 beforeEach(() => {
   seen = [];
   linkOrigin = "";
+  linkOverride = undefined;
+  logoutOverride = undefined;
+  minted = 0;
+  live.clear();
   config = mkdtempSync(join(tmpdir(), "runmill-login-"));
 });
 
@@ -177,16 +204,16 @@ describe("runmill login", () => {
       origin: null,
       body: { want: ["link", "cli"], name: "me@box" },
     });
-    expect(out.stdout).toContain(`${base}/login#rml_test`);
+    expect(out.stdout).toContain(`${base}/login#${LINK}`);
     expect(stored()).toEqual({
-      [base]: { token: "rmc_live", id: "s_1", expiresAt: expect.any(Number), principal: expect.any(Object) },
+      [base]: { token: "rmc_live1", id: "s_1", expiresAt: expect.any(Number), principal: expect.any(Object) },
     });
     expect(statSync(join(config, "runmill", "credentials.json")).mode & 0o777).toBe(0o600);
 
     // Later commands use the session, and say so when it is the one that ended.
     const me = await cli(["whoami", "--url", base]);
     expect(me.stdout).toContain("me@box (admin), with a CLI session until 2027-01-20");
-    expect(seen.at(-1)!.authorization).toBe("Bearer rmc_live");
+    expect(seen.at(-1)!.authorization).toBe("Bearer rmc_live1");
   });
 
   it("signs in with a still-valid CLI session by asking only for a link", async () => {
@@ -194,7 +221,7 @@ describe("runmill login", () => {
     seen = [];
     const again = await cli(["login", "--url", base, "--no-open"]);
     expect(again.code).toBe(0);
-    expect(seen[0]).toMatchObject({ authorization: "Bearer rmc_live", body: { want: ["link"] } });
+    expect(seen[0]).toMatchObject({ authorization: "Bearer rmc_live1", body: { want: ["link"] } });
     expect(again.stdout).toContain("already signed in");
   });
 
@@ -203,7 +230,7 @@ describe("runmill login", () => {
     const out = await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
     expect(out.code).toBe(1);
     expect(out.stderr).toContain("sign-in link for https://elsewhere.example");
-    expect(out.stdout).not.toContain("rml_test");
+    expect(out.stdout).not.toContain(LINK);
   });
 
   it("refuses a wrong key", async () => {
@@ -219,7 +246,7 @@ describe("runmill logout", () => {
     const out = await cli(["logout", "--url", base, "--all"]);
     expect(out.code).toBe(0);
     expect(out.stdout).toContain("Ended 3 session(s)");
-    expect(seen.at(-1)).toMatchObject({ path: "/admin/runmill/api/auth/logout", authorization: "Bearer rmc_live", body: { all: true } });
+    expect(seen.at(-1)).toMatchObject({ path: "/admin/runmill/api/auth/logout", authorization: "Bearer rmc_live1", body: { all: true } });
     expect(stored()).toEqual({});
     expect((await cli(["logout", "--url", base])).stdout).toContain("no session");
   });
@@ -247,7 +274,7 @@ describe("the environment's key and --url", () => {
     await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
     const out = await cli(["queues", "--url", base]);
     expect(out.code).toBe(0);
-    expect(seen.at(-1)!.authorization).toBe("Bearer rmc_live");
+    expect(seen.at(-1)!.authorization).toBe("Bearer rmc_live1");
   });
 
   it("sends the dev files' key to the project's dev server", async () => {
@@ -261,5 +288,120 @@ describe("the environment's key and --url", () => {
     });
     expect(await child.exited).toBe(0);
     expect(seen.at(-1)!.authorization).toBe("Bearer the-key");
+  });
+});
+
+describe("the sign-in link", () => {
+  const mount = "http://127.0.0.1:8787/admin/runmill";
+  const good = `${mount}/login#${LINK}`;
+
+  it("is opened only as the mount's own /login page with an rml_ fragment", () => {
+    expect(checkSignInLink(good, mount)).toEqual({ href: good });
+    expect(checkSignInLink(`http://127.0.0.1:8787/login#${LINK}`, "http://127.0.0.1:8787")).toEqual({
+      href: `http://127.0.0.1:8787/login#${LINK}`,
+    });
+    for (const link of [
+      `${mount}/login#${LINK}&calc.exe`,
+      `${mount}/login#${LINK}|whoami`,
+      `${mount}/login#rml_^%PATH%${"a".repeat(36)}`,
+      `${mount}/login?x=1&y=2#${LINK}`,
+      `${mount}/login&calc#${LINK}`,
+      `${mount}/other#${LINK}`,
+      `${mount}/login#${LINK}a`,
+      `${mount}/login#${LINK.slice(0, -1)}`,
+      `${mount}/login#rmc_${LINK.slice(4)}`,
+      `${mount}/login`,
+      `http://user:pw@127.0.0.1:8787/admin/runmill/login#${LINK}`,
+      `https://127.0.0.1:8787/admin/runmill/login#${LINK}`,
+      `file:///admin/runmill/login#${LINK}`,
+      `javascript:alert(1)`,
+      "not a url",
+    ]) {
+      expect(checkSignInLink(link, mount).error, link).toBeString();
+    }
+  });
+
+  it("is started without a shell: rundll32 on Windows, never cmd", () => {
+    expect(browserCommand(good, "win32")).toEqual(["rundll32.exe", ["url.dll,FileProtocolHandler", good]]);
+    expect(browserCommand(good, "darwin")).toEqual(["open", [good]]);
+    expect(browserCommand(good, "linux")).toEqual(["xdg-open", [good]]);
+  });
+
+  it("reports an opener that could not start, so the link is printed instead", async () => {
+    const fake = (event: "spawn" | "error") => () => {
+      const child = Object.assign(new EventEmitter(), { unref() {} });
+      setTimeout(() => child.emit(event, event === "error" ? Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }) : undefined));
+      return child;
+    };
+    expect(await openInBrowser(good, "linux", fake("error"))).toBe(false);
+    expect(await openInBrowser(good, "linux", fake("spawn"))).toBe(true);
+    expect(
+      await openInBrowser(good, "linux", () => {
+        throw new Error("EACCES");
+      })
+    ).toBe(false);
+  });
+
+  it("is checked before the CLI session is stored, and a refused one ends the session it came with", async () => {
+    linkOverride = `${base}/login#${LINK}&calc.exe`;
+    const out = await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("not opening it");
+    expect(() => statSync(join(config, "runmill", "credentials.json"))).toThrow();
+    expect(seen.at(-1)).toMatchObject({ path: "/admin/runmill/api/auth/logout", authorization: "Bearer rmc_live1" });
+  });
+});
+
+describe("review round 1: the CLI", () => {
+  it("ends the CLI session a login with a key replaces", async () => {
+    await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
+    const again = await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
+    expect(again.code).toBe(0);
+    expect(stored()[base].token).toBe("rmc_live2");
+    expect(seen.at(-1)).toMatchObject({ path: "/admin/runmill/api/auth/logout", authorization: "Bearer rmc_live1" });
+    expect(live.has("Bearer rmc_live1")).toBe(false);
+  });
+
+  it("forgets the stored session only on Runmill's own 401, not a proxy's", async () => {
+    await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
+    logoutOverride = () => new Response("<html>sign in to the proxy</html>", { status: 401 });
+    const proxied = await cli(["logout", "--url", base]);
+    expect(proxied.code).toBe(1);
+    expect(proxied.stderr).toContain("still stored");
+    expect(stored()[base].token).toBe("rmc_live1");
+    logoutOverride = () => Response.json({ error: "unauthorized" }, { status: 401 });
+    expect((await cli(["logout", "--url", base])).code).toBe(0);
+    expect(stored()).toEqual({});
+  });
+
+  it("says --key needs a value", async () => {
+    const out = await cli(["queues", "--url", base, "--key"]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("--key needs a value");
+    expect(seen).toHaveLength(0);
+  });
+
+  it("prints server-supplied names without control characters", async () => {
+    await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
+    const me = await cli(["whoami", "--url", base]);
+    expect(me.stdout).toContain(": me@box (admin)");
+    expect(me.stdout).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u202e]/);
+  });
+
+  it("refuses to overwrite a credentials file it can't read, and tightens the directory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "runmill-creds-"));
+    const path = credentialsPath({ XDG_CONFIG_HOME: dir }, "linux");
+    mkdirSync(join(dir, "runmill"), { mode: 0o755 });
+    writeFileSync(path, "{ not json");
+    expect(() => readCredentials(path)).toThrow(/not valid JSON/);
+    expect(() => storeSession("https://a.example", { token: "rmc_x" }, path)).toThrow(/not valid JSON/);
+    expect(readFileSync(path, "utf8")).toBe("{ not json");
+    // A command with a key still runs: the file is reported and holds nothing.
+    expect(storedSession("https://a.example", Date.now(), path)).toBeUndefined();
+    writeFileSync(path, "{}");
+    storeSession("https://a.example", { token: "rmc_x" }, path);
+    expect(statSync(join(dir, "runmill")).mode & 0o777).toBe(0o700);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readCredentials(path)).toEqual({ "https://a.example": { token: "rmc_x" } });
   });
 });

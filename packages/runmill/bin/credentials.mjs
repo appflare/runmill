@@ -18,9 +18,14 @@
  *
  * CLI sessions are kept in `credentials.json` under the user's config
  * directory (`$XDG_CONFIG_HOME/runmill`, else `~/.config/runmill`, or
- * `%APPDATA%\runmill` on Windows), mode 0600, keyed by mount URL.
+ * `%APPDATA%\runmill` on Windows), keyed by mount URL. The directory is mode
+ * 0700 and the file 0600; on Windows, where modes mean little, the file
+ * relies on the ACLs of the user's `%APPDATA%`. A write goes to a new file
+ * created exclusively at 0600 and is renamed over the old one, so a crash
+ * mid-write or a concurrent login can't leave a truncated file.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
@@ -45,22 +50,38 @@ export function credentialsPath(env = process.env, platform = process.platform) 
   return join(base, "runmill", "credentials.json");
 }
 
-/** Every stored CLI session, by mount URL. A file that can't be read is empty. */
+/**
+ * Every stored CLI session, by mount URL; `{}` when there is no file. A file
+ * that is not a JSON object throws, rather than read as empty and have the
+ * next write drop every other mount's session.
+ */
 export function readCredentials(path = credentialsPath()) {
   if (!existsSync(path)) return {};
+  let parsed;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8"));
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    return {};
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (err) {
+    throw new Error(`${path} is not valid JSON (${err.message}); fix it, or delete it and run runmill login again`);
   }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`${path} is not a JSON object; fix it, or delete it and run runmill login again`);
+  }
+  return parsed;
 }
 
-function writeCredentials(all, path) {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 });
-  // `mode` applies only when the file is created; an older file keeps its own.
-  chmodSync(path, 0o600);
+function writeCredentials(all, path, platform = process.platform) {
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // `mode` applies only to a directory mkdir creates; an older one keeps its own.
+  if (platform !== "win32") chmodSync(dir, 0o700);
+  const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temp, path);
+  } catch (err) {
+    rmSync(temp, { force: true });
+    throw err;
+  }
 }
 
 /** Store the CLI session for a mount, replacing any it had. */
@@ -80,9 +101,20 @@ export function forgetSession(mount, path = credentialsPath()) {
   return true;
 }
 
-/** The stored CLI session for a mount, unless it has expired. */
+/**
+ * The stored CLI session for a mount, unless it has expired. A credentials
+ * file that can't be read is reported and treated as holding none, so a
+ * command with a key still runs; writing to it stays an error.
+ */
 export function storedSession(mount, now = Date.now(), path = credentialsPath()) {
-  const entry = readCredentials(path)[normalizeMount(mount)];
+  let all;
+  try {
+    all = readCredentials(path);
+  } catch (err) {
+    console.error(`runmill: ignoring the stored CLI sessions: ${err.message}`);
+    return undefined;
+  }
+  const entry = all[normalizeMount(mount)];
   if (entry === undefined || typeof entry.token !== "string") return undefined;
   if (typeof entry.expiresAt === "number" && entry.expiresAt <= now) return undefined;
   return entry;

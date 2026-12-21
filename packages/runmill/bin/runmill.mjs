@@ -20,7 +20,6 @@
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
  */
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -42,6 +41,7 @@ import {
   storedSession,
   storeSession,
 } from "./credentials.mjs";
+import { checkSignInLink, openInBrowser } from "./browser.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -126,6 +126,9 @@ function connection(flags, opts = {}) {
           : [dev.url, `no URL is set, and ${dev.reason}`, dev.command];
   const url = String(rawUrl).replace(/\/+$/, "");
   if (normalizeMount(url) === undefined) fail(`${url} (${reason}) is not a URL`);
+  if (flags.key === true || flags.key === "") {
+    fail("--key needs a value. Prefer RUNMILL_API_KEY=<key> in the environment, which keeps the key out of shell history.");
+  }
   if (opts.credential === false) return { url, reason, command: command ?? "cf dev or wrangler dev" };
   const chosen = chooseCredential({
     url,
@@ -839,37 +842,23 @@ async function preflightCommand(rest) {
 
 // Signing in
 
-/**
- * Check that a sign-in link is on the mount's own origin, so a server can't
- * point the browser somewhere else.
- */
-function checkLink(link, mount) {
-  let target;
-  try {
-    target = new URL(link);
-  } catch {
-    fail(`the server answered with a sign-in link that is not a URL`);
-  }
-  if (target.origin !== new URL(mount).origin) {
-    fail(`the server answered with a sign-in link for ${target.origin}, not ${new URL(mount).origin}; not opening it`);
-  }
-}
+/** Whether a response is Runmill's own 401, not a proxy's in front of the mount. */
+const runmillUnauthorized = (status, body) => status === 401 && body?.error === "unauthorized";
 
-/** Open `link` in the default browser. Returns whether a browser was started. */
-function openInBrowser(link) {
-  const [cmd, cmdArgs] =
-    process.platform === "darwin"
-      ? ["open", [link]]
-      : process.platform === "win32"
-        ? ["cmd", ["/c", "start", '""', link]]
-        : ["xdg-open", [link]];
+/** A value the server sent, with control and bidirectional-override characters removed, for a terminal. */
+const printable = (value) => String(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "");
+
+/** End a CLI session on the server. Best effort: the answer is returned, a failure is undefined. */
+async function endSession(url, token, body = {}) {
   try {
-    const child = spawn(cmd, cmdArgs, { stdio: "ignore", detached: true });
-    child.on("error", () => {});
-    child.unref();
-    return true;
-  } catch {
-    return false;
+    const res = await fetch(`${url}/api/auth/logout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, ok: res.ok, body: await res.json().catch(() => undefined) };
+  } catch (err) {
+    return { error: err };
   }
 }
 
@@ -899,22 +888,35 @@ async function loginCommand(rest) {
           }
         })();
   const want = conn.session ? ["link"] : ["link", "cli"];
+  const previous = conn.session ? undefined : storedSession(conn.url);
   const body = await api(conn, "/api/auth/login", { method: "POST", body: JSON.stringify({ want, name }) });
-  if (body.cli !== undefined) {
-    storeSession(conn.url, {
-      token: body.cli.token,
-      id: body.cli.id,
-      expiresAt: body.cli.expiresAt,
-      principal: body.principal,
-    });
+  // Checked before anything is stored, printed or opened.
+  const link = checkSignInLink(body.link, conn.url);
+  if (link.error !== undefined) {
+    if (typeof body.cli?.token === "string") await endSession(conn.url, body.cli.token);
+    fail(link.error);
   }
-  checkLink(body.link, conn.url);
+  if (body.cli !== undefined) {
+    try {
+      storeSession(conn.url, {
+        token: body.cli.token,
+        id: body.cli.id,
+        expiresAt: body.cli.expiresAt,
+        principal: body.principal,
+      });
+    } catch (err) {
+      await endSession(conn.url, body.cli.token);
+      fail(`could not store the CLI session: ${err.message}`);
+    }
+    // The session this one replaces would otherwise live on, unused, until it expired.
+    if (previous !== undefined && previous.token !== body.cli.token) await endSession(conn.url, previous.token);
+  }
   // The link signs in once, within two minutes, so it is printed only when
   // there is no browser to hand it to.
-  if (flags["no-open"] !== true && openInBrowser(body.link)) {
+  if (flags["no-open"] !== true && (await openInBrowser(link.href))) {
     console.log(`Opening ${conn.url} signed in, in your browser.`);
   } else {
-    console.log(`Open this link within two minutes to sign the dashboard in (it works once):\n  ${body.link}`);
+    console.log(`Open this link within two minutes to sign the dashboard in (it works once):\n  ${link.href}`);
   }
   if (body.cli !== undefined) {
     console.log(
@@ -935,21 +937,24 @@ async function logoutCommand(rest) {
     console.log(`The CLI has no session for ${conn.url}.`);
     return;
   }
-  let res;
-  try {
-    res = await fetch(`${conn.url}/api/auth/logout`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${session.token}` },
-      body: JSON.stringify(flags.all === true ? { all: true } : {}),
-    });
-  } catch (err) {
-    fail(`could not reach ${conn.url} to end the session; it is still stored.\n  ${err.message}`);
+  const res = await endSession(conn.url, session.token, flags.all === true ? { all: true } : {});
+  if (res.error !== undefined) {
+    fail(`could not reach ${conn.url} to end the session; it is still stored.\n  ${res.error.message}`);
   }
-  const body = await res.json().catch(() => ({}));
-  // A session the server no longer knows has ended already.
-  if (!res.ok && res.status !== 401) fail(`${res.status} from ${conn.url}/api/auth/logout: ${body.error ?? ""}`);
-  forgetSession(conn.url);
-  if (flags.all === true && res.ok) console.log(`Ended ${body.ended} session(s) for ${conn.url}.`);
+  // A session Runmill no longer knows has ended already. A 401 from a proxy
+  // in front of the mount says nothing about it, so it stays stored.
+  if (!res.ok && !runmillUnauthorized(res.status, res.body)) {
+    fail(
+      `${res.status} from ${conn.url}/api/auth/logout: ${printable(res.body?.error ?? "not a Runmill answer")}; ` +
+        `the session is still stored.`
+    );
+  }
+  try {
+    forgetSession(conn.url);
+  } catch (err) {
+    fail(`the session has ended, but could not be removed from the credentials file: ${err.message}`);
+  }
+  if (flags.all === true && res.ok) console.log(`Ended ${Number(res.body?.ended ?? 0)} session(s) for ${conn.url}.`);
   else console.log(`Signed out of ${conn.url}.`);
 }
 
@@ -960,7 +965,7 @@ async function whoamiCommand(rest) {
   const body = await api(conn, "/api/auth/me");
   const p = body.principal;
   if (p === undefined) {
-    console.log(`${conn.url}: a public token for ${body.grant?.scope ?? "one resource"}`);
+    console.log(`${conn.url}: a public token for ${printable(body.grant?.scope ?? "one resource")}`);
     return;
   }
   const how =
@@ -968,8 +973,8 @@ async function whoamiCommand(rest) {
       ? "open mode (no API key)"
       : p.source === "cli-session"
         ? `a CLI session${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
-        : (conn.keySource ?? p.source);
-  console.log(`${conn.url}: ${p.name ?? p.id} (${p.role}), with ${how}`);
+        : (conn.keySource ?? printable(p.source));
+  console.log(`${conn.url}: ${printable(p.name ?? p.id)} (${printable(p.role)}), with ${how}`);
 }
 
 // Command dispatch
