@@ -404,6 +404,21 @@ carries the same warning at its top.
   here on the current harness has not been re-measured; on the 14 December
   engine and rules it collapsed in `flat-slow` 5 times in 5 and in `flat`
   1 in 5 (see "Calibration of the thresholds").
+- **What the held backlog catches that the old window did not (#40).** A
+  fault built on purpose to take seconds of backlog to show (21 December
+  2026; the patch is in #42's description, not in the engine): the queue
+  shard keeps every run it finishes in a list it never trims or gauges, and
+  passes over it on each finish, so each costs more than the last
+  (n² / 100 steps). Three full compares against `main`'s engine each way:
+  with the scenarios before this change (2,400 runs, about 4 s), 3 of 3
+  passed, `flat` reading 571 to 584 completions a second under backlog
+  against base's 596 to 612 (-4 to -6%); with the held backlog, 3 of 3
+  failed, `flat` 298 to 302 against 497 to 506 (-39 to -41%), end-to-end
+  p99 5.0 to 5.2 s against 2.3 to 2.4 s, and `flat-slow` the same; each
+  compare failed 11 checks across the two. `shard8` and the cloud scenarios passed: eight shards
+  split the list eightfold, and `flat-cloud` offers about half the runs.
+  The slow shard's re-dispatches also reached evicted runs: 13 to 17% of
+  them were woken again against base's 0.3 to 0.6%, which warns.
 - **`shard8` did not reproduce the deployed eight-shard regression.** There
   the incident's candidate looks like a win (drain 2.5 s against 15 s). A
   candidate that is worse on eight shards deployed can look better here.
