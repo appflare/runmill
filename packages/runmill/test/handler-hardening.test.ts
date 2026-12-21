@@ -15,7 +15,7 @@ import {
 } from "@runmill/engine";
 import { DASHBOARD_BUILD } from "../src/dashboard/assets.gen";
 import { createRunmillHandler } from "../src/handler";
-import { publicToken, verifyPublicToken } from "../src/index";
+import { awaitEnvironmentDestroy, publicToken, verifyPublicToken } from "../src/index";
 import { bytesEqual, secretsEqual } from "../src/secret-compare";
 import { createServeHandler } from "../src/serve";
 import { prodOnly, sendReceipt } from "./fixtures/worker";
@@ -324,10 +324,21 @@ describe("POST /api/environments/:name/destroy across environments", () => {
       new Request(`${origin}/admin/runmill/api/environments/${name}/destroy`, {
         method: "POST",
         headers: key ? { Authorization: `Bearer ${key}` } : {},
-        body: JSON.stringify({ confirm: name, iKnowThisIsProduction: true }),
+        // A window, as in environments.test.ts: the default 90 days is a walk
+        // over 8,640 index objects, each a SQLite database in this one workerd.
+        body: JSON.stringify({ confirm: name, iKnowThisIsProduction: true, since: "2h" }),
       }),
       vars
     );
+  // Wait out a walk the route accepted, so it does not run on into later files.
+  const finished = async (name: string) =>
+    (
+      await awaitEnvironmentDestroy(name, {
+        confirm: name,
+        env: { RUNMILL: env.RUNMILL, RUNMILL_ENV: name },
+        since: "2h",
+      })
+    ).status;
 
   it("refuses production, and any other environment, from a non-production deployment", async () => {
     const staging = { RUNMILL: env.RUNMILL, RUNMILL_ENV: "staging", RUNMILL_API_KEY: "k" };
@@ -344,11 +355,13 @@ describe("POST /api/environments/:name/destroy across environments", () => {
     expect((await destroy("production", open, "http://localhost:8787"))?.status).toBe(403);
     expect((await destroy("feature-x", open, "http://localhost:8787"))?.status).toBe(403);
     expect((await destroy(own, open, "http://localhost:8787"))?.status).toBe(202);
+    expect(await finished(own)).toBe("completed");
   });
 
   it("lets production destroy another environment", async () => {
     const other = `prod-target-${crypto.randomUUID().slice(0, 8)}`;
     const prod = { RUNMILL: env.RUNMILL, RUNMILL_ENV: "production", RUNMILL_API_KEY: "k" };
     expect((await destroy(other, prod, "https://app", "k"))?.status).toBe(202);
+    expect(await finished(other)).toBe("completed");
   });
 });
