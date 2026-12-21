@@ -351,6 +351,36 @@ A paused queue still accepts triggers. It starts no new run until it resumes.
 An unknown queue name prints
 `runmill: 404 from <url>/api/queues/<name>/pause: unknown queue "<name>"`.
 
+## runmill environments
+
+```bash
+runmill environments destroy <name> --confirm <name> [--since 90d] [--full]
+                             [--i-know-this-is-production] [--url ...] [--key ...]
+runmill environments status <name> [--url ...] [--key ...]
+```
+
+`destroy` sends `POST /api/environments/:name/destroy` with the admin key and
+prints the walk's id. The walk runs on its own object, so the command returns
+as soon as it has started:
+
+```text
+started: destroy_01m1b2ztpjebdamvednr8vtb4c
+follow it with: runmill environments status feature-checkout
+```
+
+`--confirm` must repeat the name; the CLI never fills it in, because typing
+the name twice is the check against destroying the wrong environment.
+`--since` sets the window. `--full` visits every index object of the window,
+which is slower and certain to find runs an older Runmill indexed: see [The
+since window](/docs/guides/environments#the-since-window).
+`--i-know-this-is-production` is required only to destroy the deployment's
+own production environment. Put the name before the flags: a word after
+`--full` is read as its value and refused.
+
+`status` sends `GET /api/environments/:name/destroy` and prints the walk's
+progress as JSON. An environment never destroyed prints
+`runmill: 404 from <url>/api/environments/<name>/destroy: "<name>" has never been destroyed`.
+
 ## runmill preflight
 
 ```bash
