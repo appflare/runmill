@@ -7996,7 +7996,6 @@ export function defineRunmill<Env = unknown>(
       const drift = outcome.drift ?? [];
       if (drift.length > 0) this.#recordDrift(run, pass, drift);
 
-      const queue = this.#queueStub();
       switch (outcome.type) {
         case "completed": {
           let stored: string;
@@ -8147,26 +8146,39 @@ export function defineRunmill<Env = unknown>(
           }
           if (dirTask !== undefined) parkOps.push(dirTask());
           parkOps.push(this.#indexWrite());
-          if (queue) {
-            // From here the slot is the queue's again, and a dispatch the
-            // queue sends this run is one this pass will not serve.
-            if (this.#localPass) this.#passReleased = true;
-            const lease = this.#passLease(pass) ?? heldLease;
-            const report = this.#passReport();
-            const nextChain = this.#chain + 1;
-            parkOps.push(
-              retryDOCall(() =>
-                this.#queueStub()!.release(run.id, resumeAt, false, report, lease, nextChain)
-              ).catch((err) => {
-                console.error(`[runmill] slot release for ${run.id} failed`, err);
-              })
-            );
-          }
+          parkOps.push(this.#releaseSlot(run, resumeAt, this.#passLease(pass) ?? heldLease));
           await Promise.all(parkOps);
           return false;
         }
       }
       return false;
+    }
+
+    /**
+     * Give this run's queue slot back until `resumeAt` (virtual time), for a
+     * pass that ends without the run being done: a suspension, or an app pass
+     * that failed and waits out its retry backoff. `lease` is the lease the
+     * slot is held under, so the queue can set aside a copy of this release
+     * that arrives after it let the run in again.
+     *
+     * The run's own alarm brings it back at `resumeAt` through `#wake`, which
+     * asks for a slot again; a full queue puts it back in line at its
+     * original position. A release that does not get through leaves the item
+     * executing, and the lease watchdog's next dispatch finds the run again.
+     */
+    async #releaseSlot(run: RunRow, resumeAt: number | undefined, lease: number | undefined): Promise<void> {
+      if (!this.#queueStub()) return;
+      // From here the slot is the queue's again, and a dispatch the queue
+      // sends this run is one this pass will not serve. Set before anything
+      // here waits.
+      if (this.#localPass) this.#passReleased = true;
+      const report = this.#passReport();
+      const nextChain = this.#chain + 1;
+      await retryDOCall(() =>
+        this.#queueStub()!.release(run.id, resumeAt, false, report, lease, nextChain)
+      ).catch((err) => {
+        console.error(`[runmill] slot release for ${run.id} failed`, err);
+      });
     }
 
     /**
@@ -8429,6 +8441,7 @@ export function defineRunmill<Env = unknown>(
         endedAt: now,
         error: `no frames from the app for ${Math.round((now - s.lastSeenAt) / 1000)}s`,
       });
+      this.#forgetSessionFailures();
       return undefined;
     }
 
@@ -8453,6 +8466,15 @@ export function defineRunmill<Env = unknown>(
      * for a pass after it. A dispatch that arrives while an ended session's
      * release is still out finds no live session and opens a pass of its
      * own, which is the rewake `#replayPass` keeps for a local pass.
+     *
+     * A run whose latest pass failed waits out its retry backoff parked, with
+     * its slot given back (see `#sessionFailed`). A queue dispatch that finds
+     * it before the retry is due means that release did not land, and the
+     * item is still executing: the lease watchdog re-dispatched it, or the
+     * lost-dispatch sweep resumed it. Opening a pass for it would retry the
+     * app once per lease instead of on the backoff, so the release is sent
+     * again, under this dispatch's lease. A requested pass (a wake, a
+     * completion) is not held back.
      */
     async #remotePass(
       run: RunRow,
@@ -8465,6 +8487,17 @@ export function defineRunmill<Env = unknown>(
         else if (lease !== undefined) this.#raisePassLease(lease);
         this.#noteDispatch(lease);
         return true;
+      }
+      if (!requested && lease !== undefined) {
+        const retryAt = this.#sessionRetryAt();
+        if (retryAt !== undefined) {
+          // Not awaited: the queue waits on nothing from it, and a queue call
+          // held open across the release is one another queue call can
+          // interleave with, which leaves `#callerFinishes` set on an idle
+          // instance (each restores the flag it found when it began).
+          this.ctx.waitUntil(this.#releaseSlot(run, retryAt, lease));
+          return true;
+        }
       }
       const who = this.#who();
       const { pass, attempt } = this.#openPass(run, lease);
@@ -8628,20 +8661,57 @@ export function defineRunmill<Env = unknown>(
     /**
      * Record that a pass request did not produce an outcome and arm the retry.
      * A session that had attached is `lost`; one that never did is `failed`.
-     * The run keeps its slot: the queue item stays executing, and the alarm
-     * armed here brings the run back through `#wake` for another pass.
+     *
+     * The run waits out the backoff (15 s, 60 s, then 5 min once it has
+     * climbed) parked, with its slot given back, as a step retry delay does:
+     * a slot is held only while task code runs, and an app that is down runs
+     * none. The alarm armed here brings the run back through `#wake`, which
+     * asks for a slot again and waits at its original position when the
+     * queue is full. Parked, the item is out of the lease watchdog's reach, so
+     * nothing retries the app sooner than the backoff.
      */
     async #sessionFailed(pass: number, error: string): Promise<void> {
       const session = this.#sessionRow(pass);
       if (!session || !isLiveSessionState(session.state)) return;
       const state: RunSessionState = session.state === "attached" ? "lost" : "failed";
-      this.#markSession(pass, { state, endedAt: this.#now(), error });
+      const endedAt = this.#now();
+      this.#markSession(pass, { state, endedAt, error });
       console.warn(`[runmill] run ${this.#who().key}: app pass ${pass} ${state}: ${error}`);
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return;
       const failures = Number(this.#meta("session_failures") ?? 0) + 1;
       this.#setMeta("session_failures", String(failures));
-      await this.#armAlarmAt(Date.now() + runRetryBackoff(failures));
+      // The same time `#sessionRetryAt` reads back from the session row.
+      const retryAt = endedAt + runRetryBackoff(failures);
+      await this.#armAlarmAt(retryAt - this.#clockOffset);
+      await this.#releaseSlot(run, retryAt, this.#passLease(pass));
+    }
+
+    /**
+     * When the retry `#sessionFailed` armed for the latest pass is due, in
+     * virtual time, or undefined when no retry is pending: the latest pass is
+     * live, it ended some other way, or its retry time has passed.
+     */
+    #sessionRetryAt(): number | undefined {
+      const session = this.#sessionRow();
+      if (!session || (session.state !== "failed" && session.state !== "lost") || session.endedAt === undefined) {
+        return undefined;
+      }
+      const failures = Number(this.#meta("session_failures") ?? 0);
+      if (failures === 0) return undefined;
+      const retryAt = session.endedAt + runRetryBackoff(failures);
+      return retryAt > this.#now() ? retryAt : undefined;
+    }
+
+    /**
+     * A pass that went silent is replaced at once rather than retried on the
+     * backoff, so a failure count left from the passes before it says nothing
+     * about it. It only matters for a pass that never attached (an attached
+     * one dropped the count at `hello`), but left in place it would make the
+     * silent pass's loss read as a failure whose retry is pending.
+     */
+    #forgetSessionFailures(): void {
+      if (this.#meta("session_failures") !== undefined) this.#dropMeta("session_failures");
     }
 
     /**
@@ -8825,7 +8895,7 @@ export function defineRunmill<Env = unknown>(
     async #sessionWatchdog(): Promise<boolean> {
       const session = this.#sessionRow();
       if (!session) return false;
-      if (!isLiveSessionState(session.state)) return this.#holdForSessionRetry(session);
+      if (!isLiveSessionState(session.state)) return this.#holdForSessionRetry();
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
       const now = this.#now();
@@ -8841,6 +8911,7 @@ export function defineRunmill<Env = unknown>(
         endedAt: now,
         error: `no frames from the app for ${Math.round((now - session.lastSeenAt) / 1000)}s`,
       });
+      this.#forgetSessionFailures();
       console.warn(`[runmill] run ${run.id}: app pass ${session.pass} lost; dispatching again`);
       return false;
     }
@@ -8853,15 +8924,12 @@ export function defineRunmill<Env = unknown>(
      * often the app had failed, forever. The alarm goes back to the retry's
      * time instead. A run settled meanwhile has nothing to retry.
      */
-    async #holdForSessionRetry(session: SessionRow): Promise<boolean> {
-      if ((session.state !== "failed" && session.state !== "lost") || session.endedAt === undefined) return false;
+    async #holdForSessionRetry(): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return false;
-      const failures = Number(this.#meta("session_failures") ?? 0);
-      if (failures === 0) return false;
-      const retryAt = session.endedAt - this.#clockOffset + runRetryBackoff(failures);
-      if (Date.now() >= retryAt) return false;
-      await this.#armAlarmAt(retryAt);
+      const retryAt = this.#sessionRetryAt();
+      if (retryAt === undefined) return false;
+      await this.#armAlarmAt(retryAt - this.#clockOffset);
       return true;
     }
 
