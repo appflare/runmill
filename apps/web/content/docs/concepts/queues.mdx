@@ -72,7 +72,9 @@ input.
 
 A run holds a concurrency slot only while it executes task code. It releases
 the slot during `wait.for`, a retry delay, a waitpoint, or
-`triggerAndWait`. The run must acquire another slot before it resumes.
+`triggerAndWait`, and while the app that hosts its task is retried after an
+error (see [When the app goes quiet](/docs/guides/apps#when-the-app-goes-quiet)).
+The run must acquire another slot before it resumes.
 
 Parked runs do not count toward the concurrency limit. A queue with
 `concurrency: 10` may therefore have more than ten runs waiting on alarms or
@@ -81,6 +83,12 @@ children on the same queue can execute.
 
 If the queue is full when a parked run wakes, the run waits at its original
 queue position until a slot becomes available.
+
+A run that gives its slot back because its app failed does not hand that slot
+to the next run of the same app forever: after failures of two runs, the queue
+holds that app's waiting runs in place and probes the app on a backoff, while
+every other task on the queue keeps its slots (see
+[When the app is down](/docs/guides/apps#when-the-app-is-down)).
 
 ## Dispatch order
 

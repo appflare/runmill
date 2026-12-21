@@ -1643,6 +1643,10 @@ export const appControl: {
   mode: "normal" | "reject-once" | "silent-once";
   /** Answer 503 to every request until cleared, as an app that is down does. */
   rejectAll?: boolean;
+  /** Answer 503 to every pass of this task until cleared, and serve the rest. */
+  rejectTask?: string;
+  /** Say hello to every pass and close it at once, as an app that dies on start does. */
+  dieAfterHello?: boolean;
   /** Invocation deadline handed to the next pass only. */
   deadlineOnce?: number;
   /** Every pass gets a deadline already inside the detach margin. */
@@ -1895,7 +1899,9 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
   appControl.calls.push(begin);
   const mode = appControl.mode;
   appControl.mode = "normal";
-  if (mode === "reject-once" || appControl.rejectAll) return new Response("busy", { status: 503 });
+  if (mode === "reject-once" || appControl.rejectAll || appControl.rejectTask === begin.taskId) {
+    return new Response("busy", { status: 503 });
+  }
   // `ns` is set by the test that starts the run. This module is loaded
   // afresh for each test file, so a pass that reaches it unset is for a run
   // an earlier file left behind: say so, rather than fail on `ns.get`.
@@ -1903,6 +1909,18 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
     return new Response(`no test is serving app passes; run ${begin.runId} outlived the test that started it`, {
       status: 503,
     });
+  }
+  if (appControl.dieAfterHello) {
+    const frame = new TextEncoder().encode(JSON.stringify({ t: "hello", region: "test" }) + "\n");
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(frame);
+          c.close();
+        },
+      }),
+      { headers: { "content-type": FRAME_CONTENT_TYPE } }
+    );
   }
   if (mode === "silent-once") {
     const stream = new ReadableStream<Uint8Array>({

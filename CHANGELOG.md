@@ -50,6 +50,46 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
   See Child runs, "Where order matching stops".
 
+### Apps
+
+- **A run whose app is down gives its queue slot back while it backs off.**
+  An app pass that the route answers with an error, or that ends without an
+  outcome, is retried 200 ms, 500 ms, 1 s, 5 s, 15 s and 60 s later, then
+  every five minutes. The run used to keep its slot through that wait, and
+  once the queue's lease ran out (60 s) the queue started another pass, so a
+  failing app was retried every minute however long it had been down, and
+  each such run blocked a slot on its queue. Now the run parks for the wait,
+  as it does for a retry delay, and asks for a slot again when the retry is
+  due, waiting at its original position if the queue is full (the slot rule
+  in [Queues](/docs/concepts/queues#when-a-run-holds-a-slot)). Each failed
+  pass costs its queue one more call and two rows written, for the park,
+  where a run held in its slot cost a re-dispatched pass every lease. A queue
+  shard on an older engine takes the park as it takes any other; a run on an
+  older engine keeps its slot and is retried every lease, as before.
+- **A queue holds the runs of an app that keeps failing, and probes it.**
+  With slots given back, a queue would start the next run of a failing app
+  as soon as the last one failed, draining a backlog onto a dead or
+  overloaded app at about its concurrency divided by the failure latency,
+  for as long as the backlog lasts. Once passes of two
+  different runs of an app fail, the queue holds that app's waiting runs in
+  line, with no slot, no rate-limit start and no write per run, and lets one
+  probe through 15 s, then 60 s, then every 5 min later. A probe that reaches
+  a step, parks or finishes closes the breaker, and the held runs resume at
+  the queue's concurrency. Other tasks on the queue, including tasks of the
+  same app that keep working, are still admitted. Probes go to the held runs
+  in turn, in line order, so runs whose payload breaks the app cannot take
+  them all, and the probes stay 60 s apart until every held run has had one:
+  a healthy run behind N failing ones waits about N minutes. The
+  breaker is per app across a queue's concurrency keys, one per queue shard,
+  and lives in the queue object's memory: a restart falls back to the
+  behaviour above until two runs fail again. A queue on an
+  older engine ignores the app name a run sends with its park, and a run on
+  an older engine sends none, so either way that queue has no breaker. See
+  [When the app is down](/docs/guides/apps#when-the-app-is-down).
+- **A pass that says hello and then dies climbs the backoff.** The failure
+  count used to start over at the app's hello, so such an app was retried
+  every 200 ms forever. It now starts over at the first step or outcome.
+
 ### Alchemy
 
 - **The 503 `runmill/alchemy` answers when its engine failed to load carries the
