@@ -7,28 +7,28 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Child runs
 
-- **A call through `ctx.env` or `fetch` that a body waits on outside a step is
-  seen however fast it answers** (#45). Before, Runmill saw a body await work
-  outside a step only when a timer went by with nothing of its own in flight,
-  so a Durable Object, KV, D1 or R2 call or a `fetch` that answered sooner (an
+- **A call outside a step that answers quickly, or that nothing awaits, is
+  now warned about** (#45). Before, Runmill saw a body await work outside a
+  step only when a timer went by with nothing of its own in flight, so a
+  Durable Object, KV, D1 or R2 call or a `fetch` that answered sooner (an
   object in the same isolate answering at once, loopback I/O in an app or
-  runner) went unseen. A `trigger`, `triggerAndWait` or batch after it whose
-  payload changed then kept the child an earlier pass started for another
-  call, with only a warning. Such a body now fails on its first replay with the
-  error a slower call already gave, which now names the call (`it awaited
-  env.ORDERS.get().fetch outside a step`, `fetch to https://…`). A body that
-  does its I/O in steps, as the docs require, is unaffected.
+  runner), or one nothing awaited, went unseen. A `trigger`,
+  `triggerAndWait` or batch after it whose payload changed then silently kept
+  the child an earlier pass started for another call. Runmill now sees a call
+  the body makes through `ctx.env` or the global `fetch` as it starts. When
+  the timer did not see it, the run goes on as before, and the pass logs one
+  warning to the run's logs (shown by the dashboard and the API) naming the
+  call (`env.KV.get`, `fetch https://…`) and the step it came after.
 
-  The rule. A call counts when the body made it in its own async context (not
-  in a step, nor in anything a step started, such as a timer it set) and then
-  waits on it: `await`, `.then(fn)`, `Promise.all` (or `race`, `any`,
-  `allSettled`), or returning it from an async function or a `then` callback.
-  A call nothing waits on is fire-and-forget and does not count: `void
-  fetch(url)`, `env.QUEUE.send(m).catch(() => {})`. `catch` and `finally`
-  alone are not waits; awaiting the promise they return is. A library that
-  waits for you counts as you waiting: a client that awaits its query inside a
-  call you did not await, or a tracing wrapper around `fetch` that attaches a
-  handler to every response.
+  Slow awaited I/O outside a step fails the run as before; its error now
+  names the call the body made before the time went by. **A later release
+  will fail the run for the warned calls too**, so a warning now is a run
+  that will fail then. The contract is unchanged: do side effects and reads
+  in a step. A body that already does is unaffected.
+
+  A call counts when the body made it in its own async context: not in a
+  step, nor in anything a step started, such as a timer it set. A timer,
+  microtask or Effect fiber the body started is the body's.
 
   What else changes for task code:
   - `ctx.env` is a view of `env`, the same object on every pass, so a cache
@@ -40,9 +40,7 @@ dashboard would notice. Internal fixes that change no answer are left out.
     reach it (`ctx.env.DB.self() === ctx.env.DB`). Proxies are unwrapped when
     passed back into a binding call (at the top level, in arrays, in plain
     objects), not inside a class instance.
-  - The promise a call the body makes returns is still a `Promise`
-    (`instanceof Promise` holds), but its `constructor` is not
-    `Promise`, so awaiting it takes two more microtask turns.
+  - The promise a call returns is the binding's or `fetch`'s own, untouched.
   - The global `fetch` is wrapped once per isolate wherever the SDK loads,
     including a Next.js server, however often the module is loaded again. A
     call outside a task body costs one async-context read and is returned
