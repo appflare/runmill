@@ -14,7 +14,7 @@ import {
   step, sleep, sleepUntil, waitForToken, createToken, completeToken, metadata, stream, abort,
   CurrentRun, Bindings, layerBindings, layerApp,
   EffectTask, EffectSchedule, Run,
-  AbortRun, StepFailed, WaitTimeout, ChildRunFailed, TaskDisabled, PayloadInvalid,
+  AbortRun, StepFailed, StepOutcomeUnknown, WaitTimeout, ChildRunFailed, TaskDisabled, PayloadInvalid,
   PayloadTooLarge, QueueUnknown, IdempotencyKeyReserved, RunmillError, RunFailed, ResultTimeout,
   runs, schedules, waitpoints, queues, batches, bulk, metrics, publicToken, verifyPublicToken,
   ScheduleNotFound, ReplayPayloadUnavailable,
@@ -417,11 +417,15 @@ effect, `step`, `sleep`, `sleepUntil`, `waitForToken`, `triggerAndWait`, and
 
 ```ts
 // Simplified: the schemas in `options` are checked against A and E.
-function step<A, E = never, R = never>(
+function step<A, E = never, R = never, Once extends boolean = false>(
   id: string,
   effect: StepEffect<A, E, R>,
-  options?: StepOptions<A, E>
-): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun>
+  options?: StepOptions<A, E> & { once?: Once }
+): Effect.Effect<
+  A,
+  E | StepFailed | (Once extends true ? StepOutcomeUnknown : never),
+  Exclude<R, Scope.Scope> | CurrentRun
+>
 
 type StepEffect<A, E, R> = Effect.Effect<A, E, R> | ((info: { readonly attempt: number }) => Effect.Effect<A, E, R>);
 ```
@@ -446,6 +450,10 @@ Every failed attempt, typed failure or defect, is retried under the step's
 - `AbortRun` in the effect fails the run with no retries; caught, the step
   fails with `AbortRun` on every later pass.
 
+A `once` step fails with `StepOutcomeUnknown`, and is not retried, when an
+attempt started and stored no outcome (its pass was cut off) or ran past its
+`timeout`.
+
 A typed failure that `retry.while` or `retry.until` refuses ends the step at
 once, with the attempts so far, and fails it as an exhausted step's typed
 failure does.
@@ -460,7 +468,8 @@ itself).
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `retry` | `RetryOptions<E>` | the task's budget | The step's retry budget. Every failed attempt counts. `{ maxAttempts: 1 }` does not retry a failure, but a step cut off before its result is stored still runs again ([at least once](/docs/concepts/steps-and-waits#a-step-runs-at-least-once)). Its `while`, `until` and `delay` judge the step's typed failures; the task's never do. |
-| `timeout` | `DurationLike` | none | Time each attempt may take. A longer attempt is interrupted and counts as a defect named `TimeoutError`. |
+| `timeout` | `DurationLike` | none | Time each attempt may take. A longer attempt is interrupted and counts as a defect named `TimeoutError`. On a `once` step it fails the step with `StepOutcomeUnknown` instead, with no retry. |
+| `once` | `boolean` | `false` | Run each attempt at most once. The start is stored, and durable, before the effect runs; a pass that finds an attempt started with no outcome fails the step with `StepOutcomeUnknown` instead of running it again. A failed attempt is stored as usual and may be retried. One more storage write per attempt. See [At most once](/docs/guides/effect#at-most-once). |
 | `success` | `Schema<A>` | none | Schema of the result, stored through `Schema.toCodecJson`. It must cover every value the effect can succeed with; one that does not is a compile error. |
 | `error` | `Schema<E>` | none | Schema of the typed failure, stored when the step is exhausted and restored on every later pass. It must cover every failure the effect can fail with. A failure the schema does not encode is restored without it, with a warning in the run log. |
 
@@ -716,6 +725,7 @@ type TriggerError = TaskDisabled | PayloadInvalid | PayloadTooLarge | QueueUnkno
 | --- | --- | --- |
 | `AbortRun` | `message` | Failed with to fail the run at once, with no retries (`abort` does it). A step that aborted fails with it on every later pass. |
 | `StepFailed` | `stepId`, `attempts`, `error: ErrorInfo` | A step exhausted its retries on a defect (a die, a thrown exception, a timeout), its typed failure's record was too large to keep, or a replay found no record of how it failed. |
+| `StepOutcomeUnknown` | `stepId`, `attempt` | A `once` step's attempt started and stored no outcome (its pass was cut off), or ran past its `timeout`. Not retried; every later pass fails with it too. Uncaught, it fails the run without a body retry. |
 | `WaitTimeout` | `tokenId?` | A `waitForToken` timed out before the token was completed. |
 | `ChildRunFailed` | `runId?`, `taskId`, `error: ErrorInfo` | A child that `triggerAndWait` started failed or was canceled. |
 | `TaskDisabled` | `message` | The task's `enabled` refused the trigger. |

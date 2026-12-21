@@ -55,6 +55,30 @@ export class StepError extends Error {
 }
 
 /**
+ * Thrown into the task body by a `once` step whose attempt started but never
+ * stored an outcome: the pass running it was cut off (the isolate died, the
+ * object was evicted, the pass ended) while the callback ran. The callback
+ * may or may not have taken effect, so the engine does not run it again, and
+ * no retry runs another attempt. Every later pass gets the same error.
+ *
+ * Not a `StepError`: a `StepError` says the step failed, and a handler that
+ * compensates for one must not run when the step may have succeeded. An
+ * uncaught one still fails the run without a body retry, as a `StepError`
+ * does. `attempt` is the attempt whose outcome is unknown.
+ */
+export class StepOutcomeUnknown extends Error {
+  override readonly name = "StepOutcomeUnknown";
+  readonly stepId: string;
+  readonly attempt: number;
+
+  constructor(stepId: string, attempt: number) {
+    super(`step "${stepId}" attempt ${attempt} started and stored no outcome, so it was not run again`);
+    this.stepId = stepId;
+    this.attempt = attempt;
+  }
+}
+
+/**
  * Thrown by `wait.forToken` when its timeout elapses and `onTimeout` is
  * `"fail"`, the default. User code may catch it. Otherwise, the run fails.
  */

@@ -69,6 +69,7 @@ import type {
   SpanEvent,
   TaskContext,
 } from "../replay/types";
+import { isStepStart } from "../remote/pass";
 import {
   appCodeVersion,
   sameCodeVersion,
@@ -7395,6 +7396,9 @@ export function defineRunmill<Env = unknown>(
         warn: (m) => console.warn(`[runmill] run ${run.id}: ${m}`),
         injectStepFailure: (stepId, attempt) =>
           stepFailureInjector()?.({ env: who.env, taskId: run.taskId, runId: run.id, stepId, attempt }),
+        // A `once` step's start is put synchronously; its callback waits
+        // until the write is committed.
+        commitStart: () => this.ctx.storage.sync(),
         emitLog: (level, message, dataJson) => this.#logSink(pass, level, message, dataJson),
         emitSpan: (span) => spans.log.event(spans, span),
         metadataOp: (op, key, valueJson) => this.#metadataSink(op, key, valueJson),
@@ -8786,6 +8790,11 @@ export function defineRunmill<Env = unknown>(
 
     /** The run behind a live pass ticket, or a refusal the app can act on. */
     #checkTicket(pass: number, ticket: string): RunRow {
+      return this.#checkPass(pass, ticket).run;
+    }
+
+    /** `#checkTicket`, with the pass's session row it read. */
+    #checkPass(pass: number, ticket: string): { run: RunRow; session: SessionRow } {
       const session = this.#sessionRow(pass);
       if (!session || session.ticket !== ticket || !isLiveSessionState(session.state)) {
         throw new EngineError(
@@ -8797,7 +8806,7 @@ export function defineRunmill<Env = unknown>(
         throw new EngineError("stale pass ticket: the run is no longer executing");
       }
       this.#sql.exec(`UPDATE run_session SET last_seen_at = ? WHERE pass = ?`, this.#now(), pass);
-      return run;
+      return { run, session };
     }
 
     /** `triggerAndWait` from an app pass: enqueue the children it minted. */
@@ -8810,6 +8819,47 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       const run = this.#checkTicket(args.pass, args.ticket);
       await this.#spawnChildren(run, args.items);
+    }
+
+    /**
+     * A `once` step's start from an app pass, which runs the callback only
+     * after this answers: the answer leaves once the write is committed. The
+     * entry also reaches this object in no frame (see `FrameMemoStore`).
+     *
+     * A compare-and-set, since one pass can be running on two runners (a
+     * `connect` runner whose assignment reply was lost and retried): the
+     * start is taken only for the attempt after the one stored, on a step
+     * that is pending with no start of its own, or for a new step. The same
+     * start again (same attempt and start time, as the route's own retry of
+     * this call sends) is answered as taken, without writing. Anything else
+     * is refused with `step start refused`, which the app takes as "do not
+     * run the callback" and ends its pass on.
+     */
+    async passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void> {
+      this.#assertRole("run", "passStartStep");
+      this.#ensure();
+      const { session } = this.#checkPass(args.pass, args.ticket);
+      const entry = args.entry;
+      if (!isStepStart(entry)) {
+        throw new EngineError("passStartStep takes a pending step entry with its start");
+      }
+      const memo = this.#memo(this.#appSpans(args.pass, session.attempt));
+      const current = memo.entry(entry.key);
+      const same = current?.status === "pending" && current.attempts === entry.attempts && current.startedAt === entry.startedAt;
+      if (!same) {
+        const next =
+          current === undefined ||
+          (current.status === "pending" && current.startedAt === undefined && current.attempts === entry.attempts - 1);
+        if (!next) {
+          throw new EngineError(
+            `step start refused: step "${entry.id}" attempt ${entry.attempts} is not the next attempt of what this run ` +
+              `holds (${current.status}, attempt ${current.attempts}${current.startedAt === undefined ? "" : ", started"}). ` +
+              `Do not run the callback.`
+          );
+        }
+        memo.put({ ...entry, result: undefined, error: entry.error === undefined ? undefined : boundError(entry.error) });
+      }
+      await this.ctx.storage.sync();
     }
 
     /** `batchTriggerAndWait` and `batchTrigger` from an app pass. */

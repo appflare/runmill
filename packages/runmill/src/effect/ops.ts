@@ -17,13 +17,14 @@ import {
   MAX_ERROR_DETAIL,
   passHoldOf,
   StepError,
+  StepOutcomeUnknown as StepOutcomeUnknownError,
   WaitpointTimeoutError,
   withErrorDetail,
   type StepContext,
 } from "@runmill/engine";
 import { wait as coreWait, type WaitToken } from "../ambient";
 import { currentTaskContext, withRunmill, withTaskContext } from "../context";
-import { AbortRun, errorInfoOf, RunmillError, StepFailed, WaitTimeout } from "./errors";
+import { AbortRun, errorInfoOf, RunmillError, StepFailed, StepOutcomeUnknown, WaitTimeout } from "./errors";
 import { decodeJson, encodeJson, toDate, toMillis, unserializablePart, type AnySchema, type DurationLike } from "./codec";
 import {
   bodyState,
@@ -53,9 +54,23 @@ export interface StepOptions<A = unknown, E = unknown> {
   /**
    * Time each attempt may take. An attempt that runs longer is interrupted,
    * which counts as a failed attempt (a defect, so an exhausted step fails
-   * with `StepFailed` named `TimeoutError`).
+   * with `StepFailed` named `TimeoutError`). On a `once` step it fails the
+   * step with `StepOutcomeUnknown` instead, and is not retried: the effect
+   * was cut off without saying whether it took effect.
    */
   readonly timeout?: DurationLike | undefined;
+  /**
+   * Run each attempt at most once. Before the effect runs, the engine
+   * stores that the attempt started, and the effect begins only once that
+   * write is durable. A pass that finds an attempt started with no outcome
+   * stored (the pass running it was cut off) fails the step with
+   * `StepOutcomeUnknown` instead of running the effect again, and no retry
+   * runs another attempt. An attempt that failed is stored as usual, so
+   * `retry` may still run the next one: set `retry: { maxAttempts: 1 }` for
+   * an effect that must not run again even after a failure it reported.
+   * Costs one more storage write per attempt.
+   */
+  readonly once?: boolean | undefined;
   /**
    * Schema of the step's result. The step stores the value encoded with
    * `Schema.toCodecJson(success)` and decodes it on every pass, so a
@@ -161,15 +176,26 @@ class StepTimeoutError extends Error {
  * `NonRetryableError` defect, ends the step at once, as an exhausted one,
  * and the body can catch it.
  */
-export const step = <A, E = never, R = never, SA = A, SE = E>(
+export const step = <A, E = never, R = never, SA = A, SE = E, Once extends boolean = false>(
   id: string,
   effect: StepEffect<A, E, R>,
-  options: StepOptions<SA, SE> & Covers<UnknownAsNever<A>, SA, "success"> & Covers<E, SE, "error"> = {} as never
-): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
+  options: StepOptions<SA, SE> & { readonly once?: Once | undefined } & Covers<UnknownAsNever<A>, SA, "success"> &
+    Covers<E, SE, "error"> = {} as never
+): Effect.Effect<
+  A,
+  E | StepFailed | (Once extends true ? StepOutcomeUnknown : never),
+  Exclude<R, Scope.Scope> | CurrentRun
+> =>
   Effect.suspend(() => {
     // Whether an attempt ran on this pass: without one, the result came from storage.
     const attempted = { ran: false };
-    return span(`Runmill.step ${id}`, { "runmill.step.id": id }, stepCall<A, E, R>(id, effect, options, attempted), {
+    // `StepOutcomeUnknown` only comes from a `once` step.
+    const call = stepCall<A, E, R>(id, effect, options, attempted) as Effect.Effect<
+      A,
+      E | StepFailed | (Once extends true ? StepOutcomeUnknown : never),
+      Exclude<R, Scope.Scope> | CurrentRun
+    >;
+    return span(`Runmill.step ${id}`, { "runmill.step.id": id }, call, {
       end: () => ({ "runmill.step.replayed": !attempted.ran }),
     });
   });
@@ -180,7 +206,7 @@ const stepCall = <A, E, R>(
   effect: StepEffect<A, E, R>,
   options: StepOptions<any, any>,
   attempted: { ran: boolean }
-): Effect.Effect<A, E | StepFailed, Exclude<R, Scope.Scope> | CurrentRun> =>
+): Effect.Effect<A, E | StepFailed | StepOutcomeUnknown, Exclude<R, Scope.Scope> | CurrentRun> =>
   Effect.flatMap(bodyState(`Runmill.step("${id}")`), (state) =>
     Effect.flatMap(Effect.context<Exclude<R, Scope.Scope>>(), (context) => {
       const opts = options as StepOptions;
@@ -191,22 +217,29 @@ const stepCall = <A, E, R>(
       };
       const run = async (): Promise<StepOutcome> => {
         try {
-          const value = await state.body.step.do(id, { retry: stepRetry(opts.retry) }, callback);
+          const stepOpts = { retry: stepRetry(opts.retry), ...(opts.once === true ? { once: true } : {}) };
+          const value = await state.body.step.do(id, stepOpts, callback);
           return { type: "ok", value };
         } catch (err) {
           if (err instanceof AbortRunError) return { type: "abort", message: err.message };
+          if (err instanceof StepOutcomeUnknownError) return { type: "unknown", stepError: err };
           if (err instanceof StepError) return { type: "failed", stepError: err };
           throw err;
         }
       };
       return engineCall(state, `Runmill.step("${id}")`, run, { sameId: `step:${id}` }).pipe(
         Effect.catch((err) => Effect.die(err)),
-        Effect.flatMap((outcome): Effect.Effect<A, E | StepFailed> => {
+        Effect.flatMap((outcome): Effect.Effect<A, E | StepFailed | StepOutcomeUnknown> => {
           switch (outcome.type) {
             case "ok":
               return decodeStored(`the stored result of step "${id}"`, opts.success, outcome.value) as Effect.Effect<A>;
             case "abort":
               return Effect.fail(new AbortRun({ message: outcome.message }) as unknown as E);
+            case "unknown": {
+              const unknown = new StepOutcomeUnknown({ stepId: id, attempt: outcome.stepError.attempt });
+              engineErrors.set(unknown, outcome.stepError);
+              return Effect.fail(unknown);
+            }
             case "failed": {
               // Read from the stored error on every pass, the one that saw
               // the failure too, so each gets the same value.
@@ -220,7 +253,11 @@ const stepCall = <A, E, R>(
     })
   );
 
-type StepOutcome = { type: "ok"; value: unknown } | { type: "abort"; message: string } | { type: "failed"; stepError: StepError };
+type StepOutcome =
+  | { type: "ok"; value: unknown }
+  | { type: "abort"; message: string }
+  | { type: "unknown"; stepError: StepOutcomeUnknownError }
+  | { type: "failed"; stepError: StepError };
 
 /**
  * The engine's step callback: one attempt, in a fiber of its own, with the
@@ -275,6 +312,10 @@ function attemptCallback(
         const failure = Cause.findErrorOption(cause);
         const error = errorOfCause(cause);
         if (error instanceof AbortRunError) return reject(error);
+        // A `once` attempt cut off by its timeout may have taken effect.
+        if (options.once === true && error instanceof StepTimeoutError) {
+          return reject(new StepOutcomeUnknownError(id, info.attempt));
+        }
         const mapped = Option.isSome(failure) && isObject(failure.value) && engineErrors.has(failure.value);
         if (Option.isSome(failure) && !mapped) {
           const made = failureRecord(state, id, failure.value, options.error);

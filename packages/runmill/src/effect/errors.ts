@@ -45,6 +45,23 @@ export class StepFailed extends Data.TaggedError("StepFailed")<{
   }
 }
 
+/**
+ * A `once` step whose attempt started and stored no outcome: the pass
+ * running it was cut off, or the attempt ran past the step's `timeout`. The
+ * effect may or may not have taken effect, so it is not run again and no
+ * retry runs another attempt. Every later pass fails with it too. Left
+ * uncaught, it fails the run without a body retry, as `StepFailed` does.
+ */
+export class StepOutcomeUnknown extends Data.TaggedError("StepOutcomeUnknown")<{
+  readonly stepId: string;
+  readonly attempt: number;
+}> {
+  constructor(args: { readonly stepId: string; readonly attempt: number }) {
+    super(args);
+    setMessage(this, `step "${args.stepId}" attempt ${args.attempt} started and stored no outcome, so it was not run again`);
+  }
+}
+
 /** A `waitForToken` whose timeout elapsed before the token was completed. */
 export class WaitTimeout extends Data.TaggedError("WaitTimeout")<{ readonly tokenId?: string | undefined }> {
   constructor(args: { readonly tokenId?: string | undefined } = {}) {

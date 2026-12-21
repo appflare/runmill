@@ -287,6 +287,12 @@ export const LEDGER_SCENARIOS: LedgerScenario[] = [
     measure: async (ns) => one(await coldWarm("5 steps", simpleRun("meter-steps", { n: 5 }), ns)),
   },
   {
+    // The same run with `once` on every step: what storing each start costs.
+    name: "5 once steps",
+    unit: "run",
+    measure: async (ns) => one(await coldWarm("5 once steps", simpleRun("meter-steps", { n: 5, once: true }), ns)),
+  },
+  {
     name: "token wait",
     unit: "run, its token completed",
     measure: async (ns) => one(await coldWarm("token wait", tokenWaitRun, ns)),

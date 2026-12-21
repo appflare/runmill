@@ -20,6 +20,8 @@ import {
   type RunId,
   type TaskRegistry,
   type TaskContext,
+  type MemoEntry,
+  StepOutcomeUnknown,
 } from "../../src/index";
 
 /**
@@ -515,6 +517,36 @@ export const registry: TaskRegistry = {
         return 2;
       });
       return one + two;
+    },
+  },
+
+  /**
+   * A `once` step, with a place to stop inside its callback (`in once step`,
+   * on the attempt `holdOn` names, the first by default; see `resetHold`).
+   * `failFirst` throws from the first attempt. A `StepOutcomeUnknown` is the
+   * output, unless `uncaught` leaves it to fail the run.
+   */
+  "once-points": {
+    id: "once-points",
+    run: async (
+      payload: { key: string; failFirst?: boolean; holdOn?: number; uncaught?: boolean },
+      { step }: TaskContext
+    ) => {
+      try {
+        return await step.do(
+          "charge",
+          { once: true, retry: { maxAttempts: 3, backoff: "fixed", minDelay: 10 } },
+          async ({ attempt }) => {
+            countBody(payload.key, "charge");
+            if (payload.failFirst && attempt === 1) throw new Error("declined");
+            if (attempt === (payload.holdOn ?? 1)) await holdAt(payload.key, "in once step");
+            return `charged:${attempt}`;
+          }
+        );
+      } catch (err) {
+        if (!payload.uncaught && err instanceof StepOutcomeUnknown) return `unknown:${err.stepId}:${err.attempt}`;
+        throw err;
+      }
     },
   },
 
@@ -1633,6 +1665,10 @@ export const appControl: {
   stepClockShift?: number;
   /** The step frames sent while `stepClockShift` is set: key, status, stamp. */
   stepStamps: Array<{ key: string; status: string; at: number }>;
+  /** Break the latest pass's response stream, as an app that died mid-pass would. */
+  cut?: () => void;
+  /** Fail the next `once` step start the app sends, as a network error would. */
+  startFailOnce?: boolean;
 } = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test", stepStamps: [] };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
@@ -1724,6 +1760,34 @@ export const appRegistry: TaskRegistry = {
       return signal?.aborted ? "aborted" : "released";
     },
   },
+  /**
+   * A `once` step whose callback stops for good on its first run, after
+   * calling `appHold.reached`, so a test can cut the pass off there.
+   */
+  "app-once": {
+    id: "app-once",
+    run: async (payload: { key: string }, { step }: TaskContext) => {
+      try {
+        return await step.do("charge", { once: true }, async () => {
+          appBump(`app-once.${payload.key}`);
+          appHold.reached?.();
+          await new Promise<never>(() => {});
+        });
+      } catch (err) {
+        if (err instanceof StepOutcomeUnknown) return `unknown:${err.stepId}:${err.attempt}`;
+        throw err;
+      }
+    },
+  },
+  /** A `once` step with one attempt, which returns at once. */
+  "app-once-quick": {
+    id: "app-once-quick",
+    run: async (payload: { key: string }, { step }: TaskContext) =>
+      step.do("charge", { once: true, retry: { maxAttempts: 1 } }, async ({ attempt }) => {
+        appBump(`app-once-quick.${payload.key}`);
+        return `charged:${attempt}`;
+      }),
+  },
   "app-steps": {
     id: "app-steps",
     run: async (_p: null, { step }: TaskContext) => {
@@ -1812,6 +1876,7 @@ interface PassRunStub {
     ticket: string;
     items: Array<{ childRunId: RunId; taskId: string; payload: string }>;
   }): Promise<void>;
+  passStartStep(args: { pass: number; ticket: string; entry: MemoEntry }): Promise<void>;
   passCreateBatch(args: Record<string, unknown>): Promise<void>;
   passBatchOutcomes(args: Record<string, unknown>): Promise<BatchOutcomePageRaw>;
 }
@@ -1869,6 +1934,13 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
               runStub.passAwaitWait({ pass: begin.pass, ticket: begin.ticket, key, timeoutMs }),
           },
     host: {
+      commitStart: async (entry) => {
+        if (appControl.startFailOnce) {
+          appControl.startFailOnce = false;
+          throw new Error("engine call /starts failed (503): unavailable");
+        }
+        await runStub.passStartStep({ pass: begin.pass, ticket: begin.ticket, entry });
+      },
       spawnChildren: (items) =>
         runStub.passSpawnChildren({ pass: begin.pass, ticket: begin.ticket, items }),
       createBatch: (args) =>
@@ -1886,6 +1958,9 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
   let sent = frames;
   if (appControl.inflateErrors) sent = sent.pipeThrough(withInflatedErrors(appControl.inflateErrors));
   if (appControl.stepClockShift !== undefined) sent = sent.pipeThrough(withShiftedStepClock(appControl.stepClockShift));
+  let breaker: TransformStreamDefaultController<Uint8Array> | undefined;
+  sent = sent.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({ start: (c) => void (breaker = c) }));
+  appControl.cut = () => breaker?.error(new Error("the app died"));
   return new Response(sent, { headers: { "content-type": FRAME_CONTENT_TYPE } });
 }
 

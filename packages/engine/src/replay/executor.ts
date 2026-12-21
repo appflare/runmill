@@ -1,5 +1,13 @@
 import superjson from "superjson";
-import { AbortRunError, EngineError, NonRetryableError, RetryAfterError, StepError, WaitpointTimeoutError } from "../errors";
+import {
+  AbortRunError,
+  EngineError,
+  NonRetryableError,
+  RetryAfterError,
+  StepError,
+  StepOutcomeUnknown,
+  WaitpointTimeoutError,
+} from "../errors";
 import { parseDuration, type DurationInput } from "../duration";
 import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
@@ -581,13 +589,31 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       status: "running",
       ...patch,
     });
-    emitSpan(stepSpan({}));
+    // Where a `once` attempt is: `committing` its start, inside the callback
+    // (`running`), or past it (`returned`). Only a failure while `running` is
+    // the callback's own, and only that one may lead to another attempt.
+    let phase: "committing" | "running" | "returned" = "running";
     try {
+      if (stepOpts.once) {
+        // The start is stored, and durable, before the callback runs. It is
+        // written before the span opens: a step's memo write closes the span
+        // of the execution it settles, and this one settles nothing.
+        entry.startedAt = startedAt;
+        persist(entry);
+        phase = "committing";
+        await opts.commitStart?.(entry);
+        phase = "running";
+        // Another branch ended the pass meanwhile. The callback has not run,
+        // but the start is stored, so the next pass reads it as unknown.
+        if (closed || done) return never();
+      }
+      emitSpan(stepSpan({}));
       const injected = opts.injectStepFailure?.(entry.id, entry.attempts);
       if (injected) throw injected;
       const step: StepContext = { attempt: entry.attempts };
       Object.defineProperty(step, STEP_TRIGGER, { value: stepTriggers(entry.key) });
       const value = await fn(step);
+      phase = "returned";
       if (closed || done) {
         emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
         warn(`step "${entry.id}" finished after the run suspended; its result was discarded for this pass`);
@@ -595,10 +621,12 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       }
       const result = superjson.stringify(value);
       const spilled = hostSpill(result);
+      const stored = spilled === undefined ? result : await spilled;
       entry.status = "completed";
-      entry.result = spilled === undefined ? result : await spilled;
+      entry.result = stored;
       entry.error = undefined;
       entry.resumeAt = undefined;
+      entry.startedAt = undefined;
       persist(entry);
       emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
       // The body gets what every later pass gets, the value read back from
@@ -614,7 +642,37 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
         return never();
       }
+      if (stepOpts.once && phase !== "running" && !(err instanceof EngineError)) {
+        if (phase === "committing") {
+          // The start may not have reached storage, and the callback has
+          // not run, so this is no attempt: end the pass, and the next one
+          // makes it again under the same number. Nothing is written. In an
+          // app pass the start went only to the engine, which refused it or
+          // never answered; if it did store it and the answer was lost, the
+          // next pass reads the start and reports the outcome unknown, the
+          // safe way round. In the run object a failed commit resets it.
+          warn(
+            `step "${entry.id}" could not store its start, so its callback did not run: ` +
+              `${err instanceof Error ? err.message : String(err)}. Ending the pass to try again.`
+          );
+          return suspend({ type: "suspended", reason: "detach", key: entry.key, resumeAt: now(), runAttempts });
+        }
+        // The callback returned, and its result could not be encoded,
+        // spilled or stored. Retrying would run it again. The start is
+        // stored and nothing here touches it: end the pass, and the next one
+        // finds the start with no outcome and reports StepOutcomeUnknown,
+        // as it does for a pass cut off inside the callback. Settling the
+        // step here instead would write again to a store that may just have
+        // failed; the span stays open for that pass to close.
+        warn(
+          `step "${entry.id}" returned, but its result could not be stored: ` +
+            `${err instanceof Error ? err.message : String(err)}. It will not run again; ` +
+            `the next pass reports its outcome as unknown.`
+        );
+        return suspend({ type: "suspended", reason: "detach", key: entry.key, resumeAt: now(), runAttempts });
+      }
       if (err instanceof AbortRunError) {
+        entry.startedAt = undefined;
         entry.status = "failed";
         entry.aborted = true;
         entry.error = serializeError(err);
@@ -626,6 +684,13 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
         throw err;
       }
+      if (stepOpts.once && err instanceof StepOutcomeUnknown) {
+        // The callback says it cannot tell whether it took effect (the
+        // Effect adapter does for an attempt past its timeout): stored as a
+        // cut-off attempt is, and never retried.
+        return outcomeUnknown(entry);
+      }
+      entry.startedAt = undefined;
       const delay = retryDelay(
         resolveRetry(taskRetry, stepOpts.retry),
         stepOpts.retry?.onError ?? opts.retry?.onError,
@@ -650,6 +715,33 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     } finally {
       executing = null;
     }
+  }
+
+  /**
+   * Fail a `once` step whose attempt `entry.attempts` started and stored no
+   * outcome, with `StepOutcomeUnknown`. A pending entry is settled as failed
+   * first, keeping `startedAt`, so every later pass reads the same outcome
+   * without writing; the span of the attempt closes here, from its start.
+   */
+  function outcomeUnknown(entry: MemoEntry): Promise<never> {
+    const err = new StepOutcomeUnknown(entry.id, entry.attempts);
+    if (entry.status === "pending") {
+      const span: SpanEvent = {
+        key: entry.key,
+        kind: "step",
+        name: entry.id,
+        execution: entry.attempts,
+        startedAt: entry.startedAt ?? now(),
+        status: "running",
+      };
+      emitSpan(span);
+      entry.status = "failed";
+      entry.error = serializeError(err);
+      entry.resumeAt = undefined;
+      persist(entry);
+      emitSpan({ ...span, endedAt: now(), status: "failed", error: entry.error });
+    }
+    return Promise.reject(err);
   }
 
   function stepDo(id: string, optsOrFn: unknown, maybeFn?: unknown): Promise<unknown> {
@@ -681,6 +773,11 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     const existing = entries.get(key);
     if (existing) {
       checkDrift(existing, mySeq);
+      // A `once` attempt started and stored no outcome. Read whatever the
+      // step's options are now: the start was stored by code that asked.
+      if (existing.startedAt !== undefined && existing.status !== "completed") {
+        return outcomeUnknown(existing);
+      }
       if (existing.status === "completed") {
         return Promise.resolve(superjson.parse(existing.result!));
       }
@@ -2000,8 +2097,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         return { type: "failed" as const, error, aborted: true, runAttempts };
       }
       // Retrying these errors would produce the same result. Step and timeout
-      // failures are memoized, and EngineError reports invalid engine usage.
-      if (err instanceof StepError || err instanceof WaitpointTimeoutError || err instanceof EngineError) {
+      // failures and unknown step outcomes are memoized, and EngineError
+      // reports invalid engine usage.
+      if (
+        err instanceof StepError ||
+        err instanceof StepOutcomeUnknown ||
+        err instanceof WaitpointTimeoutError ||
+        err instanceof EngineError
+      ) {
         return { type: "failed" as const, error, aborted: false, runAttempts };
       }
       // A task body failure outside a step uses the task retry budget. The

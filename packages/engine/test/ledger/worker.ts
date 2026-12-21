@@ -23,11 +23,12 @@ const tasks: TaskRegistry = {
   },
   "meter-steps": {
     id: "meter-steps",
-    run: async (payload: { n: number }, { step }: TaskContext) => {
+    run: async (payload: { n: number; once?: boolean }, { step }: TaskContext) => {
       let sum = 0;
       for (let i = 1; i <= payload.n; i++) {
         meterMark(`step ${i}`);
-        sum += await step.do(`s${i}`, () => {
+        const once = payload.once === true;
+        sum += await step.do(`s${i}`, once ? { once } : {}, () => {
           meterMark(`step ${i} done`);
           return i;
         });
