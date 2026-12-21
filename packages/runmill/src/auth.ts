@@ -499,9 +499,30 @@ export const sessionsUnavailable = () =>
  */
 export function mountPublicUrl(vars: Record<string, unknown>, requestUrl: URL, basePath: string): string {
   const configured = vars.RUNMILL_PUBLIC_URL;
-  const origin =
-    typeof configured === "string" && configured.length > 0 ? configured.replace(/\/+$/, "") : requestUrl.origin;
-  return normalizeMountUrl(`${origin}${basePath}`);
+  if (typeof configured !== "string" || configured.length === 0) return normalizeMountUrl(`${requestUrl.origin}${basePath}`);
+  return normalizeMountUrl(`${publicOrigin(configured)}${basePath}`);
+}
+
+// One entry: a Worker has one RUNMILL_PUBLIC_URL.
+let checkedPublicUrl: { value: string; origin: string } | undefined;
+
+/** `RUNMILL_PUBLIC_URL` without a trailing slash, checked once, with an error that names it. */
+function publicOrigin(value: string): string {
+  if (checkedPublicUrl?.value === value) return checkedPublicUrl.origin;
+  let url: URL | undefined;
+  try {
+    url = new URL(value);
+  } catch {
+    url = undefined;
+  }
+  if (url === undefined || (url.protocol !== "https:" && url.protocol !== "http:")) {
+    throw new Error(
+      `RUNMILL_PUBLIC_URL is ${JSON.stringify(value)}, which is not an http(s) URL; set it to the Worker's public origin, such as https://jobs.example.com`
+    );
+  }
+  const origin = value.replace(/\/+$/, "");
+  checkedPublicUrl = { value, origin };
+  return origin;
 }
 
 /**

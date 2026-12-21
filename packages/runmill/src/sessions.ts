@@ -67,7 +67,7 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
   const ms = (value: DurationInput | undefined, fallback: number) =>
     value === undefined ? fallback : parseDuration(value);
   return {
-    allowedOrigins: (own?.allowedOrigins ?? base.allowedOrigins ?? []).map((o) => new URL(o).origin),
+    allowedOrigins: (own?.allowedOrigins ?? base.allowedOrigins ?? []).map(originOf),
     lifetimes: {
       browser: ms(sessions.absolute, DEFAULT_LIFETIMES.browser),
       cliIdle: ms(sessions.cliIdle, DEFAULT_LIFETIMES.cliIdle),
@@ -75,6 +75,20 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
       link: DEFAULT_LIFETIMES.link,
     },
   };
+}
+
+/** An `allowedOrigins` entry as an origin, or a clear error for one that is not an http(s) URL. */
+function originOf(value: string): string {
+  let url: URL | undefined;
+  try {
+    url = new URL(value);
+  } catch {
+    url = undefined;
+  }
+  if (url === undefined || (url.protocol !== "https:" && url.protocol !== "http:")) {
+    throw new Error(`auth.allowedOrigins: ${JSON.stringify(value)} is not an http(s) origin, such as "https://ops.example.com"`);
+  }
+  return url.origin;
 }
 
 // The clock sessions are stamped and checked by. Tests move it.
@@ -209,15 +223,25 @@ export interface SessionCookie {
   secure: boolean;
 }
 
+const httpLoopback = (url: URL) => url.protocol === "http:" && isLoopbackHost(url.hostname);
+
 /**
  * `__Host-runmill-session-<mountHash>`: `Secure`, `Path=/` and no `Domain`, so
- * a sibling subdomain can't set it and no copy with a longer path exists. On
- * an `http:` loopback origin it is `runmill-session-<mountHash>`, without
- * `Secure` or the prefix.
+ * a sibling subdomain can't set it and no copy with a longer path exists.
+ *
+ * On a local dev server, where both the request and the mount's public URL
+ * are `http:` on loopback, it is `runmill-session-<mountHash>`, without
+ * `Secure` or the prefix. Both must be: a TLS proxy on the same host forwards
+ * an `http://localhost` request for a public `https:` mount, whose cookie
+ * must stay `Secure`.
+ *
+ * On a plain `http:` origin that isn't loopback (a dev server reached by LAN
+ * address), browsers drop the `Secure` cookie, so there is no session there;
+ * the dashboard keeps using a key on such a page.
  */
 export async function sessionCookie(requestUrl: URL, publicMountUrl: string): Promise<SessionCookie> {
   const hash = await mountHash(publicMountUrl);
-  const local = requestUrl.protocol === "http:" && isLoopbackHost(requestUrl.hostname);
+  const local = httpLoopback(requestUrl) && httpLoopback(new URL(publicMountUrl));
   return local
     ? { name: `runmill-session-${hash}`, secure: false }
     : { name: `__Host-runmill-session-${hash}`, secure: true };
@@ -268,9 +292,27 @@ export interface ResolvedSession {
   expiresAt: number;
 }
 
-/** The env key as a session basis stores it: hashed, with a label so the hash is of nothing else. */
+/**
+ * The env key as a session basis stores it: hashed, with a label so the hash
+ * is of nothing else. Memoized: a Worker has one env key, or two while it
+ * rotates.
+ */
 export function envKeyHash(apiKey: string): Promise<string> {
-  return hashSecret(`runmill-env-key\0${apiKey}`);
+  let hash = envKeyHashes.get(apiKey);
+  if (hash === undefined) {
+    if (envKeyHashes.size >= 4) envKeyHashes.clear();
+    hash = hashSecret(`runmill-env-key\0${apiKey}`);
+    envKeyHashes.set(apiKey, hash);
+  }
+  return hash;
+}
+
+const envKeyHashes = new Map<string, Promise<string>>();
+
+/** The env-key basis, as the JSON a row stores, that a session begun with `apiKey` has. */
+export async function envKeyBasis(apiKey: string): Promise<string> {
+  const basis: SessionBasis = { kind: "env-key", keyHash: await envKeyHash(apiKey) };
+  return JSON.stringify(basis);
 }
 
 // The isolate's cache
@@ -327,7 +369,8 @@ interface AuthHubStub {
     env: string;
     now: number;
     link: string;
-    session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis">;
+    bases: string[];
+    session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis" | "sessionUntil">;
     end?: string;
   }): Promise<AuthRecord | undefined>;
   authLookup(args: { env: string; now: number; hash: string }): Promise<AuthRecord | undefined>;
@@ -374,13 +417,21 @@ export class SessionStore {
    * The session a secret names, from the cache when it was checked within a
    * minute, else from the hub, which also rechecks its basis. Undefined for
    * an unknown, expired or revoked value, or one whose basis no longer holds.
+   * A cached session is checked against the env key again, so a rotation
+   * reaches an isolate at once, not within the minute.
    */
   async resolve(secret: string, kind: "browser" | "cli"): Promise<ResolvedSession | undefined> {
     const hash = await hashSecret(secret);
     const now = clock();
     const key = `${this.#env}\0${hash}`;
     const hit = known.get(key, now);
-    if (hit !== undefined) return hit.kind === kind && hit.expiresAt > now ? hit : undefined;
+    if (hit !== undefined) {
+      if (!(await this.#basisHolds(hit.basis))) {
+        known.delete(key);
+        return undefined;
+      }
+      return hit.kind === kind && hit.expiresAt > now ? hit : undefined;
+    }
     if (unknown.get(key, now) !== undefined) return undefined;
     const record = await this.#call((hub) => hub.authLookup({ env: this.#env, now, hash }));
     const resolved = record === undefined ? undefined : await this.#recheck(record, hash);
@@ -400,9 +451,19 @@ export class SessionStore {
     } catch {
       return undefined;
     }
-    if (basis.kind !== "env-key") return undefined;
-    if (this.#apiKey === undefined || basis.keyHash !== (await envKeyHash(this.#apiKey))) return undefined;
+    if (!(await this.#basisHolds(basis))) return undefined;
     return { id: record.id, kind: record.kind, hash, principal, basis, group: record.group, expiresAt: record.expiresAt };
+  }
+
+  /** Whether a session's basis holds now: an env-key session needs the env key the Worker has. */
+  async #basisHolds(basis: SessionBasis): Promise<boolean> {
+    if (basis?.kind !== "env-key") return false;
+    return this.#apiKey !== undefined && basis.keyHash === (await envKeyHash(this.#apiKey));
+  }
+
+  /** The bases a session may begin from now, as the JSON rows store: the current env key's, if any. */
+  async #bases(): Promise<string[]> {
+    return this.#apiKey === undefined ? [] : [await envKeyBasis(this.#apiKey)];
   }
 
   /** Create the outputs of one login in one call, ending the session `end` names. */
@@ -412,15 +473,22 @@ export class SessionStore {
     return ids;
   }
 
-  /** Spend a sign-in link into a browser session. Undefined when the link is unknown, spent or expired. */
+  /**
+   * Spend a sign-in link into a browser session. Undefined when the link is
+   * unknown, spent or expired, or began with an env key the Worker no longer
+   * has; then the session `end` names is left as it was.
+   */
   async exchange(
     link: string,
-    session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis">,
+    session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis" | "sessionUntil">,
     end?: string
   ): Promise<AuthRecord | undefined> {
-    if (end !== undefined) this.forget([end]);
     const linkHash = await hashSecret(link);
-    return this.#call((hub) => hub.authExchange({ env: this.#env, now: clock(), link: linkHash, session, end }));
+    const bases = await this.#bases();
+    const now = clock();
+    const record = await this.#call((hub) => hub.authExchange({ env: this.#env, now, link: linkHash, bases, session, end }));
+    if (record !== undefined && end !== undefined) this.forget([end]);
+    return record;
   }
 
   /** Delete sessions, and forget them in this isolate at once. Returns how many ended. */

@@ -653,3 +653,93 @@ describe("a live tail opened with a session", () => {
     sub.close();
   });
 });
+
+describe("review round 1", () => {
+  it("keeps the cookie Secure unless both the request and the public URL are http on loopback", async () => {
+    // A TLS proxy on the same host forwards http://localhost for a public https mount.
+    const proxied = await call("/api/auth/login", {
+      base: "http://localhost:8787/admin/runmill",
+      vars: vars({ RUNMILL_PUBLIC_URL: "https://jobs.example" }),
+      headers: { ...bearer(KEY), Origin: "https://jobs.example" },
+      body: {},
+    });
+    expect(proxied.status).toBe(200);
+    expect(setCookie(proxied).name).toMatch(/^__Host-/);
+    expect(setCookie(proxied).attrs).toContain("Secure");
+    // A dev server reached by LAN address gets the Secure cookie too, which
+    // the browser drops; the dashboard keeps its key there instead.
+    const lan = await call("/api/auth/login", {
+      base: "http://192.168.1.5:8787/admin/runmill",
+      headers: { ...bearer(KEY), Origin: "http://192.168.1.5:8787" },
+      body: {},
+    });
+    expect(setCookie(lan).attrs).toContain("Secure");
+  });
+
+  it("refuses a session at once, from the cache, when the env key has rotated", async () => {
+    const cookie = await login();
+    expect((await call("/api/tasks", { headers: { Cookie: cookie } })).status).toBe(200);
+    hubCalls = 0;
+    const rotated = vars({ RUNMILL_API_KEY: "rm_new_key" });
+    expect((await call("/api/tasks", { headers: { Cookie: cookie }, vars: rotated })).status).toBe(401);
+    expect(hubCalls).toBe(0);
+  });
+
+  it("ends a browser session from a CLI session's link when the CLI session ends", async () => {
+    const using = createRunmillHandler({ auth: { sessions: { cliAbsolute: "1h" } } });
+    const { cli } = (await (await call("/api/auth/login", { using, headers: bearer(KEY), body: { want: ["cli"] } })).json()) as {
+      cli: { token: string; expiresAt: number };
+    };
+    now += 30 * 60_000;
+    const { link } = (await (await call("/api/auth/login", { using, headers: bearer(cli.token), body: { want: ["link"] } })).json()) as {
+      link: string;
+    };
+    const exchanged = await call("/api/auth/login", { using, headers: { Origin: ORIGIN }, body: { link: link.split("#")[1] } });
+    expect(exchanged.status).toBe(200);
+    expect(((await exchanged.json()) as { session: { expiresAt: number } }).session.expiresAt).toBe(cli.expiresAt);
+    expect(setCookie(exchanged).attrs).toContain("Max-Age=1800");
+  });
+
+  it("refuses a link minted before the env key rotated, and leaves the browser's session alone", async () => {
+    const { link } = (await (await call("/api/auth/login", { headers: bearer(KEY), body: { want: ["link"] } })).json()) as {
+      link: string;
+    };
+    const rotated = vars({ RUNMILL_API_KEY: "rm_new_key" });
+    const current = await login({ vars: rotated, headers: bearer("rm_new_key") });
+    const res = await call("/api/auth/login", { vars: rotated, headers: sameOrigin(current), body: { link: link.split("#")[1] } });
+    expect(res.status).toBe(401);
+    expect(res.headers.get("Set-Cookie")).toBeNull();
+    clearSessionCache();
+    expect((await call("/api/tasks", { vars: rotated, headers: { Cookie: current } })).status).toBe(200);
+  });
+
+  it("refuses a runner connection over the session cookie", async () => {
+    const cookie = await login();
+    const res = await call("/api/connect?app=bots", { headers: { Cookie: cookie, Upgrade: "websocket", Origin: ORIGIN } });
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ error: expect.stringContaining("not a browser session") });
+  });
+
+  it("answers a logout whose body is JSON null with 400", async () => {
+    const cookie = await login();
+    const res = await (await handler(
+      new Request(`${BASE}/api/auth/logout`, { method: "POST", headers: sameOrigin(cookie), body: "null" }),
+      vars()
+    ))!;
+    expect(res.status).toBe(400);
+  });
+
+  it("names a RUNMILL_PUBLIC_URL or an allowedOrigins entry that is not a URL", async () => {
+    const res = await call("/api/auth/login", {
+      vars: vars({ RUNMILL_PUBLIC_URL: "jobs.example.com" }),
+      headers: { ...bearer(KEY), Origin: ORIGIN },
+      body: {},
+    });
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { error: string }).error).toContain('RUNMILL_PUBLIC_URL is "jobs.example.com"');
+    const using = createRunmillHandler({ auth: { allowedOrigins: ["ops.example"] } });
+    const bad = await call("/api/tasks", { using, headers: bearer(KEY) });
+    expect(bad.status).toBe(500);
+    expect(((await bad.json()) as { error: string }).error).toContain('auth.allowedOrigins: "ops.example"');
+  });
+});

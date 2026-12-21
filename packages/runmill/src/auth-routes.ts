@@ -175,6 +175,9 @@ async function exchangeLink(ctx: AuthRouteContext, link: unknown, wants: Set<Out
     },
     await replacedSession(ctx)
   );
+  // An unknown, spent or expired link, or one minted with an env key the
+  // Worker no longer has: no cookie is set, and the browser's current
+  // session, if any, is left alone.
   if (record === undefined) {
     return json({ error: "this sign-in link is unknown, used or expired; run runmill login again" }, 401);
   }
@@ -232,7 +235,15 @@ async function loginWithBearer(
   // A browser session from a CLI session never outlives it.
   const cap = (ms: number) => Math.min(now + ms, fromCli?.expiresAt ?? Infinity);
   if (wants.has("cookie")) await add("cookie", { kind: "browser", expiresAt: cap(ctx.lifetimes.browser), ...ua });
-  if (wants.has("link")) await add("link", { kind: "link", expiresAt: cap(ctx.lifetimes.link) });
+  // Nor does one a link from a CLI session signs in, which the hub caps by
+  // the link's `sessionUntil`.
+  if (wants.has("link")) {
+    await add("link", {
+      kind: "link",
+      expiresAt: cap(ctx.lifetimes.link),
+      ...(fromCli === undefined ? {} : { sessionUntil: fromCli.expiresAt }),
+    });
+  }
   if (wants.has("cli")) {
     await add("cli", { kind: "cli", expiresAt: now + ctx.lifetimes.cliAbsolute, idleMs: ctx.lifetimes.cliIdle, ...ua });
   }
@@ -274,6 +285,9 @@ export async function authLogout(ctx: AuthRouteContext): Promise<Response> {
     body = text.trim() === "" ? {} : JSON.parse(text);
   } catch {
     return json({ error: "request body is not valid JSON" }, 400);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return json({ error: "request body must be a JSON object" }, 400);
   }
   if (body.all !== undefined && typeof body.all !== "boolean") return json({ error: "all must be a boolean" }, 400);
   let ended: number;

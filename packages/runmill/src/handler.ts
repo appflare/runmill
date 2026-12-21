@@ -1404,6 +1404,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // socket straight to the run object, opened with the pass's own ticket.
     if (routeId === "GET /api/connect") {
       const app = url.searchParams.get("app") ?? "";
+      // A runner is a process with a key or a runner token, never a browser
+      // tab: a script on the host's page must not register one and receive
+      // the passes it would be handed.
+      if (isCookiePrincipal(principal)) {
+        return json({ error: "a runner connects with an API key or a runner token, not a browser session" }, 403);
+      }
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected a websocket upgrade" }, 426);
       }
