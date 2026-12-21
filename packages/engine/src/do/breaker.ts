@@ -26,16 +26,22 @@
  *   (`acquire` answers false) instead of being given a slot.
  * - **Probe.** Exactly one held run is let through when the probe comes
  *   due, `BREAKER_STEPS_MS` after the breaker opened (15 s, 60 s, then every
- *   5 min): the first one in admission order, or a parked run whose own retry
- *   asks first. A probe that fails climbs the ladder.
- * - **Rotation.** A run that failed a probe is passed over for the next ones
- *   while another held run is there to take them. Otherwise a run whose
- *   payload breaks the app would take every probe (it is the oldest held
- *   item, and its own backoff never outlasts a step), each failure would keep
- *   the breaker from failing open, and a working app's other runs would wait
- *   for as long as that one run failed. The runs passed over are a small set
- *   (`BREAKER_FAILED_PROBES_MAX`); it starts over when it fills, and when a
- *   probe has been due for a whole step with nobody else to take it.
+ *   5 min): the first one in line past the rotation's cursor (below), or a
+ *   parked run past it whose own retry asks first. A probe that fails climbs
+ *   the ladder, but no higher than 60 s until the line has been probed
+ *   through once: until then each failure was a different run's, which
+ *   says as much about that run's payload as about the app, and a healthy
+ *   run behind N failing ones waits about N minutes rather than 5 N.
+ * - **Rotation.** Each breaker remembers where in line its latest failed
+ *   probe stood (score, then arrival), and the next probe goes to the first
+ *   held item past that place: every held run gets a probe in turn, however
+ *   many fail theirs, and a run whose payload breaks the app cannot take
+ *   every probe (it goes back in line where it was, oldest, and its backoff
+ *   never outlasts a step). That place is the only state, whatever the
+ *   number of failing runs. "First" is across the lanes admission reads:
+ *   it offers the probe only once it has read them all (`settle`). The
+ *   rotation starts over from the front of the line when a probe has been
+ *   due a whole step with nobody past the place to take it.
  * - **Closing.** Any run of a held task that shows the app working: its pass
  *   reached a step (the run says so with `renew`), it parked from a pass that
  *   ran (`release` without a failure), or it finished. Every held item is
@@ -76,6 +82,8 @@ import { scaledMs } from "../test-hooks";
 export const BREAKER_STEPS_MS = [15_000, 60_000, 300_000] as const;
 /** The last index of `BREAKER_STEPS_MS`: an open breaker climbs no further. */
 const TOP_STEP = 2;
+/** The highest step before the rotation first wraps (60 s; see "Probe" above). */
+const ROTATING_TOP_STEP = 1;
 /** Two failures further apart than this, with nothing between, open nothing. */
 export const BREAKER_OPEN_WINDOW_MS = 60_000;
 /** An open breaker that hears of no failure for this long closes. */
@@ -84,8 +92,6 @@ export const BREAKER_QUIET_MS = 600_000;
 export const BREAKER_APPS_MAX = 64;
 /** Tasks one breaker holds. */
 export const BREAKER_TASKS_MAX = 64;
-/** Runs one breaker remembers as having failed a probe (see "Rotation" above). */
-export const BREAKER_FAILED_PROBES_MAX = 16;
 /**
  * Held items one lane read passes over at most, past the items it can take,
  * in any lane: a concurrency key's, and the shared lane of items with no key.
@@ -108,23 +114,62 @@ interface Breaker {
   step: number;
   /** When the next probe may go, while open and no probe is out. */
   probeAt: number;
-  probe: { runId: string; at: number } | undefined;
-  /** Runs whose probe failed, passed over for the next probe while another run is there. */
-  failedProbes: Set<string>;
+  probe: { runId: string; at: number; place: Place } | undefined;
+  /**
+   * Where the latest failed probe stood in line. Items at or before it are
+   * passed over for the next probes, until the rotation wraps.
+   */
+  cursor: Place | undefined;
+  /** Whether the rotation has wrapped since it opened: the ladder climbs past 60 s from then on. */
+  wrapped: boolean;
+  /** What `ask` answers for the items it holds, one object per breaker. */
+  hold: GateHold;
+  nominee: GateHold;
 }
 
 /**
- * What admission asks for each waiting item it reads: whether to pass over
- * it. The first item of an app whose probe is due is let through, once per
- * gate, unless its run failed a probe already; `AppBreakers.admitted` then
- * records it as the probe if it was taken.
+ * Where a waiting item stands in line, as far as the rotation needs: its
+ * score, then its arrival (`seq`). Both stay put when a run goes back in
+ * line (`acquire` keeps the score), unlike the rest of admission order,
+ * which a dispatch moves.
+ */
+export interface Place {
+  score: number;
+  seq: number;
+}
+
+/** Whether `a` stands at or before `b`. */
+function atOrBefore(a: Place, b: Place): boolean {
+  return a.score < b.score || (a.score === b.score && a.seq <= b.seq);
+}
+
+/** What the gate says of an item it holds: whose breaker, and whether it is the best probe so far. */
+export interface GateHold {
+  readonly app: string;
+  /**
+   * The item could take its app's due probe and stands before every other
+   * one asked about so far. `settle` picks among these.
+   */
+  readonly nominee: boolean;
+}
+
+/**
+ * What admission asks for each waiting item it reads, for one pass. It goes
+ * in two parts. While admission reads its lanes, `ask` holds every item of
+ * an open breaker, and marks as a nominee each item that could take a due
+ * probe and stands first so far. Once every lane is read, `settle` picks
+ * each due breaker's first nominee, and from then on `ask` lets exactly that
+ * item through. Admission reads a lane with a chosen item again;
+ * `AppBreakers.admitted` records the probe if it was taken.
  */
 export interface AdmissionGate {
-  holds(taskId: string, runId: string): boolean;
-  /**
-   * Whether a probe is due and none is out, so some held item may be let
-   * through: a lane known to admit nothing may hold it, and is read again.
-   */
+  /** Undefined to admit the item, or why it is held. */
+  ask(taskId: string, item: { runId: string } & Place): GateHold | undefined;
+  /** End the first part: the run ids let through as probes from now on. */
+  settle(): ReadonlySet<string>;
+  /** Whether `app`'s probe is due and none is out, so its held items may hold the probe. */
+  offers(app: string): boolean;
+  /** Whether any breaker `offers`. */
   readonly offering: boolean;
 }
 
@@ -157,23 +202,32 @@ export class AppBreakers {
     return this.#generation;
   }
 
-  /** Runs remembered across breakers as having failed a probe, for the gauge. */
-  get failedProbeCount(): number {
-    let n = 0;
-    for (const b of this.#apps.values()) n += b.failedProbes.size;
-    return n;
-  }
-
   /** Whether an open breaker holds this task. */
   covers(taskId: string): boolean {
     return this.#tasks.get(taskId)?.open === true;
   }
 
+  /** The app whose open breaker holds this task, if one does. */
+  holder(taskId: string): string | undefined {
+    const b = this.#tasks.get(taskId);
+    return b?.open ? b.app : undefined;
+  }
+
   /** The app's open breaker, for tests and logs. */
-  state(app: string): { open: boolean; step: number; probeAt: number; probe?: string; tasks: string[] } | undefined {
+  state(app: string):
+    | { open: boolean; step: number; probeAt: number; probe?: string; cursor?: Place; wrapped: boolean; tasks: string[] }
+    | undefined {
     const b = this.#apps.get(app);
     if (!b) return undefined;
-    return { open: b.open, step: b.step, probeAt: b.probeAt, probe: b.probe?.runId, tasks: [...b.tasks] };
+    return {
+      open: b.open,
+      step: b.step,
+      probeAt: b.probeAt,
+      probe: b.probe?.runId,
+      cursor: b.cursor,
+      wrapped: b.wrapped,
+      tasks: [...b.tasks],
+    };
   }
 
   /**
@@ -193,7 +247,10 @@ export class AppBreakers {
         step: 0,
         probeAt: 0,
         probe: undefined,
-        failedProbes: new Set(),
+        cursor: undefined,
+        wrapped: false,
+        hold: { app, nominee: false },
+        nominee: { app, nominee: true },
       };
       this.#apps.set(app, b);
     }
@@ -208,11 +265,10 @@ export class AppBreakers {
     }
     if (b.open) {
       if (b.probe?.runId === runId) {
-        b.step = Math.min(b.step + 1, TOP_STEP);
+        b.step = Math.min(b.step + 1, b.wrapped ? TOP_STEP : ROTATING_TOP_STEP);
+        b.cursor = b.probe.place;
         b.probe = undefined;
         b.probeAt = now + scaledMs(BREAKER_STEPS_MS[b.step]!);
-        if (b.failedProbes.size >= BREAKER_FAILED_PROBES_MAX) b.failedProbes.clear();
-        b.failedProbes.add(runId);
       }
       b.lastFailureAt = now;
       return undefined;
@@ -228,6 +284,8 @@ export class AppBreakers {
     this.#open++;
     b.step = 0;
     b.probe = undefined;
+    b.cursor = undefined;
+    b.wrapped = false;
     b.probeAt = now + scaledMs(BREAKER_STEPS_MS[0]);
     return "opened";
   }
@@ -253,10 +311,10 @@ export class AppBreakers {
   /**
    * Close what has failed open: a probe out for `probeTimeoutMs` with no
    * failure, and a breaker quiet for `BREAKER_QUIET_MS`. Forget counting
-   * breakers whose last failure is too old to open anything. Let the runs
-   * that failed probes take one again once a probe has been due a whole step
-   * without going (nobody else was there to take it). Returns whether
-   * anything closed.
+   * breakers whose last failure is too old to open anything. Start the
+   * rotation over from the front of the line once a probe has been due a
+   * whole step without going (nobody past the cursor was there to take it).
+   * Returns whether anything closed.
    */
   expire(now: number, probeTimeoutMs: number): boolean {
     if (this.#apps.size === 0) return false;
@@ -267,8 +325,9 @@ export class AppBreakers {
         if (probeDone || now - b.lastFailureAt >= scaledMs(BREAKER_QUIET_MS)) {
           this.#remove(b);
           closed = true;
-        } else if (b.failedProbes.size > 0 && b.probe === undefined && now >= this.#rotationEnds(b)) {
-          b.failedProbes.clear();
+        } else if (b.cursor !== undefined && b.probe === undefined && now >= this.#rotationEnds(b)) {
+          b.cursor = undefined;
+          b.wrapped = true;
         }
       } else if (now - b.lastFailureAt > scaledMs(BREAKER_OPEN_WINDOW_MS)) {
         this.#remove(b);
@@ -280,42 +339,50 @@ export class AppBreakers {
   /** The gate for one admission pass, or undefined when nothing is held. */
   gate(now: number): AdmissionGate | undefined {
     if (this.#open === 0) return undefined;
-    const offered = new Set<Breaker>();
-    let offering = false;
-    for (const b of this.#apps.values()) if (b.open && b.probe === undefined && b.probeAt <= now) offering = true;
+    const due = new Set<Breaker>();
+    for (const b of this.#apps.values()) if (b.open && b.probe === undefined && b.probeAt <= now) due.add(b);
+    const best = new Map<Breaker, { runId: string } & Place>();
+    let chosen: Set<string> | undefined;
     return {
-      offering,
-      holds: (taskId, runId) => {
-        const b = this.#tasks.get(taskId);
-        if (!b || !b.open) return false;
-        if (b.probe === undefined && b.probeAt <= now && !offered.has(b) && !b.failedProbes.has(runId)) {
-          offered.add(b);
-          return false;
-        }
-        return true;
+      offering: due.size > 0,
+      offers: (app) => {
+        const b = this.#apps.get(app);
+        return b !== undefined && due.has(b);
       },
+      ask: (taskId, item) => {
+        const b = this.#tasks.get(taskId);
+        if (!b || !b.open) return undefined;
+        if (chosen !== undefined) return chosen.has(item.runId) ? undefined : b.hold;
+        if (!due.has(b) || (b.cursor !== undefined && atOrBefore(item, b.cursor))) return b.hold;
+        const first = best.get(b);
+        if (first !== undefined && atOrBefore(first, item)) return b.hold;
+        best.set(b, { runId: item.runId, score: item.score, seq: item.seq });
+        return b.nominee;
+      },
+      settle: () => (chosen ??= new Set([...best.values()].map((n) => n.runId))),
     };
   }
 
   /** Record the probes among items an admission pass took. */
-  admitted(items: ReadonlyArray<{ runId: string; taskId: string }>, now: number): void {
+  admitted(items: ReadonlyArray<{ runId: string; taskId: string } & Place>, now: number): void {
     if (this.#open === 0) return;
-    for (const { runId, taskId } of items) {
+    for (const { runId, taskId, score, seq } of items) {
       const b = this.#tasks.get(taskId);
-      if (b?.open && b.probe === undefined) b.probe = { runId, at: now };
+      if (b?.open && b.probe === undefined) b.probe = { runId, at: now, place: { score, seq } };
     }
   }
 
   /**
-   * Whether a parked run of `taskId` waking now may have a slot. A held task
-   * may not, unless its probe is due and none is out, in which case this run
+   * Whether a parked run of `taskId` standing at `place` and waking now may
+   * have a slot. A held task may not, unless its probe is due, none is out
+   * and the run stands past the rotation's cursor, in which case this run
    * is the probe.
    */
-  mayResume(taskId: string, runId: string, now: number): boolean {
+  mayResume(taskId: string, runId: string, place: Place, now: number): boolean {
     const b = this.#tasks.get(taskId);
     if (!b || !b.open) return true;
-    if (b.probe === undefined && b.probeAt <= now && !b.failedProbes.has(runId)) {
-      b.probe = { runId, at: now };
+    if (b.probe === undefined && b.probeAt <= now && (b.cursor === undefined || !atOrBefore(place, b.cursor))) {
+      b.probe = { runId, at: now, place: { score: place.score, seq: place.seq } };
       return true;
     }
     return b.probe?.runId === runId;
@@ -323,7 +390,7 @@ export class AppBreakers {
 
   /**
    * When the shard next has to look: a probe coming due, a probe timing out,
-   * a quiet breaker closing, the runs that failed probes taking one again. A
+   * a quiet breaker closing, the rotation starting over. A
    * probe already due is not a wake: admission just offered it, and whatever
    * kept it out (a full lane, a spent rate window, a pause) brings its own
    * dispatch.
@@ -338,14 +405,14 @@ export class AppBreakers {
       if (b.probe !== undefined) take(b.probe.at + probeTimeoutMs);
       else {
         take(b.probeAt);
-        if (b.failedProbes.size > 0) take(this.#rotationEnds(b));
+        if (b.cursor !== undefined) take(this.#rotationEnds(b));
       }
       take(b.lastFailureAt + scaledMs(BREAKER_QUIET_MS));
     }
     return at;
   }
 
-  /** When a due probe nobody else took may go to a run that failed one: a step after it came due. */
+  /** When a due probe nobody past the cursor took starts the rotation over: a step after it came due. */
   #rotationEnds(b: Breaker): number {
     return b.probeAt + scaledMs(BREAKER_STEPS_MS[b.step]!);
   }

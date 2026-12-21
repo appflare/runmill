@@ -342,10 +342,15 @@ breaker per app:
   serves them, another app does, or the same app does and they work, keep
   being admitted.
 - **One probe** goes through 15 seconds after it opens, then 60 seconds after
-  that, then every five minutes: the first held run in line, or a parked run
-  whose own retry asks first. A run whose probe failed is passed over for the
-  next probes while another held run can take them, so one run whose payload
-  breaks the app does not keep the breaker open for the rest.
+  that, then every five minutes. The probes go to the held runs in turn, in
+  line order: each goes to the first held run behind the one whose probe last
+  failed (or a parked run behind it whose own retry asks first), and the
+  turn starts over at the front once every held run has had one. Until then
+  the probes stay 60 seconds apart rather than five minutes, since each
+  failure was a different run's. So runs whose payload breaks the app delay
+  the others but do not hold them: a healthy run behind N such runs gets its
+  probe about N minutes after the breaker opens (16 minutes behind 16), and
+  the breaker closes when it gets through.
 - **It closes** when any run of a held task shows the app working: its pass
   reaches a step, parks, or finishes. The held runs are then admitted as the
   queue's concurrency allows, so the backlog resumes at the queue's pace

@@ -340,6 +340,57 @@ describe("a queue whose app keeps failing", () => {
     }
   });
 
+  it("gives every failing run a probe in turn, a minute apart, and reaches a healthy run behind 17 of them", { timeout: 120_000 }, async () => {
+    // Review round 3: a bounded set of 16 runs whose probes failed, cleared
+    // when it filled, let 17 or more failing runs ahead of a healthy one
+    // take every probe forever; and each of them climbed the ladder, so a
+    // healthy run behind N waited N five-minute steps. Time runs 40x here
+    // (15 s is 375 ms, 60 s is 1.5 s, the lease 300 ms) to fit 17 steps.
+    const compression = 40;
+    setTimeCompression(compression);
+    const step = (ms: number) => ms / compression;
+    appControl.rejectAll = true;
+    const runIds: RunId[] = [];
+    try {
+      // A run of `app-steps` fails first, so its task is held from the
+      // start; it then goes away, and the healthy run of the same task
+      // waits behind seventeen that keep failing.
+      const { runId: first } = await queue().enqueue({ env: testEnv, queue: "wide", taskId: "app-steps", payload: payload(null) });
+      runIds.push(first);
+      const poison = await backlog("app-n-steps", 17);
+      runIds.push(...poison);
+      await waitFor(async () => callsOf("app-steps").length, (n) => n >= 1, 5_000);
+      const { at: openedAt } = await breakerOpen("app-n-steps");
+      await runStub(first).cancel();
+      const { runId: healthy } = await queue().enqueue({ env: testEnv, queue: "wide", taskId: "app-steps", payload: payload(null) });
+      runIds.push(healthy);
+      appControl.rejectAll = false;
+      appControl.rejectTask = "app-n-steps";
+      await waitFor(() => statusOf(healthy), (s) => s === "completed", 60_000);
+      // The canceled run's own early retries are not probes, and a pass the
+      // app turns away is sent again at once, so a run's passes a few
+      // milliseconds apart are one probe.
+      const probes = appControl.calls
+        .filter((c) => c.now > openedAt && c.runId !== first)
+        .filter((c, i, all) => i === 0 || all[i - 1]!.runId !== c.runId || c.now - all[i - 1]!.now > 100);
+      const healthyAt = probes.findIndex((c) => c.runId === healthy);
+      const before = probes.slice(0, healthyAt);
+      // Every failing run had one probe before the healthy run's, in line
+      // order (the first may fall just before `openedAt`), and none two.
+      expect(before.every((c) => c.taskId === "app-n-steps")).toBe(true);
+      const order = before.map((c) => poison.indexOf(c.runId as RunId));
+      expect(order).toEqual(Array.from({ length: 17 }, (_, n) => n).slice(17 - order.length));
+      expect(order.length).toBeGreaterThanOrEqual(16);
+      // A minute apart, never five: the ladder stops at 60 s while the
+      // probes reach runs that have not had one.
+      const gaps = before.slice(1).map((c, i) => c.now - before[i]!.now);
+      expect(Math.min(...gaps)).toBeGreaterThanOrEqual(step(60_000) * 0.9);
+      expect(Math.max(...gaps)).toBeLessThan(step(300_000) * 0.5);
+    } finally {
+      await cleanUp(runIds);
+    }
+  });
+
   it("admits a run in a lane of its own on a rate-limited queue with many held lanes", { timeout: 60_000 }, async () => {
     // Review B2: with a rate limit, admission reads only the first lanes by
     // head, as many as there are tokens (and resumable lanes). Held lanes

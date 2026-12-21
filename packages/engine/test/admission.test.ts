@@ -23,11 +23,22 @@ import {
   waitingWake,
   type Lane,
 } from "../src/do/admission";
+import { type AdmissionGate, AppBreakers, BREAKER_STEPS_MS } from "../src/do/breaker";
 import { createLayout } from "../src/do/layout";
 import type { RunId } from "../src/index";
 import { expectLanesInStep, recomputeAllLanes, recomputeLanes, storedLanes } from "./lanes";
 
 let seq = 0;
+
+/** A gate that holds every item of `tasks` for app `a`, with no probe due. */
+function holding(tasks: ReadonlySet<string>): AdmissionGate {
+  return {
+    offering: false,
+    offers: () => false,
+    settle: () => new Set(),
+    ask: (taskId) => (tasks.has(taskId) ? { app: "a", nominee: false } : undefined),
+  };
+}
 
 /** A seeded generator, so a failure names a case that can be replayed. */
 function rng(seed: number): () => number {
@@ -239,7 +250,7 @@ describe("admission with a breaker holding some tasks", () => {
         if (seed % 2 === 0) {
           for (const t of heldTasks) sql.exec(`UPDATE queue_item SET score = score - 50 WHERE task_id = ?`, t);
         }
-        const gate = { offering: false, holds: (taskId: string) => heldTasks.has(taskId) };
+        const gate = holding(heldTasks);
         const expected = referenceAdmit(sql, c.now, c.limit, c.budget, c.executing, heldTasks);
         const held = new HeldLanes();
         const args = { limit: c.limit, budget: c.budget, defaultExecuting: () => countDefaultExecuting(sql), gate, held };
@@ -288,7 +299,7 @@ describe("admission with a breaker holding some tasks", () => {
           );
         }
       }
-      const gate = { offering: false, holds: (taskId: string) => taskId === "dead" };
+      const gate = holding(new Set(["dead"]));
       const held = new HeldLanes();
       const measure = () => {
         let rows = 0;
@@ -321,7 +332,152 @@ describe("admission with a breaker holding some tasks", () => {
     expect(outcome.warm.statements).toBeLessThan(10);
     expect(outcome.warm.rows).toBeLessThan(outcome.cold.rows / 2);
   });
+  it("gives a due probe to the first held item across the lanes it reads, then to the next past it", async () => {
+    // Review round 3: the probe went to the first held item asked, which is
+    // the first lane read, not the first in line, so a rotation could skip
+    // a lane's items and come back to the same run.
+    const ns = env.RUNMILL;
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-nominee-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      const now = 1_000_000;
+      // Lane `ka` is read first (its head, a live item, is oldest), but its
+      // held item stands behind lane `kb`'s.
+      put(sql, "live", "live", 100, "ka", 1);
+      put(sql, "h500", "dead", 500, "ka", 2);
+      put(sql, "h200", "dead", 200, "kb", 3);
+      const b = new AppBreakers();
+      b.failed("a", "dead", "x1", 0);
+      b.failed("a", "dead", "x2", 10);
+      const args = { limit: 2, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0 };
+      const first = admitDue(sql, now, { ...args, gate: b.gate(10 + BREAKER_STEPS_MS[0])! }).map((r) => r.runId);
+      b.admitted([{ runId: "h200", taskId: "dead", score: 200, seq: 3 }], 10 + BREAKER_STEPS_MS[0]);
+      b.failed("a", "dead", "h200", 20 + BREAKER_STEPS_MS[0]);
+      const nextAt = 20 + BREAKER_STEPS_MS[0] + BREAKER_STEPS_MS[1];
+      const second = admitDue(sql, now, { ...args, gate: b.gate(nextAt)! }).map((r) => r.runId);
+      return { first, second };
+    });
+    expect(outcome.first).toEqual(["live", "h200"]);
+    expect(outcome.second).toEqual(["live", "h500"]);
+  });
+
+  it("skips the lanes of an app whose probe is not due while another app's is", async () => {
+    // Review round 3: one app's due probe turned skipping off for the
+    // whole shard, so every other app's held lanes were read again.
+    const ns = env.RUNMILL;
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-offers-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      const now = 1_000_000;
+      let s = 0;
+      for (let i = 0; i < 50; i++) put(sql, `db${i}`, "db", 100 + i, `b${i}`, ++s);
+      put(sql, "da0", "da", 50, "a0", ++s);
+      const b = new AppBreakers();
+      b.failed("A", "da", "x1", 0);
+      b.failed("A", "da", "x2", 10);
+      b.failed("B", "db", "y1", 10_000);
+      b.failed("B", "db", "y2", 10_010);
+      const held = new HeldLanes();
+      const args = { limit: 2, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0, held };
+      const cold = admitDue(sql, now, { ...args, gate: b.gate(100)! });
+      const remembered = held.size;
+      // A's probe is due, B's is not.
+      const at = 10 + BREAKER_STEPS_MS[0];
+      const gate = b.gate(at)!;
+      expect(gate.offers("A")).toBe(true);
+      expect(gate.offers("B")).toBe(false);
+      const { out, statements } = counted(sql, (q) => admitDue(q, now, { ...args, gate }));
+      return { cold: cold.length, remembered, probe: out.map((r) => r.runId), statements };
+    });
+    expect(outcome).toMatchObject({ cold: 0, remembered: 51, probe: ["da0"] });
+    // B's fifty lanes stay skipped: the records, A's lane, and its re-read.
+    expect(outcome.statements).toBeLessThan(10);
+  });
+
+  it("reads a lane remembered as held by mistake within one probe step, and admits what it can", async () => {
+    // The safety net `HeldLanes` states: no lane is skipped while a probe of
+    // one of its apps is due, and each open breaker's comes due once a step.
+    const ns = env.RUNMILL;
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-net-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      const now = 1_000_000;
+      put(sql, "dead1", "dead", 100, "k", 1);
+      put(sql, "live", "live", 200, "k", 2);
+      const b = new AppBreakers();
+      b.failed("a", "dead", "x1", 0);
+      b.failed("a", "dead", "x2", 10);
+      // The probe is out and fails at `failedAt`: the next is a step away.
+      const failedAt = 20 + BREAKER_STEPS_MS[0];
+      b.admitted([{ runId: "x1", taskId: "dead", score: 0, seq: 0 }], 10 + BREAKER_STEPS_MS[0]);
+      b.failed("a", "dead", "x1", failedAt);
+      const held = new HeldLanes();
+      held.useLimit(2);
+      // Wrong: `live` is admissible, but a write forgot to forget the lane.
+      held.note("k", 0, ["a"]);
+      const args = { limit: 2, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0, held };
+      const meanwhile = admitDue(sql, now, { ...args, gate: b.gate(failedAt + 1)! }).map((r) => r.runId);
+      const wake = b.nextWake(failedAt + 1, 60_000)!;
+      const then = admitDue(sql, now, { ...args, gate: b.gate(wake)! }).map((r) => r.runId);
+      return { meanwhile, wake: wake - failedAt, then };
+    });
+    expect(outcome.meanwhile).toEqual([]);
+    expect(outcome.wake).toBeLessThanOrEqual(BREAKER_STEPS_MS[1]);
+    expect(outcome.then).toContain("live");
+  });
+
+  it("reads a lane again once held items deleted from it bring a live one within reach", async () => {
+    // Review round 3: a delete never forgot the lane, so a live item more
+    // than 256 held items deep stayed skipped after they were canceled.
+    const ns = env.RUNMILL;
+    const outcome = await runInDurableObject(ns.get(ns.idFromName(`admission-delete-${++seq}`)), async (_i, state) => {
+      const sql = state.storage.sql;
+      createLayout(sql, "queue");
+      const now = 1_000_000;
+      for (let i = 0; i < 300; i++) put(sql, `dead${i}`, "dead", 100 + i, "k", i + 1);
+      put(sql, "live", "live", 1_000, "k", 301);
+      const held = new HeldLanes();
+      const args = { limit: 1, budget: Number.POSITIVE_INFINITY, defaultExecuting: () => 0, gate: holding(new Set(["dead"])), held };
+      const before = admitDue(sql, now, args).map((r) => r.runId);
+      sql.exec(`DELETE FROM queue_item WHERE task_id = 'dead' AND score < 200`);
+      const stale = admitDue(sql, now, args).map((r) => r.runId);
+      held.drop("k");
+      const after = admitDue(sql, now, args).map((r) => r.runId);
+      return { before, stale, after };
+    });
+    expect(outcome).toEqual({ before: [], stale: [], after: ["live"] });
+  });
 });
+
+/** A waiting item of `taskId` in lane `lane`, never dispatched. */
+function put(sql: SqlStorage, runId: string, taskId: string, score: number, lane: string | undefined, s: number): void {
+  sql.exec(
+    `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key, dispatch_ack, seq)
+       VALUES (?, ?, 'null', ?, 'pending', 0, ?, ?, 0, ?)`,
+    runId,
+    taskId,
+    score,
+    score,
+    lane ?? null,
+    s
+  );
+}
+
+/** Run `fn` on a view of `sql` that counts the statements it runs. */
+function counted<T>(sql: SqlStorage, fn: (sql: SqlStorage) => T): { out: T; statements: number } {
+  let statements = 0;
+  const exec = sql.exec.bind(sql);
+  const view = new Proxy(sql, {
+    get(target, prop) {
+      if (prop !== "exec") return Reflect.get(target, prop);
+      return (query: string, ...bindings: SqlStorageValue[]) => {
+        statements++;
+        return exec(query, ...bindings);
+      };
+    },
+  });
+  return { out: fn(view), statements };
+}
 
 /** The engine's own statements for each change an item goes through. */
 const MOVES = {

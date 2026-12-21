@@ -31,8 +31,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   probe through 15 s, then 60 s, then every 5 min later. A probe that reaches
   a step, parks or finishes closes the breaker, and the held runs resume at
   the queue's concurrency. Other tasks on the queue, including tasks of the
-  same app that keep working, are still admitted. A run whose probe failed is
-  passed over for the next probes while another held run can take them. The
+  same app that keep working, are still admitted. Probes go to the held runs
+  in turn, in line order, so runs whose payload breaks the app cannot take
+  them all, and the probes stay 60 s apart until every held run has had one:
+  a healthy run behind N failing ones waits about N minutes. The
   breaker is per app across a queue's concurrency keys, one per queue shard,
   and lives in the queue object's memory: a restart falls back to the
   behaviour above until two runs fail again. A queue on an
