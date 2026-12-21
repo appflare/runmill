@@ -19,6 +19,7 @@ import {
   appsDOName,
   DEFAULT_INDEX_SHARDS,
   bulkDOName,
+  deriveChildRunId,
   newBulkId,
   newRunId,
   queueDOName,
@@ -26,6 +27,7 @@ import {
   scheduleDOName,
   setChaosInjector,
   shardOf,
+  spawnMemoKey,
   tokenDOName,
   type AppManifest,
   type RunId,
@@ -240,10 +242,41 @@ export async function tokenWaitRun(e: string, ns: Ns, round: number): Promise<vo
   await settle(e, (rows) => retained(rows) >= 1, "token run");
 }
 
-/** A parent that awaits one trivial child (`meter-parent`). */
+/** The run id `meter-parent`'s one `triggerAndWait("meter-trivial", null)` derives for its child. */
+const childOfMeterParent = (parent: RunId): Promise<RunId> =>
+  deriveChildRunId(parent, "meter-trivial", spawnMemoKey({ taskId: "meter-trivial" }, { payload: superjson.stringify(null) }), 0);
+
+/**
+ * A parent that awaits one trivial child (`meter-parent`).
+ *
+ * The child's id derives from its parent's, so the cold round picks a parent
+ * whose child lands on another index shard. Left to chance, one child in four
+ * shared its parent's shard, the round made one index object instead of two,
+ * and its rows written moved by 6 from one measurement to the next. Two
+ * shards is the common case, so that is the one measured. The warm round
+ * finds every shard warm (`warmIndexShards`) and needs no pin.
+ */
 export async function parentChildRun(e: string, ns: Ns, round: number): Promise<void> {
-  await trigger(ns, e, "meter-parent", null, { runId: runIdFor(e, round) });
+  let parent = runIdFor(e, round);
+  let child: RunId | undefined;
+  if (round === 0) {
+    for (;;) {
+      child = await childOfMeterParent(parent);
+      if (shardOf(child, DEFAULT_INDEX_SHARDS) !== shardOf(parent, DEFAULT_INDEX_SHARDS)) break;
+      parent = runIdFor(e, round);
+    }
+  }
+  await trigger(ns, e, "meter-parent", null, { runId: parent });
   await settle(e, (rows) => retained(rows) >= 2, "parent and child");
+  if (child !== undefined) {
+    const runs = new Set(meter.rows(e).filter((r) => r.role === "run").map((r) => meter.identity(r.obj)?.key));
+    if (!runs.has(child)) {
+      throw new Error(
+        `triggerAndWait (cold): the child is not ${child}, the id the harness derived for it, so its index shard is not pinned. ` +
+          "Update `childOfMeterParent` to derive it as the executor now does."
+      );
+    }
+  }
 }
 
 export const scenarios: Record<string, () => Promise<Measurement[]>> = {
