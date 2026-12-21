@@ -38,6 +38,23 @@ dashboard would notice. Internal fixes that change no answer are left out.
   loses the stored starts' meaning: a `once` step cut off before the
   rollback runs `fn` again on the next pass.
 
+### Apps
+
+- **A run whose app is down gives its queue slot back while it backs off.**
+  An app pass that the route answers with an error, or that ends without an
+  outcome, is retried 200 ms, 500 ms, 1 s, 5 s, 15 s and 60 s later, then
+  every five minutes. The run used to keep its slot through that wait, and
+  once the queue's lease ran out (60 s) the queue started another pass, so a
+  failing app was retried every minute however long it had been down, and
+  each such run blocked a slot on its queue. Now the run parks for the wait,
+  as it does for a retry delay, and asks for a slot again when the retry is
+  due, waiting at its original position if the queue is full (the slot rule
+  in [Queues](/docs/concepts/queues#when-a-run-holds-a-slot)). Each failed
+  pass costs its queue one more call and two rows written, for the park,
+  where a run held in its slot cost a re-dispatched pass every lease. A queue
+  shard on an older engine takes the park as it takes any other; a run on an
+  older engine keeps its slot and is retried every lease, as before.
+
 ### Retention
 
 - **A task or schedule can set its own retention.** `retention: {

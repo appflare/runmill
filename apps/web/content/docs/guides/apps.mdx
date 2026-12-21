@@ -309,10 +309,18 @@ judged on its own.
 
 The app sends a keepalive every five seconds while a step is busy. A pass that
 goes thirty seconds without a frame is marked lost, and the engine invokes the
-route again with everything recorded so far. A route that answers an error is
-retried on a backoff that starts at 200 milliseconds and stops at five minutes.
-The run keeps its queue slot throughout, so a queue's concurrency bounds
-app-hosted passes the way it bounds Worker passes.
+route again at once with everything recorded so far. A queue's concurrency
+bounds app-hosted passes the way it bounds Worker passes.
+
+A route that answers an error, or a pass that ends without an outcome, is
+retried on a backoff: 200 milliseconds, 500 milliseconds, 1 second, 5 seconds,
+15 seconds, 60 seconds, then every five minutes. The first pass that reaches
+the app starts the backoff over. While it waits, the run gives its queue slot
+back, as it does during a retry delay (see
+[When a run holds a slot](/docs/concepts/queues#when-a-run-holds-a-slot)), so
+an app that is down does not hold up the other runs on its queue. When the
+retry is due the run asks for a slot again, and waits at its original
+position if the queue is full.
 
 A pass the engine has replaced cannot write: its ticket is refused with `409`
 and the app stops. That is what keeps a frozen invocation that wakes up later
