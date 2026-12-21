@@ -213,8 +213,9 @@ shows.
 
 ## Local and deployed
 
-Runmill opens its API without a key in any environment not named
-`production` and locks it in `production` until `RUNMILL_API_KEY` is set.
+Runmill opens its API without a key, to requests to `localhost`, in any
+environment not named `production`, and locks it in `production` until
+`RUNMILL_API_KEY` is set.
 
 - **When Alchemy runs the Worker locally** (`alchemy dev`, and no
   `Alchemy.remote()` around the stack or the scope that calls `env()`), the

@@ -139,8 +139,12 @@ export interface ClientTriggerOptions {
 export interface TriggeredRun {
   runId: RunId;
   deduplicated: boolean;
-  /** Token that grants read access to this run. Not required in open mode. */
-  token: string;
+  /**
+   * Token that grants read access to this run. Not required in open mode.
+   * Absent when a trigger token's call was deduplicated: the run it names
+   * may be another caller's.
+   */
+  token?: string;
 }
 
 /** Queue depth and limits as reported by `GET /api/queues`. */

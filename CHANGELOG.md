@@ -5,6 +5,46 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
+### Upgrading
+
+- **A keyless environment answers on a loopback host only.** Open mode (no
+  `RUNMILL_API_KEY`, not production) used to answer on any host unless
+  `RUNMILL_OPEN` was set; it now answers on `localhost`, `*.localhost`,
+  `127.0.0.0/8` and `[::1]` only, whatever `RUNMILL_OPEN` says, except
+  `RUNMILL_OPEN=any-host`, which lifts the host rule for a dev server reached
+  under another name. A keyless non-production Worker deployed to Cloudflare
+  now refuses its API: give it a key. See Environments.
+- **A keyless app trusts a keyless engine only on a loopback URL.** An app
+  with no `RUNMILL_API_KEY` or `RUNMILL_SIGNING_KEY` whose `RUNMILL_URL` is
+  not a loopback URL refuses the engine's passes with a configuration error
+  (`RUNMILL_OPEN=any-host` on the app lifts this too). See Apps.
+- **Only production destroys another environment.** `POST
+  /api/environments/:name/destroy` on any other deployment may name only that
+  deployment's own environment. Call it on the production deployment to
+  retire a branch environment. See Environments.
+
+### HTTP API
+
+- **`force` on a trigger needs the API key.** A `trigger:` token that sends
+  `force: true` gets a `403` instead of overriding the task's `enabled`
+  predicate.
+- **A deduplicated trigger by a `trigger:` token returns no `token`.** The run
+  an idempotency key matched may have been started by another caller, so the
+  route mints a `run:` token only for a run the call created, or for an admin
+  caller. `TriggeredRun.token` in `runmill/client` is optional to match.
+- **Open mode refuses changes from other sites.** A keyless dev server refuses
+  a request that could change something, and every WebSocket upgrade, when it
+  comes from a browser page on another site (an `Origin` that is neither the
+  server's own nor a loopback origin, or `Sec-Fetch-Site: cross-site`). The
+  dashboard, CLI, `runmill/client`, apps and runners are unaffected.
+- **API responses carry `Cache-Control: no-store`.** The dashboard's HTML and
+  assets keep their own caching.
+- **The API key is compared in constant time.**
+- **Nothing is signed with the open-mode placeholder outside open mode.** A
+  keyless production engine fails an app pass with a configuration error
+  instead of signing it with the placeholder, and `POST /api/tokens` answers
+  `500` there instead of minting a token.
+
 ### Alchemy
 
 - **The 503 `runmill/alchemy` answers when its engine failed to load carries the

@@ -23,13 +23,14 @@ export function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars)
 
 /**
  * What a request without a credential gets when no `RUNMILL_API_KEY` is
- * set: `"open"` (every route) in a non-production environment, `"locked"`
- * in production, and `"loopback-only"` when `RUNMILL_OPEN` is set (to
- * `"loopback"`; any other value restricts the same way) and the request's
- * host is not this machine. `runmill/alchemy` sets
- * `RUNMILL_OPEN=loopback` on the keyless Worker it builds for `alchemy dev`,
- * so the same Worker deployed by mistake does not serve an open API. With
- * `RUNMILL_OPEN` unset, the rule is the plain one.
+ * set: `"locked"` in production; in any other environment `"open"` (every
+ * route) when the request's host is this machine, and `"loopback-only"` when
+ * it is not. Checking the host keeps a keyless Worker deployed by mistake
+ * from serving an open API, and keeps a page on another site from reaching a
+ * local dev server through a hostname it controls. `RUNMILL_OPEN=any-host`
+ * opens a keyless environment on every host, for a dev server reached under
+ * another name; any other value of `RUNMILL_OPEN` (`runmill/alchemy` sets
+ * `loopback`) keeps the loopback rule.
  */
 export function keylessAccess(
   vars: Record<string, unknown>,
@@ -37,10 +38,13 @@ export function keylessAccess(
   url: URL
 ): "open" | "locked" | "loopback-only" {
   if (envInfo.isProduction) return "locked";
-  // Any value restricts, not only "loopback": a misspelt one must not open the API.
-  const restricted = typeof vars.RUNMILL_OPEN === "string" && vars.RUNMILL_OPEN !== "";
-  if (restricted && !isLoopbackHost(url.hostname)) return "loopback-only";
-  return "open";
+  if (openOnAnyHost(vars)) return "open";
+  return isLoopbackHost(url.hostname) ? "open" : "loopback-only";
+}
+
+/** `RUNMILL_OPEN=any-host`, exactly: a misspelt value must not widen open mode. */
+export function openOnAnyHost(vars: Record<string, unknown>): boolean {
+  return vars.RUNMILL_OPEN === "any-host";
 }
 
 /** `localhost`, a `*.localhost` name, `127.0.0.0/8`, or `[::1]`, as `URL.hostname` spells them. */

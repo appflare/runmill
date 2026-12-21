@@ -24,7 +24,7 @@ import {
 } from "@runmill/engine";
 import { engineError, engineFetch, processEnv, resolveAppConfig, type AppConfig } from "../app";
 import { withRunmill, runTaskBody } from "../context";
-import type { EnvInfo } from "../env";
+import { isLoopbackHost, openOnAnyHost, type EnvInfo } from "../env";
 import type { TaskHandle } from "../task";
 import { passLinks, residentBudget } from "./host";
 import { buildManifest, collectTasks, manifestEnv, refuseAppRetention, registrationEnv } from "./manifest";
@@ -191,7 +191,13 @@ export function createServeHandler<Env = Record<string, unknown>>(
 
     const body = await req.text();
     const v = vars();
-    if (!(await verifySignature(protocolSecret(v), body, req.headers.get(HEADERS.signature)))) {
+    let secret: string;
+    try {
+      secret = protocolSecret(v, { open: engineIsOpen(v) });
+    } catch (err) {
+      return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+    if (!(await verifySignature(secret, body, req.headers.get(HEADERS.signature)))) {
       return json({ error: "bad signature" }, 401);
     }
     let begin: PassBegin;
@@ -240,4 +246,20 @@ export function createServeHandler<Env = Record<string, unknown>>(
   };
 
   return { fetch: fetchHandler, manifest, register };
+}
+
+/**
+ * Whether a keyless app may trust the open-mode placeholder secret: only when
+ * its engine is a keyless dev server, which answers on this machine, or under
+ * another name with `RUNMILL_OPEN=any-host` set here too. Any other engine
+ * signs with a key the app must hold.
+ */
+function engineIsOpen(vars: Record<string, unknown>): boolean {
+  if (openOnAnyHost(vars)) return true;
+  const url = typeof vars.RUNMILL_URL === "string" ? vars.RUNMILL_URL : "";
+  try {
+    return isLoopbackHost(new URL(url).hostname);
+  } catch {
+    return false;
+  }
 }

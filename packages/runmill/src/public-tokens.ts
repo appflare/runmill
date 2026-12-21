@@ -4,7 +4,7 @@
  * one environment. Signing uses `RUNMILL_SIGNING_KEY` and falls back to
  * `RUNMILL_API_KEY`.
  */
-import { parseDuration, type DurationInput } from "@runmill/engine";
+import { OPEN_MODE_SECRET, parseDuration, type DurationInput } from "@runmill/engine";
 import { ambientContext } from "./context";
 import { resolveEnvInfo } from "./env";
 
@@ -79,7 +79,7 @@ export function signingSecret(vars: Record<string, unknown>): string | undefined
  * no access in a deployment that enforces authentication.
  */
 export function signingSecretOrFallback(vars: Record<string, unknown>): string {
-  return signingSecret(vars) ?? "runmill-open-mode";
+  return signingSecret(vars) ?? OPEN_MODE_SECRET;
 }
 
 export function scopeString(scope: PublicScope): string {

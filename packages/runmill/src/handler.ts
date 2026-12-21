@@ -69,7 +69,8 @@ import {
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
 import { SECURITY_HEADERS } from "./security-headers";
-import { keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
+import { isLoopbackHost, keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
+import { secretsEqual } from "./secret-compare";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
@@ -413,12 +414,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const bearer = authHeader?.startsWith("Bearer ")
       ? authHeader.slice("Bearer ".length)
       : undefined;
-    // Keyless non-production environments use open mode (on loopback only
-    // under RUNMILL_OPEN=loopback). Production remains locked when no API
+    // Keyless non-production environments use open mode, on a loopback host
+    // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
     const keyless = apiKey === undefined ? keylessAccess(vars, envInfo, url) : "locked";
     const openMode = keyless === "open";
-    const isAdmin = openMode || (apiKey !== undefined && bearer === apiKey);
+    const isAdmin =
+      openMode || (apiKey !== undefined && bearer !== undefined && (await secretsEqual(bearer, apiKey)));
     const jwtSecret = signingSecret(vars);
     const presentedJwt = bearer ?? url.searchParams.get("token") ?? undefined;
     const claims =
@@ -456,9 +458,25 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json(
         {
           error:
-            `The "${envInfo.name}" environment has no RUNMILL_API_KEY and is open on localhost only ` +
-            `(RUNMILL_OPEN=loopback), and this request came to ${url.hostname}. ` +
-            "Give the Worker a key: under Alchemy, the `apiKey` option of runmill/alchemy's env().",
+            `The "${envInfo.name}" environment has no RUNMILL_API_KEY and is open on localhost only, ` +
+            `and this request came to ${url.hostname}. ` +
+            "Give the Worker a key (under Alchemy, the `apiKey` option of runmill/alchemy's env()), " +
+            "or set RUNMILL_OPEN=any-host for a dev server reached under another name.",
+        },
+        403
+      );
+    }
+
+    // Open mode answers without a credential, so a browser page on another
+    // site must not be able to change anything through it, nor open one of
+    // its WebSockets, which have no CORS. The dashboard (same origin), the
+    // CLI, apps and runners (no Origin) are unaffected.
+    if (openMode && crossSiteBrowserWrite(req, url)) {
+      return json(
+        {
+          error:
+            "This keyless environment accepts changes from its own pages and from clients outside a browser only. " +
+            "Give the Worker a RUNMILL_API_KEY to call it from another site.",
         },
         403
       );
@@ -496,11 +514,16 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ error: err instanceof Error ? err.message : String(err) }, 400);
         }
       }
-      const token = await mintPublicToken(scope, {
-        secret: signingSecretOrFallback(vars),
-        env: envInfo.name,
-        expiresIn,
-      });
+      // Only open mode signs with the shared placeholder secret. Anywhere
+      // else a token signed with it would be no secret at all.
+      const secret = openMode ? signingSecretOrFallback(vars) : jwtSecret;
+      if (secret === undefined) {
+        return json(
+          { error: "Set RUNMILL_SIGNING_KEY or RUNMILL_API_KEY: public tokens are signed with one of them." },
+          500
+        );
+      }
+      const token = await mintPublicToken(scope, { secret, env: envInfo.name, expiresIn });
       return json({ token });
     }
 
@@ -558,6 +581,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
+      // `force` overrides the task's `enabled` predicate, an operator's
+      // decision, so it needs the API key. A scoped token asking for it is
+      // refused rather than quietly downgraded: the caller learns why the
+      // run did not start the way it asked.
+      if (body.force === true && !isAdmin) {
+        return json({ error: "force requires the API key; a trigger token cannot override `enabled`" }, 403);
+      }
       // A tag, concurrency key or idempotency key the engine would refuse is
       // the caller's to fix: say so with the engine's own words, before the
       // queue object refuses it with an error this side cannot tell apart.
@@ -591,20 +621,23 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           concurrencyKey: body.concurrencyKey,
           queue: body.queue,
           publicTokenExpiresIn: body.publicTokenExpiresIn,
-          force: body.force,
+          force: isAdmin && body.force === true,
           parentRunId,
           rootRunId,
         }, child);
         // Exchange a trigger token for a run token with the same expiry so
-        // the browser can subscribe to the run it started. Admin and open-mode
+        // the browser can subscribe to the run it started. A deduplicated
+        // trigger started nothing: the run it names may be another caller's,
+        // so a scoped caller gets no token for it. Admin and open-mode
         // callers receive the token minted by `trigger`.
-        const followToken =
-          !isAdmin && claims !== undefined && jwtSecret !== undefined
+        const followToken = isAdmin
+          ? run.publicAccessToken
+          : claims !== undefined && jwtSecret !== undefined && !run.deduplicated
             ? await mintPublicToken(
                 { run: run.runId },
                 { secret: jwtSecret, env: envInfo.name, expiresAt: claims.exp }
               )
-            : run.publicAccessToken;
+            : undefined;
         return json({ runId: run.runId, deduplicated: run.deduplicated, token: followToken });
       } catch (err) {
         if (err instanceof TaskDisabledError) return json({ error: err.message }, 403);
@@ -1544,10 +1577,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // POST /api/environments/:name/destroy wipes the state of the environment
-    // named in the path, which is not the one serving the request. Retiring a
-    // branch environment is the point of the route, so the body must echo the
-    // name back and a request aimed at this deployment's own production
-    // environment needs a second acknowledgement.
+    // named in the path. Retiring a branch environment, which has no
+    // deployment left to call from, is the point of the route, so production
+    // may name any environment. Every other deployment shares the Durable
+    // Object namespace with production and may name only its own. The body
+    // must echo the name back, and a request aimed at production needs a
+    // second acknowledgement.
     if ((m = /^\/api\/environments\/([^/]+)\/destroy$/.exec(rest)) && req.method === "POST") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const name = decodeURIComponent(m[1]!);
@@ -1560,6 +1595,16 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
       if (body.confirm !== name) {
         return json({ error: `body needs { "confirm": "${name}" } to match the path` }, 400);
+      }
+      if (name !== envInfo.name && !envInfo.isProduction) {
+        return json(
+          {
+            error:
+              `This deployment serves "${envInfo.name}" and may destroy only that environment. ` +
+              `Destroy "${name}" from the production deployment.`,
+          },
+          403
+        );
       }
       if (body.since !== undefined) {
         if (typeof body.since !== "string") {
@@ -1903,4 +1948,26 @@ function withSecurityHeaders(res: Response): Response {
     if (!out.headers.has(name)) out.headers.set(name, value);
   }
   return out;
+}
+
+/**
+ * Whether a request that could change something came from a browser page on
+ * another site: any method but GET, HEAD and OPTIONS, and every WebSocket
+ * upgrade. `Origin` decides when present (the request's own origin and
+ * loopback pages pass; `null` does not). Without it, `Sec-Fetch-Site:
+ * cross-site` does. Clients outside a browser send neither.
+ */
+function crossSiteBrowserWrite(req: Request, url: URL): boolean {
+  const upgrade = req.headers.get("Upgrade")?.toLowerCase() === "websocket";
+  if (!upgrade && (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS")) return false;
+  const origin = req.headers.get("Origin");
+  if (origin !== null) {
+    if (origin === url.origin) return false;
+    try {
+      return !isLoopbackHost(new URL(origin).hostname);
+    } catch {
+      return true;
+    }
+  }
+  return req.headers.get("Sec-Fetch-Site") === "cross-site";
 }

@@ -48,7 +48,10 @@ Set the Worker secret `RUNMILL_API_KEY`. Its exact value grants access to every
 admin-only API route.
 
 If `RUNMILL_API_KEY` is unset, the API treats requests as admin only outside
-production. Set the key for every deployed environment.
+production, and only on a loopback host (open mode, below). Set the key for
+every deployed environment.
+
+The key is compared in constant time.
 
 In production, if neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is set,
 every `/api` request returns status `403` with this body:
@@ -57,11 +60,22 @@ every `/api` request returns status `403` with this body:
 { "error": "RUNMILL_API_KEY is not set. The API is locked in production. Set it with `wrangler secret put RUNMILL_API_KEY` or `cf workers secrets update RUNMILL_API_KEY --worker <name>`. For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config no mode: start it with `cf dev --mode development`. Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy." }
 ```
 
-With `RUNMILL_OPEN` set and no key, a non-production environment answers
-`/api` requests on a loopback host only (`localhost`, `*.localhost`,
-`127.0.0.0/8`, `[::1]`). On any other host they return `403`, with a body that
-names the environment and the host and says to give the Worker a key. See
-[Environments](/docs/guides/deploy#environments).
+### Open mode
+
+With no key, a non-production environment is in open mode: it answers `/api`
+requests without a credential, on a loopback host only (`localhost`,
+`*.localhost`, `127.0.0.0/8`, `[::1]`). On any other host they return `403`,
+with a body that names the environment and the host and says to give the
+Worker a key. `RUNMILL_OPEN=any-host` lifts the host rule for a dev server
+reached under another name; any other value keeps it.
+
+In open mode, a request that could change something (any method but `GET`,
+`HEAD` and `OPTIONS`, and every WebSocket upgrade) is refused with `403` when
+it comes from a browser page on another site: its `Origin` is neither the
+request's own origin nor a loopback origin, or, without an `Origin`, its
+`Sec-Fetch-Site` is `cross-site`. The dashboard, the CLI, `runmill/client`,
+apps and runners send no such headers or the dashboard's own origin, and are
+unaffected. See [Environments](/docs/guides/deploy#environments).
 
 If `RUNMILL_SIGNING_KEY` is set without `RUNMILL_API_KEY`, routes that accept a
 matching public token still work. Admin-only routes and requests with a
@@ -70,6 +84,9 @@ nonmatching token return `401`.
 The handler serves the dashboard HTML without authentication. Protect that
 path with application middleware or Cloudflare Access. The API still enforces
 its credentials.
+
+Every API response carries `Cache-Control: no-store`. The dashboard's HTML
+(`private, no-cache`) and assets keep their own caching.
 
 ### Scoped public tokens
 
@@ -130,7 +147,9 @@ Response `200`:
 ```
 
 A missing scope, an unknown scope prefix, an invalid `expiresIn`, or malformed
-JSON returns `400`. A non-admin caller returns `401`.
+JSON returns `400`. A non-admin caller returns `401`. Outside open mode, a
+deployment with neither `RUNMILL_SIGNING_KEY` nor `RUNMILL_API_KEY` returns
+`500` rather than signing a token without a secret.
 
 ## POST /api/tasks/:id/trigger
 
@@ -150,7 +169,7 @@ JSON returns `400`.
 | `concurrencyKey` | string | No | Fairness lane on the queue. Runs sharing a key share one concurrency budget, and every distinct key gets the queue's full limit. 1 to 128 characters |
 | `queue` | string | No | A different configured queue for this run. An unconfigured queue returns `400` |
 | `publicTokenExpiresIn` | string | No | Lifetime of the auto-minted `token` in the response. Default `"15m"` |
-| `force` | boolean | No | Trigger even when the task's `enabled` predicate rejects this environment |
+| `force` | boolean | No | Trigger even when the task's `enabled` predicate rejects this environment. Admin only: a `trigger:` token sending `force: true` gets `403` |
 
 ```bash
 curl -X POST https://example.com/admin/runmill/api/tasks/send-email/trigger \
@@ -169,7 +188,7 @@ Response `200`:
 |---|---|---|
 | `runId` | string | The new run id, or the existing run id when deduplicated |
 | `deduplicated` | boolean | `true` when the `idempotencyKey` matched an existing run and no new run was created |
-| `token` | string | A `run:<runId>` token for following the new run. When the caller uses a trigger token, this token has the same expiry. For admin and open-mode callers, `publicTokenExpiresIn` controls its lifetime. The server does not require it in keyless development mode. |
+| `token` | string? | A `run:<runId>` token for following the new run. When the caller uses a trigger token, this token has the same expiry, and it is absent when the trigger was deduplicated: the existing run may be another caller's. For admin and open-mode callers, `publicTokenExpiresIn` controls its lifetime. The server does not require it in keyless development mode. |
 
 Errors:
 
@@ -178,7 +197,7 @@ Errors:
   unconfigured queue has `"code": "queue_unknown"`.
 - `401`. The request has neither an admin key nor a matching trigger scope.
 - `403`. The task's `enabled` predicate rejects this environment and `force`
-  is false.
+  is false, or a `trigger:` token sent `force: true`.
 - `404`. The task id is not in the deployment registry.
 - `413`. The payload is over 1 MiB serialized and the deployment has no
   `payloads.spillTo`.
@@ -2204,8 +2223,10 @@ credentials. See [Environments](/docs/guides/environments) for what each phase
 does and what the walk can miss.
 
 The route runs in the environment that serves the request and destroys the one
-in the path, so a merged branch environment can be retired from a deployment
-that is still running.
+in the path. The production deployment may name any environment, so a merged
+branch environment can be retired from it. Every other deployment shares the
+Durable Object namespace with production and may name only its own
+environment; another name returns `403`.
 
 ```json
 { "confirm": "feature-checkout", "since": "30d" }

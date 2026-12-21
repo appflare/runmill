@@ -267,10 +267,10 @@ describe("production authentication", () => {
     expect(body.error).toContain("runmill/alchemy's env()");
   });
 
-  it("non-production without a key stays open (dev mode)", async () => {
+  it("non-production without a key stays open on localhost (dev mode)", async () => {
     const handler = createRunmillHandler();
     const res = await handler(
-      new Request("https://app/admin/runmill/api/tasks"),
+      new Request("http://localhost:8787/admin/runmill/api/tasks"),
       { RUNMILL: env.RUNMILL, RUNMILL_ENV: "devmode" }
     );
     expect(res?.status).toBe(200);
@@ -313,25 +313,26 @@ describe("production authentication", () => {
       }
     });
 
-    it("changes nothing once a key is set, or for a Worker without it", async () => {
+    it("changes nothing once a key is set, and matches a Worker without it", async () => {
       const handler = createRunmillHandler();
       const keyed = await handler(
         new Request("https://jobs.example.com/admin/runmill/api/tasks", { headers: { Authorization: "Bearer k" } }),
         { ...vars(), RUNMILL_API_KEY: "k" }
       );
       expect(keyed?.status).toBe(200);
+      // Loopback only is the rule for every keyless environment now.
       const plain = await handler(new Request("https://jobs.example.com/admin/runmill/api/tasks"), {
         RUNMILL: env.RUNMILL,
         RUNMILL_ENV: "development",
       });
-      expect(plain?.status).toBe(200);
+      expect(plain?.status).toBe(403);
     });
   });
 
   it("open mode still mints the scoped tokens the dashboard needs", async () => {
     const handler = createRunmillHandler();
     const res = await handler(
-      new Request("https://app/admin/runmill/api/tokens", {
+      new Request("http://localhost:8787/admin/runmill/api/tokens", {
         method: "POST",
         body: JSON.stringify({ scope: "run:open-mode-run" }),
       }),
