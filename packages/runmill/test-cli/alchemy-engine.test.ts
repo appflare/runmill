@@ -87,6 +87,11 @@ async function request(
 
 /** The status and body of one request, as `request` makes it. */
 async function respond(runmill: ReturnType<typeof RunmillAlchemy.engine>, url: string) {
+  const web = await respondWeb(runmill, url);
+  return { status: web.status, body: await web.text() };
+}
+
+async function respondWeb(runmill: ReturnType<typeof RunmillAlchemy.engine>, url: string): Promise<Response> {
   const background: Promise<unknown>[] = [];
   const response = await Effect.runPromise(
     runmill.mount(Effect.succeed(HttpServerResponse.text("app"))).pipe(
@@ -98,8 +103,7 @@ async function respond(runmill: ReturnType<typeof RunmillAlchemy.engine>, url: s
     ) as Effect.Effect<HttpServerResponse.HttpServerResponse>
   );
   await Promise.all(background);
-  const web = HttpServerResponse.toWeb(response);
-  return { status: web.status, body: await web.text() };
+  return HttpServerResponse.toWeb(response);
 }
 
 /** Replaces `console[level]` for one test, collecting what it was given. */
@@ -295,6 +299,14 @@ describe("engine() when the engine fails to load", () => {
 
     expect(await respond(runmill, "https://example.com/health")).toEqual({ status: 200, body: "app" });
     expect(await respond(runmill, "https://example.com/admin/runmill")).toMatchObject({ status: 503 });
+    // The handler that adds the security headers never loaded; the 503 has them anyway.
+    expect(Object.fromEntries((await respondWeb(runmill, "https://example.com/admin/runmill")).headers)).toMatchObject({
+      "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+      "x-robots-tag": "noindex",
+    });
     expect(await respond(runmill, "https://example.com/admin/runmillish")).toEqual({ status: 200, body: "app" });
     // One load, from the first request's schedule arming; the others reuse
     // its failure. Logged once.

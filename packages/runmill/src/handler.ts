@@ -68,6 +68,7 @@ import {
 } from "./apps";
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
+import { SECURITY_HEADERS } from "./security-headers";
 import { keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
@@ -1892,20 +1893,6 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     return res && withSecurityHeaders(res);
   };
 }
-
-/**
- * Headers on every response under the mount. Apps mount Runmill outside their
- * own middleware, so the handler sends them itself. The dashboard HTML sets
- * its own CSP; everything else, JSON and assets alike, gets one that lets it
- * run nothing if a browser ever renders it as a page.
- */
-const SECURITY_HEADERS: Record<string, string> = {
-  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Referrer-Policy": "no-referrer",
-  "X-Robots-Tag": "noindex",
-};
 
 function withSecurityHeaders(res: Response): Response {
   // A 101 hands the socket over; its headers are not the handler's to change.
