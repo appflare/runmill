@@ -57,7 +57,7 @@ const summary = (p50: number): Summary => ({ n: 100, p50, p90: p50 * 1.5, p99: p
 /** A plausible result for one scenario: enough for every check and the report. */
 function result(name: string): SimResult {
   return {
-    scenario: { name, queue: "flat", shards: 1, slots: 200, load: { mode: "open", rate: 800, preload: 600, runs: 2400, seconds: 30 }, compression: 10, drainSeconds: 90, seed: 1 },
+    scenario: { name, queue: "flat", shards: 1, slots: 200, load: { pending: 1000, preload: 1000, seconds: 15 }, compression: 10, drainSeconds: 90, seed: 1 },
     engine: "test",
     env: "e",
     wallSeconds: 20,
@@ -70,10 +70,14 @@ function result(name: string): SimResult {
     drainSeconds: 14,
     loadSeconds: 8,
     offeredRate: 280,
+    liveRunsPeak: 900,
+    evicted: 2300,
+    reawakened: 0,
+    reawakenedBy: {},
     peakPending: 1800,
     peakInSystem: 2000,
     lostDispatchMs: 500,
-    timeline: [{ t: 0, accepts: 600, completions: 100, dispatches: 200, inSystem: 500, holding: 200, pending: 300, lagMs: 0 }],
+    timeline: [{ t: 0, accepts: 600, completions: 100, dispatches: 200, inSystem: 500, holding: 200, pending: 300, lagMs: 0, liveRuns: 400 }],
     backlogCompletionRate: 160,
     backlogSeconds: 12,
     slotHold: summary(30),

@@ -521,6 +521,21 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
       }
     }
 
+    /**
+     * Evict this object, as workerd does with an idle one: `ctx.abort()`
+     * resets it and closes its SQLite database, and its storage stays for
+     * the next request to wake it from. Neither counted nor delayed. For the
+     * load simulation, which evicts settled run objects to stay under local
+     * SQLite's limit on open databases (`SETTLED_IDLE_MS` in
+     * `test/sim/profile.ts`). The call itself rejects, since the object it
+     * runs in is reset.
+     */
+    async __simEvict(): Promise<void> {
+      const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
+      meter.currentEntry.delete(ctx.id.toString());
+      ctx.abort("evicted by the load simulation");
+    }
+
     /** The CREATE statements this object's schema holds now, in creation order. */
     async __meterSchema(): Promise<Array<{ type: string; name: string; tbl: string; sql: string }>> {
       const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
