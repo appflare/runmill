@@ -333,10 +333,22 @@ the `__redacted__` value under `attr.text`. With Alchemy's local state
 version control. With a remote state store, `alchemy state read` reads the
 configured store.
 
-Give the CLI the mount URL and the key:
+Sign in once with the key, which opens the dashboard signed in and keeps a
+CLI session for the commands after it:
+
+```bash
+npx runmill login --url https://<your Worker's host>/admin/runmill --key <key>
+```
+
+Or give the CLI the mount URL and the key together:
 `RUNMILL_URL=https://<your Worker's host>/admin/runmill` and
 `RUNMILL_API_KEY=<key>`, in the environment or a `.env` file, or `--url` and
-`--key`. The dashboard asks for the key after its first refused call.
+`--key`. A key from the environment or a `.env` file goes only to the
+`RUNMILL_URL` beside it (or a URL on this machine), so `--url` with another
+host needs `--key`. The dashboard's sign-in screen shows the same
+`runmill login` command, and also takes a pasted key, which it exchanges for
+a 24-hour session and doesn't keep. See [Signing
+in](/docs/guides/dashboard#signing-in).
 
 To use a key of your own, pass it as `apiKey`, for example from an Alchemy
 secret, and give the CLI the same key. A key passed this way is bound under
@@ -349,7 +361,8 @@ With an `alchemy.run.ts` in the working directory or above it, and no
 `.alchemy/state` for the Worker that binds the Runmill class (Alchemy takes
 the next free port when 1337 is busy), or `http://localhost:1337/admin/runmill`
 before anything is recorded. It takes only a URL on this machine from the
-state, since it sends the API key there.
+state, since it sends the API key there. A key from `.dev.vars` or a `.env`
+file goes to that dev server, or to the file's own `RUNMILL_URL`.
 
 ```bash
 npx alchemy dev --stage dev

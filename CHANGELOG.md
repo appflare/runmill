@@ -3,6 +3,64 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Upgrading
+
+- **The CLI sends a configured key only to the URL configured beside it**
+  (breaking). `RUNMILL_API_KEY` from the environment goes only to the
+  environment's `RUNMILL_URL`, and from `.dev.vars` or a `.env` file only to
+  that file's `RUNMILL_URL` or the project's dev server; either still goes to
+  a URL on this machine. A script that sets `RUNMILL_API_KEY` and passes
+  another URL with `--url` now stops before sending anything: set
+  `RUNMILL_URL` to that URL instead, pass the key with `--key`, or sign in
+  once with `runmill login --url <mount> --key <key>`. See the CLI reference,
+  Which key goes where.
+- **The dashboard signs in with a session, and moves a stored key into one by
+  itself.** Nothing to do: on its first load the dashboard exchanges a key an
+  earlier version kept in `sessionStorage` or `localStorage` for a session
+  cookie and deletes it, and keeps it when it can't (it then works as before
+  for that page load). **Remember on this device** is gone: a session lasts
+  24 hours.
+- **A `Bearer` Runmill doesn't accept is refused even beside a session
+  cookie.** A browser tool that sends a stale key while its user is signed in
+  to the dashboard gets `401`, as it would without the cookie.
+
+### Signing in
+
+- **Browser and CLI sessions** (#53). `POST /api/auth/login` exchanges the
+  API key for a session cookie, a single-use sign-in link, or a CLI session;
+  `POST /api/auth/logout` ends one, or with `{ "all": true }` every session
+  that began the same way; `GET /api/sessions` and `DELETE /api/sessions/:id`
+  list and end them; `GET /api/auth/methods` and `GET /api/auth/me` say how
+  to sign in and who you are. Sessions live in a new per-environment object
+  in the Runmill namespace and need no setup. Browser sessions last 24 hours
+  with no idle timeout; CLI sessions end after 7 days unused, or 30 days at
+  most (`auth.sessions` on `createRunmill` or the handler). Revoking one
+  reaches every isolate within a minute. See Signing in.
+- **The session cookie** is `__Host-runmill-session-<mountHash>` with
+  `Path=/`, `HttpOnly`, `Secure` and `SameSite=Strict`, one per mount. Writes
+  and WebSocket upgrades it authenticates must come from the mount's own
+  origin, or an origin in `auth.allowedOrigins`. It can't mint public tokens:
+  `POST /api/tokens` refuses it, and a trigger made with it returns no
+  `token`.
+- **`runmill login`, `logout` and `whoami`.** `runmill login --url <mount>
+  --key <key>` opens the dashboard signed in through a link in the URL
+  fragment, opened only on the mount's own origin, and keeps a CLI session in
+  `~/.config/runmill/credentials.json` (mode `0600`) for the commands after
+  it.
+- **The dashboard's sign-in screen** shows the `runmill login` command for the
+  mount and takes a pasted key, which it exchanges and doesn't keep. Settings
+  lists sessions, with **Sign out** and **Sign out everywhere**. Open mode
+  shows a banner.
+- **Live tails opened with a session close with `4001` within 15 minutes**,
+  or at the session's expiry if sooner, so a sign out reaches an open socket.
+  The dashboard reconnects; `runmill/client` reports the close as a
+  `SubscriptionClosedError`. Streams opened with a public token, the API key
+  or in open mode behave as before.
+- **An environment destroy ends its sessions**, except when a deployment
+  destroys its own environment, which it goes on serving.
+
 ## 0.1.0-alpha.3
 
 A fourth preview under the `next` tag.

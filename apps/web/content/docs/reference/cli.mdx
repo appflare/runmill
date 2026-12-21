@@ -15,6 +15,9 @@ npx runmill cancel <run-id> [flags]       # stop a run over the HTTP API
 npx runmill replay <run-id> [flags]       # start the same task and payload again
 npx runmill queues [pause|resume <queue>] # list queues, or stop and restart admissions
 npx runmill preflight [flags]             # count runs in flight per task before a deploy
+npx runmill login [flags]                 # open the dashboard signed in, and sign the CLI in
+npx runmill logout [--all]                # end the CLI's session
+npx runmill whoami                        # who the CLI is signed in as
 npx runmill help                          # usage (also: no args, --help, -h)
 ```
 
@@ -436,15 +439,64 @@ Exit codes: 0 on success, and 1 on any error, including a page that could not
 be read. With `--fail-on-runs`: 2 when runs are in flight, and 3 when none are
 but a `--task` id is unknown.
 
+## runmill login
+
+```bash
+npx runmill login --url https://example.com/admin/runmill --key <key>
+```
+
+Opens the dashboard signed in, in your default browser, and signs the CLI in
+for the commands on this page. The key is the Worker's `RUNMILL_API_KEY`:
+`--key`, or one [configured for this URL](#which-key-goes-where).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--url <mount>` | as for every command | The mount to sign in to |
+| `--key <key>` | the key configured for the URL | The key that proves who you are |
+| `--name <name>` | `user@host` | A label the session list shows |
+| `--no-open` | off | Print the sign-in link instead of opening a browser |
+
+The CLI posts the key to `POST /api/auth/login` and gets back:
+
+- a **sign-in link**, `<mount>/login#rml_…`, which works once, within two
+  minutes. It is opened only when it is on the mount's own origin, so a
+  server can't point your browser elsewhere, and printed only with
+  `--no-open`. The secret rides in the URL fragment, which never reaches a
+  server or a log;
+- a **CLI session**, `rmc_…`, stored in `credentials.json` under
+  `$XDG_CONFIG_HOME/runmill` (else `~/.config/runmill`, or
+  `%APPDATA%\runmill` on Windows), mode `0600`, keyed by mount URL. It ends
+  after 7 days unused, or 30 days after login.
+
+With a CLI session for the mount still valid, `runmill login` needs no key:
+it just opens the dashboard signed in.
+
+## runmill logout
+
+```bash
+npx runmill logout [--url <mount>] [--all]
+```
+
+Ends the CLI session on the server and forgets it. `--all` ends every
+session that began the same way: for the env key, every browser and CLI
+session anyone opened with it.
+
+## runmill whoami
+
+```bash
+npx runmill whoami [--url <mount>]
+```
+
+Prints who the CLI is to the mount, and with which credential.
+
 ## Connection resolution
 
-`trigger`, `runs`, `trace`, `cancel`, `replay`, `queues`, and `preflight`
-resolve the target URL and API key independently. Each uses the first
-available value in this order:
+Every command but `init` resolves the target URL and the credential. The URL
+is the first available value in this order:
 
-1. `--url` / `--key` flags
-2. `RUNMILL_URL` / `RUNMILL_API_KEY` in the process environment
-3. `RUNMILL_URL` / `RUNMILL_API_KEY` from the files a local dev server reads,
+1. `--url`
+2. `RUNMILL_URL` in the process environment
+3. `RUNMILL_URL` from the files a local dev server reads,
    in the current directory, the first file that sets the variable winning:
    1. `.dev.vars`, or `.dev.vars.development` in its place when that file
       exists
@@ -455,16 +507,46 @@ available value in this order:
 
    This is the order in which the Cloudflare Vite plugin lets them override
    each other. The CLI strips single or double quotes around values.
-4. For the URL, the local dev server the project's files imply. See
+4. The local dev server the project's files imply. See
    [The local dev server](#the-local-dev-server).
 
 Trailing slashes on the URL are stripped. The URL should include your mount
 path, which defaults to `/admin/runmill`.
 
-The key is optional. Without one, the CLI omits the `Authorization` header.
-Omitting the key works only when the server has no `RUNMILL_API_KEY` and its
+### Which key goes where
+
+A key the CLI did not get from `--key` goes only to the URL it was configured
+beside, so a look-alike URL in a pasted command can't collect it:
+
+- `RUNMILL_API_KEY` in the process environment goes to the environment's
+  `RUNMILL_URL`, and to any URL on this machine;
+- `RUNMILL_API_KEY` in the dev server's files goes to those files'
+  `RUNMILL_URL`, to the dev server the project implies, and to any URL on
+  this machine.
+
+URLs are compared as origin and path, so case in the host, a default port
+and a trailing slash don't matter. The credential sent is the first of:
+
+1. `--key`
+2. the environment's key, for its URL
+3. the CLI session `runmill login` stored for the URL
+4. the dev files' key, for their URL
+
+When a key is configured but not for this URL, and nothing else applies, the
+command stops before sending anything:
+
+```text
+runmill: RUNMILL_API_KEY in the environment is for https://jobs.example.com/admin/runmill, not https://staging.example.com/admin/runmill, so it is not sent there.
+Pass the key with --key, set RUNMILL_URL to this URL, or sign in once with
+  runmill login --url https://staging.example.com/admin/runmill --key <key>
+```
+
+The credential is optional. Without one, the CLI omits the `Authorization`
+header, which works only when the server has no `RUNMILL_API_KEY` and its
 environment is not production. A production deployment without a key returns
-`403`. When the CLI resolves a key, it sends `Authorization: Bearer <key>`.
+`403`. The CLI sends a key or a CLI session as `Authorization: Bearer <value>`.
+A CLI session that has ended (signed out, expired, revoked) says so and names
+`runmill login`.
 
 ### The local dev server
 

@@ -448,7 +448,8 @@ Press `⌘K` on macOS or `Ctrl+K` elsewhere. The palette does three things:
 pasting a run id opens that run, typing part of a task id opens the runs list
 filtered to it, and every nav destination is reachable without the mouse.
 Matching is fuzzy, so `brec` finds `billing.reconcile`. It also toggles the
-theme, and **Sign out** forgets a stored API key.
+theme, and has **Sign out** and **Sign out everywhere** (see
+[Signing in](#signing-in)).
 
 ## Sharing a view
 
@@ -474,31 +475,74 @@ A key left at its default stays out of the address. An unknown span id or a
 `?trigger=` naming a task this deployment does not register degrades to the
 plain view rather than to an error.
 
-## Authentication
+## Signing in
 
-The handler serves the dashboard HTML without authentication. Protect the
-mount path with your middleware or [Cloudflare
-Access](https://developers.cloudflare.com/cloudflare-one/policies/access/).
+The handler serves the dashboard HTML to anyone: the page holds no data. The
+API behind it asks for a credential, and the dashboard signs in with a
+session instead of keeping one.
 
-When the Worker has a `RUNMILL_API_KEY` secret, every admin API route requires
-it as a Bearer token. After a `401`, the dashboard asks for the key and retries
-with it. It keeps the key in `sessionStorage`, so the key lasts until the tab
-closes. Ticking **Remember on this device** keeps it in `localStorage`
-instead, until you sign out. A key an earlier version stored in `localStorage`
-counts as remembered. When Runmill rejects the key, the dashboard forgets it
-in both places and asks again. A `401` from middleware in front of the mount
-asks again but keeps the key. **Sign out** in the command palette forgets
-it as well.
+When the Worker has a `RUNMILL_API_KEY` secret, the first `401` brings up the
+sign-in screen. It offers two ways in:
 
-A WebSocket upgrade carries its credential in the query string, where the admin
-key does not belong. Before opening the run live tail, the dashboard exchanges
-the stored key for a run-scoped token through `POST /api/tokens` and passes that
-token instead.
+- **From a terminal**: the exact `runmill login` command for this mount. Run
+  it with the key (`--key`, or `RUNMILL_API_KEY` with `RUNMILL_URL` set to the
+  mount). It opens the dashboard signed in through a single-use link, and
+  signs the CLI in too. See [`runmill login`](/docs/reference/cli#runmill-login).
+- **Paste an API key**: the key is exchanged for a session and not kept.
 
-If `RUNMILL_API_KEY` is not set, the API is open only outside production. In
-production, admin requests return `403`. If `RUNMILL_SIGNING_KEY` is set,
-routes that accept scoped public tokens still work and admin routes return
-`401`. Set the admin key with:
+Either way the browser gets a session cookie, and the dashboard holds no
+credential: nothing is kept in `sessionStorage` or `localStorage`. A session
+lasts 24 hours from sign-in, however much it is used, with no idle timeout.
+The live tail rides the same cookie, and reconnects every 15 minutes, which
+checks the session again.
+
+**Sign out** (in Settings and in the command palette) ends this browser's
+session on the server. **Sign out everywhere** ends every session that began
+the same way: for the env key, every browser and CLI session anyone opened
+with it. **Settings** lists the environment's sessions (who, how, when they
+were created and last seen, the client) and ends any of them. Ending a session
+reaches every isolate of the Worker within a minute.
+
+A dashboard from before sessions kept the key in the browser. The first time
+this version loads, it exchanges a stored key for a session and deletes it.
+When it can't (the server answers `503`, or can't be reached, or is a
+deployment that predates sessions during a gradual rollout), it keeps the key,
+uses it for that page load as before, and tries again on the next.
+**Remember on this device** is gone: a session lasts its 24 hours.
+
+### The cookie
+
+```text
+__Host-runmill-session-<mountHash>=rms_…; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=86400
+```
+
+- `__Host-` makes the browser refuse the cookie unless it is `Secure`, has
+  `Path=/` and no `Domain`, so a sibling subdomain can't set one. The suffix is
+  a hash of the mount's path, so two mounts on one origin have their own.
+- `HttpOnly` keeps it from scripts, and `SameSite=Strict` from requests other
+  sites start. Writes and WebSocket upgrades that rely on the cookie must also
+  come from the mount's own origin (`Origin`, or `Sec-Fetch-Site: same-origin`)
+  or they are refused with `403`. `auth.allowedOrigins` on `createRunmill`
+  or the handler adds origins.
+- On `http://localhost` the cookie is `runmill-session-<mountHash>`, without
+  `Secure` or the prefix.
+- `Path=/` means your app's own routes receive the cookie too. Don't log
+  `Cookie` headers; a value that reached a log works for at most its 24 hours,
+  and ends with **Sign out**.
+- A session cookie can't mint public tokens: `POST /api/tokens` refuses it,
+  and a trigger made with it returns no `token`. Mint tokens from your server
+  with the API key.
+
+The dashboard shares an origin with the app that mounts it. A script injected
+into that app can act as a signed-in user while their tab is open; it can no
+longer read a key to keep. Where that matters, give the dashboard a hostname of
+its own.
+
+If `RUNMILL_API_KEY` is not set, the API is open only outside production, and
+only on a local host: open mode, which the dashboard marks with a banner and
+which needs no sign-in. In production, admin requests return `403`. If
+`RUNMILL_SIGNING_KEY` is set, routes that accept scoped public tokens still
+work and admin routes return `401`. Set the admin key with:
 
 ```bash tab="cf"
 npx cf workers secrets update RUNMILL_API_KEY --worker my-app
@@ -556,8 +600,15 @@ the mount path.
 createRunmillHandler({
   basePath: "/admin/runmill", // default; move the mount anywhere
   dashboard: false,           // serve the API without the dashboard
+  auth: {
+    allowedOrigins: ["https://ops.example.com"], // pages that may send cookie-authenticated writes
+    sessions: { absolute: "24h", cliIdle: "7d", cliAbsolute: "30d" }, // the defaults
+  },
 });
 ```
+
+`auth` is accepted by `createRunmill` too, for every mount; a handler's own
+fields win.
 
 With `dashboard: false`, the handler continues to serve triggers, runs,
 waitpoints, alerts, and schedules. Unknown GET paths under the mount return
