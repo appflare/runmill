@@ -481,10 +481,11 @@ export function formatResult(r: SimResult): string {
  * as clearance.
  */
 export const LIMITS_BANNER = [
-  "> **What this is worth.** Measured 14 December 2026, one laptop; see docs/verification.md, \"What it cannot see\".",
-  "> - The incident's candidate collapsed here in `flat-slow` 5 of 5 times, in `flat` 1 of 5. Base against base, `flat-slow` still failed 4 of 20 pairings (accept latency, `checkDispatch`, requests per run): a `flat-slow` failure on only those may be noise.",
+  "> **What this is worth.** See docs/verification.md, \"What it cannot see\".",
+  "> - A scenario is run again only when its first comparison failed, so a change that goes wrong in one run out of five is caught in about one compare out of five. Compare a timing-sensitive change more than once.",
+  "> - The backlog is short (#40): on the 21 December 2026 engine the one-shard scenarios drained their 2,400 runs in about 4 s, so a fault that needs a long backlog to build may not show.",
   "> - `shard8` did not reproduce the deployed eight-shard regression; there a bad candidate can look like a win.",
-  "> - Effective latency is timer lateness on the one workerd thread, not the model: calls to runs asked about 9 ms and slept about 350 ms, and 800 triggers a second offered achieved about 280.",
+  "> - Effective latency is timer lateness on the one workerd thread, not the model: in `flat`, calls to runs asked about 50 ms and slept about 260 ms.",
   "> - A pass is necessary, not sufficient. Layer 3 (`packages/runmill/bench/ab.ts`, only with the user's approval) is the final word for anything going to main.",
 ];
 
