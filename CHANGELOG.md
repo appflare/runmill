@@ -46,6 +46,19 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - **API responses carry `Cache-Control: no-store`.** The dashboard's HTML and
   assets keep their own caching.
 - **The API key is compared in constant time.**
+- **The `Authorization` header is read strictly.** `Bearer` now matches in
+  any case. An `Authorization` value that is empty, that is sent twice, or
+  that holds a credential with no scheme (`Authorization: <key>`) returns
+  `401`, even beside a valid `?token=`, which used to be read in its place.
+  Another scheme, such as `Basic`, is still ignored.
+- **A public token is accepted only in the form Runmill mints it.** A token
+  with a fourth dot-separated part, or one signed with the right secret under
+  another JWT header, returns `401`, and `verifyPublicToken` returns
+  `undefined` for it.
+- **WebSocket upgrades reach the engine's objects with only the handler's own
+  query.** A run stream, tag stream or runner connection ignores `env`, `tag`
+  and `pool` in the client's query string, and the executor socket keeps only
+  its `ticket` and `pass`.
 - **Nothing is signed with the open-mode placeholder outside open mode.** A
   keyless production engine fails an app pass with a configuration error
   instead of signing it with the placeholder, and `POST /api/tokens` never

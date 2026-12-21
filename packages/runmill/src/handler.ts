@@ -70,16 +70,10 @@ import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
 import { SECURITY_HEADERS } from "./security-headers";
 import { isLoopbackHost, keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
-import { secretsEqual } from "./secret-compare";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
-import {
-  mintPublicToken,
-  parseScopeString,
-  signingSecret,
-  signingSecretOrFallback,
-  verifyPublicToken,
-} from "./public-tokens";
+import { mintPublicToken, parseScopeString, signingSecret, signingSecretOrFallback } from "./public-tokens";
+import { authenticate, authorizeRoute, matchRoute, roleMeets, type RouteId } from "./auth";
 import { batches, batchOutcomesRaw, startBatch } from "./batches";
 import { bulk, startBulk } from "./bulk";
 import { metrics } from "./metrics";
@@ -403,35 +397,16 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const ns = runmillNamespace(vars);
     if (!ns) return json({ error: missingNamespaceMessage() }, 500);
 
-    // The API key grants access to every route. Public JWTs grant one scope.
-    // WebSocket clients may pass a scoped JWT in the query string because
-    // browsers cannot set an Authorization header during the upgrade. The API
-    // key is never read from the query string: URLs reach logs, referrers, and
-    // copied links.
     const rawKey = vars.RUNMILL_API_KEY;
     const apiKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : undefined;
-    const authHeader = req.headers.get("Authorization");
-    const bearer = authHeader?.startsWith("Bearer ")
-      ? authHeader.slice("Bearer ".length)
-      : undefined;
     // Keyless non-production environments use open mode, on a loopback host
     // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
     const keyless = apiKey === undefined ? keylessAccess(vars, envInfo, url) : "locked";
     const openMode = keyless === "open";
-    const isAdmin =
-      openMode || (apiKey !== undefined && bearer !== undefined && (await secretsEqual(bearer, apiKey)));
     const jwtSecret = signingSecret(vars);
-    const presentedJwt = bearer ?? url.searchParams.get("token") ?? undefined;
-    const claims =
-      !isAdmin && presentedJwt !== undefined && jwtSecret !== undefined
-        ? await verifyPublicToken(presentedJwt, jwtSecret)
-        : undefined;
-    const allow = (scope: string): boolean =>
-      isAdmin || (claims !== undefined && claims.env === envInfo.name && claims.scope === scope);
 
     const rest = url.pathname.slice(basePath.length);
-    let m: RegExpExecArray | null;
 
     // Explain a production configuration with no usable credentials. If a
     // signing key exists, scoped JWT routes still work and admin routes return
@@ -482,11 +457,49 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       );
     }
 
+    // Every route declares what it needs (see `ROUTES`), and this is the one
+    // place that checks it. The API key is never read from the query string:
+    // URLs reach logs, referrers, and copied links. Pass routes and the
+    // executor socket carry a pass ticket, which the run object checks.
+    const matched = matchRoute(req.method, rest);
+    // An app names itself on every call, and the registry follows it: a
+    // deployment the engine has not seen has its manifest fetched before the
+    // call is answered. Only an admin may do this, on any `/api` call but a
+    // token mint, the pass routes included; a refused credential only means
+    // the app isn't noticed.
+    const identity: AppIdentity = {
+      app: req.headers.get(HEADERS.app) ?? undefined,
+      appUrl: req.headers.get(HEADERS.appUrl) ?? undefined,
+      deploymentId: req.headers.get(HEADERS.appDeployment) ?? undefined,
+      bypass: req.headers.get(HEADERS.appBypass) ?? undefined,
+    };
+    const notices = !!identity.appUrl && rest.startsWith("/api/") && matched?.route.id !== "POST /api/tokens";
+    const auth =
+      (matched !== undefined && "role" in matched.route.need) || notices
+        ? await authenticate({ req, url, envName: envInfo.name, open: openMode, apiKey, signingSecret: jwtSecret })
+        : undefined;
+    if (matched !== undefined) {
+      const refusal = authorizeRoute(matched.route.need, auth ?? {}, matched.m, url);
+      if (refusal) return refusal;
+    }
+    const principal = auth === undefined || auth.refused ? undefined : auth.principal;
+    const grant = auth === undefined || auth.refused ? undefined : auth.grant;
+    const isAdmin = principal !== undefined && roleMeets(principal.role, "admin");
+    if (isAdmin && notices) {
+      try {
+        await noticeApp(vars, identity);
+      } catch (err) {
+        console.warn("[runmill] app registration on request failed", err);
+      }
+    }
+    if (matched === undefined) return json({ error: "not found" }, 404);
+    const routeId: RouteId = matched.route.id;
+    const m = matched.m;
+
     // POST /api/tokens mints a scoped JWT for a browser. WebSocket clients
     // need a credential in the query string, and only a scoped token belongs
     // there.
-    if (rest === "/api/tokens" && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/tokens") {
       let body: { scope?: unknown; expiresIn?: unknown };
       try {
         body = JSON.parse(await req.text());
@@ -529,30 +542,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ token });
     }
 
-    // An app names itself on every call, and the registry follows it: a
-    // deployment the engine has not seen has its manifest fetched before the
-    // call is answered. Only a caller holding the API key may do this.
-    const identity: AppIdentity = {
-      app: req.headers.get(HEADERS.app) ?? undefined,
-      appUrl: req.headers.get(HEADERS.appUrl) ?? undefined,
-      deploymentId: req.headers.get(HEADERS.appDeployment) ?? undefined,
-      bypass: req.headers.get(HEADERS.appBypass) ?? undefined,
-    };
-    if (isAdmin && identity.appUrl && rest.startsWith("/api/")) {
-      try {
-        await noticeApp(vars, identity);
-      } catch (err) {
-        console.warn("[runmill] app registration on request failed", err);
-      }
-    }
     // A task the Worker registers, or one an app serves.
     const findTask = async (taskId: string) =>
       getRegisteredTask(taskId) ?? (await appTaskHandle(vars, taskId, isAdmin ? identity : {}));
 
     // POST /api/tasks/:id/trigger
-    if ((m = /^\/api\/tasks\/([^/]+)\/trigger$/.exec(rest)) && req.method === "POST") {
+    if (routeId === "POST /api/tasks/:id/trigger") {
       const taskId = decodeURIComponent(m[1]!);
-      if (!allow(`trigger:${taskId}`)) return json({ error: "unauthorized" }, 401);
       const task = await findTask(taskId);
       if (!task) return json({ error: `unknown task "${m[1]}"` }, 404);
       // Return 400 for malformed JSON instead of treating it as an empty payload.
@@ -637,10 +633,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         // callers receive the token minted by `trigger`.
         const followToken = isAdmin
           ? run.publicAccessToken
-          : claims !== undefined && jwtSecret !== undefined && !run.deduplicated
+          : grant !== undefined && jwtSecret !== undefined && !run.deduplicated
             ? await mintPublicToken(
                 { run: run.runId },
-                { secret: jwtSecret, env: envInfo.name, expiresAt: claims.exp }
+                { secret: jwtSecret, env: envInfo.name, expiresAt: grant.exp }
               )
             : undefined;
         return json({ runId: run.runId, deduplicated: run.deduplicated, token: followToken });
@@ -661,9 +657,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // many payloads. Every payload runs the task's schema, and a single bad
     // one rejects the whole call with its position, because a batch that
     // silently dropped members would be worse than one that never started.
-    if ((m = /^\/api\/tasks\/([^/]+)\/batch-trigger$/.exec(rest)) && req.method === "POST") {
+    if (routeId === "POST /api/tasks/:id/batch-trigger") {
       const taskId = decodeURIComponent(m[1]!);
-      if (!allow(`trigger:${taskId}`)) return json({ error: "unauthorized" }, 401);
       const task = await findTask(taskId);
       if (!task) return json({ error: `unknown task "${taskId}"` }, 404);
       // A disabled task refuses a batch for the same reason it refuses a single
@@ -738,13 +733,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // listed newest listed first (`IndexRow.listedAt`, when each first
     // entered the listing), and `since`/`until` bound that time. A cursor in
     // any other form is refused.
-    if (rest === "/api/runs" && req.method === "GET") {
-      const tagParam = url.searchParams.get("tag") ?? undefined;
-      // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
-      // queries require the API key.
-      const authorized =
-        isAdmin || (tagParam !== undefined && allow(`tag:${tagParam}`));
-      if (!authorized) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/runs") {
       // `root=1` is a flag: any other value leaves parentage unfiltered.
       const rootOnly = url.searchParams.get("root") === "1" ? true : undefined;
       // `drifted` is a flag the same way. It reads `1` from the dashboard and
@@ -828,27 +817,22 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/tags/:tag/stream returns a live run list over WebSocket.
-    if ((m = /^\/api\/tags\/([^/]+)\/stream$/.exec(rest)) && req.method === "GET") {
+    if (routeId === "GET /api/tags/:tag/stream") {
       const tag = decodeURIComponent(m[1]!);
-      if (!allow(`tag:${tag}`)) return json({ error: "unauthorized" }, 401);
       const stub = ns.get(ns.idFromName(tagDOName(envInfo.name, tag))) as unknown as RunStub;
       // Put tag identity on the upgrade URL so clients may subscribe before
       // any run has used the tag.
-      const target = new URL(req.url);
-      target.searchParams.set("env", envInfo.name);
-      target.searchParams.set("tag", tag);
-      return stub.fetch(new Request(target, req));
+      return stub.fetch(forwardedUpgrade(req, { env: envInfo.name, tag }));
     }
 
     // GET /api/runs/:id[?logs=1] and GET /api/runs/:id/stream
-    if ((m = /^\/api\/runs\/([^/]+)(\/stream)?$/.exec(rest)) && req.method === "GET") {
+    if (routeId === "GET /api/runs/:id" || routeId === "GET /api/runs/:id/stream") {
       const runId = decodeURIComponent(m[1]!);
-      if (!allow(`run:${runId}`)) return json({ error: "unauthorized" }, 401);
       if (!isRunId(runId)) return json({ error: "run not found" }, 404);
       const stub = ns.get(
         ns.idFromName(runDOName(envInfo.name, runId))
       ) as unknown as RunStub;
-      if (m[2]) return stub.fetch(req); // Forward the WebSocket upgrade.
+      if (m[2]) return stub.fetch(forwardedUpgrade(req, {})); // Forward the WebSocket upgrade.
       try {
         // peekState, not getState: a run polled before it starts (delayed or
         // queued) has no object yet, and getState's throw would be logged as
@@ -870,9 +854,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // GET /api/runs/:id/trace[?logs=<n>] returns the waterfall view: lifecycle
     // stamps, a flat span list, log lines, and child runs. A `run:<id>` token
     // reads its own run's trace, matching GET /api/runs/:id.
-    if ((m = /^\/api\/runs\/([^/]+)\/trace$/.exec(rest)) && req.method === "GET") {
+    if (routeId === "GET /api/runs/:id/trace") {
       const runId = decodeURIComponent(m[1]!);
-      if (!allow(`run:${runId}`)) return json({ error: "unauthorized" }, 401);
       if (!isRunId(runId)) return json({ error: `malformed run id "${runId}"` }, 400);
       // A missing or unparsable limit falls back to the engine's own cap.
       const limit = Number(url.searchParams.get("logs"));
@@ -885,8 +868,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // POST /api/runs/:id/cancel stops a queued, running, or waiting run.
-    if ((m = /^\/api\/runs\/([^/]+)\/cancel$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/runs/:id/cancel") {
       const runId = decodeURIComponent(m[1]!);
       if (!isRunId(runId)) return json({ canceled: false });
       const { canceled } = await runs.cancel(runId, { env: vars });
@@ -897,8 +879,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // reuses the stored payload. A body of { payload } or { payloadSuperjson }
     // replaces it, taking the same validation the trigger route applies, so a
     // schema task answers 400 with its issue list.
-    if ((m = /^\/api\/runs\/([^/]+)\/replay$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/runs/:id/replay") {
       const runId = decodeURIComponent(m[1]!);
       if (!isRunId(runId)) return json({ error: "run not found" }, 404);
       let body: { payload?: unknown; payloadSuperjson?: string };
@@ -934,8 +915,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // environment-wide view, so it takes the admin key rather than a
     // waitpoint-scoped public token, which is a credential for completing one
     // token and has no business enumerating the rest.
-    if (rest === "/api/waitpoints" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/waitpoints") {
       const limit = Number(url.searchParams.get("limit") ?? 100);
       return json({
         waitpoints: await waitpoints.list({
@@ -948,8 +928,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // GET /api/waitpoints/:id reads one token's directory row. A 404 means the
     // directory does not list the id, which is what a completed, timed out, or
     // never registered token looks like; completion by id still works.
-    if ((m = /^\/api\/waitpoints\/([^/]+)$/.exec(rest)) && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/waitpoints/:id") {
       const key = decodeURIComponent(m[1]!);
       const waitpoint = await waitpoints.get(key, { env: vars });
       if (!waitpoint) return json({ error: `unknown waitpoint "${key}"` }, 404);
@@ -961,9 +940,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // POST /api/waitpoints/:id/complete uses the body as the result payload.
     // A JWT from wait.createToken may complete only its own waitpoint.
     // An empty request body completes the waitpoint with {}.
-    if ((m = /^\/api\/waitpoints\/([^/]+)\/complete$/.exec(rest)) && req.method === "POST") {
+    if (routeId === "POST /api/waitpoints/:id/complete") {
       const key = decodeURIComponent(m[1]!);
-      if (!allow(`waitpoint:${key}`)) return json({ error: "unauthorized" }, 401);
       if (key.length > MAX_TOKEN_ID_LENGTH) {
         return json(
           { error: `invalid waitpoint token id of ${key.length} characters; expected at most ${MAX_TOKEN_ID_LENGTH}` },
@@ -997,8 +975,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Like the runs list and the metrics routes this is an environment-wide
     // view, so it takes the admin key rather than a resource-scoped public
     // token.
-    if (rest === "/api/batches" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/batches") {
       const limit = Number(url.searchParams.get("limit") ?? DEFAULT_BATCH_LIST_LIMIT);
       const rows = await batches.list({
         env: vars,
@@ -1010,8 +987,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // GET /api/batches/:id/outcomes?cursor=&limit= pages one batch's member
     // outcomes in ordinal order. A settled batch never changes, so a page read
     // once reads the same forever.
-    if ((m = /^\/api\/batches\/([^/]+)\/outcomes$/.exec(rest)) && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/batches/:id/outcomes") {
       const batchId = decodeURIComponent(m[1]!);
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const cursorParam = url.searchParams.get("cursor");
@@ -1039,8 +1015,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // waiting out the backoff, and a batch whose alarm was lost entirely (a
     // local `wrangler dev` restart does that to every persisted alarm) gets the
     // one touch it needs to arm a new one. Idempotent, so no confirmation.
-    if ((m = /^\/api\/batches\/([^/]+)\/kick$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/batches/:id/kick") {
       const batchId = decodeURIComponent(m[1]!);
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const progress = await batches.kick(batchId, { env: vars });
@@ -1063,8 +1038,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     //   never written or trimmed from the directory, or a failed read). Its
     //   headline is counted from the member index rows inside `since`, which
     //   defaults to 24 hours and is ignored for the other two.
-    if ((m = /^\/api\/batches\/([^/]+)$/.exec(rest)) && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/batches/:id") {
       const batchId = decodeURIComponent(m[1]!);
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const limit = Number(url.searchParams.get("limit") ?? 100);
@@ -1087,8 +1061,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // on the targets both happen on the action's own alarm, so a set of any
     // size costs one short request. Environment wide, so admin only, like the
     // cancel and replay routes it drives.
-    if (rest === "/api/bulk" && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/bulk") {
       let body: { kind?: unknown; name?: unknown; runIds?: unknown; filter?: unknown };
       try {
         const text = await req.text();
@@ -1144,8 +1117,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     // GET /api/bulk?limit= lists the environment's bulk actions, newest first,
     // from the directory hub. The listing never touches member data.
-    if (rest === "/api/bulk" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/bulk") {
       const limit = Number(url.searchParams.get("limit") ?? 100);
       const actions = await bulk.list({
         env: vars,
@@ -1164,8 +1136,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // is still correct and has nothing left to advance it. It reads as busy and
     // never moves. Like the batch and schedule kicks it is idempotent, so it
     // takes no confirmation and is safe against a healthy action.
-    if ((m = /^\/api\/bulk\/([^/]+)\/(confirm|abort|kick)$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/bulk/:id/confirm" || routeId === "POST /api/bulk/:id/abort|kick") {
       const bulkId = decodeURIComponent(m[1]!);
       if (!isBulkId(bulkId)) return json({ error: `malformed bulk id "${bulkId}"` }, 400);
       const record =
@@ -1182,8 +1153,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // page of its targets, each with its outcome and, for a replay, the run it
     // created. Counters come from the action's own object, so they are live
     // rather than as fresh as the last directory write.
-    if ((m = /^\/api\/bulk\/([^/]+)$/.exec(rest)) && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/bulk/:id") {
       const bulkId = decodeURIComponent(m[1]!);
       if (!isBulkId(bulkId)) return json({ error: `malformed bulk id "${bulkId}"` }, 400);
       const cursorParam = url.searchParams.get("cursor");
@@ -1203,8 +1173,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // POST /api/alerts/test sends a test alert from the dashboard.
-    if (rest === "/api/alerts/test" && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/alerts/test") {
       const body = (await req.json().catch(() => ({}))) as { channel?: string };
       if (typeof body.channel !== "string" || body.channel === "") {
         return json({ error: "body needs a channel name" }, 400);
@@ -1217,8 +1186,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/alerts/activity?limit= lists recent deliveries, newest first.
-    if (rest === "/api/alerts/activity" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/alerts/activity") {
       const activity = await alertHub(ns, envInfo.name).alertActivity({
         env: envInfo.name,
         limit: Number(url.searchParams.get("limit") ?? 100),
@@ -1227,16 +1195,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/alerts/groups lists open throttle, ack, and snooze groups.
-    if (rest === "/api/alerts/groups" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/alerts/groups") {
       const groups = await alertHub(ns, envInfo.name).listAlertGroups({ env: envInfo.name });
       return json({ groups });
     }
 
     // POST /api/alerts/groups/:key/ack and /snooze control one group. Group
     // keys contain colons, so they arrive URL-encoded in the path segment.
-    if ((m = /^\/api\/alerts\/groups\/([^/]+)\/(ack|snooze)$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/alerts/groups/:key/ack|snooze") {
       const key = decodeURIComponent(m[1]!);
       const hub = alertHub(ns, envInfo.name);
       if (m[2] === "ack") {
@@ -1272,15 +1238,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/alerts/channels lists channel names and types without secrets.
-    if (rest === "/api/alerts/channels" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/alerts/channels") {
       return json({ channels: sdkConfig().alertChannels });
     }
 
     // GET /api/tasks lists the deployed task registry: the tasks this Worker
     // registers and the tasks every registered app serves.
-    if (rest === "/api/tasks" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/tasks") {
       const tasks: Array<{ id: string; queue: string; kind: string; hasSchema: boolean; app?: string }> =
         allRegisteredTasks().map((handle) => ({
           id: handle.id,
@@ -1303,8 +1267,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // manifest, which is what `serve()` sends on start and what the route's
     // own PUT does; GET lists; DELETE forgets an app whose tasks then park as
     // pending-version until something serves them again.
-    if (rest === "/api/apps" && req.method === "PUT") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "PUT /api/apps") {
       let body: { manifest?: AppManifest; bypassSecret?: string };
       try {
         body = JSON.parse(await req.text());
@@ -1322,12 +1285,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json({ error: err instanceof Error ? err.message : String(err) }, 409);
       }
     }
-    if (rest === "/api/apps" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/apps") {
       return json({ apps: await listApps(vars) });
     }
-    if ((m = /^\/api\/apps\/([^/]+)$/.exec(rest)) && req.method === "DELETE") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "DELETE /api/apps/:name") {
       const removed = await removeApp(vars, decodeURIComponent(m[1]!));
       return json({ removed }, removed ? 200 : 404);
     }
@@ -1335,19 +1296,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Connected runners. A runner opens one control socket here, scoped to
     // its app, and the pool hands it passes. Each pass then runs over a
     // socket straight to the run object, opened with the pass's own ticket.
-    if (rest === "/api/connect" && req.method === "GET") {
+    if (routeId === "GET /api/connect") {
       const app = url.searchParams.get("app") ?? "";
-      if (!allow(`runner:${app}`)) return json({ error: "unauthorized" }, 401);
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected a websocket upgrade" }, 426);
       }
-      const target = new URL(req.url);
-      target.searchParams.set("env", envInfo.name);
-      target.searchParams.set("pool", "1");
       const stub = ns.get(ns.idFromName(poolDOName(envInfo.name))) as unknown as RunStub;
-      return stub.fetch(new Request(target, req));
+      return stub.fetch(forwardedUpgrade(req, { env: envInfo.name, pool: "1" }));
     }
-    if ((m = /^\/api\/runs\/([^/]+)\/execute$/.exec(rest)) && req.method === "GET") {
+    if (routeId === "GET /api/runs/:id/execute") {
       const runId = decodeURIComponent(m[1]!);
       if (!isRunId(runId)) return json({ error: "run not found" }, 404);
       if (!url.searchParams.get("ticket")) return json({ error: "missing pass ticket" }, 401);
@@ -1355,17 +1312,21 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json({ error: "expected a websocket upgrade" }, 426);
       }
       const stub = ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as RunStub;
-      return stub.fetch(req); // The run object checks the ticket.
+      // The ticket and pass are the client's own credential, which the run
+      // object checks.
+      const pass = url.searchParams.get("pass");
+      return stub.fetch(
+        forwardedUpgrade(req, { ticket: url.searchParams.get("ticket")!, ...(pass === null ? {} : { pass }) })
+      );
     }
-    if (rest === "/api/runners" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/runners") {
       return json({ runners: await listRunners(vars) });
     }
 
     // Pass routes: what an app pass needs an answer for, authenticated by
     // the per-pass ticket the engine issued. A ticket from a pass the engine
     // has replaced is refused with 409, which tells the app to stop.
-    if ((m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/(children|batches|starts)$/.exec(rest)) && req.method === "POST") {
+    if (routeId === "POST /api/runs/:id/passes/:n/children|batches|starts") {
       const runId = decodeURIComponent(m[1]!);
       const pass = Number(m[2]);
       const ticket = req.headers.get(HEADERS.ticket);
@@ -1427,7 +1388,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // A resident pass polling for a wait. The engine holds the call until the
     // token completes or the timeout passes, so the app neither spins nor
     // misses a completion by more than the time it takes to poll again.
-    if ((m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/wait\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+    if (routeId === "GET /api/runs/:id/passes/:n/wait/:key") {
       const runId = decodeURIComponent(m[1]!);
       const pass = Number(m[2]);
       const key = decodeURIComponent(m[3]!);
@@ -1455,10 +1416,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         throw err;
       }
     }
-    if (
-      (m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/batches\/([^/]+)\/outcomes$/.exec(rest)) &&
-      req.method === "GET"
-    ) {
+    if (routeId === "GET /api/runs/:id/passes/:n/batches/:id/outcomes") {
       const runId = decodeURIComponent(m[1]!);
       const pass = Number(m[2]);
       const batchId = decodeURIComponent(m[3]!);
@@ -1500,8 +1458,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // enumerate here; the dashboard reads it to label its environment switcher
     // without minting a throwaway token to read the `env` claim. Environment
     // wide, so it takes the admin key like the other environment wide reads.
-    if (rest === "/api/environment" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/environment") {
       // `storageFormat` is the storage format this engine migrates objects
       // to: an upgrade that raises it cannot be rolled back past, so a deploy
       // can be checked for it.
@@ -1518,8 +1475,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // hold a comma-separated list. One response reads one page of queue
     // shards; `next` in the body is the cursor for the rest. Environment
     // wide, so it takes the admin key.
-    if (rest === "/api/preflight" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/preflight") {
       const tasks = url.searchParams
         .getAll("task")
         .flatMap((value) => value.split(","))
@@ -1544,8 +1500,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/queues lists every known queue with its depth and limits.
-    if (rest === "/api/queues" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/queues") {
       return json({ queues: await queues.list({ env: vars }) });
     }
 
@@ -1553,8 +1508,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // per-task duration percentiles. Like the unfiltered run list and the
     // queue list it feeds, this is an environment-wide view, so it takes the
     // admin key rather than a resource-scoped public token.
-    if (rest === "/api/metrics/runs" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/metrics/runs") {
       const parsed = readRange(url);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
       return json({ metrics: await metrics.runs({ range: parsed.range, env: vars }) });
@@ -1562,16 +1516,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     // GET /api/metrics/queues?range=24h returns each queue's depth series with
     // its shards summed. Admin only, for the same reason.
-    if (rest === "/api/metrics/queues" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/metrics/queues") {
       const parsed = readRange(url);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
       return json({ metrics: await metrics.queues({ range: parsed.range, env: vars }) });
     }
 
     // POST /api/queues/:name/pause and /resume return the queue's fresh stats.
-    if ((m = /^\/api\/queues\/([^/]+)\/(pause|resume)$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/queues/:name/pause|resume") {
       const name = decodeURIComponent(m[1]!);
       const info =
         m[2] === "pause"
@@ -1588,8 +1540,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Object namespace with production and may name only its own. The body
     // must echo the name back, and a request aimed at production needs a
     // second acknowledgement.
-    if ((m = /^\/api\/environments\/([^/]+)\/destroy$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/environments/:name/destroy") {
       const name = decodeURIComponent(m[1]!);
       let body: { confirm?: unknown; since?: unknown; iKnowThisIsProduction?: unknown };
       try {
@@ -1646,8 +1597,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // the phase, the counts by kind, and a cursor while it is still running.
     // 404 means nobody ever asked to destroy this environment, which is a
     // different answer from a walk that found nothing.
-    if ((m = /^\/api\/environments\/([^/]+)\/destroy$/.exec(rest)) && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/environments/:name/destroy") {
       const name = decodeURIComponent(m[1]!);
       const destroy = await destroyEnvironmentStatus(name, { env: vars });
       if (destroy === undefined) {
@@ -1668,8 +1618,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // carries `removed`: the code-defined schedules a reconcile retired
     // because the deployed code no longer defines them, most recent first
     // (at most 100, which the alert hub remembers).
-    if (rest === "/api/schedules" && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/schedules") {
       const limitParam = url.searchParams.get("limit");
       const limit = limitParam === null ? 100 : Number(limitParam);
       if (!Number.isInteger(limit) || limit < 1 || limit > SCHEDULE_LIST_LIMIT_MAX) {
@@ -1746,8 +1695,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // One dynamic schedule: GET reads it with its payload, PUT creates or
     // updates it, DELETE deletes it, and POST .../pause and .../resume stop
     // and restart it. The path names the task and the schedule's `id`.
-    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume)$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/schedules/:task/:id/pause|resume") {
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const ref = { id, env: vars };
@@ -1756,16 +1704,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
       return json({ schedule: dynamicScheduleDetail(schedule) });
     }
-    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "GET") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "GET /api/schedules/:task/:id") {
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const schedule = await schedules.get(taskId, { id, env: vars });
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
       return json({ schedule: dynamicScheduleDetail(schedule) });
     }
-    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "DELETE") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "DELETE /api/schedules/:task/:id") {
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const deleted = await schedules.delete(taskId, { id, env: vars });
@@ -1776,11 +1722,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // the fields its body names and keeps the rest, where `null` clears
     // `externalId`, `timezone` and `concurrencyKey`, and answers 404 when
     // there is no such schedule.
-    if (
-      (m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) &&
-      (req.method === "PUT" || req.method === "PATCH")
-    ) {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "PUT|PATCH /api/schedules/:task/:id") {
       const patch = req.method === "PATCH";
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
@@ -1862,8 +1804,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // schedule whose next tick is still ahead re-arms without producing a run,
     // because the tick is what is due, not the button. Dynamic schedule keys
     // work here too, so the id is not checked against the static registry.
-    if ((m = /^\/api\/schedules\/([^/]+)\/kick$/.exec(rest)) && req.method === "POST") {
-      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+    if (routeId === "POST /api/schedules/:id/kick") {
       const id = decodeURIComponent(m[1]!);
       const stub = ns.get(ns.idFromName(scheduleDOName(envInfo.name, id))) as unknown as {
         kickSchedule(): Promise<{
@@ -1887,7 +1828,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // Everything else under the mount is the dashboard SPA (GET only).
-    if (opts.dashboard !== false && req.method === "GET") {
+    if (routeId === "GET {mount}/*" && opts.dashboard !== false) {
       const page = serveDashboard(rest, basePath, url.searchParams.get("v"));
       if (page) return page;
     }
@@ -1942,6 +1883,24 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const res = await answer(req, env);
     return res && withSecurityHeaders(res);
   };
+}
+
+/**
+ * The request the handler forwards to an object for a WebSocket upgrade. It
+ * is built anew rather than passed on: its URL carries only `params`, the
+ * query the handler itself sets, and its only header is the client's
+ * `Upgrade`. The objects read their identity (`env`, `tag`, `pool`) from the
+ * query, and will trust headers the handler sets; a client's copies of either
+ * must not reach them.
+ */
+export function forwardedUpgrade(req: Request, params: Record<string, string>): Request {
+  const target = new URL(req.url);
+  target.search = "";
+  for (const [name, value] of Object.entries(params)) target.searchParams.set(name, value);
+  const headers = new Headers();
+  const upgrade = req.headers.get("Upgrade");
+  if (upgrade !== null) headers.set("Upgrade", upgrade);
+  return new Request(target, { method: req.method, headers });
 }
 
 function withSecurityHeaders(res: Response): Response {

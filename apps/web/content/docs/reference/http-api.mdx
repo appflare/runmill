@@ -36,11 +36,18 @@ Runmill accepts an admin API key or a scoped public token. The handler checks
 these locations in order:
 
 1. `Authorization: Bearer <credential>` header, which carries the admin API key
-   or a scoped public token.
+   or a scoped public token. The scheme matches in any case (`bearer` works).
+   The header alone decides the request: a credential the handler doesn't
+   accept returns `401`, even when `?token=` holds a valid token.
 2. The `?token=<jwt>` query parameter, read as a scoped public token only.
    Browser WebSocket constructors cannot set upgrade headers, so subscriptions
    use this form. The admin API key presented here returns `401`: query strings
    reach logs, referrers, and copied links.
+
+An `Authorization` header that is empty, that is sent twice, or that holds a
+credential with no scheme (`Authorization: <key>`) returns `401`. A header
+with another scheme, such as `Basic`, is left alone, so the routes still read
+`?token=`.
 
 ### Admin API key
 
@@ -105,8 +112,10 @@ Each public token has these claims:
 | `iat` | number | Issue time as an RFC 7519 NumericDate in epoch seconds |
 | `exp` | number | Expiry in epoch seconds. The default lifetime is 15 minutes. |
 
-Runmill verifies the signature, expiry, and `env` claim. A malformed, tampered,
-expired, or wrong-environment token returns `401`. A valid token grants only
+Runmill verifies the signature, expiry, and `env` claim. A token is taken as
+one of Runmill's only in the form Runmill mints: three dot-separated parts,
+Runmill's own HS256 header, and a `scope` and `env` claim. A malformed,
+tampered, expired, or wrong-environment token returns `401`. A valid token grants only
 its scoped resource:
 
 | Scope | Grants |

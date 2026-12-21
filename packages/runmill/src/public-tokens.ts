@@ -165,27 +165,63 @@ export async function publicToken(
   });
 }
 
-/** Verify the signature and expiry. Returns `undefined` for invalid tokens. */
+/** The scope prefixes a public token may carry. */
+const SCOPE_PREFIXES = new Set(["run", "tag", "trigger", "waitpoint", "runner"]);
+
+/**
+ * Whether `token` has the shape of a Runmill public token, without checking
+ * its signature: exactly three dot-separated parts, Runmill's own fixed
+ * HS256 header, and claims with a `scope` of a known prefix, an `env` and an
+ * `exp`. Another issuer's HS256 token, which lacks those claims or carries
+ * another header, is not one, and neither is a token with a fourth part.
+ */
+function readPublicToken(token: string): { signed: string; sig: string; claims: PublicClaims } | undefined {
+  const parts = token.split(".");
+  if (parts.length !== 3) return undefined;
+  const [header, body, sig] = parts as [string, string, string];
+  if (header !== JWT_HEADER || body === "" || sig === "") return undefined;
+  let claims: unknown;
+  try {
+    claims = JSON.parse(new TextDecoder().decode(b64urlDecode(body)));
+  } catch {
+    return undefined;
+  }
+  if (typeof claims !== "object" || claims === null) return undefined;
+  const { scope, env, exp } = claims as Record<string, unknown>;
+  if (typeof scope !== "string" || typeof env !== "string" || typeof exp !== "number") return undefined;
+  const sep = scope.indexOf(":");
+  if (sep <= 0 || !SCOPE_PREFIXES.has(scope.slice(0, sep))) return undefined;
+  return { signed: `${header}.${body}`, sig, claims: claims as PublicClaims };
+}
+
+/** Whether `token` has the shape of a Runmill public token; see {@link verifyPublicToken}. */
+export function isPublicTokenShaped(token: string): boolean {
+  return readPublicToken(token) !== undefined;
+}
+
+/**
+ * Verify a Runmill public token's shape, signature and expiry. Returns
+ * `undefined` for an invalid token, including one that is not of Runmill's
+ * shape (see {@link isPublicTokenShaped}).
+ */
 export async function verifyPublicToken(
   token: string,
   secret: string
 ): Promise<PublicClaims | undefined> {
+  const read = readPublicToken(token);
+  if (read === undefined) return undefined;
   try {
-    const [header, body, sig] = token.split(".");
-    if (!header || !body || !sig) return undefined;
     const key = await hmacKey(secret);
     const ok = await crypto.subtle.verify(
       "HMAC",
       key,
-      b64urlDecode(sig) as unknown as ArrayBuffer,
-      encoder.encode(`${header}.${body}`)
+      b64urlDecode(read.sig) as unknown as ArrayBuffer,
+      encoder.encode(read.signed)
     );
     if (!ok) return undefined;
-    const claims = JSON.parse(new TextDecoder().decode(b64urlDecode(body))) as PublicClaims;
-    if (typeof claims.scope !== "string" || typeof claims.env !== "string") return undefined;
-    if (typeof claims.exp !== "number" || claims.exp <= Date.now() / 1000) return undefined;
-    return claims;
   } catch {
     return undefined;
   }
+  if (read.claims.exp <= Date.now() / 1000) return undefined;
+  return read.claims;
 }
