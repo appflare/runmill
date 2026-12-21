@@ -3,9 +3,19 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
-## Unreleased
+## 0.1.0-alpha.3
+
+A fourth preview under the `next` tag.
 
 ### Upgrading
+
+- **`Authorization` is read strictly.** An `Authorization` value that is
+  empty, sent twice, or a credential with no scheme (`Authorization: <key>`)
+  now returns `401`, even beside a valid `?token=`. Send `Authorization:
+  Bearer <key>`. See HTTP API.
+- **`runmill/alchemy` gives task bodies the Worker's environment.** If you
+  built `WorkerEnvironment` from `Runmill.Bindings` yourself to make secrets
+  and variables resolve inside runs, you can remove it. See Alchemy.
 
 - **A keyless environment answers on a loopback host only.** Open mode (no
   `RUNMILL_API_KEY`, not production) used to answer on any host unless
