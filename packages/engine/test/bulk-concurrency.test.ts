@@ -165,11 +165,17 @@ async function faultOnce(ns: DurableObjectNamespace, bulkId: BulkId, prefix: str
   });
 }
 
-/** Milliseconds until the action's alarm, or -1 when none is set. */
+/**
+ * Milliseconds until the action's alarm, or -1 when none is set, measured in
+ * the object as it reads the alarm: the reply can take long enough on a
+ * loaded machine for an alarm due soon to be due by the time it lands.
+ */
 async function alarmIn(ns: DurableObjectNamespace, bulkId: BulkId): Promise<number> {
   const object = ns.get(ns.idFromName(bulkDOName(testEnv, bulkId)));
-  const at = await runInDurableObject(object, (_instance, state) => state.storage.getAlarm());
-  return at === null ? -1 : at - Date.now();
+  return runInDurableObject(object, async (_instance, state) => {
+    const at = await state.storage.getAlarm();
+    return at === null ? -1 : at - Date.now();
+  });
 }
 
 /** Runs of `simple` this test's environment has listed. */
@@ -296,7 +302,10 @@ describe("bulk targets acted on at once", () => {
     // Two or three ticks at most in two and a half seconds, four targets each,
     // three attempts a target.
     expect(chaosMethodCounts(testEnv)["run.cancel"]).toBeLessThanOrEqual(36);
-    expect(await alarmIn(wide, bulkId)).toBeGreaterThan(0);
+    // The action waits on its alarm. A tick spends that alarm and sets the
+    // next when it has tried its targets, so a read while one runs finds
+    // none (issue #24): the read waits for the tick to finish.
+    expect(await waitFor(() => alarmIn(wide, bulkId), (ms) => ms > 0, 5_000)).toBeGreaterThan(0);
     // An abort finishes the action, which then waits on nothing.
     await bulkOf(wide, bulkId).abortBulk({ env: testEnv, bulkId });
     const aborted = await driven(wide, bulkId);
