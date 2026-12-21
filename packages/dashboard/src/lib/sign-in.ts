@@ -120,7 +120,11 @@ export async function sessionConfirmed(deps: Pick<SignInDeps, "fetch" | "base">,
   }
 }
 
-/** Post a sign-in link's `rml_` value for a session cookie. A key an earlier dashboard stored is then deleted. */
+/**
+ * Post a sign-in link's `rml_` value for a session cookie. A key an earlier
+ * dashboard stored is deleted only once `sessionConfirmed` says this browser
+ * holds the session; otherwise it stays for `migrateStoredKey` to settle.
+ */
 export async function exchangeLink(deps: SignInDeps, link: string): Promise<Extract<BootOutcome, { kind: "link" }>> {
   let res: Response;
   try {
@@ -129,8 +133,15 @@ export async function exchangeLink(deps: SignInDeps, link: string): Promise<Extr
     return { kind: "link", ok: false, error: "could not reach the server to use the sign-in link" };
   }
   if (res.ok) {
-    forgetStoredKey(deps.stores);
-    return { kind: "link", ok: true };
+    if (await sessionConfirmed(deps, res)) {
+      forgetStoredKey(deps.stores);
+      return { kind: "link", ok: true };
+    }
+    return {
+      kind: "link",
+      ok: false,
+      error: "the sign-in link was accepted, but this browser did not keep the session cookie",
+    };
   }
   const body = (await res.json().catch(() => ({}))) as { error?: string };
   return { kind: "link", ok: false, error: body.error ?? `the sign-in link was refused (${res.status})` };

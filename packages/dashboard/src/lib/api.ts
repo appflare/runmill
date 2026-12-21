@@ -515,11 +515,13 @@ export function authBoot(): Promise<BootOutcome> {
     pendingLink = undefined;
     if (link !== undefined) {
       const outcome = await exchangeLink(deps, link);
-      if (!outcome.ok) {
-        authState = { ...authState, notice: outcome.error, version: authState.version + 1 };
-        emitAuth();
-      }
-      return outcome;
+      if (outcome.ok) return outcome;
+      authState = { ...authState, notice: outcome.error, version: authState.version + 1 };
+      emitAuth();
+      // A key an earlier dashboard stored may still sign this page in.
+      const fallback = await migrateStoredKey({ ...deps, insecureOrigin: insecureOrigin() });
+      if (fallback.kind === "kept") fallbackKey = fallback.key;
+      return fallback.kind === "none" ? outcome : fallback;
     }
     const outcome = await migrateStoredKey({ ...deps, insecureOrigin: insecureOrigin() });
     if (outcome.kind === "kept") fallbackKey = outcome.key;

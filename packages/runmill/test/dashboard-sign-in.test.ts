@@ -204,4 +204,19 @@ describe("a sign-in link", () => {
     expect(again.ok).toBe(false);
     expect(again).toMatchObject({ error: expect.stringContaining("runmill login") });
   });
+
+  it("keeps a stored key when the browser did not keep the session cookie", async () => {
+    const { deps } = viaHandler({ keepCookies: false });
+    const minted = await deps.fetch(`${BASE}/api/auth/login`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ want: ["link"] }),
+    });
+    const { link } = (await minted.json()) as { link: string };
+    const secret = linkInLocation(new URL(link), "/admin/runmill")!;
+    const local = store({ [STORED_KEY]: "an-old-key" });
+    const outcome = await exchangeLink({ ...deps, stores: [local] }, secret);
+    expect(outcome).toMatchObject({ kind: "link", ok: false, error: expect.stringContaining("did not keep") });
+    expect(local.items.get(STORED_KEY)).toBe("an-old-key");
+  });
 });
