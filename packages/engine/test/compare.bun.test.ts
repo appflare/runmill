@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { harnessDiff, harnessNotice } from "./compare-tree";
 import { backlogFloor, backlogOf, type SimResult, type Summary } from "./sim/profile";
-import { compareResults, formatComparison, LIMITS_BANNER, medianRun } from "./sim/report";
+import { compareResults, formatComparison, formatResult, harnessWarnings, LIMITS_BANNER, medianRun } from "./sim/report";
 import { compareLedgerRuns, formatComparison as formatLedgerComparison, PRICES, type Ledger, type ScenarioCost } from "./ledger/report";
 
 describe("harness differs from base", () => {
@@ -221,6 +221,72 @@ describe("a sim scenario run several times a side", () => {
   test("the median run by drain time is what a side's section shows", () => {
     expect(medianRun([run(7.5), run(2.9), run(3)]).drainSeconds).toBe(3);
     expect(medianRun([run(2.9), run(7.5)]).drainSeconds).toBe(2.9);
+  });
+});
+
+describe("the sim harness's own warnings", () => {
+  const woken = (reawakened: number, by: Record<string, number>, evicted = 8000, over: Partial<SimResult> = {}): SimResult => ({
+    ...result("flat"),
+    evicted,
+    reawakened,
+    reawakenedBy: by,
+    ...over,
+  });
+  const names = (cs: ReturnType<typeof harnessWarnings>) => cs.map((c) => c.name);
+
+  test("none for a run with few runs woken after eviction, all by a re-dispatch", () => {
+    expect(harnessWarnings(woken(55, { start: 50, checkDispatch: 5 }), "flat")).toEqual([]);
+  });
+
+  test("more than 1% of evicted runs woken warns, and says by what", () => {
+    const [w, ...rest] = harnessWarnings(woken(120, { start: 120 }), "flat");
+    expect(rest).toEqual([]);
+    expect(w?.verdict).toBe("warn");
+    expect(w?.name).toBe("no run woken after eviction");
+    expect(w?.candidate).toBe("120 of 8000 evicted (start 120)");
+  });
+
+  test("a single run woken by anything but start or checkDispatch warns", () => {
+    const cs = harnessWarnings(woken(3, { start: 2, getState: 1 }), "flat", "candidate");
+    expect(names(cs)).toEqual(["candidate: runs woken after eviction only by a re-dispatch"]);
+    expect(cs[0]!.candidate).toBe("getState 1");
+  });
+
+  test("the candidate's share well above base's warns, under 1% or not; noise like base's own does not", () => {
+    const base = woken(5, { start: 5 }, 12000);
+    // 0.04% against 0.7%: more than twice, and 0.66 points above.
+    expect(names(harnessWarnings(woken(56, { start: 56 }), "shard8", "candidate", base))).toEqual(["candidate: runs woken after eviction near base's"]);
+    // `flat`'s own range on one tree, 0.3% against 0.7%: twice, but under half a point.
+    expect(harnessWarnings(woken(55, { start: 55 }), "flat", "candidate", woken(24, { start: 24 }))).toEqual([]);
+    // Without base, only the absolute limit applies.
+    expect(harnessWarnings(woken(56, { start: 56 }), "shard8", "candidate")).toEqual([]);
+  });
+
+  test("a compare holds the candidate's woken share to base's, never base's to the candidate's", () => {
+    const b = woken(5, { start: 5 }, 12000);
+    const c = woken(56, { start: 56 });
+    expect(compareResults([b], [c]).checks.map((x) => x.name)).toContain("candidate: runs woken after eviction near base's");
+    expect(compareResults([c], [b]).checks.map((x) => x.name)).not.toContain("base: runs woken after eviction near base's");
+  });
+
+  test("live run objects near local SQLite's limit warn", () => {
+    expect(names(harnessWarnings({ ...result("flat"), liveRunsPeak: 2500 }, "flat"))).toEqual(["live run objects under 2400"]);
+  });
+
+  test("the report prints what woke the runs", () => {
+    expect(formatResult(woken(7, { start: 6, checkDispatch: 1 }))).toContain("| 900 / 8000 / 7 (start 6, checkDispatch 1) |");
+  });
+});
+
+describe("accept latency", () => {
+  test("is not judged, and never passes 0 against 0, when a side has no sample", () => {
+    const none = { ...result("shard8"), accept: { n: 0, p50: 0, p90: 0, p99: 0, max: 0, mean: 0 } };
+    const checks = compareResults([none], [none]).checks.filter((x) => x.name.startsWith("accept "));
+    expect(checks.map((x) => [x.name, x.verdict, x.candidate])).toEqual([
+      ["accept p50", "warn", "not measured"],
+      ["accept p99", "warn", "not measured"],
+    ]);
+    expect(formatResult(none)).toContain("| accept p50 / p99 | not measured |");
   });
 });
 

@@ -49,6 +49,14 @@ declare module "cloudflare:test" {
 /** Runs a bulk trigger enqueues on one shard at once. */
 const BULK_CHUNK = 100;
 
+/**
+ * Failed triggers (a bulk chunk counts once) after which the harness stops
+ * offering runs. A candidate that rejects every enqueue answers at once, so
+ * the backlog loop would otherwise send hundreds of thousands in a window.
+ * One failure already fails the scenario (`drained`).
+ */
+const MAX_FAILED_TRIGGERS = 100;
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function summary(xs: number[]): Summary {
@@ -149,10 +157,10 @@ it("simulates sustained load", async () => {
   const live = new Set<string>();
   /** Run objects whose run completed, awaiting eviction. */
   const settling = new Set<string>();
-  const evictedObjs = new Set<string>();
+  /** Run objects sent `__simEvict` that have not answered yet. */
+  const evicting = new Set<string>();
   let liveRunsPeak = 0;
   const liveBySecond: number[] = [];
-  let evicted = 0;
   let reawakened = 0;
   const reawakenedBy: Record<string, number> = {};
   let seenEvents = 0;
@@ -174,14 +182,25 @@ it("simulates sustained load", async () => {
     if (runOf(obj) !== undefined && at > (lastBusy.get(obj) ?? 0)) lastBusy.set(obj, at);
   };
   // `SETTLED_IDLE_MS`: a run object whose run completed and that has been
-  // idle since is reset, so workerd closes its database.
+  // idle since is reset, so workerd closes its database. Never one serving a
+  // request: one still awaiting a reply would lose what it holds in memory.
+  // The object checks again itself, as a request may have begun since: it
+  // answers false when busy, and is tried again on a later pass. Reset, it
+  // notes the reset in the meter (`simEvicted`) and the call rejects.
   const evict = (obj: string) => {
-    settling.delete(obj);
-    live.delete(obj);
-    evictedObjs.add(obj);
-    evicted++;
-    const stub = ns.get(ns.idFromString(obj)) as unknown as { __simEvict(): Promise<void> };
-    void stub.__simEvict().catch(() => undefined);
+    evicting.add(obj);
+    const stub = ns.get(ns.idFromString(obj)) as unknown as { __simEvict(): Promise<false> };
+    void stub.__simEvict().then(
+      () => void evicting.delete(obj),
+      () => {
+        evicting.delete(obj);
+        // Unless a request has already woken it again (see `scan`).
+        if (meter.simEvicted.has(obj)) {
+          settling.delete(obj);
+          live.delete(obj);
+        }
+      }
+    );
   };
   /**
    * Read what the meter recorded since the last call. A statement's cursor
@@ -206,7 +225,9 @@ it("simulates sustained load", async () => {
       const en = entries[seenEntries]!;
       if (runOf(en.obj) === undefined) continue;
       busy(en.obj, en.at);
-      if (evictedObjs.delete(en.obj)) {
+      const evictedAt = meter.simEvicted.get(en.obj);
+      if (evictedAt !== undefined && en.seq > evictedAt) {
+        meter.simEvicted.delete(en.obj);
         reawakened++;
         reawakenedBy[en.method] = (reawakenedBy[en.method] ?? 0) + 1;
         // Woken again: it is evicted again once idle.
@@ -238,12 +259,17 @@ it("simulates sustained load", async () => {
     if (now - lastEvictionPass >= 100) {
       lastEvictionPass = now;
       for (const obj of settling) {
-        if ((lastBusy.get(obj) ?? 0) <= now - SETTLED_IDLE_MS) evict(obj);
+        if (!evicting.has(obj) && (lastBusy.get(obj) ?? 0) <= now - SETTLED_IDLE_MS && !meter.inFlight.has(obj)) evict(obj);
       }
     }
   };
 
-  /** Enqueue `ids` on `shard` in one `enqueueMany`, as a bulk trigger does. */
+  /**
+   * Enqueue `ids` on `shard` in one `enqueueMany`, as a bulk trigger does. In
+   * a scenario topped up in bulk (`SimLoad.bulk`), each chunk's answer is
+   * timed as one accept; elsewhere only the preload is bulk, and accepts are
+   * the single triggers'.
+   */
   const enqueueBulk = async (shard: number, ids: string[]): Promise<void> => {
     const sent = Date.now();
     for (const id of ids) sentAt.set(id, sent);
@@ -257,6 +283,7 @@ it("simulates sustained load", async () => {
       await workerHalf();
       const now = Date.now();
       for (const id of ids) acceptedAt.set(id, now);
+      if (sc.load.bulk) acceptMs.push(now - sent);
     } catch (err) {
       for (const id of ids) sentAt.delete(id);
       fail(err);
@@ -313,6 +340,10 @@ it("simulates sustained load", async () => {
   const until = t0 + sc.load.seconds * 1000;
   while (Date.now() < until) {
     scan(20);
+    if (failed >= MAX_FAILED_TRIGGERS) {
+      failures.push(`stopped offering runs after ${failed} failed triggers, ${Math.round((Date.now() - t0) / 100) / 10} s in`);
+      break;
+    }
     let short = sc.load.pending - (sentAt.size - firstStart.size);
     if (sc.load.bulk) {
       // Topped up a full chunk at a time, on each shard in turn.
@@ -432,7 +463,7 @@ it("simulates sustained load", async () => {
     loadSeconds: Math.round((loadEnd - t0) / 100) / 10,
     offeredRate: Math.round(offered / Math.max(0.001, (loadEnd - t0) / 1000)),
     liveRunsPeak,
-    evicted,
+    evicted: meter.simEvictions,
     reawakened,
     reawakenedBy,
     peakPending: Math.max(0, ...timeline.map((s) => s.pending)),

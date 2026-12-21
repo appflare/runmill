@@ -225,6 +225,16 @@ class Meter {
   currentEntry = new Map<string, EntryContext>();
   /** Objects that have already paid their cold-start boot in this measurement. */
   booted = new Set<string>();
+  /**
+   * Entries each object is serving now, by id: begun and not yet answered,
+   * counted or not. The load simulation never evicts an object with one
+   * open (`__simEvict`), which would drop work it holds only in memory.
+   */
+  inFlight = new Map<string, number>();
+  /** Objects `__simEvict` reset, by id, to the event sequence number at the reset: an entry with a later `seq` woke the object again. */
+  simEvicted = new Map<string, number>();
+  /** Resets `__simEvict` made since the last `reset()`. */
+  simEvictions = 0;
 
   record(e: Omit<MeterEvent, "seq" | "at">): MeterEvent {
     const full = { ...e, seq: ++this.#seq, at: Date.now() };
@@ -274,6 +284,15 @@ class Meter {
     this.logicalAlarm.clear();
     this.currentEntry.clear();
     this.booted.clear();
+    this.inFlight.clear();
+    this.simEvicted.clear();
+    this.simEvictions = 0;
+  }
+
+  /** Note that `__simEvict` is resetting `obj` now. */
+  noteSimEvicted(obj: string): void {
+    this.simEvicted.set(obj, ++this.#seq);
+    this.simEvictions++;
   }
 
   /** The object's identity: its stored one, or else the one its name gives. */
@@ -528,12 +547,17 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
      * load simulation, which evicts settled run objects to stay under local
      * SQLite's limit on open databases (`SETTLED_IDLE_MS` in
      * `test/sim/profile.ts`). The call itself rejects, since the object it
-     * runs in is reset.
+     * runs in is reset. An object serving a request (`meter.inFlight`) is
+     * left alone, and the call answers false.
      */
-    async __simEvict(): Promise<void> {
+    async __simEvict(): Promise<false> {
       const ctx = (this as unknown as { ctx: DurableObjectState }).ctx;
-      meter.currentEntry.delete(ctx.id.toString());
+      const obj = ctx.id.toString();
+      if ((meter.inFlight.get(obj) ?? 0) > 0) return false;
+      meter.noteSimEvicted(obj);
+      meter.currentEntry.delete(obj);
       ctx.abort("evicted by the load simulation");
+      return false; // Not reached: abort throws.
     }
 
     /** The CREATE statements this object's schema holds now, in creation order. */
@@ -600,10 +624,22 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
           const gate = meter.flushGate(obj, store);
           return gate ? gate.then(() => result) : result;
         };
-        if (needBoot) {
-          return new Promise<void>((r) => setTimeout(r, bootMs)).then(invoke);
+        meter.inFlight.set(obj, (meter.inFlight.get(obj) ?? 0) + 1);
+        const settled = () => {
+          const n = (meter.inFlight.get(obj) ?? 1) - 1;
+          if (n > 0) meter.inFlight.set(obj, n);
+          else meter.inFlight.delete(obj);
+        };
+        let out: unknown;
+        try {
+          out = needBoot ? new Promise<void>((r) => setTimeout(r, bootMs)).then(invoke) : invoke();
+        } catch (err) {
+          settled();
+          throw err;
         }
-        return invoke();
+        if (out instanceof Promise) return out.finally(settled);
+        settled();
+        return out;
       },
     });
   }
