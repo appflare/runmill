@@ -130,7 +130,7 @@ function hostsRunmill(row) {
 }
 
 /** Whether `url` is on this machine. The CLI sends the API key to it. */
-function isLoopbackUrl(url) {
+export function isLoopbackUrl(url) {
   try {
     const host = new URL(url).hostname;
     return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);

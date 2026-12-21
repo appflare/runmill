@@ -1,5 +1,6 @@
 /** Settings registered by `createRunmill`. */
 import type { IndexConfig, QueueConfig } from "@runmill/engine";
+import type { AuthOptions } from "./sessions";
 
 export interface AlertChannelInfo {
   name: string;
@@ -49,6 +50,8 @@ export interface SdkConfig {
    * the default. `reconcileSchedules` reads the Worker's version from it.
    */
   versionBinding?: string;
+  /** Session and cross-site settings; a handler's own `auth` wins field by field. */
+  auth?: AuthOptions;
 }
 
 /** Default floor on a dynamic schedule's interval: one minute. */

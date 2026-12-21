@@ -32,7 +32,19 @@ export const HEADERS = {
   appDeployment: "x-runmill-app-deployment",
   appBypass: "x-runmill-app-bypass",
   sdk: "x-runmill-sdk",
+  /**
+   * On a live-tail upgrade the handler forwards: the epoch ms at which the
+   * socket must authenticate again. Set by the handler only, never passed
+   * through from a client.
+   */
+  until: "x-runmill-until",
 } as const;
+
+/**
+ * The close code of a live-tail socket whose deadline (`HEADERS.until`) has
+ * passed. A client reconnects, which authenticates again.
+ */
+export const SOCKET_REAUTH_CODE = 4001;
 
 /** Vercel's deployment protection bypass header. */
 export const VERCEL_BYPASS_HEADER = "x-vercel-protection-bypass";

@@ -344,9 +344,11 @@ export {
   appsDOName,
   poolDOName,
   queueDirDOName,
+  authDOName,
   type DORole,
   type ParsedDOName,
 } from "./do/naming";
+export { AUTH_PRUNE_MS, AUTH_TOUCH_MS, SOCKET_REAUTH_MS, type AuthRecord, type AuthRowInput, type AuthRowKind } from "./auth";
 export {
   DESTROY_DEFAULT_WINDOW,
   DESTROY_FAIL_ATTEMPTS,
@@ -441,6 +443,7 @@ export {
 export {
   PROTOCOL_VERSION,
   HEADERS,
+  SOCKET_REAUTH_CODE,
   VERCEL_BYPASS_HEADER,
   FRAME_CONTENT_TYPE,
   SIGNATURE_TOLERANCE_MS,

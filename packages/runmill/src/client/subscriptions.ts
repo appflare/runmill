@@ -84,6 +84,21 @@ function wsUrl(base: string, path: string, token?: string): string {
     : `${joined}${joined.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
 }
 
+/**
+ * The close code of a live tail whose deadline passed: a socket opened with a
+ * session must authenticate again within 15 minutes. Reconnecting does that.
+ * A socket opened with a public token has no deadline and never sees it.
+ */
+export const REAUTH_CLOSE_CODE = 4001;
+
+/** A subscription's socket was closed by the server with `code`. */
+export class SubscriptionClosedError extends Error {
+  override readonly name = "SubscriptionClosedError";
+  constructor(readonly code: number) {
+    super(code === REAUTH_CLOSE_CODE ? "the live tail must authenticate again" : `the live tail closed (${code})`);
+  }
+}
+
 export interface SubscriptionOptions {
   baseUrl: string;
   accessToken?: string;
@@ -185,6 +200,11 @@ abstract class Subscription<State> {
         }
       });
       ws.addEventListener("error", () => this.fail(new Error("websocket error")));
+      // Only a deadline's close is reported: a client reconnects on it.
+      ws.addEventListener("close", (evt) => {
+        const code = (evt as CloseEvent).code;
+        if (!this.#closed && code === REAUTH_CLOSE_CODE) this.fail(new SubscriptionClosedError(code));
+      });
     } catch (err) {
       this.fail(err instanceof Error ? err : new Error(String(err)));
     }

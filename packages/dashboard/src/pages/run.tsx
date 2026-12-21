@@ -40,7 +40,13 @@ import {
 } from "react";
 import type { CodeVersion, RunCodeVersions, RunDriftRecord } from "@runmill/engine";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { isRunId, RunSubscription, type RunSubscriptionState } from "runmill/client";
+import {
+  isRunId,
+  REAUTH_CLOSE_CODE,
+  RunSubscription,
+  SubscriptionClosedError,
+  type RunSubscriptionState,
+} from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { JsonEditor } from "@/components/shared/json-editor";
@@ -77,6 +83,7 @@ import {
   decodeSuperjson,
   issuePath,
   scopedToken,
+  usingFallbackKey,
   type LogLine,
   type PayloadIssue,
   type RunAttemptRecord,
@@ -389,17 +396,20 @@ export function RunPage() {
 
   const [sub, setSub] = useState<RunSubscription | null>(null);
   const [tokenAttempt, setTokenAttempt] = useState(0);
+  // Bumped when the server closes the socket at its deadline, which reconnects.
+  const [reauths, setReauths] = useState(0);
   // Create the subscription inside the effect so StrictMode cleanup can close it.
   useEffect(() => {
     if (runId === undefined) return;
     let cancelled = false;
     let opened: RunSubscription | undefined;
     void (async () => {
-      // The upgrade carries its credential in the query string, so the live
-      // tail uses a run-scoped token instead of the stored key.
-      const token = await scopedToken(`run:${runId}`, { refresh: tokenAttempt > 0 }).catch(
-        () => undefined
-      );
+      // The upgrade carries the session cookie, like any same-origin request.
+      // A page still on a stored key it could not exchange mints a
+      // run-scoped token instead, since a key does not belong in a URL.
+      const token = usingFallbackKey()
+        ? await scopedToken(`run:${runId}`, { refresh: tokenAttempt > 0 }).catch(() => undefined)
+        : undefined;
       if (cancelled) return;
       opened = new RunSubscription(runId, { baseUrl: baseUrl(), accessToken: token });
       setSub(opened);
@@ -409,18 +419,22 @@ export function RunPage() {
       opened?.close();
       setSub((cur) => (cur === opened ? null : cur));
     };
-    // A newly entered API key mints a new token and reconnects.
-  }, [runId, tokenAttempt, auth.version]);
+    // Signing in again reconnects, and so does the socket's deadline.
+  }, [runId, tokenAttempt, reauths, auth.version]);
 
   const live = useSyncExternalStore(
     sub?.subscribe ?? noopSubscribe,
     sub?.getSnapshot ?? emptySnapshot
   );
 
-  // A browser WebSocket reports no status code, so any connection failure
-  // retries once with a freshly minted token.
+  // A socket opened with a session must authenticate again every 15 minutes:
+  // the server closes it with 4001, and reconnecting does that, with a fresh
+  // snapshot. Any other failure retries once, with a fresh token on a page
+  // that uses one.
   useEffect(() => {
-    if (live.error !== undefined && tokenAttempt === 0) setTokenAttempt(1);
+    if (live.error instanceof SubscriptionClosedError && live.error.code === REAUTH_CLOSE_CODE) {
+      setReauths((n) => n + 1);
+    } else if (live.error !== undefined && tokenAttempt === 0) setTokenAttempt(1);
   }, [live.error, tokenAttempt]);
 
   /* ----------------------------------------------------------- http load */

@@ -70,6 +70,7 @@ interface DestroyerStub {
     until: number;
     queueKeys: string[];
     scheduleKeys: string[];
+    keepAuth?: boolean;
   }): Promise<DestroyHandle>;
   destroyProgress(args: { env: string }): Promise<DestroyProgress | undefined>;
   kickDestroy(args: { env: string }): Promise<DestroyProgress | undefined>;
@@ -145,6 +146,8 @@ async function queueKeysOf(ns: DurableObjectNamespace, envName: string): Promise
  * - "Destroy" means emptying stored state. Cloudflare has no API for deleting
  *   an object identity, and an object that is never addressed again is never
  *   billed, so an emptied object costs nothing.
+ * - The sign-in hub (sessions) is wiped too, except when the deployment
+ *   destroys its own environment, which it goes on serving.
  * - The destroyer itself is the one object left holding state, because it is
  *   the thing doing the destroying. What it holds is the receipt: which phase
  *   it reached and what it wiped, which is what makes the result readable
@@ -155,7 +158,7 @@ export async function destroyEnvironment(
   opts: DestroyEnvironmentOptions
 ): Promise<DestroyHandle> {
   assertConfirmed(envName, opts.confirm);
-  const { ns } = resolveTarget(opts.env, "destroyEnvironment");
+  const { ns, envName: own } = resolveTarget(opts.env, "destroyEnvironment");
   const now = Date.now();
   // Runs on a virtual clock write index rows ahead of real time.
   const until = now + (sdkConfig().index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS);
@@ -169,6 +172,9 @@ export async function destroyEnvironment(
       until,
       queueKeys,
       scheduleKeys: allRegisteredSchedules().map((handle) => handle.id),
+      // A deployment destroying its own environment goes on serving it, so
+      // its sessions stay: wiping them would sign everyone out of it.
+      keepAuth: own === envName,
     })
   );
 }

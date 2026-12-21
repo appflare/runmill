@@ -19,7 +19,7 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
-import { api, getApiKey, setApiKey, type TaskInfo } from "@/lib/api";
+import { api, signOut, type TaskInfo } from "@/lib/api";
 import { isDark, toggleTheme } from "@/lib/theme";
 
 interface CommandPaletteProps {
@@ -53,6 +53,11 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     onOpenChange(false);
     setQuery("");
     navigate(to);
+  };
+
+  /** A sign out the server didn't confirm: Settings says why, and the page stays signed in. */
+  const signOutFailed = (result: Awaited<ReturnType<typeof signOut>>) => {
+    if (!result.ok) navigate("/settings", { state: { signOutError: result.error } });
   };
 
   const trimmed = query.trim();
@@ -125,22 +130,30 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             Toggle theme
           </CommandItem>
         </CommandGroup>
-        {getApiKey() !== undefined && (
-          <CommandGroup heading="Session">
-            <CommandItem
-              value="sign out forget api key"
-              onSelect={() => {
-                // Forgets the key in this tab and on this device. The next
-                // request asks for it again.
-                setApiKey("");
-                onOpenChange(false);
-              }}
-            >
-              <LogOut className="h-4 w-4 mr-2" />
-              Sign out
-            </CommandItem>
-          </CommandGroup>
-        )}
+        <CommandGroup heading="Session">
+          <CommandItem
+            value="sign out session log out"
+            onSelect={() => {
+              // Ends this browser's session on the server and shows the
+              // sign-in screen. A failure is shown on Settings, still signed in.
+              void signOut().then(signOutFailed);
+              onOpenChange(false);
+            }}
+          >
+            <LogOut className="h-4 w-4 mr-2" />
+            Sign out
+          </CommandItem>
+          <CommandItem
+            value="sign out everywhere every session"
+            onSelect={() => {
+              void signOut({ everywhere: true }).then(signOutFailed);
+              onOpenChange(false);
+            }}
+          >
+            <LogOut className="h-4 w-4 mr-2" />
+            Sign out everywhere
+          </CommandItem>
+        </CommandGroup>
       </CommandList>
     </CommandDialog>
   );

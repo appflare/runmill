@@ -15,7 +15,7 @@ function documentHidden(): boolean {
 
 /**
  * Poll an async source for list pages. Run detail uses a WebSocket instead.
- * An API key change refreshes every active poll.
+ * Signing in or out refreshes every active poll.
  *
  * A hidden tab stops polling: the next round is not scheduled while the
  * document is hidden, and becoming visible again fetches immediately, so a

@@ -28,6 +28,7 @@ import {
 import { resolvePayloadSettings, type PayloadSettings } from "./payloads";
 import { registerTasks } from "./registry";
 import { ScheduleHandle, registerSchedules } from "./schedule";
+import type { AuthOptions } from "./sessions";
 import type { TaskHandle } from "./task";
 
 export type { RunmillClass };
@@ -65,6 +66,12 @@ export interface RunmillConfig {
    * second. Schedules defined in code are not held to it.
    */
   schedules?: { minInterval?: DurationInput };
+  /**
+   * Sign-in settings for every mount: how long sessions last, and origins
+   * besides the mount's own whose pages may send cookie-authenticated writes.
+   * A handler's own `auth` wins field by field.
+   */
+  auth?: AuthOptions;
   /** Time before Runmill resumes a run with a stale execution lease. Defaults to 60 seconds. */
   leaseTimeoutMs?: number;
   /**
@@ -215,6 +222,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
     payloadSpill: payloads !== undefined,
     versionBinding: config.versionBinding,
     appsFetch: config.apps?.fetch,
+    auth: config.auth,
     alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
       name,
       type: channel.type,
