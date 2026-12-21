@@ -202,9 +202,12 @@ run: async (payload: { orderId: string; amount: number }, { step }) => {
   answered `409` because another runner handed the same pass started the
   step first, the next pass finds a start with no outcome and fails the step
   with `StepOutcomeUnknown`, though this pass never ran the callback. If the
-  engine refuses the request for good (any other `4xx`, such as an engine
-  too old to have the route), the run fails with that error and the callback
-  never runs. Steps without `once` pay nothing.
+  engine itself refuses the request for good (a `4xx` with the engine's JSON
+  error other than `408`, `409` or `429`, such as an engine too old to have
+  the route), the run fails with that error and the callback never runs; a
+  `4xx` from something in front of the engine, such as a WAF or Cloudflare
+  Access, ends the pass like a `5xx`. Upgrade the engine before the app.
+  Steps without `once` pay nothing.
 - **Await it before you park.** A step whose callback is still running when
   another branch of the body ends the pass (a wait in a `Promise.all`
   parks the run) loses its result, as any step does. A `once` step then

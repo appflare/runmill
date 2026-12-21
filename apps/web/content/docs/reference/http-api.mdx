@@ -1021,8 +1021,9 @@ same pass started it first): the app does not run the callback. Sending the
 same start again (the same `attempts`, `startedAt` and `startId`, the random id
 each app pass puts on its starts) is answered as taken. An `entry` that is not
 a pending step with its `attempts` and `startedAt` gets `400`. The app fails
-the run on any `4xx` from `starts` other than `408`, `409` and `429`, and ends
-the pass on those and on a `5xx`.
+the run on a `4xx` from `starts` that carries the engine's JSON error, other
+than `408`, `409` and `429`, and ends the pass on those, on a `4xx` without
+the engine's JSON body, and on a `5xx`.
 
 ## GET /api/environment
 

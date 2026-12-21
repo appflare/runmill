@@ -22,12 +22,12 @@ const entry: MemoEntry = {
   createdAt: 1,
 };
 
-function commitWith(status: number) {
+function commitWith(status: number, answer: () => Response = () => Response.json({ error: `answered ${status}` }, { status })) {
   const app: AppConfig = {
     url: "https://engine.test/admin/runmill",
     app: "links",
     vars: {},
-    fetch: async () => Response.json({ error: `answered ${status}` }, { status }),
+    fetch: async () => answer(),
   };
   return passLinks(app, begin, 0).host.commitStart!(entry);
 }
@@ -43,8 +43,14 @@ describe("commitStart", () => {
     expect((err as Error).message).toContain(`/starts failed (${status}): answered ${status}`);
   });
 
-  it.each([409, 408, 429, 500, 503])("throws a plain Error on %i, which ends the pass", async (status) => {
+  it.each([409, 408, 421, 425, 429, 500, 503])("throws a plain Error on %i, which ends the pass", async (status) => {
     const err = await commitWith(status).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(EngineError);
+  });
+
+  it.each([401, 403, 404])("ends the pass on a %i that is not the engine's JSON (a WAF, Access, a proxy)", async (status) => {
+    const err = await commitWith(status, () => new Response("<html>blocked</html>", { status })).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(EngineError);
   });

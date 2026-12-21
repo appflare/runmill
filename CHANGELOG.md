@@ -27,8 +27,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   ends and no attempt is spent; the next pass makes the attempt again, or,
   if the engine stored the start and its answer was lost (or it answered
   `409` because another runner of the same pass started the step first),
-  throws `StepOutcomeUnknown`. A `4xx` other than `408`, `409` or `429` (an
-  engine without the route, a key it does not take) fails the run instead.
+  throws `StepOutcomeUnknown`. A `4xx` with the engine's JSON error other
+  than `408`, `409` or `429` (an engine without the route, a key it does not
+  take) fails the run instead; a `4xx` from something in front of the engine
+  (a WAF, Cloudflare Access) ends the pass like a `5xx`.
   Each app pass sends a random start id with its starts, so two runners
   handed the same pass are told apart even when they compute the same start
   time. A connected runner ignores an assignment for a pass it is already

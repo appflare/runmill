@@ -43,14 +43,22 @@ export function passLinks(app: AppConfig, begin: PassBegin, residentMs: number):
       commitStart: async (entry) => {
         const res = await pass("/starts", { method: "POST", body: JSON.stringify({ entry }) });
         if (res.ok) return;
+        // Only the engine's own JSON refusal can be permanent. A 4xx from
+        // something in front of it (a WAF or bot rule, Cloudflare Access, a
+        // proxy) may pass on the next try, so it ends the pass like a 5xx.
+        const fromEngine = await res
+          .clone()
+          .json()
+          .then((b: unknown) => typeof (b as { error?: unknown } | null)?.error === "string", () => false);
         const err = await engineError(res, "engine call /starts");
         // A refusal the next request would get too (an engine without the
         // route, a key it does not take, a start it cannot read) fails the
         // run: retrying the pass would detach and come back forever. The
         // callback has not run. A 409 (another runner of this pass took the
-        // start, or the pass was replaced), a timeout or rate limit, a 5xx or
-        // a network error ends the pass, and the next pass tries again.
-        if (res.status >= 400 && res.status < 500 && ![408, 409, 429].includes(res.status)) {
+        // start, or the pass was replaced), a timeout, a rate limit or an
+        // early-data or misdirected-request answer, a 5xx or a network error
+        // ends the pass, and the next pass tries again.
+        if (fromEngine && res.status >= 400 && res.status < 500 && ![408, 409, 421, 425, 429].includes(res.status)) {
           throw new EngineError(`${err.message}. The once step's callback did not run.`);
         }
         throw err;
