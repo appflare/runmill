@@ -5,6 +5,7 @@
  * by the route handler and by connected runners.
  */
 import {
+  EngineError,
   HEADERS,
   parseDuration,
   type BatchOutcomePageRaw,
@@ -40,7 +41,19 @@ export function passLinks(app: AppConfig, begin: PassBegin, residentMs: number):
   return {
     host: {
       commitStart: async (entry) => {
-        await call("/starts", { method: "POST", body: JSON.stringify({ entry }) });
+        const res = await pass("/starts", { method: "POST", body: JSON.stringify({ entry }) });
+        if (res.ok) return;
+        const err = await engineError(res, "engine call /starts");
+        // A refusal the next request would get too (an engine without the
+        // route, a key it does not take, a start it cannot read) fails the
+        // run: retrying the pass would detach and come back forever. The
+        // callback has not run. A 409 (another runner of this pass took the
+        // start, or the pass was replaced), a timeout or rate limit, a 5xx or
+        // a network error ends the pass, and the next pass tries again.
+        if (res.status >= 400 && res.status < 500 && ![408, 409, 429].includes(res.status)) {
+          throw new EngineError(`${err.message}. The once step's callback did not run.`);
+        }
+        throw err;
       },
       spawnChildren: async (items) => {
         await call("/children", { method: "POST", body: JSON.stringify({ items }) });

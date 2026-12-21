@@ -112,6 +112,8 @@ export function connect<Env = Record<string, unknown>>(opts: ConnectOptions<Env>
   let attempt = 0;
   let inFlight = 0;
   const running = new Set<AbortController>();
+  /** The passes `running` holds, by environment, run and pass number. */
+  const taken = new Set<string>();
   let resolveReady!: () => void;
   const ready = new Promise<void>((r) => (resolveReady = r));
 
@@ -140,6 +142,13 @@ export function connect<Env = Record<string, unknown>>(opts: ConnectOptions<Env>
 
   /** Take one pass: open the executor socket, run the body, stream frames. */
   const take = async (app: AppConfig, assignment: Extract<PoolMessage, { t: "assign" }>): Promise<void> => {
+    // The pool can hand this runner a pass it is already running (an
+    // assignment resent after its reply was lost). Running it twice would
+    // race two copies of the body, and a once step's start would rest on
+    // the engine's refusal alone.
+    const passKey = `${assignment.env}/${assignment.runId}/${assignment.pass}`;
+    if (taken.has(passKey)) return;
+    taken.add(passKey);
     const abort = new AbortController();
     running.add(abort);
     inFlight += 1;
@@ -196,6 +205,7 @@ export function connect<Env = Record<string, unknown>>(opts: ConnectOptions<Env>
       }
     } finally {
       running.delete(abort);
+      taken.delete(passKey);
       inFlight -= 1;
       try {
         socket?.close(1000, "pass ended");
