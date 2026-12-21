@@ -117,7 +117,13 @@ describe("queue shard reads on the default lane's indexes", () => {
     // default lane's part of `queue_item_lane`.
     const cost: number[] = [];
     for (const size of sizes) {
-      const far = Date.now() + 86_400_000;
+      // Every delayed item scores a minute or more before the enqueues below
+      // (a day out from when they run), so none ties with one. A tie costs
+      // `nextSeq` a row (the ties' own test is below). With the fill at
+      // `now + 1 day + i`, an enqueue tied whenever it ran within `size` ms of
+      // the fill, which held for 3,000 and not for 100 depending on how fast
+      // the machine was (issue #24).
+      const far = Date.now() + 86_400_000 - 60_000 - size;
       const s = await shard("reads-delayed", 10, {
         rows: Array.from({ length: size }, (_, i) => [`run_d${i}`, far + i, "pending", 0, null, 0, null]),
       });
