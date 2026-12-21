@@ -1225,6 +1225,17 @@ export const TestRunmillDestroy = defineRunmill(registry, {
 });
 
 /**
+ * Environment destroys at the slowest pacing the option accepts: two object
+ * calls per tick, just room for the steps that cost two.
+ */
+export const TestRunmillDestroyTwo = defineRunmill(registry, {
+  binding: "RUNMILL_DESTROY_TWO",
+  leaseTimeoutMs: 1_000,
+  queues: { solo: { concurrency: 1 } },
+  destroy: { tickCalls: 2 },
+});
+
+/**
  * Pending-version recovery and the pre-deploy check, in a namespace of their
  * own. The queue shard's check ladder is on the queue's clock and minutes
  * long, so no check fires by itself during a test: a test steps it with

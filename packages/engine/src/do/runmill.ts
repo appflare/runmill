@@ -192,6 +192,8 @@ import {
   indexWalkPage,
   legacyIndexBounds,
   legacyIndexRange,
+  withoutWalked,
+  type TimeSpan,
   nextIndexPlace,
   type DestroyHandle,
   type IndexPlace,
@@ -477,6 +479,8 @@ export interface RunmillOptions {
    * calls one alarm tick may make, counting index reads and object wipes alike.
    * It defaults to 100, chosen to keep a tick well inside the subrequest
    * ceiling; lowering it makes a destroy take more ticks rather than less work.
+   * At least 2: a schedule's deactivate and wipe, and an index page's read and
+   * the first run it names, have to fit in one tick.
    */
   destroy?: { tickCalls?: number };
   /**
@@ -2013,13 +2017,14 @@ interface IndexDirStubApi {
   indexDirPlan(args: {
     env: string;
     firstAdmittedAt?: number;
-  }): Promise<{ at: number; bounds?: { from: number; to: number } }>;
+  }): Promise<{ at: number; bounds: TimeSpan[] }>;
   indexDirRemove(args: { env: string; bucket: number; shard: number }): Promise<void>;
   indexDirPrune(args: {
     env: string;
     firstBucket: number;
     lastBucket: number;
     before: number;
+    walked: TimeSpan;
   }): Promise<{ more: boolean }>;
 }
 interface RunDestroyStubApi {
@@ -3117,9 +3122,13 @@ export function defineRunmill<Env = unknown>(
   const pvCheckDelay = (rung: number): number =>
     scaledMs(Math.min(pvMaxCheckMs, pvFirstCheckMs * 2 ** Math.min(Math.max(rung, 0), 30)));
   const destroyTickCalls = opts.destroy?.tickCalls ?? DESTROY_TICK_CALLS;
-  if (!Number.isInteger(destroyTickCalls) || destroyTickCalls < 1) {
+  // Two, because some steps cost two calls that have to land in one tick: a
+  // schedule is deactivated and then wiped, the index plan asks the queue
+  // directory and then the index directory, and an index page is read before
+  // a run on it is destroyed. One call a tick would repeat the first forever.
+  if (!Number.isInteger(destroyTickCalls) || destroyTickCalls < 2) {
     throw new EngineError(
-      `destroy.tickCalls must be a whole number of at least 1 (got ${destroyTickCalls})`
+      `destroy.tickCalls must be a whole number of at least 2 (got ${destroyTickCalls})`
     );
   }
   /** Shards configured for a queue, by its base name. */
@@ -12355,25 +12364,23 @@ export function defineRunmill<Env = unknown>(
      * which the destroy's prune compares join times with.
      *
      * The bounds are worked out the first time a destroy asks, from
-     * `firstAdmittedAt` and the directory's opening, and kept for good: the
-     * destroy that asks then wipes the queue directory `firstAdmittedAt` came
-     * from, so a later destroy, after the environment was used again, would
-     * work out narrower ones that leave the older objects out. Asking creates
+     * `firstAdmittedAt` and the directory's opening, and kept: the destroy
+     * that asks then wipes the queue directory `firstAdmittedAt` came from, so
+     * a later destroy, after the environment was used again, would work out
+     * narrower ones that leave the older objects out. Only a finished destroy
+     * narrows them, by what it walked (see `indexDirPrune`). Asking creates
      * the directory when it has none, and its opening is then this call.
      */
     async indexDirPlan(args: {
       env: string;
       firstAdmittedAt?: number;
-    }): Promise<{ at: number; bounds?: { from: number; to: number } }> {
+    }): Promise<{ at: number; bounds: TimeSpan[] }> {
       const existed = this.#hasStorage("indexdir");
       this.#adopt({ env: args.env, role: "indexdir", key: "hub" });
       this.#assertRole("indexdir", "indexDirPlan");
       const at = Date.now();
       const kept = this.#meta("index_dir_legacy");
-      if (kept !== undefined) {
-        const bounds = JSON.parse(kept) as { from: number; to: number } | null;
-        return bounds === null ? { at } : { at, bounds };
-      }
+      if (kept !== undefined) return { at, bounds: JSON.parse(kept) as TimeSpan[] };
       const opened = existed ? this.#meta("index_dir_opened") : undefined;
       const bounds = legacyIndexBounds({
         bucketMs: opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS,
@@ -12383,9 +12390,9 @@ export function defineRunmill<Env = unknown>(
       });
       this.#tx(() => {
         if (opened === undefined) this.#setMeta("index_dir_opened", String(at));
-        this.#setMeta("index_dir_legacy", JSON.stringify(bounds ?? null));
+        this.#setMeta("index_dir_legacy", JSON.stringify(bounds === undefined ? [] : [bounds]));
       });
-      return bounds === undefined ? { at } : { at, bounds };
+      return { at, bounds: bounds === undefined ? [] : [bounds] };
     }
 
     /**
@@ -12408,6 +12415,11 @@ export function defineRunmill<Env = unknown>(
      * rows listed outside the window, and stays. One that joined again after
      * the destroy began created its storage again, and stays too.
      *
+     * The legacy bounds lose `walked`, the part of the window the destroy
+     * walked before it planned (see `withoutWalked`): it visited every object
+     * of the bounds there. Taking it out again on a later call changes
+     * nothing.
+     *
      * At most `DESTROY_ROWS_PER_CALL` go per call; `more` says the caller has
      * to come back. The directory itself stays, with its opening and its
      * legacy bounds, even with nothing left to list: they are what the next
@@ -12418,10 +12430,15 @@ export function defineRunmill<Env = unknown>(
       firstBucket: number;
       lastBucket: number;
       before: number;
+      walked: TimeSpan;
     }): Promise<{ more: boolean }> {
       if (!this.#hasStorage("indexdir")) return { more: false };
       this.#adopt({ env: args.env, role: "indexdir", key: "hub" });
       this.#assertRole("indexdir", "indexDirPrune");
+      const kept = this.#meta("index_dir_legacy");
+      if (kept !== undefined) {
+        this.#setMeta("index_dir_legacy", JSON.stringify(withoutWalked(JSON.parse(kept) as TimeSpan[], args.walked)));
+      }
       const pruned = `bucket > ? AND bucket < ? AND added_at < ?`;
       const at = [args.firstBucket, args.lastBucket, args.before];
       this.#sql.exec(
@@ -20717,7 +20734,8 @@ export function defineRunmill<Env = unknown>(
      * clock when it was worked out, which bounds the directory's prune (see
      * `indexDirPlan`). Two calls, the first time, one after the other because
      * the directory needs the queue directory's answer; undefined when the
-     * budget has no room for them.
+     * budget has no room for them, which a fresh tick always has (see
+     * `destroy.tickCalls`).
      *
      * The directory keeps the bounds the first destroy got for good, so a
      * `full` destroy asks for them too, before it wipes the queue directory
@@ -20725,9 +20743,9 @@ export function defineRunmill<Env = unknown>(
      */
     async #destroyIndexPlan(
       budget: DestroyBudget
-    ): Promise<{ at: number; legacy?: [number, number] } | undefined> {
+    ): Promise<{ at: number; legacy: Array<[number, number]> } | undefined> {
       const raw = this.#meta("destroy_index_plan");
-      if (raw !== undefined) return JSON.parse(raw) as { at: number; legacy?: [number, number] };
+      if (raw !== undefined) return JSON.parse(raw) as { at: number; legacy: Array<[number, number]> };
       if (budget.calls < 2 || !destroyBudgetLeft(budget)) return undefined;
       budget.calls -= 2;
       const env = this.#who().env;
@@ -20745,7 +20763,7 @@ export function defineRunmill<Env = unknown>(
         bounds,
         full: this.#meta("destroy_full") !== undefined,
       });
-      const plan = legacy === undefined ? { at } : { at, legacy };
+      const plan = { at, legacy };
       this.#setMeta("destroy_index_plan", JSON.stringify(plan));
       return plan;
     }
@@ -21094,6 +21112,13 @@ export function defineRunmill<Env = unknown>(
                 firstBucket: meta.firstBucket,
                 lastBucket: meta.lastBucket,
                 before: plan.at,
+                // Up to a bucket before the walk planned, on the directory's
+                // clock: past that, an older engine still running may have
+                // listed a run after the walk passed its hour.
+                walked: {
+                  from: meta.since,
+                  to: Math.min(meta.until, plan.at - (opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS)),
+                },
               })
             );
             if (more) continue;

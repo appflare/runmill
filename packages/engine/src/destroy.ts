@@ -234,12 +234,20 @@ export function nextIndexPlace(at: IndexPlace, shards: number): IndexPlace {
  */
 export const INDEX_LEGACY_MARGIN_MS = 24 * 60 * 60 * 1000;
 
+/** A span of listing times, epoch ms, inclusive at both ends. */
+export interface TimeSpan {
+  from: number;
+  to: number;
+}
+
 /**
  * The times, inclusive, at which index objects the index directory does not
  * list can have been created, or undefined when there are none. Worked out by
  * the directory, on its own clock, the first time an environment destroy asks,
- * and kept there for good (see `indexDirPlan`): every destroy after that uses
+ * and kept there (see `indexDirPlan`): every destroy after that starts from
  * the same bounds, because a destroy wipes the queue directory they come from.
+ * A destroy that finishes takes the part of its window it walked out of them
+ * (see `withoutWalked`).
  *
  * Every index object an engine with the directory creates joins it before it
  * creates its storage. An older engine created index objects without joining,
@@ -253,58 +261,84 @@ export const INDEX_LEGACY_MARGIN_MS = 24 * 60 * 60 * 1000;
  *   from a queue shard, and a shard joins the queue directory at its first
  *   dispatch, retrying every ten seconds when the join fails. An environment
  *   that ran before the queue directory existed (before December 9 2026)
- *   joined it only at its first dispatch after that release, so its older
- *   index objects are outside this bound.
- * - Up to the directory's opening (`dirOpenedAt`), plus
- *   `INDEX_LEGACY_MARGIN_MS`. An older engine writing for longer than that
- *   after the directory opened is outside this bound.
- *
- * Without both times the bounds cannot vouch for anything, and every index
- * object up to the directory's opening, or `now` when it has none, plus the
- * margin, counts as one that never joined: the walk visits every bucket, as a
- * `full` destroy does. That is an environment with no index directory, whose
- * index objects all predate it or which never indexed a run, and one with no
- * queue directory.
+ *   joined it only at its first dispatch after that release, and one that an
+ *   older engine destroyed has a queue directory only from its reuse, so the
+ *   older index objects of either are outside this bound. With no queue
+ *   directory there is no lower bound.
+ * - Up to the directory's opening (`dirOpenedAt`), or `now` when there is no
+ *   directory yet, plus `INDEX_LEGACY_MARGIN_MS`. An older engine writing for
+ *   longer than that after the directory opened is outside this bound.
  */
 export function legacyIndexBounds(args: {
   bucketMs: number;
   now: number;
   firstAdmittedAt?: number;
   dirOpenedAt?: number;
-}): { from: number; to: number } | undefined {
-  if (args.firstAdmittedAt === undefined || args.dirOpenedAt === undefined) {
-    return { from: 0, to: (args.dirOpenedAt ?? args.now) + INDEX_LEGACY_MARGIN_MS };
-  }
-  const from = args.firstAdmittedAt - args.bucketMs;
-  const to = args.dirOpenedAt + INDEX_LEGACY_MARGIN_MS;
+}): TimeSpan | undefined {
+  const from = args.firstAdmittedAt === undefined ? 0 : args.firstAdmittedAt - args.bucketMs;
+  const to = (args.dirOpenedAt ?? args.now) + INDEX_LEGACY_MARGIN_MS;
   return from <= to ? { from, to } : undefined;
 }
 
 /**
- * The buckets of a destroy's window, inclusive, that the walk visits whole
- * because an index object there may not be on the index directory, or
- * undefined when there are none: those of `bounds` (see
- * `legacyIndexBounds`), or every bucket of the window for a `full` destroy.
+ * The legacy bounds left once a finished destroy has walked `walked`: every
+ * index object of the bounds inside it was visited and emptied of the
+ * window's rows, so nothing there is left to find. The two ends stay in, as
+ * the bucket each falls in may keep rows listed outside the window.
+ *
+ * The caller passes a walked span that ends a bucket before the walk planned,
+ * not at the window's end: an older engine still running can list a run
+ * after the walk passed its hour, and the next destroy has to look there.
+ */
+export function withoutWalked(bounds: TimeSpan[], walked: TimeSpan): TimeSpan[] {
+  if (walked.to <= walked.from) return bounds;
+  const left: TimeSpan[] = [];
+  for (const b of bounds) {
+    if (b.to < walked.from || b.from > walked.to) {
+      left.push(b);
+      continue;
+    }
+    if (b.from <= walked.from) left.push({ from: b.from, to: walked.from });
+    if (walked.to <= b.to) left.push({ from: walked.to, to: b.to });
+  }
+  return left;
+}
+
+/**
+ * The bucket ranges of a destroy's window, inclusive, in order, that the walk
+ * visits whole because an index object there may not be on the index
+ * directory: those of `bounds` (see `legacyIndexBounds`), or the whole window
+ * for a `full` destroy.
  */
 export function legacyIndexRange(args: {
   firstBucket: number;
   lastBucket: number;
   bucketMs: number;
-  bounds?: { from: number; to: number };
+  bounds?: TimeSpan[];
   full?: boolean;
-}): [number, number] | undefined {
-  if (args.full) return [args.firstBucket, args.lastBucket];
-  if (args.bounds === undefined) return undefined;
-  const first = Math.max(args.firstBucket, Math.floor(args.bounds.from / args.bucketMs));
-  const last = Math.min(args.lastBucket, Math.floor(args.bounds.to / args.bucketMs));
-  return first <= last ? [first, last] : undefined;
+}): Array<[number, number]> {
+  if (args.full) return [[args.firstBucket, args.lastBucket]];
+  const ranges = (args.bounds ?? [])
+    .map((b): [number, number] => [
+      Math.max(args.firstBucket, Math.floor(b.from / args.bucketMs)),
+      Math.min(args.lastBucket, Math.floor(b.to / args.bucketMs)),
+    ])
+    .filter(([lo, hi]) => lo <= hi)
+    .sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const r of ranges) {
+    const last = merged[merged.length - 1];
+    if (last !== undefined && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
+    else merged.push([r[0], r[1]]);
+  }
+  return merged;
 }
 
 /**
  * The next index objects a destroy visits from `from` on, in walk order: the
  * union of a page of the directory (`listed`, every listed object from `from`
- * on, up to the window's end, or the first `limit` of them) and the legacy
- * range's every object. At most `limit`.
+ * on, up to the window's end, or the first `limit` of them) and every object
+ * of the legacy ranges (see `legacyIndexRange`). At most `limit`.
  *
  * `end` is true when nothing comes after the returned objects. Otherwise the
  * next call starts after the last one: a page is cut where either source was
@@ -316,21 +350,22 @@ export function indexWalkPage(args: {
   limit: number;
   shards: number;
   lastBucket: number;
-  legacy?: [number, number];
+  legacy?: Array<[number, number]>;
 }): { places: IndexPlace[]; end: boolean } {
   const { from, limit, shards } = args;
   const listedEnd = args.listed.length < limit;
+  // One more than a page, to tell a range that ends here from one cut here.
   const legacy: IndexPlace[] = [];
-  let legacyEnd = true;
-  if (args.legacy !== undefined) {
-    const [lo, hi] = args.legacy;
-    let at = from.bucket < lo ? { bucket: lo, shard: 0 } : from;
-    while (at.bucket <= Math.min(hi, args.lastBucket) && legacy.length < limit) {
+  ranges: for (const [lo, hi] of args.legacy ?? []) {
+    const top = Math.min(hi, args.lastBucket);
+    const start = compareIndexPlace(from, { bucket: lo, shard: 0 }) < 0 ? { bucket: lo, shard: 0 } : from;
+    for (let at = start; at.bucket <= top; at = nextIndexPlace(at, shards)) {
       legacy.push(at);
-      at = nextIndexPlace(at, shards);
+      if (legacy.length > limit) break ranges;
     }
-    legacyEnd = at.bucket > Math.min(hi, args.lastBucket);
   }
+  const legacyEnd = legacy.length <= limit;
+  legacy.length = Math.min(legacy.length, limit);
   const merged = [...args.listed, ...legacy].sort(compareIndexPlace);
   const unique = merged.filter((p, i) => i === 0 || compareIndexPlace(p, merged[i - 1]!) !== 0);
   // Past the last object a cut source returned, the other may have objects

@@ -42,9 +42,12 @@ import {
   indexWalkPage,
   legacyIndexBounds,
   legacyIndexRange,
+  withoutWalked,
   type IndexPlace,
 } from "../src/destroy";
 import { chaosMethodCounts, setChaosInjector, setIndexDirOff } from "../src/test-hooks";
+import { defineRunmill } from "../src/do/index";
+import { registry } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -246,25 +249,25 @@ describe("an environment destroy over the default window", () => {
 
   it("visits one object per populated bucket when runs are spread over the window", { timeout: 90_000 }, async () => {
     // A run now, which gives the environment its queue directory, and rows
-    // of runs listed every three days, as a deployment that runs a task now
-    // and then would leave them: thirty objects across the window.
+    // of runs listed every ten days, as a deployment that runs a task now
+    // and then would leave them: eight objects across the window.
     const [runId] = await runSome(1);
     const now = Date.now();
-    const spread = Array.from({ length: 30 }, (_, i) => rowAt(now - (i * 3 + 1) * DAY));
+    const spread = Array.from({ length: 8 }, (_, i) => rowAt(now - (i * 10 + 5) * DAY));
     for (const at of spread) await writeRow(at);
     count();
     start90d(now);
     const final = await finished();
     expect(final.status).toBe("completed");
-    expect(final.matched).toBe(31);
-    expect(final.destroyed.indexBuckets).toBe(31);
+    expect(final.matched).toBe(9);
+    expect(final.destroyed.indexBuckets).toBe(9);
     const scans = calls("index.indexScan");
     const wipes = calls("index.deleteListedRows");
-    console.log(`[issue 61] 30 buckets over 90 days: indexScan ${scans}, deleteListedRows ${wipes}`);
-    // The thirty, and the legacy range of three buckets around the run.
-    expect(scans).toBeGreaterThanOrEqual(30 + 3 * SHARDS);
-    expect(scans).toBeLessThanOrEqual(30 + 4 * SHARDS);
-    expect(wipes).toBe(30 + 3 * SHARDS);
+    console.log(`[issue 61] 8 buckets over 90 days: indexScan ${scans}, deleteListedRows ${wipes}`);
+    // The eight, and the legacy range of three buckets around the run.
+    expect(scans).toBeGreaterThanOrEqual(8 + 3 * SHARDS);
+    expect(scans).toBeLessThanOrEqual(8 + 4 * SHARDS);
+    expect(wipes).toBe(8 + 3 * SHARDS);
     expect(await rowsIn(spread.map((at) => at.bucket))).toEqual([]);
     await expect(stub<{ getState(): Promise<RunSnapshot> }>(runDOName(testEnv, runId!)).getState()).rejects.toThrow();
   });
@@ -300,30 +303,37 @@ describe("an environment destroy over the default window", () => {
   });
 
   it("finds an index object that joins between two the walk already read", { timeout: 90_000 }, async () => {
-    // A run now, then rows on objects 80 and 60 days back. The walk reads
+    // A run now, then rows on objects 10 and 6 hours back. The walk reads
     // the directory once and gets all of them, the legacy range around the
     // run included, which is the whole window's last page.
     const ids = await runSome(2);
     const now = Date.now();
-    const early = Array.from({ length: 24 }, () => rowAt(now - 80 * DAY));
-    const middle = Array.from({ length: 8 }, () => rowAt(now - 60 * DAY));
+    const early = Array.from({ length: 16 }, () => rowAt(now - 10 * HOUR));
+    const middle = Array.from({ length: 4 }, () => rowAt(now - 6 * HOUR));
     for (const at of [...early, ...middle]) await writeRow(at);
-    // Slow every run destroy down, so the walk is still 80 days back when
+    // Slow every run destroy down, so the walk is still 10 hours back when
     // the write lands.
     setChaosInjector(testEnv, { seed: 2, rate: 1, modes: ["delay"], delayMs: 200, roles: ["run"], methods: ["destroy"] });
-    start90d(now);
+    const handle = await destroyer().startDestroy({
+      env: testEnv,
+      since: now - 12 * HOUR,
+      until: now + HOUR,
+      queueKeys: ["solo"],
+      scheduleKeys: [],
+    });
+    expect(handle.started).toBe(true);
     await waitFor(
       async () => (await destroyer().destroyProgress({ env: testEnv }))!,
       (p) => p.phase === "runs" && p.matched > 0
     );
-    // A run listed 30 days back, on an object nobody had created: it joins
+    // A run listed 8 hours back, on an object nobody had created: it joins
     // the directory after the walk read it, at a place between two objects
     // that read returned, and outside the legacy range.
-    const late = rowAt(now - 30 * DAY);
+    const late = rowAt(now - 8 * HOUR);
     await writeRow(late);
     const progress = (await destroyer().destroyProgress({ env: testEnv }))!;
     expect(progress.phase).toBe("runs");
-    expect(Number(progress.cursor!.split(":")[1])).toBeLessThan(Math.floor((now - 60 * DAY) / HOUR));
+    expect(Number(progress.cursor!.split(":")[1])).toBeLessThan(late.bucket);
 
     const final = await finished();
     expect(final.status).toBe("completed");
@@ -335,41 +345,66 @@ describe("an environment destroy over the default window", () => {
   it("finds an object an older engine created within a day of the directory opening, and the rest with full", { timeout: 90_000 }, async () => {
     // The directory opens with this run. Then an engine from before it,
     // still running during a gradual deployment, lists two runs: one a few
-    // hours ahead, inside the day's margin, and one two days ahead, outside.
+    // hours ahead, inside the day's margin, and one a day and two hours
+    // ahead, outside.
     await runSome(1);
     const now = Date.now();
     const soon = rowAt(now + 3 * HOUR);
-    const later = rowAt(now + 2 * DAY);
+    const later = rowAt(now + DAY + 2 * HOUR);
     await writeUnlisted(soon);
     await writeUnlisted(later);
 
-    const first = await destroyWindow(now - 2 * HOUR, now + 3 * DAY);
-    expect(first.status).toBe("completed");
-    expect(first.matched).toBe(2);
+    // Windows around each, a few buckets wide, rather than one window over
+    // the day between.
+    const near = await destroyWindow(now + 2 * HOUR, now + 4 * HOUR);
+    expect(near.status).toBe("completed");
+    expect(near.matched).toBe(1);
     expect(await rowsIn([soon.bucket])).toEqual([]);
+
     // Past the margin the default walk cannot see it. That is the gap `full`
     // is for.
+    const far = await destroyWindow(now + DAY + HOUR, now + DAY + 3 * HOUR);
+    expect(far.status).toBe("completed");
+    expect(far.matched).toBe(0);
     expect((await rowsIn([later.bucket])).map((r) => r.runId)).toEqual([later.row.runId]);
 
-    const full = await destroyWindow(now - 2 * HOUR, now + 3 * DAY, true);
+    const full = await destroyWindow(now + DAY + HOUR, now + DAY + 3 * HOUR, true);
     expect(full.status).toBe("completed");
     expect(full.matched).toBe(1);
     expect(await rowsIn([later.bucket])).toEqual([]);
   });
 
-  it("visits every bucket for an environment with no queue directory to bound its legacy range", { timeout: 90_000 }, async () => {
+  it("visits every bucket for an environment with neither directory", { timeout: 90_000 }, async () => {
     // An environment from before the queue directory, whose queues never
     // dispatched since: its index objects joined neither directory.
     const now = Date.now();
-    const rows = [rowAt(now - DAY), rowAt(now - 5 * HOUR), rowAt(now)];
+    const rows = [rowAt(now - 5 * HOUR), rowAt(now - 2 * HOUR), rowAt(now)];
     for (const at of rows) await writeUnlisted(at);
     count();
-    const final = await destroyWindow(now - 2 * DAY, now + HOUR);
+    const final = await destroyWindow(now - 6 * HOUR, now + HOUR);
     expect(final.status).toBe("completed");
     expect(final.matched).toBe(3);
     expect(await rowsIn(rows.map((at) => at.bucket))).toEqual([]);
     // Every bucket of the window, as the walk before the directory did.
-    expect(calls("index.indexScan")).toBeGreaterThanOrEqual(50 * SHARDS);
+    expect(calls("index.indexScan")).toBeGreaterThanOrEqual(7 * SHARDS);
+  });
+
+  it("starts the legacy range at the first queue admission when only the index directory is missing", { timeout: 90_000 }, async () => {
+    // Runs on an engine with the queue directory and without the index
+    // directory, as 0.1.0-alpha.0 to alpha.2 left them.
+    setIndexDirOff(testEnv, true);
+    const ids = await runSome(2);
+    setIndexDirOff(testEnv, false);
+    const now = Date.now();
+    count();
+    const final = await destroyWindow(now - 8 * HOUR, now + HOUR);
+    expect(final.status).toBe("completed");
+    expect(final.matched).toBe(ids.length);
+    // The buckets from an hour before the first run to the window's end, not
+    // all ten of the window's.
+    const scans = calls("index.indexScan");
+    expect(scans).toBeGreaterThanOrEqual(3 * SHARDS);
+    expect(scans).toBeLessThanOrEqual(4 * SHARDS);
   });
 
   it("keeps the legacy bounds across a destroy, so destroying it again after reuse still finds old objects", { timeout: 90_000 }, async () => {
@@ -382,7 +417,7 @@ describe("an environment destroy over the default window", () => {
 
     // A destroy whose window stops short of that object. It wipes the queue
     // directory the legacy bounds came from.
-    const first = await destroyWindow(now - DAY, now + HOUR);
+    const first = await destroyWindow(now - 2 * HOUR, now + HOUR);
     expect(first.status).toBe("completed");
     expect(first.matched).toBe(2);
     expect((await listed()).openedAt).toBeTypeOf("number");
@@ -393,12 +428,68 @@ describe("an environment destroy over the default window", () => {
     const reused = rowAt(now);
     await writeRow(reused);
     count();
-    const second = await destroyWindow(now - DAY, now + 6 * HOUR);
+    const second = await destroyWindow(now - 2 * HOUR, now + 6 * HOUR);
     expect(second.status).toBe("completed");
     expect(second.matched).toBe(2);
     expect(await rowsIn([old.bucket, reused.bucket])).toEqual([]);
-    // About eight buckets around the first run, not the window's thirty-one.
+    // About eight buckets around the first run, not a full walk.
     expect(calls("index.indexScan")).toBeLessThanOrEqual(10 * SHARDS);
+  });
+
+  it("narrows the legacy bounds by what a finished destroy walked", { timeout: 90_000 }, async () => {
+    // A destroy of an environment that has never run anything: with neither
+    // directory to go on it walks every bucket, and its bounds run from the
+    // start of time to a day past now.
+    const now = Date.now();
+    const empty = await destroyWindow(now - 6 * HOUR, now + HOUR);
+    expect(empty.status).toBe("completed");
+
+    // Then the environment runs, and is destroyed again over the same span.
+    // What the first destroy walked is gone from the bounds, so only the
+    // buckets from an hour before it planned are walked whole.
+    const ids = await runSome(2);
+    count();
+    const again = await destroyWindow(now - 6 * HOUR, now + HOUR);
+    expect(again.status).toBe("completed");
+    expect(again.matched).toBe(ids.length);
+    const scans = calls("index.indexScan");
+    console.log(`[issue 61] destroy unused, run, destroy again: indexScan ${scans}`);
+    // Three buckets around the run, as for an environment born with the
+    // directory, and the window's first bucket, which the first destroy's
+    // edge kept in the bounds. The window is seven.
+    expect(scans).toBeLessThanOrEqual(5 * SHARDS);
+  });
+});
+
+describe("a destroy paced to the fewest calls a tick", () => {
+  const two = () => (env as unknown as { RUNMILL_DESTROY_TWO: DurableObjectNamespace }).RUNMILL_DESTROY_TWO;
+  const at2 = <T>(name: string) => two().get(two().idFromName(name)) as unknown as T;
+
+  it("finishes at two calls a tick, and one is refused when the engine is defined", { timeout: 90_000 }, async () => {
+    expect(() => defineRunmill(registry, { binding: "RUNMILL_DESTROY_TWO", destroy: { tickCalls: 1 } })).toThrow(
+      "destroy.tickCalls must be a whole number of at least 2 (got 1)"
+    );
+
+    const q = at2<QueueStub>(queueDOName(testEnv, "solo"));
+    const { runId } = await q.enqueue({ env: testEnv, queue: "solo", taskId: "simple", payload: superjson.stringify({ n: 1 }) });
+    await waitFor(
+      () => q.stats(),
+      (s) => s.pending === 0 && s.executing === 0
+    );
+    const d = at2<DestroyerStub>(destroyerDOName(testEnv));
+    const now = Date.now();
+    expect(
+      (await d.startDestroy({ env: testEnv, since: now - 2 * HOUR, until: now + HOUR, queueKeys: ["solo"], scheduleKeys: [] }))
+        .started
+    ).toBe(true);
+    const final = await waitFor(
+      async () => (await d.destroyProgress({ env: testEnv }))!,
+      (p) => p.status !== "running",
+      80_000
+    );
+    expect(final.status).toBe("completed");
+    expect(final.destroyed.runs).toBe(1);
+    await expect(at2<{ getState(): Promise<RunSnapshot> }>(runDOName(testEnv, runId)).getState()).rejects.toThrow();
   });
 });
 
@@ -438,46 +529,72 @@ describe("the index objects a destroy visits", () => {
     });
     // The directory opened long before any queue admitted a run.
     expect(legacyIndexBounds({ bucketMs: H, now, firstAdmittedAt: 2_900 * H, dirOpenedAt: 10 * H })).toBeUndefined();
-    // Nothing to vouch with: no directory, or no queue directory. Everything
-    // up to the directory's opening, or now, is legacy.
-    expect(legacyIndexBounds({ bucketMs: H, now, firstAdmittedAt: 1_000 * H })).toEqual({ from: 0, to: now + m });
+    // No index directory yet: up to now. No queue directory: from the start.
+    expect(legacyIndexBounds({ bucketMs: H, now, firstAdmittedAt: 1_000 * H })).toEqual({ from: 999 * H, to: now + m });
     expect(legacyIndexBounds({ bucketMs: H, now, dirOpenedAt: 1_000 * H })).toEqual({ from: 0, to: 1_000 * H + m });
     expect(legacyIndexBounds({ bucketMs: H, now })).toEqual({ from: 0, to: now + m });
   });
 
+  it("take what a finished destroy walked out of the bounds, keeping its two ends", () => {
+    const span = (from: number, to: number) => ({ from, to });
+    // A walk across the middle leaves both sides.
+    expect(withoutWalked([span(0, 100)], span(40, 60))).toEqual([span(0, 40), span(60, 100)]);
+    // Across one end, or the whole: what is left, and the end it reached.
+    expect(withoutWalked([span(50, 100)], span(40, 60))).toEqual([span(60, 100)]);
+    expect(withoutWalked([span(50, 55)], span(40, 60))).toEqual([]);
+    // Outside the bounds, or a walk that ended before it began: unchanged.
+    expect(withoutWalked([span(0, 10), span(70, 80)], span(40, 60))).toEqual([span(0, 10), span(70, 80)]);
+    expect(withoutWalked([span(0, 100)], span(60, 40))).toEqual([span(0, 100)]);
+  });
+
   it("clip the legacy bounds to the window, or take the whole window for a full destroy", () => {
     const window = { firstBucket: 100, lastBucket: 3_000, bucketMs: H };
-    expect(legacyIndexRange({ ...window, bounds: { from: 1_999 * H, to: 2_025 * H } })).toEqual([1_999, 2_025]);
-    expect(legacyIndexRange({ ...window, bounds: { from: 0, to: 9_000 * H } })).toEqual([100, 3_000]);
+    const span = (from: number, to: number) => ({ from: from * H, to: to * H });
+    expect(legacyIndexRange({ ...window, bounds: [span(1_999, 2_025)] })).toEqual([[1_999, 2_025]]);
+    expect(legacyIndexRange({ ...window, bounds: [span(0, 9_000)] })).toEqual([[100, 3_000]]);
+    // Two spans, out of order and touching: one range.
+    expect(legacyIndexRange({ ...window, bounds: [span(510, 600), span(0, 509)] })).toEqual([[100, 600]]);
+    expect(legacyIndexRange({ ...window, bounds: [span(0, 150), span(2_900, 9_000)] })).toEqual([
+      [100, 150],
+      [2_900, 3_000],
+    ]);
     // Bounds that end before the window begins.
-    expect(legacyIndexRange({ ...window, bounds: { from: 10 * H, to: 50 * H } })).toBeUndefined();
-    expect(legacyIndexRange(window)).toBeUndefined();
-    expect(legacyIndexRange({ ...window, full: true })).toEqual([100, 3_000]);
-    expect(legacyIndexRange({ ...window, bounds: { from: 10 * H, to: 50 * H }, full: true })).toEqual([100, 3_000]);
+    expect(legacyIndexRange({ ...window, bounds: [span(10, 50)] })).toEqual([]);
+    expect(legacyIndexRange(window)).toEqual([]);
+    expect(legacyIndexRange({ ...window, full: true })).toEqual([[100, 3_000]]);
+    expect(legacyIndexRange({ ...window, bounds: [span(10, 50)], full: true })).toEqual([[100, 3_000]]);
   });
 
   it("merge the directory with the legacy range without stepping over either", () => {
     const p = (bucket: number, shard: number) => ({ bucket, shard });
     // Both sources whole: their union, in walk order, and the end.
     expect(
-      indexWalkPage({ from: p(0, 0), listed: [p(3, 1), p(9, 0)], limit: 10, shards: 2, lastBucket: 20, legacy: [4, 5] })
+      indexWalkPage({ from: p(0, 0), listed: [p(3, 1), p(9, 0)], limit: 10, shards: 2, lastBucket: 20, legacy: [[4, 5]] })
     ).toEqual({ places: [p(3, 1), p(4, 0), p(4, 1), p(5, 0), p(5, 1), p(9, 0)], end: true });
     // A full directory page is cut at its last object: the legacy objects
     // after it wait for the next page, which starts there.
     expect(
-      indexWalkPage({ from: p(0, 0), listed: [p(1, 0), p(2, 0)], limit: 2, shards: 2, lastBucket: 20, legacy: [2, 3] })
+      indexWalkPage({ from: p(0, 0), listed: [p(1, 0), p(2, 0)], limit: 2, shards: 2, lastBucket: 20, legacy: [[2, 3]] })
     ).toEqual({ places: [p(1, 0), p(2, 0)], end: false });
     // A cut legacy range bounds the directory objects after it.
     expect(
-      indexWalkPage({ from: p(0, 0), listed: [p(9, 0)], limit: 3, shards: 2, lastBucket: 20, legacy: [1, 5] })
+      indexWalkPage({ from: p(0, 0), listed: [p(9, 0)], limit: 3, shards: 2, lastBucket: 20, legacy: [[1, 5]] })
     ).toEqual({ places: [p(1, 0), p(1, 1), p(2, 0)], end: false });
     // From partway through the legacy range, and past the window.
     expect(
-      indexWalkPage({ from: p(5, 1), listed: [], limit: 10, shards: 2, lastBucket: 6, legacy: [1, 9] })
+      indexWalkPage({ from: p(5, 1), listed: [], limit: 10, shards: 2, lastBucket: 6, legacy: [[1, 9]] })
     ).toEqual({ places: [p(5, 1), p(6, 0), p(6, 1)], end: true });
-    expect(indexWalkPage({ from: p(7, 0), listed: [], limit: 10, shards: 2, lastBucket: 6, legacy: [1, 9] })).toEqual({
+    expect(indexWalkPage({ from: p(7, 0), listed: [], limit: 10, shards: 2, lastBucket: 6, legacy: [[1, 9]] })).toEqual({
       places: [],
       end: true,
     });
+    // Two ranges: the gap between them is not walked, and a page cut at the
+    // end of the first still says the second is to come.
+    expect(
+      indexWalkPage({ from: p(0, 0), listed: [], limit: 10, shards: 2, lastBucket: 20, legacy: [[1, 1], [5, 5]] })
+    ).toEqual({ places: [p(1, 0), p(1, 1), p(5, 0), p(5, 1)], end: true });
+    expect(
+      indexWalkPage({ from: p(0, 0), listed: [], limit: 2, shards: 2, lastBucket: 20, legacy: [[1, 1], [5, 5]] })
+    ).toEqual({ places: [p(1, 0), p(1, 1)], end: false });
   });
 });
