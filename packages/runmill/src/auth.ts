@@ -7,11 +7,21 @@
  * handler serves, the lowest role that passes it or the grant that does, and
  * `authorizeRoute()` is the one place the handler checks it.
  *
- * Today's credentials are the env key (`RUNMILL_API_KEY`), public tokens, and
- * keyless open mode; each principal they produce is an admin.
+ * Today's credentials are the env key (`RUNMILL_API_KEY`), public tokens,
+ * keyless open mode, and the browser and CLI sessions a login with the env key
+ * creates; each principal they produce is an admin.
  */
 import { isPublicTokenShaped, verifyPublicToken } from "./public-tokens";
 import { secretsEqual } from "./secret-compare";
+import {
+  BROWSER_PREFIX,
+  CLI_PREFIX,
+  cliChecksumOk,
+  LINK_PREFIX,
+  SessionStoreUnavailable,
+  type ResolvedSession,
+  type SessionStore,
+} from "./sessions";
 
 export type Role = "viewer" | "operator" | "admin";
 
@@ -29,8 +39,17 @@ export interface Principal {
   name?: string;
   role: Role;
   /** What authenticated this request. */
-  source: "env-key" | "open";
+  source: "env-key" | "open" | "session" | "cli-session";
+  /** For a session or a CLI session: how it began. */
+  login?: "env-key";
 }
+
+/**
+ * Whether a principal came from a credential the browser attaches by itself,
+ * the session cookie, so a page on another site could make a request with it.
+ * Open mode is ambient too, and keeps its own cross-site check.
+ */
+export const isCookiePrincipal = (p: Principal | undefined): boolean => p?.source === "session";
 
 /** A public token: a capability for one resource, not an identity. */
 export interface Grant {
@@ -46,7 +65,19 @@ export interface Grant {
  * presented and not accepted, which no route lets through; a request that
  * presents nothing gets neither a principal nor a grant.
  */
-export type Authentication = { refused: true } | { refused?: false; principal?: Principal; grant?: Grant };
+export type Authentication =
+  | { refused: true; clearCookie?: boolean }
+  | {
+      refused?: false;
+      /** A session that couldn't be checked: the sign-in hub can't be reached (503). */
+      unavailable?: boolean;
+      principal?: Principal;
+      grant?: Grant;
+      /** The session or CLI session the principal came from. */
+      session?: ResolvedSession;
+      /** The request carried a session cookie that resolved to nothing: the response clears it. */
+      clearCookie?: boolean;
+    };
 
 const REFUSED: Authentication = { refused: true };
 const ENV_KEY: Principal = { id: "env-key", role: "admin", source: "env-key" };
@@ -62,6 +93,10 @@ export interface AuthenticateInput {
   apiKey: string | undefined;
   /** The secret public tokens are verified with, if there is one. */
   signingSecret: string | undefined;
+  /** The environment's sessions. Without it a session is refused, as it was before sessions. */
+  sessions?: SessionStore;
+  /** Every value the request holds under the mount's session cookie. */
+  cookie?: readonly string[];
 }
 
 /**
@@ -76,8 +111,17 @@ export interface AuthenticateInput {
  *    `Headers` joins with a comma), or a bare token without a scheme is
  *    refused too. Another scheme (`Basic`, which a browser sends by itself
  *    to a site behind HTTP authentication) is left alone.
+ *    A CLI session (`rmc_`) is the principal it signed in as. A browser
+ *    session (`rms_`) or a sign-in link (`rml_`) is refused: a session is
+ *    accepted only as its cookie, and a link only by `POST /api/auth/login`.
  * 3. `?token=`, with no `Bearer`: a grant only, never the env key.
- * 4. Nothing.
+ * 4. The mount's session cookie. Two values under its name are no session,
+ *    and nothing is looked up; one that resolves to nothing is ignored, and
+ *    the response clears it.
+ * 5. Nothing.
+ *
+ * A session that can't be checked because the sign-in hub can't be reached
+ * is `unavailable` (503), never a fall-through to the next step.
  */
 export async function authenticate(input: AuthenticateInput): Promise<Authentication> {
   if (input.open) return { principal: OPEN };
@@ -91,12 +135,41 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
       return { principal: ENV_KEY };
     }
     if (!header.oneToken) return REFUSED;
+    if (header.bearer.startsWith(CLI_PREFIX)) return sessionOf(header.bearer, "cli", input);
+    if (header.bearer.startsWith(BROWSER_PREFIX) || header.bearer.startsWith(LINK_PREFIX)) return REFUSED;
     if (isPublicTokenShaped(header.bearer)) return grantOf(header.bearer, input);
     return REFUSED;
   }
   const token = input.url.searchParams.get("token");
   if (token !== null) return grantOf(token, input);
+  const cookie = input.cookie ?? [];
+  // A browser holds one `__Host-` cookie of a name per host, so two values
+  // mean something put one there that Runmill didn't.
+  if (cookie.length > 1) return { clearCookie: true };
+  if (cookie.length === 1) {
+    const found = await sessionOf(cookie[0]!, "browser", input);
+    return found.refused ? { clearCookie: true } : found;
+  }
   return {};
+}
+
+/** The principal a browser or CLI session signs in as. */
+async function sessionOf(secret: string, kind: "browser" | "cli", input: AuthenticateInput): Promise<Authentication> {
+  if (input.sessions === undefined) return REFUSED;
+  if (kind === "cli" ? !cliChecksumOk(secret) : !secret.startsWith(BROWSER_PREFIX)) return REFUSED;
+  let session: ResolvedSession | undefined;
+  try {
+    session = await input.sessions.resolve(secret, kind);
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return { unavailable: true };
+    throw err;
+  }
+  if (session === undefined) return REFUSED;
+  const { id, name, role, login } = session.principal;
+  return {
+    principal: { id, ...(name === undefined ? {} : { name }), role, source: kind === "browser" ? "session" : "cli-session", login },
+    session,
+  };
 }
 
 async function grantOf(token: string, input: AuthenticateInput): Promise<Authentication> {
@@ -139,12 +212,17 @@ export function readAuthorization(
  *   pages and assets, which hold no data).
  * - `ticket`: a pass ticket, which the run object checks. The handler does
  *   not authenticate these requests.
+ * - `login`: the route checks the credential it is given itself
+ *   (`POST /api/auth/login`), so it is not authenticated beforehand.
+ * - `any`: any principal or grant.
  * - a role, the lowest a principal needs, and optionally the grant scope that
  *   passes instead, built from the route's match and the request's URL.
  */
 export type Requirement =
   | { public: true }
   | { ticket: true }
+  | { login: true }
+  | { any: true }
   | { role: Role; grant?: (m: RegExpExecArray, url: URL) => string | undefined };
 
 export interface RouteDef {
@@ -166,7 +244,8 @@ const decode = (s: string | undefined) => decodeURIComponent(s!);
  * own run only.
  */
 export const ROUTES = [
-  // Minting will need an explicit credential once sessions exist.
+  // Minting needs an explicit credential: the route refuses a session
+  // cookie, and the trigger route returns one no token.
   { id: "POST /api/tokens", methods: ["POST"], path: "/api/tokens", need: { role: "operator" } },
   {
     id: "POST /api/tasks/:id/trigger",
@@ -337,6 +416,18 @@ export const ROUTES = [
     need: { role: "admin" },
   },
   { id: "POST /api/schedules/:id/kick", methods: ["POST"], path: /^\/api\/schedules\/([^/]+)\/kick$/, need: { role: "operator" } },
+  // Signing in. `methods` says how, to anyone; `me` says who a request is.
+  { id: "GET /api/auth/methods", methods: ["GET"], path: "/api/auth/methods", need: { public: true } },
+  { id: "GET /api/auth/me", methods: ["GET"], path: "/api/auth/me", need: { any: true } },
+  { id: "POST /api/auth/login", methods: ["POST"], path: "/api/auth/login", need: { login: true } },
+  // A session or CLI session ends itself; the route refuses anything else.
+  { id: "POST /api/auth/logout", methods: ["POST"], path: "/api/auth/logout", need: { role: "viewer" } },
+  // An admin lists and ends any session, anyone else their own.
+  { id: "GET /api/sessions", methods: ["GET"], path: "/api/sessions", need: { role: "viewer" } },
+  { id: "DELETE /api/sessions/:id", methods: ["DELETE"], path: /^\/api\/sessions\/([^/]+)$/, need: { role: "viewer" } },
+  // The page a sign-in link opens: the dashboard reads the link from the
+  // fragment, which never reaches the server.
+  { id: "GET {mount}/login", methods: ["GET"], path: "/login", need: { public: true } },
   // Everything else under the mount that is a GET is the dashboard, which
   // answers 404 itself for a path it does not serve.
   { id: "GET {mount}/*", methods: ["GET"], path: /^(?:\/.*)?$/, need: { public: true } },
@@ -379,9 +470,11 @@ export function authorizeRoute(
   m: RegExpExecArray,
   url: URL
 ): Response | undefined {
-  if (!("role" in need)) return undefined;
-  const scope = need.grant?.(m, url);
+  if (!("role" in need) && !("any" in need)) return undefined;
+  const scope = "role" in need ? need.grant?.(m, url) : undefined;
   if (auth.refused) return unauthorized();
+  if (auth.unavailable) return sessionsUnavailable();
+  if ("any" in need) return auth.principal !== undefined || auth.grant !== undefined ? undefined : unauthorized();
   if (auth.principal !== undefined) {
     if (roleMeets(auth.principal.role, need.role)) return undefined;
     return Response.json({ error: "forbidden", role: auth.principal.role, need: need.role }, { status: 403 });
@@ -391,6 +484,13 @@ export function authorizeRoute(
 }
 
 const unauthorized = () => Response.json({ error: "unauthorized" }, { status: 401 });
+
+/** The answer while the sign-in hub can't be reached: never a cached or a lesser principal. */
+export const sessionsUnavailable = () =>
+  Response.json(
+    { error: "sessions are unavailable: could not reach this environment's sign-in store; try again shortly" },
+    { status: 503 }
+  );
 
 /**
  * The URL a browser or the CLI uses for the mount: `RUNMILL_PUBLIC_URL`
