@@ -527,16 +527,19 @@ export class SessionStore {
  * The 403 for a request `crossSiteCookieRequest` refuses, naming the origin
  * it expected: the mount's public origin, and the request's own when that
  * differs (a direct `workers.dev` request beside a `RUNMILL_PUBLIC_URL`).
+ * `publicOnly` names the public origin alone, for a caller that hasn't
+ * authenticated: behind a proxy, the request's own origin is the Worker's
+ * internal one.
  */
-export function crossSiteRefused(url: URL, publicMountUrl: string): Response {
+export function crossSiteRefused(url: URL, publicMountUrl: string, opts: { publicOnly?: boolean } = {}): Response {
   const expected = new URL(publicMountUrl).origin;
-  const origins = url.origin === expected ? expected : `${expected} or ${url.origin}`;
+  const origins = url.origin === expected || opts.publicOnly === true ? expected : `${expected} or ${url.origin}`;
   return Response.json(
     {
       error: "cross-site request refused",
       hint:
         `a request signed in with the session cookie must come from a page on ${origins}, with its Origin header; ` +
-        `add another origin to auth.allowedOrigins, or send an API key as the Bearer instead`,
+        `set RUNMILL_PUBLIC_URL to the origin the page is served from, add another origin to auth.allowedOrigins, or send an API key as the Bearer instead`,
     },
     { status: 403 }
   );

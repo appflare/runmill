@@ -44,7 +44,7 @@ export interface SignInDeps {
   /** Where an earlier dashboard may have left a key: sessionStorage, then localStorage. */
   stores: Array<Pick<Storage, "getItem" | "removeItem">>;
   /** This tab's `sessionStorage`, for the `COOKIE_NOT_KEPT` note; none where storage is blocked. */
-  tab?: Pick<Storage, "getItem" | "setItem">;
+  tab?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
 }
 
 /** What a page load found. */
@@ -105,6 +105,15 @@ export function noteCookieNotKept(deps: Pick<SignInDeps, "tab">): void {
   }
 }
 
+/** Forget the note: this tab just held a session, so the setup that dropped the cookie is fixed. */
+export function clearCookieNotKept(deps: Pick<SignInDeps, "tab">): void {
+  try {
+    deps.tab?.removeItem(COOKIE_NOT_KEPT);
+  } catch {
+    // Storage that can't be written holds no note either.
+  }
+}
+
 /** Delete the key an earlier dashboard stored, from every store. */
 export function forgetStoredKey(stores: SignInDeps["stores"]): void {
   for (const store of stores) {
@@ -150,7 +159,9 @@ export async function sessionConfirmed(
     }
     if (!me.ok) return false;
     const who = (await me.json().catch(() => undefined)) as { session?: { id?: unknown } } | undefined;
-    return who?.session?.id === body.session.id;
+    const held = who?.session?.id === body.session.id;
+    if (held) clearCookieNotKept(deps);
+    return held;
   } catch {
     return false;
   }

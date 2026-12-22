@@ -739,6 +739,22 @@ describe("review round 1", () => {
     expect(body.hint).toContain("auth.allowedOrigins");
   });
 
+  it("names only the public origin when it refuses a cross-site login, which hasn't authenticated", async () => {
+    const pub = vars({ RUNMILL_PUBLIC_URL: "https://jobs.example" });
+    const res = (await handler(
+      new Request(`${BASE}/api/auth/login`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${KEY}`, Origin: "https://evil.example" },
+        body: JSON.stringify({ want: ["cookie"] }),
+      }),
+      pub
+    ))!;
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: string; hint: string };
+    expect(body.hint).toContain("a page on https://jobs.example,");
+    expect(body.hint).not.toContain(ORIGIN);
+  });
+
   it("makes no session for a browser on plain http away from loopback, which would drop the Secure cookie", async () => {
     const lan = "http://192.168.1.5:8787";
     const before = hubCalls;

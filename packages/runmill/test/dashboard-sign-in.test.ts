@@ -182,6 +182,20 @@ describe("migrating a stored key", () => {
     expect(local.items.get(STORED_KEY)).toBe(KEY);
   });
 
+  it("clears the dropped-cookie note once the tab holds a session", async () => {
+    const tab = store({ [COOKIE_NOT_KEPT]: "1" });
+    const { deps } = viaHandler();
+    const minted = await deps.fetch(`${BASE}/api/auth/login`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ want: ["link"] }),
+    });
+    const { link } = (await minted.json()) as { link: string };
+    const secret = linkInLocation(new URL(link), "/admin/runmill")!;
+    expect(await exchangeLink({ ...deps, tab, stores: [] }, secret)).toEqual({ kind: "link", ok: true });
+    expect(tab.items.has(COOKIE_NOT_KEPT)).toBe(false);
+  });
+
   it("doesn't note a dropped cookie for a /me that failed another way", async () => {
     const tab = store();
     const { deps: real } = viaHandler();

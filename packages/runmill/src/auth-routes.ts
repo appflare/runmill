@@ -140,7 +140,7 @@ export async function authLogin(ctx: AuthRouteContext): Promise<Response> {
   }
   // Login CSRF: a page on another site must not sign the browser in.
   if (wants.has("cookie") && crossSiteCookieRequest(ctx.req, ctx.url, ctx.publicMountUrl, ctx.allowedOrigins)) {
-    return crossSiteRefused(ctx.url, ctx.publicMountUrl);
+    return crossSiteRefused(ctx.url, ctx.publicMountUrl, { publicOnly: true });
   }
   // A browser on plain http away from loopback drops the `Secure` cookie, so
   // a session made for it would never be used: none is made, and a link is
