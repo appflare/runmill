@@ -233,7 +233,7 @@ function envInfoOf(env: unknown): { isProduction: boolean } {
 
 /**
  * Check a manifest's shape before the hub sees it: its URL (`checkAppUrl`),
- * task ids without `::`, and each task's `dataRole`.
+ * task ids without `::`, each task's `dataRole`, and each task's `queue`.
  */
 export function checkManifest(manifest: AppManifest, opts: { isProduction: boolean }): void {
   if (typeof manifest.app !== "string" || manifest.app === "") throw new AppRegistrationError("the manifest names no app");
@@ -253,6 +253,11 @@ export function checkManifest(manifest: AppManifest, opts: { isProduction: boole
       throw new AppRegistrationError(
         `task "${task.id}": dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(task.dataRole)})`
       );
+    }
+    // Absent means the task's id, which `registerApp` fills in.
+    const queue = task.queue as unknown;
+    if (queue !== undefined && (typeof queue !== "string" || queue === "")) {
+      throw new AppRegistrationError(`task "${task.id}": queue must be a non-empty string (got ${JSON.stringify(queue)})`);
     }
   }
 }
@@ -285,6 +290,10 @@ export async function registerApp(
 ): Promise<{ changed: boolean }> {
   const { envName, ns } = resolveTarget(env, "registerApp");
   checkManifest(manifest, envInfoOf(env));
+  // A hand-written manifest may leave a task's queue out: it runs on its id.
+  if (manifest.tasks.some((t) => t.queue === undefined)) {
+    manifest = { ...manifest, tasks: manifest.tasks.map((t) => (t.queue === undefined ? { ...t, queue: t.id } : t)) };
+  }
   const result = await retryDOCall(() => hub(ns, envName).registerApp({ env: envName, manifest, bypass }));
   // This isolate reads the new `dataRole`s at once; others within a minute.
   forgetAppRoles(envName);

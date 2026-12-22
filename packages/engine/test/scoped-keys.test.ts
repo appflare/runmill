@@ -8,6 +8,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { setCoupledWriteInjector } from "../src/test-hooks";
 import {
   appsDOName,
   authDOName,
@@ -230,6 +231,21 @@ const app = (name: string, over: Partial<AppManifest> = {}): AppManifest => ({
   queues: {},
   ...over,
 });
+
+/** Every row of the apps hub the registry writes: manifests, owners, and debts. */
+async function hubRows(e: string): Promise<{ apps: Record<string, string>; owners: Record<string, string>; owed: string[] }> {
+  return runInDurableObject(appsHub(e) as unknown as DurableObjectStub, async (_i, state) => {
+    const sql = state.storage.sql;
+    const has = (t: string) => sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, t).toArray().length > 0;
+    return {
+      apps: Object.fromEntries(sql.exec(`SELECT name, manifest FROM app_registry`).toArray().map((r) => [r.name, r.manifest])),
+      owners: has("app_queue_owner")
+        ? Object.fromEntries(sql.exec(`SELECT queue, app FROM app_queue_owner`).toArray().map((r) => [r.queue, r.app]))
+        : {},
+      owed: sql.exec(`SELECT key FROM _rm_meta WHERE key LIKE 'app_owed:%' ORDER BY key`).toArray().map((r) => String(r.key)),
+    };
+  }) as Promise<{ apps: Record<string, string>; owners: Record<string, string>; owed: string[] }>;
+}
 
 describe("the app registry, between apps", () => {
   it("gives a queue's settings one owner, the Worker or the first app, until that app is removed", async () => {
@@ -481,6 +497,57 @@ describe("the app registry, between apps", () => {
     ).rejects.toThrow(/dataRole must be/);
     await expect(appsHub(e).registerApp({ env: e, manifest: app("a", { url: "connect:b" }) })).rejects.toThrow(/connect:a/);
     await appsHub(e).registerApp({ env: e, manifest: app("a", { url: "connect:a" }) });
+  });
+
+  it("refuses a task queue that isn't a non-empty string, and writes nothing", async () => {
+    const e = newEnv();
+    // Some other registration first, so the hub has its tables.
+    await appsHub(e).registerApp({ env: e, manifest: app("other") });
+    const before = await hubRows(e);
+    for (const queue of [null, "", 7, {}]) {
+      const bad = { id: "a1", kind: "task" as const, queue: queue as never, hasSchema: false, queueConfig: { concurrency: 1 } };
+      await expect(
+        appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { "a-q": { concurrency: 1 } }, tasks: [bad] }) })
+      ).rejects.toThrow(/queue must be a non-empty string/);
+    }
+    expect(await hubRows(e)).toEqual(before);
+  });
+
+  it("runs a task that names no queue on its id, and stores it named", async () => {
+    const e = newEnv();
+    const task = { id: "nq1", kind: "task" as const, hasSchema: false, queueConfig: { concurrency: 1 } };
+    await appsHub(e).registerApp({ env: e, manifest: app("a", { tasks: [task as never] }) });
+    const rows = await hubRows(e);
+    expect(rows.owners).toEqual({ nq1: "a" });
+    expect((JSON.parse(rows.apps.a!) as AppManifest).tasks[0]?.queue).toBe("nq1");
+    // The id is the queue, so another app can't declare its settings.
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { nq1: { concurrency: 2 } } }) })).rejects.toThrow(
+      /belongs to app "a"/
+    );
+  });
+
+  it("leaves the hub as it was when a registration's writes fail part way", async () => {
+    const e = newEnv();
+    const t = (id: string, queue: string) => ({ id, kind: "task" as const, queue, hasSchema: false });
+    await appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { fq: { concurrency: 1 } }, tasks: [t("a1", "fq")] }) });
+    const before = await hubRows(e);
+    setCoupledWriteInjector((args) => (args.env === e && args.site === "app-register" ? new Error("injected: registering") : undefined));
+    try {
+      // A change that would release `fq` and claim `gq`, and a new app.
+      await expect(
+        appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { gq: { concurrency: 1 } }, tasks: [t("a1", "gq")] }) })
+      ).rejects.toThrow(/injected/);
+      await expect(
+        appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { hq: { concurrency: 1 } }, tasks: [t("b1", "hq")] }) })
+      ).rejects.toThrow(/injected/);
+    } finally {
+      setCoupledWriteInjector(undefined);
+    }
+    expect(await hubRows(e)).toEqual(before);
+    // The hub still works, and `fq` is still a's.
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { fq: { concurrency: 2 } } }) })).rejects.toThrow(
+      /belongs to app "a"/
+    );
   });
 });
 

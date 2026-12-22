@@ -10633,7 +10633,7 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "registerApp");
-      const manifest = args.manifest;
+      let manifest = args.manifest;
       if (!manifest.app || !manifest.url) throw new EngineError("app manifest needs a name and a url");
       // A connected runner's URL names its own app and no other: the pool
       // hands that app's passes only to runners authorized for it.
@@ -10653,6 +10653,15 @@ export function defineRunmill<Env = unknown>(
             `task "${task.id}": dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(task.dataRole)})`
           );
         }
+        // A task's queue is a name, or absent for its id. Anything else
+        // would be stored and then fail the owner record's write.
+        if (task.queue !== undefined && (typeof task.queue !== "string" || task.queue === "")) {
+          throw new EngineError(`task "${task.id}": queue must be a non-empty string (got ${JSON.stringify(task.queue)})`);
+        }
+      }
+      // A task without a queue runs on its id, and is stored with it named.
+      if (manifest.tasks.some((t) => t.queue === undefined)) {
+        manifest = { ...manifest, tasks: manifest.tasks.map((t) => (t.queue === undefined ? { ...t, queue: t.id } : t)) };
       }
       // `queues` is a plain object when present: anything else would be
       // stored, then fail the steps owed after it and leave the app unsettled.
@@ -10705,7 +10714,7 @@ export function defineRunmill<Env = unknown>(
         }
       }
       // The queues this registration holds a stake in, outside the Worker's.
-      const staked = new Set<string>([...manifest.tasks.map((t) => t.queue ?? t.id), ...declared.map(([q]) => q)]);
+      const staked = new Set<string>([...manifest.tasks.map((t) => t.queue), ...declared.map(([q]) => q)]);
       for (const other of others) {
         for (const task of other.tasks) {
           if (manifest.tasks.some((t) => t.id === task.id)) {
@@ -10724,55 +10733,61 @@ export function defineRunmill<Env = unknown>(
       const stored = JSON.stringify(manifest);
       const changed = existing === undefined || existing.manifest !== stored;
       const now = this.#now();
-      this.#sql.exec(
-        `INSERT INTO app_registry (name, url, deployment_id, branch, sdk, manifest, bypass, registered_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET
-           url = excluded.url,
-           deployment_id = excluded.deployment_id,
-           branch = excluded.branch,
-           sdk = excluded.sdk,
-           manifest = excluded.manifest,
-           bypass = COALESCE(excluded.bypass, app_registry.bypass),
-           updated_at = excluded.updated_at`,
-        manifest.app,
-        manifest.url,
-        manifest.deploymentId ?? null,
-        manifest.branch ?? null,
-        manifest.sdk ?? null,
-        stored,
-        args.bypass ?? null,
-        now,
-        now
-      );
-      // Claimed in the same write as the registration, with no await since
-      // the check above, so two registrations racing for a queue have one
-      // winner. A queue this app no longer uses or declares is released, and
-      // a row for a queue the Worker now owns is stale and goes.
-      this.#need("app_queue_owner");
-      for (const queue of staked) {
-        if (workerQueues.has(queue)) {
-          this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
-          continue;
-        }
-        if (!owners.has(queue)) {
-          this.#sql.exec(`INSERT INTO app_queue_owner (queue, app, since) VALUES (?, ?, ?)`, queue, manifest.app, now);
-        }
-      }
-      for (const raw of this.#sql.exec(`SELECT queue FROM app_queue_owner WHERE app = ?`, manifest.app).toArray()) {
-        const queue = String(raw.queue);
-        if (!staked.has(queue)) this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
-      }
-      // A changed manifest owes the steps the Worker takes after this call:
-      // queue limits and schedules. (Waking the runs parked for its tasks is
-      // not owed: the queue shards' own checks find a missed wake.)
-      // Storing the manifest and comparing it happen here in one go, so a
-      // registration whose later steps failed would otherwise look unchanged
-      // to its retry and skip them for good. The debt stays until the Worker
-      // confirms it with `settleApp`, and every registration until then is
-      // handed it again.
       const owedKey = `app_owed:${manifest.app}`;
-      if (changed) this.#setMeta(owedKey, crypto.randomUUID());
+      // All of it or none: a throw part way leaves no registry row, no owner
+      // claim and no release behind, and no debt to go with them.
+      this.#tx(() => {
+        this.#sql.exec(
+          `INSERT INTO app_registry (name, url, deployment_id, branch, sdk, manifest, bypass, registered_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(name) DO UPDATE SET
+             url = excluded.url,
+             deployment_id = excluded.deployment_id,
+             branch = excluded.branch,
+             sdk = excluded.sdk,
+             manifest = excluded.manifest,
+             bypass = COALESCE(excluded.bypass, app_registry.bypass),
+             updated_at = excluded.updated_at`,
+          manifest.app,
+          manifest.url,
+          manifest.deploymentId ?? null,
+          manifest.branch ?? null,
+          manifest.sdk ?? null,
+          stored,
+          args.bypass ?? null,
+          now,
+          now
+        );
+        // Claimed in the same write as the registration, with no await since
+        // the check above, so two registrations racing for a queue have one
+        // winner. A queue this app no longer uses or declares is released, and
+        // a row for a queue the Worker now owns is stale and goes.
+        this.#need("app_queue_owner");
+        for (const queue of staked) {
+          if (workerQueues.has(queue)) {
+            this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
+            continue;
+          }
+          if (!owners.has(queue)) {
+            this.#sql.exec(`INSERT INTO app_queue_owner (queue, app, since) VALUES (?, ?, ?)`, queue, manifest.app, now);
+          }
+        }
+        for (const raw of this.#sql.exec(`SELECT queue FROM app_queue_owner WHERE app = ?`, manifest.app).toArray()) {
+          const queue = String(raw.queue);
+          if (!staked.has(queue)) this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
+        }
+        // Test seam: a throw here must take the writes above with it.
+        this.#coupledWriteFault("app-register");
+        // A changed manifest owes the steps the Worker takes after this call:
+        // queue limits and schedules. (Waking the runs parked for its tasks is
+        // not owed: the queue shards' own checks find a missed wake.)
+        // Storing the manifest and comparing it happen here in one go, so a
+        // registration whose later steps failed would otherwise look unchanged
+        // to its retry and skip them for good. The debt stays until the Worker
+        // confirms it with `settleApp`, and every registration until then is
+        // handed it again.
+        if (changed) this.#setMeta(owedKey, crypto.randomUUID());
+      });
       const owed = this.#meta(owedKey);
       return owed === undefined ? { changed } : { changed, owed };
     }
@@ -10880,7 +10895,7 @@ export function defineRunmill<Env = unknown>(
         };
         for (const { manifest, at } of apps) {
           for (const queue of Object.keys(manifest.queues ?? {})) claim(queue, manifest.app, at);
-          for (const t of manifest.tasks) if (t.queueConfig !== undefined) claim(t.queue, manifest.app, at);
+          for (const t of manifest.tasks) if (t.queueConfig !== undefined) claim(t.queue ?? t.id, manifest.app, at);
         }
         for (const { manifest, at } of apps) for (const t of manifest.tasks) claim(t.queue ?? t.id, manifest.app, at);
       }

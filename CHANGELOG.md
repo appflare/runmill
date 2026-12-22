@@ -208,6 +208,12 @@ setup that registered before (breaking). What changes:
 - **`GET /api/apps` and `GET /api/runners` are projected below admin**
   through allowlists (#77), and `PUT /api/apps` is open to a granted
   operator key.
+- **A manifest task's `queue` must be a non-empty string** (#83). `null`, an
+  empty string or any other value is refused with `400`. It used to fail
+  part way through, leaving the app registered with its queue limits and
+  schedules never applied. A task that leaves `queue` out runs on its id,
+  as the SDK's manifests already say. A registration's writes are now all
+  or nothing.
 
 ### Sign-in
 
