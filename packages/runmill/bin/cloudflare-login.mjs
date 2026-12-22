@@ -179,6 +179,11 @@ export function routeMatches(pattern, hostPath) {
   return re.test(hostPath);
 }
 
+const specificity = (pattern) => pattern.replace(/^https?:\/\//i, "").replace(/\*/g, "").length;
+
+/** A Cloudflare account or namespace id: 32 hexadecimal digits. */
+export const CLOUDFLARE_ID = /^[0-9a-f]{32}$/i;
+
 /** The Worker that serves `host` in one account, or undefined. `path` is the mount's path. */
 async function workerInAccount(api, accountId, host, path) {
   const acct = `/accounts/${encodeURIComponent(accountId)}`;
@@ -198,14 +203,16 @@ async function workerInAccount(api, accountId, host, path) {
   for (let i = 0; i < labels.length - 1; i++) {
     const name = labels.slice(i).join(".");
     const zones = await api.get(`/zones?name=${encodeURIComponent(name)}&account.id=${encodeURIComponent(accountId)}`);
-    const zone = (Array.isArray(zones) ? zones : []).find((z) => z?.name === name);
+    // Only an active zone's routes serve traffic.
+    const zone = (Array.isArray(zones) ? zones : []).find((z) => z?.name === name && z?.status === "active");
     if (zone === undefined) continue;
     const routes = await api.get(`/zones/${encodeURIComponent(zone.id)}/workers/routes`);
     const target = `${host}${path}/api/auth/login`;
     const matching = (Array.isArray(routes) ? routes : [])
       .filter((r) => typeof r?.pattern === "string" && routeMatches(r.pattern, target))
-      // The most specific pattern wins: the most characters that aren't wildcards.
-      .sort((a, b) => b.pattern.replace(/\*/g, "").length - a.pattern.replace(/\*/g, "").length);
+      // The most specific pattern wins: the most characters that aren't
+      // wildcards, not counting a scheme some patterns carry.
+      .sort((a, b) => specificity(b.pattern) - specificity(a.pattern));
     const script = matching[0]?.script;
     return typeof script === "string" && script !== "" ? script : undefined;
   }
@@ -259,8 +266,10 @@ export async function loginNamespace(api, { accountId, script }) {
   const base = `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(script)}`;
   const result = await api.get(`${base}/deployments`, { optional: true });
   if (result === undefined) return { error: `no Worker named ${script} in that account` };
-  const deployments = result.deployments;
-  const active = Array.isArray(deployments) ? deployments[0] : undefined;
+  // The active deployment is the newest; the API's order is not promised.
+  const deployments = Array.isArray(result.deployments) ? [...result.deployments] : [];
+  deployments.sort((a, b) => (Date.parse(b?.created_on ?? "") || 0) - (Date.parse(a?.created_on ?? "") || 0));
+  const active = deployments[0];
   const versions = Array.isArray(active?.versions) ? active.versions : [];
   if (versions.length === 0) return { error: `the Worker ${script} has no active deployment` };
   const ids = new Set();

@@ -27,6 +27,10 @@ import {
 } from "../bin/cloudflare-login.mjs";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
+/** A namespace id as Cloudflare makes them: 32 hexadecimal digits. */
+const NS_GIVEN = "0123456789abcdef0123456789abcdef";
+/** The admin key the fake mount hands out, shaped as a real one. */
+const FAKE_KEY = `rmk_${"A1b2C3".repeat(6)}`;
 const sha = (v: string) => createHash("sha256").update(v).digest("base64url");
 
 /** A fake Cloudflare API: what each account has, and every request it was sent. */
@@ -34,9 +38,11 @@ interface FakeAccount {
   id: string;
   subdomain?: string;
   domains?: Array<{ hostname: string; service: string }>;
-  zones?: Array<{ id: string; name: string; routes: Array<{ pattern: string; script: string | null }> }>;
+  zones?: Array<{ id: string; name: string; status?: string; routes: Array<{ pattern: string; script: string | null }> }>;
   /** Worker name to the bindings of each version of its active deployment. */
   workers?: Record<string, Array<Array<Record<string, unknown>>>>;
+  /** An older deployment of a Worker, which the API lists first. */
+  older?: Record<string, Array<Array<Record<string, unknown>>>>;
 }
 
 function fakeCloudflare(accounts: FakeAccount[]) {
@@ -64,12 +70,25 @@ function fakeCloudflare(accounts: FakeAccount[]) {
       }
       const w = /^workers\/scripts\/([^/]+)\/(deployments|versions\/([^/]+))$/.exec(rest);
       if (w !== null) {
-        const versions = account.workers?.[decodeURIComponent(w[1]!)];
+        const name = decodeURIComponent(w[1]!);
+        const versions = account.workers?.[name];
         if (versions === undefined) return notFound();
+        const older = account.older?.[name];
+        const deployment = (prefix: string, list: typeof versions, created_on: string) => ({
+          id: `d-${prefix}`,
+          created_on,
+          versions: list.map((_b, i) => ({ version_id: `${prefix}${i}`, percentage: 100 / list.length })),
+        });
         if (w[2] === "deployments") {
-          return ok({ deployments: [{ id: "d1", versions: versions.map((_b, i) => ({ version_id: `v${i}`, percentage: 100 / versions.length })) }] });
+          return ok({
+            deployments: [
+              ...(older === undefined ? [] : [deployment("o", older, "2026-01-01T00:00:00Z")]),
+              deployment("v", versions, "2026-12-01T00:00:00Z"),
+            ],
+          });
         }
-        const bindings = versions[Number(w[3]!.slice(1))];
+        const list = w[3]!.startsWith("o") ? older : versions;
+        const bindings = list?.[Number(w[3]!.slice(1))];
         return bindings === undefined ? notFound() : ok({ id: w[3], resources: { bindings } });
       }
       const k = /^storage\/kv\/namespaces\/([^/]+)\/values\/(.+)$/.exec(rest);
@@ -82,7 +101,9 @@ function fakeCloudflare(accounts: FakeAccount[]) {
     if (path === "/zones") {
       const name = url.searchParams.get("name");
       const account = accounts.find((a) => a.id === url.searchParams.get("account.id"));
-      return ok((account?.zones ?? []).filter((z) => z.name === name).map((z) => ({ id: z.id, name: z.name })));
+      return ok(
+        (account?.zones ?? []).filter((z) => z.name === name).map((z) => ({ id: z.id, name: z.name, status: z.status ?? "active" }))
+      );
     }
     m = /^\/zones\/([^/]+)\/workers\/routes$/.exec(path);
     if (m !== null) {
@@ -126,6 +147,29 @@ describe("finding the Worker", () => {
     expect(routeMatches("*example.com/*", "example.com/x")).toBe(true);
     expect(routeMatches("example.com/admin/*", "example.com.evil/admin/x")).toBe(false);
     expect(routeMatches("example.com/admin/*", "evil.com/example.com/admin/x")).toBe(false);
+    expect(routeMatches("https://example.com/admin/*", "example.com/admin/x")).toBe(true);
+  });
+
+  it("ranks routes without their scheme, and skips a zone that isn't active", async () => {
+    const zoned = (status: string, routes: Array<{ pattern: string; script: string | null }>): FakeAccount => ({
+      id: "acc1",
+      zones: [{ id: "z1", name: "example.com", status, routes }],
+    });
+    // A scheme makes a pattern longer, not more specific.
+    const schemed = fakeCloudflare([
+      zoned("active", [
+        { pattern: "https://example.com/*", script: "site" },
+        { pattern: "example.com/admin/*", script: "jobs" },
+      ]),
+    ]);
+    expect(await findWorker(schemed.api, { url: "https://example.com/admin/runmill", accounts: ["acc1"] })).toEqual({
+      accountId: "acc1",
+      script: "jobs",
+    });
+    const pending = fakeCloudflare([zoned("pending", [{ pattern: "example.com/*", script: "jobs" }])]);
+    expect((await findWorker(pending.api, { url: "https://example.com/admin/runmill", accounts: ["acc1"] })).error).toContain(
+      "no Worker"
+    );
   });
 
   it("by its workers.dev name, a custom domain, or the most specific route", async () => {
@@ -194,6 +238,11 @@ describe("the namespace", () => {
     expect((await of("split")).error).toContain("different RUNMILL_LOGIN_KV namespaces");
     expect((await of("half")).error).toContain("not every version");
     expect((await of("none")).error).toContain("binds no RUNMILL_LOGIN_KV");
+  });
+
+  it("is read from the newest deployment, whatever order the API lists them in", async () => {
+    const { api } = fakeCloudflare([{ id: "a", workers: { jobs: [bound("new")] }, older: { jobs: [bound("old")] } }]);
+    expect(await loginNamespace(api, { accountId: "a", script: "jobs" })).toEqual({ namespaceId: "new" });
   });
 });
 
@@ -323,7 +372,7 @@ beforeAll(() => {
           if (JSON.parse(entry.value).aud !== mount) return Response.json({ error: "another mount" }, { status: 401 });
           cloudflare.kv.delete(`login:${sha(body.cloudflare.verifier)}`);
           login = "cloudflare";
-        } else if (auth !== "Bearer rmk_new") {
+        } else if (auth !== `Bearer ${FAKE_KEY}`) {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }
         const token = `rmc_${login}${cliSessions.size}`;
@@ -341,12 +390,17 @@ beforeAll(() => {
         const closed = bootstrap === "open";
         bootstrap = "closed";
         return Response.json(
-          { id: "k_1", name: (JSON.parse(text) as { name: string }).name, role: "admin", key: "rmk_new", closedCloudflareLogin: closed, ended: 1 },
+          { id: "k_1", name: (JSON.parse(text) as { name: string }).name, role: "admin", key: FAKE_KEY, closedCloudflareLogin: closed, ended: 1 },
           { status: 201 }
         );
       }
+      const signedIn = cliSessions.has(auth ?? "") || auth === `Bearer ${FAKE_KEY}`;
+      if (route.startsWith("/api/keys/") && req.method === "DELETE") {
+        if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
+        return Response.json({ revoked: true, ended: 0 });
+      }
       if (route === "/api/keys") {
-        if (!cliSessions.has(auth ?? "")) return Response.json({ error: "unauthorized" }, { status: 401 });
+        if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
         return Response.json({
           keys: [
             { id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false },
@@ -414,8 +468,8 @@ describe("runmill login with Cloudflare credentials", () => {
       const created = await cli(["keys", "create", "laptop", "--url", mount]);
       expect(created.code).toBe(0);
       expect(created.stdout).toContain("this first admin key closes it for good");
-      expect(created.stdout.indexOf("closes it for good")).toBeLessThan(created.stdout.indexOf("rmk_new"));
-      expect(created.stdout).toContain("rmk_new");
+      expect(created.stdout.indexOf("closes it for good")).toBeLessThan(created.stdout.indexOf(FAKE_KEY));
+      expect(created.stdout).toContain(FAKE_KEY);
       expect(created.stdout).toContain("Cloudflare sign-in is now closed for good");
       expect(created.stdout).toContain("now signed in");
       expect(stored()[mount]).toMatchObject({ token: "rmc_key0", principal: { login: "key" } });
@@ -433,10 +487,10 @@ describe("runmill login with Cloudflare credentials", () => {
   });
 
   it("writes to --namespace-id without reading the Worker's settings", async () => {
-    const out = await cli(["login", "--url", mount, "--namespace-id", "ns-given", "--no-open"]);
+    const out = await cli(["login", "--url", mount, "--namespace-id", NS_GIVEN, "--no-open"]);
     expect(out.code).toBe(0);
     expect(cloudflare.seen.some((r) => r.path.includes("/workers/"))).toBe(false);
-    expect(cloudflare.seen.find((r) => r.method === "PUT")!.path).toContain("/namespaces/ns-given/");
+    expect(cloudflare.seen.find((r) => r.method === "PUT")!.path).toContain(`/namespaces/${NS_GIVEN}/`);
   }, 30_000);
 
   it("says so when Cloudflare sign-in is closed, and asks for a key", async () => {
@@ -452,5 +506,49 @@ describe("runmill login with Cloudflare credentials", () => {
     expect(out.code).toBe(1);
     expect(out.stderr).toContain("403");
     expect(out.stderr).toContain("--namespace-id");
+  });
+});
+
+describe("review round 1: the CLI", () => {
+  it("refuses to sign in over plain http to another machine, before anything is sent", async () => {
+    const out = await cli(["login", "--url", "http://jobs.example.test/admin/runmill", "--no-open"]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("needs https");
+    expect(cloudflare.seen).toHaveLength(0);
+  });
+
+  it("tries Cloudflare sign-in instead of stopping on a key configured for another URL, and never sends it", async () => {
+    const out = await cli(["login", "--url", "https://runmill-test.invalid/admin/runmill", "--no-open"], {
+      RUNMILL_API_KEY: "the-other-key",
+      RUNMILL_URL: "https://elsewhere.example/admin/runmill",
+    });
+    expect(out.code).toBe(1);
+    // It asked the mount whether Cloudflare sign-in is open, with no credential.
+    expect(out.stderr).toContain("could not reach https://runmill-test.invalid");
+    expect(out.stderr).not.toContain("RUNMILL_API_KEY in the environment is for");
+  });
+
+  it("checks --account and --namespace-id are Cloudflare ids, and says --worker is ignored beside --namespace-id", async () => {
+    const bad = await cli(["login", "--url", mount, "--namespace-id", "not-an-id", "--no-open"]);
+    expect(bad.code).toBe(1);
+    expect(bad.stderr).toContain("--namespace-id must be a Cloudflare id");
+    expect(cloudflare.seen).toHaveLength(0);
+    const both = await cli(["login", "--url", mount, "--namespace-id", NS_GIVEN, "--worker", "jobs", "--no-open"]);
+    expect(both.code).toBe(0);
+    expect(both.stdout).toContain("--worker is ignored");
+  }, 30_000);
+
+  it("asks for --yes before revoking the last admin key once Cloudflare sign-in is closed", async () => {
+    bootstrap = "closed";
+    const refused = await cli(["keys", "revoke", "k_1", "--url", mount, "--key", FAKE_KEY]);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain("last admin key");
+    expect(mountSeen.some((r) => r.path.startsWith("/admin/runmill/api/keys/"))).toBe(false);
+    const forced = await cli(["keys", "revoke", "k_1", "--url", mount, "--key", FAKE_KEY, "--yes"]);
+    expect(forced.code).toBe(0);
+    expect(forced.stdout).toContain("Revoked k_1");
+    // While it is open, the last key is not the only way in: no question.
+    bootstrap = "open";
+    expect((await cli(["keys", "revoke", "k_1", "--url", mount, "--key", FAKE_KEY])).code).toBe(0);
   });
 });
