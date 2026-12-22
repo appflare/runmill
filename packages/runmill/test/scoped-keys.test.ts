@@ -441,6 +441,22 @@ describe("registration rules", () => {
     expect(String((await json(role)).error)).toContain("dataRole");
   });
 
+  it("refuse a task queue that isn't a non-empty string, and register nothing", async () => {
+    const listed = async () => (await json<{ apps: Array<{ app: string }> }>(await call("/api/apps", { key: KEY }))).apps;
+    for (const queue of [null, "", 7, {}]) {
+      const task = { id: "tq1", kind: "task", queue, hasSchema: false, queueConfig: { concurrency: 1 } };
+      const res = await register("tq", { over: { tasks: [task] } });
+      expect(res.status, JSON.stringify(queue)).toBe(400);
+      expect(String((await json(res)).error)).toContain("queue must be a non-empty string");
+    }
+    expect((await listed()).some((a) => a.app === "tq")).toBe(false);
+    // Left out, it is the task's id.
+    const res = await register("tq", { over: { tasks: [{ id: "tq1", kind: "task", hasSchema: false, queueConfig: { concurrency: 1 } }] } });
+    expect(res.status).toBe(200);
+    const apps = await json<{ apps: Array<{ app: string; tasks: Array<{ queue: string }> }> }>(await call("/api/apps", { key: KEY }));
+    expect(apps.apps.find((a) => a.app === "tq")?.tasks[0]?.queue).toBe("tq1");
+  });
+
   it("give a queue's settings one owner, freed when that app is removed", async () => {
     const shared = { queues: { "p3-shared": { concurrency: 2 } } };
     expect((await register("first", { over: shared })).status).toBe(200);
