@@ -35,11 +35,13 @@ import {
   type RunSnapshot,
 } from "../src/index";
 import { alertDeliveries } from "./fixtures/worker";
+import { meter } from "./meter";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL: DurableObjectNamespace;
     RUNMILL_ALERT: DurableObjectNamespace;
+    RUNMILL_METER: DurableObjectNamespace;
   }
 }
 
@@ -369,4 +371,113 @@ describe("the sign-in hub's new keys", () => {
     await new Promise((r) => setTimeout(r, 200));
     expect(alertDeliveries.filter((d) => d.delivery.env === e && d.delivery.event.type === "auth.key-created")).toHaveLength(1);
   });
+});
+
+describe("what the run-side fields cost", () => {
+  const meterNs = () => env.RUNMILL_METER;
+  const q = (e: string) => meterNs().get(meterNs().idFromName(queueDOName(e, "meter-q"))) as unknown as QueueStub;
+  const r = (e: string, id: RunId) => meterNs().get(meterNs().idFromName(runDOName(e, id))) as unknown as RunStub;
+  const t = (e: string, key: string) => meterNs().get(meterNs().idFromName(tokenDOName(e, key))) as unknown as TokenStub;
+
+  async function finished(e: string, id: RunId, status: RunSnapshot["status"] = "completed") {
+    return waitFor(
+      async () => {
+        try {
+          return await r(e, id).getState();
+        } catch {
+          return undefined;
+        }
+      },
+      (s) => s?.status === status
+    );
+  }
+
+  /**
+   * Rows written in `e` by `act` on the objects these fields ride on (the
+   * queue, the run, the token), once everything there has been quiet for a
+   * while. Index objects are left out: which one a run lists in depends on
+   * its random id, so a run may be the first in its shard and create it.
+   */
+  async function rowsWritten(e: string, act: () => Promise<void>): Promise<Record<string, number>> {
+    meter.reset();
+    await act();
+    await waitFor(
+      () => meter.lastAt(e),
+      (last) => last > 0 && Date.now() - last > 400,
+      15_000
+    );
+    const by: Record<string, number> = {};
+    for (const row of meter.rows(e)) {
+      if (row.role === "index" || row.role === "indexdir" || row.written === 0) continue;
+      by[row.role] = (by[row.role] ?? 0) + row.written;
+    }
+    return by;
+  }
+
+  /**
+   * `plain` and `traced`, measured in turn three times each, so work one
+   * leaves for the next (a queue item's deferred delete) lands on both. The
+   * traced side must cost no row more, on any of those objects, than the
+   * plain side does at its most, and as little at its least.
+   */
+  async function expectSameRows(e: string, plain: (i: number) => Promise<void>, traced: (i: number) => Promise<void>) {
+    await plain(-2);
+    await plain(-1);
+    const a: Array<Record<string, number>> = [];
+    const b: Array<Record<string, number>> = [];
+    for (let i = 0; i < 3; i++) {
+      a.push(await rowsWritten(e, () => plain(i)));
+      b.push(await rowsWritten(e, () => traced(i)));
+    }
+    for (const role of new Set([...a, ...b].flatMap((m) => Object.keys(m)))) {
+      const of = (ms: Array<Record<string, number>>) => ms.map((m) => m[role] ?? 0);
+      expect(Math.max(...of(b)), `${role}: ${JSON.stringify({ plain: a, traced: b })}`).toBeLessThanOrEqual(Math.max(...of(a)));
+      expect(Math.min(...of(b)), `${role}: ${JSON.stringify({ plain: a, traced: b })}`).toBe(Math.min(...of(a)));
+    }
+  }
+
+  it("adds no row to a trigger, a token completion or a cancel", { timeout: 90_000 }, async () => {
+    const e = freshEnv();
+    const trigger = async (initiator?: string) => {
+      const { runId } = await q(e).enqueue({
+        env: e,
+        queue: "meter-q",
+        taskId: "meter-trivial",
+        payload: superjson.stringify(null),
+        ...(initiator === undefined ? {} : { initiator }),
+      });
+      const done = await finished(e, runId);
+      if (initiator !== undefined) expect(done?.initiator).toEqual({ kind: "request", by: alice });
+    };
+    await expectSameRows(e, () => trigger(), () => trigger(storedInitiatorText({ by: alice })));
+
+    const parkAndComplete = async (key: string, completedBy?: string) => {
+      const { runId } = await q(e).enqueue({ env: e, queue: "meter-q", taskId: "meter-token", payload: superjson.stringify({ token: key }) });
+      await finished(e, runId, "waiting");
+      await t(e, key).completeTokenById({
+        env: e,
+        key,
+        resultJson: superjson.stringify({ ok: true }),
+        ...(completedBy === undefined ? {} : { completedBy }),
+      });
+      await finished(e, runId);
+    };
+    await expectSameRows(
+      e,
+      (i) => parkAndComplete(`plain-${i}`),
+      (i) => parkAndComplete(`actor-${i}`, JSON.stringify(alice))
+    );
+
+    const parkAndCancel = async (key: string, by?: string) => {
+      const { runId } = await q(e).enqueue({ env: e, queue: "meter-q", taskId: "meter-token", payload: superjson.stringify({ token: key }) });
+      await finished(e, runId, "waiting");
+      await r(e, runId).cancel(by === undefined ? undefined : { by });
+      await finished(e, runId, "canceled");
+    };
+    await expectSameRows(
+      e,
+      (i) => parkAndCancel(`cancel-plain-${i}`),
+      (i) => parkAndCancel(`cancel-actor-${i}`, cancelByActor(alice))
+    );
+});
 });
