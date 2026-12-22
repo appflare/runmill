@@ -122,6 +122,11 @@ credential is. What changes:
   says sign-in stays open until the first admin key is created, because the
   deploy can't tell whether one has been (#76).
 
+### Dashboard
+
+- **Runmill has a logo.** The dashboard shows it in place of the plain square,
+  and its browser tab has an icon.
+
 ## 0.1.0-alpha.4
 
 A fifth preview under the `next` tag.

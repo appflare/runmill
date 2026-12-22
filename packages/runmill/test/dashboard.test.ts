@@ -122,6 +122,16 @@ describe("dashboard mount and caching", () => {
     expect(page!.headers.get("Cache-Control")).toBe("private, no-cache");
   });
 
+  it("serves the favicons index.html links to, with no <style> for the CSP to block", () => {
+    const html = DASHBOARD_ASSETS["index.html"]!.text!;
+    const icons = [...html.matchAll(/<link rel="icon"[^>]*href="\.\/([^"]+)"/g)].map((m) => m[1]!);
+    expect(icons).toEqual(["favicon-light.svg", "favicon-dark.svg"]);
+    for (const icon of icons) {
+      expect(serveDashboard(`/${icon}`, "/admin/runmill")!.headers.get("Content-Type")).toBe("image/svg+xml");
+      expect(DASHBOARD_ASSETS[icon]!.text).not.toMatch(/<style/i);
+    }
+  });
+
   it("caches an asset for long only under the URL of this build", () => {
     const cache = (v?: string | null) => serveDashboard("/assets/index.js", "/admin/runmill", v)!.headers.get("Cache-Control");
     expect(cache(DASHBOARD_BUILD)).toBe("public, max-age=31536000, immutable");
