@@ -476,18 +476,24 @@ RUNMILL_URL=https://example.com/admin/runmill RUNMILL_API_KEY=<key> npx runmill 
 ```
 
 Opens the dashboard signed in, in your default browser, and signs the CLI in
-for the commands on this page. The key is the Worker's `RUNMILL_API_KEY`: one
-[configured for this URL](#which-key-goes-where), or `--key`, which leaves the
-key in your shell history.
+for the commands on this page. The key is the Worker's `RUNMILL_API_KEY` or an
+[admin key](#runmill-keys): one [configured for this URL](#which-key-goes-where),
+or `--key`, which leaves the key in your shell history. With no key, on a
+fresh deploy whose generated key nobody can read, it proves access with your
+[Cloudflare login](#signing-in-with-cloudflare) instead.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--url <mount>` | as for every command | The mount to sign in to |
 | `--key <key>` | the key configured for the URL | The key that proves who you are |
-| `--name <name>` | `user@host` | A label the session list shows |
+| `--name <name>` | `user@host` | A label the session list shows; for a Cloudflare login, the self-declared name it signs in as |
 | `--no-open` | off | Print the sign-in link instead of opening a browser |
+| `--account <id>` | `CLOUDFLARE_ACCOUNT_ID`, else every account the credential reaches | Cloudflare sign-in: the account to look in |
+| `--worker <name>` | the Worker that serves the URL's host | Cloudflare sign-in: name the Worker, for a mount reached through a proxy |
+| `--namespace-id <id>` | the Worker's `RUNMILL_LOGIN_KV` | Cloudflare sign-in: write to this namespace without reading the Worker's settings |
 
-The CLI posts the key to `POST /api/auth/login` and gets back:
+The CLI posts the key (or the Cloudflare proof) to `POST /api/auth/login` and
+gets back:
 
 - a **sign-in link**, `<mount>/login#rml_…`, which works once, within two
   minutes. It is opened only when it is exactly the mount's own `/login`
@@ -506,6 +512,42 @@ The CLI posts the key to `POST /api/auth/login` and gets back:
 With a CLI session for the mount still valid, `runmill login` needs no key:
 it just opens the dashboard signed in.
 
+### Signing in with Cloudflare
+
+When no key is configured for the URL and the mount says its Cloudflare
+sign-in is open (`GET /api/auth/methods`), the CLI signs in with your
+Cloudflare credentials: `CLOUDFLARE_API_TOKEN` (with `CLOUDFLARE_ACCOUNT_ID`
+when it reaches several accounts), else the login `npx wrangler login`
+stored. A `cf` CLI login is not read; with `cf`, set `CLOUDFLARE_API_TOKEN`.
+
+1. It asks the Cloudflare API which Worker serves the URL's host: a
+   `*.workers.dev` name under the account's subdomain, a custom domain, or
+   the most specific route. A host no Worker in the account serves stops the
+   CLI before it writes anything, so a mistyped or look-alike URL gets
+   nothing. `--worker` names the Worker instead.
+2. It reads the bindings of the versions in that Worker's active deployment
+   and takes the namespace they bind as `RUNMILL_LOGIN_KV`. The namespace
+   never comes from the server.
+3. It writes `login:<SHA-256 of a fresh random verifier>`, naming the mount,
+   with a two-minute TTL, waits two seconds, and posts the verifier. The
+   Worker reads the entry once, checks that it names this mount, and spends
+   it, so a verifier signs in once.
+
+Workers KV can take a moment to reach the Worker's location. When the entry
+hasn't arrived, the Worker says so and the CLI starts over with a new
+verifier, after 2, 5, 15 and 45 seconds, then gives up.
+
+The credential needs to read Workers settings and write Workers KV in the
+Worker's account: `wrangler login` can, and so can a token from the "Edit
+Cloudflare Workers" template. A token that can only write KV passes
+`--namespace-id <id>`.
+
+A Cloudflare login signs in as an admin, named by `--name`. Its CLI session
+ends after 1 day unused or 7 days at most, and the browser session the link
+opens lasts 8 hours. It works only in the `production` environment, and only
+until the first admin key is created, which closes it for good: run
+[`runmill keys create`](#runmill-keys) right after.
+
 Under `wrangler dev` with a `routes` entry, Wrangler shows the Worker the
 route's host instead of `localhost`, so the sign-in link names that host and
 the CLI refuses it. Set `RUNMILL_PUBLIC_URL=http://localhost:8787` in
@@ -518,8 +560,9 @@ npx runmill logout [--url <mount>] [--all]
 ```
 
 Ends the CLI session on the server and forgets it. `--all` ends every
-session that began the same way: for the env key, every browser and CLI
-session anyone opened with it. A session Runmill answers `401` for has ended
+session that began the same way: for the env key or a Cloudflare login,
+every browser and CLI session anyone opened that way; for an admin key,
+every session of that key. A session Runmill answers `401` for has ended
 already and is forgotten; on any other failure, a proxy's `401` included, it
 stays stored.
 
@@ -530,6 +573,31 @@ npx runmill whoami [--url <mount>]
 ```
 
 Prints who the CLI is to the mount, and with which credential.
+
+## runmill keys
+
+```bash
+npx runmill keys create <name>
+npx runmill keys list
+npx runmill keys revoke <id>
+```
+
+Admin keys, with an admin credential (a key, or the CLI session from
+`runmill login`). `create` prints the new key once: `rmk_` and 36 letters
+and digits, the last six a checksum. Runmill keeps only its SHA-256, so keep
+the key in a password manager or a secret store. Names are labels, and two
+keys may share one, which is how you rotate a key: create the new one, move
+to it, revoke the old one.
+
+Creating the first admin key closes [Cloudflare
+sign-in](#signing-in-with-cloudflare) for good and ends every session it
+began. When the CLI's own session was one of them, the CLI signs in again
+with the new key, so the next command still works.
+
+`list` shows the keys, `RUNMILL_API_KEY` first, which you rotate in the
+Worker's secrets rather than revoke here. `revoke` takes the `k_…` id from
+the list; the key and every session it began stop working at once on the
+Worker isolate that answered, and everywhere within a minute.
 
 ## Connection resolution
 

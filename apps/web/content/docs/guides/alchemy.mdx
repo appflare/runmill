@@ -283,7 +283,10 @@ environment not named `production`, and locks it in `production` until
   you do.
 - **Otherwise** (`alchemy deploy`, or a Worker inside `remote()`) the
   environment is unnamed, so `production`, and `RUNMILL_API_KEY` is a key
-  Alchemy generates once and keeps in the stack's state.
+  Alchemy generates once and keeps in the stack's state. Because nobody can
+  read that key without the state, the deploy also creates a KV namespace
+  for the stage and binds it as `RUNMILL_LOGIN_KV`, so you sign in with your
+  Cloudflare login (see [Deploy](#deploy)).
 
 `env()` (both forms) takes options:
 
@@ -293,6 +296,7 @@ environment not named `production`, and locks it in `production` until
 | `apiKey` | `RUNMILL_API_KEY`, a `Redacted` or an Alchemy `Output` of one, in place of the generated key; bound under `alchemy dev` too, which then locks the local API to it |
 | `signingKey` | `RUNMILL_SIGNING_KEY`, for public tokens; `true` generates one and keeps it in state |
 | `bucket` | an R2 bucket as `RUNMILL_BUCKET`; pass `payloads: { spillTo: "RUNMILL_BUCKET" }` to `engine` or `createRunmill` |
+| `login` | `false` leaves out the `RUNMILL_LOGIN_KV` namespace a deploy that generates the key creates and binds; a deploy given `apiKey` binds none either way |
 
 ### Use a stage of its own for dev
 
@@ -319,6 +323,60 @@ alarms, token waits, and the live-update WebSocket worked with it.
 `alchemy destroy --stage <stage>` removed the Worker and its Durable Objects.
 A new Worker can answer `404` or `500` from Cloudflare for up to a minute
 while its address spreads.
+
+### Signing in to a fresh deploy
+
+The generated key lives in the stack's state, and when only CI can read the
+state, nobody else can read the key. So a deploy that generates the key also
+creates a KV namespace for the stage (a resource named `RunmillLoginKv`) and
+binds it to the Worker as `RUNMILL_LOGIN_KV`, and nowhere else. With it,
+`runmill login` signs you in with your Cloudflare login instead of the key:
+
+```bash
+npx wrangler login   # or set CLOUDFLARE_API_TOKEN
+npx runmill login --url https://<your Worker's host>/admin/runmill
+```
+
+The CLI asks the Cloudflare API which Worker serves that host and which
+namespace it binds as `RUNMILL_LOGIN_KV`, writes a short-lived entry there
+that names the mount, and signs in with the secret only it holds. The
+Cloudflare credential never goes to the Worker, and a mistyped or look-alike
+URL stops at the first step: no Worker in your account serves it. The deploy
+prints the same command, and the dashboard's sign-in screen shows it.
+
+Then create an admin key for yourself, in **Settings → API keys** or with:
+
+```bash
+npx runmill keys create laptop
+```
+
+The key is printed once; keep it in a password manager. Creating it **closes
+Cloudflare sign-in for good** and ends every session it began; the CLI and
+the dashboard sign in again with the new key by themselves. Until then, any
+Cloudflare API token in the account with Workers KV write can sign in as an
+admin, because Cloudflare grants KV write for the whole account, and the
+dashboard shows admins a banner that says so. **Settings → Sign-in → Close
+Cloudflare sign-in** closes it without a key, for an owner who signs in some
+other way. Nothing reopens it; if you lose your keys after that, set a key of
+your own with `apiKey` and deploy. See [Signing
+in](/docs/guides/dashboard#a-fresh-deploy-whose-key-nobody-can-read).
+
+What it needs:
+
+- The deploy token needs Workers KV Storage write to create the namespace.
+  The "Edit Cloudflare Workers" token template has it. Without it, pass
+  `login: false`, and read the key from the state as below.
+- The credential you sign in with needs to read the Worker's settings and
+  write Workers KV in its account: `wrangler login` can, and so can a token
+  from the "Edit Cloudflare Workers" template. A token that can only write KV
+  can pass `--namespace-id <id>` (the namespace's id from the dashboard),
+  and then the entry's mount alone keeps it from signing in elsewhere.
+- Cloudflare sign-in is for the `production` environment. A deploy that
+  names another `environment` keeps its key, binds the namespace, and still
+  signs in only with a key.
+
+The namespace is Runmill's alone: the Worker reads and deletes entries in it
+and never writes, and nothing else should bind or write it.
 
 Read the key from the stage's state, where it is stored in the clear:
 
@@ -352,7 +410,8 @@ in](/docs/guides/dashboard#signing-in).
 
 To use a key of your own, pass it as `apiKey`, for example from an Alchemy
 secret, and give the CLI the same key. A key passed this way is bound under
-`alchemy dev` as well.
+`alchemy dev` as well. You know that key, so the deploy binds no
+`RUNMILL_LOGIN_KV` namespace and has no Cloudflare sign-in.
 
 ## The CLI
 

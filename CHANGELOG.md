@@ -44,12 +44,54 @@ dashboard would notice. Internal fixes that change no answer are left out.
   the stream closes within 15 minutes so a sign out reaches it. Catch it and
   subscribe again. A subscription opened with the API key or a public token
   never gets it.
+- **A `runmill/alchemy` deploy that generates the API key now creates a KV
+  namespace for the stage and binds it as `RUNMILL_LOGIN_KV`** (#53), so the
+  owner can sign in with `npx runmill login` and their Cloudflare login. The
+  deploy token needs Workers KV Storage write, which the "Edit Cloudflare
+  Workers" template has; without it, pass `env({ login: false })`. A deploy
+  given `apiKey` binds nothing new. Until you create an admin key, any API
+  token in the account with Workers KV write can sign in to that production
+  environment as an admin: create one right after your first sign-in
+  (`runmill keys create <name>`, or Settings → API keys), which closes it.
+- **A Worker that binds `RUNMILL_LOGIN_KV` is not in open mode, and is not
+  locked in production without a key.** Binding it is a way to sign in, so
+  it counts as a key does.
 - **Under `wrangler dev` with a `routes` entry, set `RUNMILL_PUBLIC_URL`** to
   the local origin (`http://localhost:8787`) in `.dev.vars` before
   `runmill login`. Wrangler shows the Worker the route's host, so the sign-in
   link would name that host, which the CLI refuses to open.
 
 ### Signing in
+
+- **Sign in to a fresh deploy with your Cloudflare login** (#53). When the
+  deploy generated the key and nobody can read it, `runmill login --url
+  <mount>` with no key uses `CLOUDFLARE_API_TOKEN` or `wrangler login`: it
+  finds the Worker that serves the URL and the namespace it binds as
+  `RUNMILL_LOGIN_KV` through the Cloudflare API, writes a two-minute entry
+  there naming the mount, and posts its verifier, which the Worker reads once
+  and spends. A look-alike URL stops before anything is written, since no
+  Worker in your account serves it. `--worker`, `--account` and
+  `--namespace-id` cover a proxy, several accounts, and a token that can only
+  write KV. `POST /api/auth/login` takes the proof as
+  `{ "cloudflare": { "verifier", "name" } }`, and answers `409` with
+  `{ "retry": "new-verifier" }` while the entry hasn't reached the Worker's
+  location; the CLI then starts over with a new verifier. Production only,
+  as an admin, with shorter sessions (8 hours in a browser; 1 day unused or
+  7 days for the CLI).
+- **Cloudflare sign-in is a bootstrap that closes for good** at the first
+  admin key, or with `POST /api/auth/cloudflare/close` (**Settings →
+  Sign-in → Close Cloudflare sign-in**). Closing ends every session it began,
+  in the same write, and nothing reopens it. While it is open, admins see a
+  banner, and `GET /api/auth/methods` reports `cloudflareLogin`.
+- **Admin keys** (#53). `rmk_` keys with a checksum, created, listed and
+  revoked with `GET`/`POST /api/keys` and `DELETE /api/keys/:id`,
+  `runmill keys create|list|revoke`, or **Settings → API keys**. A key is
+  shown once and stored as a hash; it works as a bearer, with
+  `runmill login --key`, and pasted into the dashboard. Revoking one ends it
+  and its sessions everywhere within a minute. `RUNMILL_API_KEY` is listed as
+  a key that can't be revoked there. Every key is an admin for now. When
+  creating the first key ends the CLI's or the dashboard's own Cloudflare
+  session, each signs in again with the new key.
 
 - **Browser and CLI sessions** (#53). `POST /api/auth/login` exchanges the
   API key for a session cookie, a single-use sign-in link, or a CLI session;
