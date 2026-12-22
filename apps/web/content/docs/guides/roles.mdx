@@ -65,9 +65,19 @@ with the stricter of the source's stamp and the task's current setting.
 Lowering a `dataRole` never exposes an old payload through a replay. A
 replay whose source can't be read is stamped `admin`.
 
-A run of a task an app serves is stamped when its first pass finds the app.
-Until then, it goes by the manifest's setting, which the handler reads at most
-once a minute per isolate.
+A run of a task an app serves is stamped `admin` when it is created, since the
+run's object hasn't read the app's manifest yet. Its first pass reads it and
+stamps the run with the stricter of the manifest's `dataRole` and any replay
+floor. A run canceled or parked before its first pass therefore stays
+admin-only. The handler reads the manifests' current settings at most once a
+minute per isolate, and at once in an isolate that just registered or removed
+an app.
+
+**A child's output reaches its parent.** A step or `triggerAndWait` that
+returns a child run's output stores it as the parent's step result, and the
+parent's trace shows it, so the parent's `dataRole` decides who sees it
+there. Give a parent at least the `dataRole` of the children whose results
+it keeps.
 
 ## What a redacted view keeps
 
@@ -87,8 +97,10 @@ browser: a field added to a run later stays hidden until Runmill names it.
 | Trigger response | `runId`, `deduplicated` | `token` (below) |
 
 A row with no task (a bulk member not yet read, an alert with no task) is
-redacted below admin. Run lists, tag streams, batch member rows, waitpoint
-rows, queues, metrics and preflight carry no run data and don't change.
+redacted below admin. Run lists, tag streams, batch detail and member rows,
+bulk listings, waitpoint rows, queues, metrics and preflight carry no run
+data. Below admin they still go through allowlists, so a field added to one
+later stays out of them until Runmill names it.
 
 A redacted response says what it withheld:
 

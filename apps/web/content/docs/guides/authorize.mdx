@@ -30,7 +30,8 @@ A handler's own `auth` wins over `createRunmill`'s, field by field:
 - **`role`** is `viewer`, `operator` or `admin`. See
   [Roles and redaction](/docs/guides/roles) for what each may do and see.
 - **`null`** is nobody the app knows: the request goes on, and with nothing
-  else it gets `401`.
+  else it gets `401`. Only `null`: returning nothing (`undefined`) is a
+  missing answer, refused like a malformed one.
 - **A throw** answers `500`, and the error goes to the Worker's log, not the
   response. An authorizer that fails lets nobody in, and so does an answer
   that isn't `{ id, role }` with a valid role.

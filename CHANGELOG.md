@@ -24,6 +24,18 @@ credential is. What changes:
   Cloudflare login does, instead of `401` (#73).
 - **`force` on a trigger below admin says it needs an admin** in its `403`
   message, which used to name the API key.
+- **During a gradual deployment, old and new versions answer differently
+  until it finishes.** A live tail that an older handler forwards to a newer
+  run object carries no view, so it gets the redacted view until it
+  reconnects through a newer handler. A newer handler reading a run through
+  an older run object answers `500` to a principal below admin, because the
+  older object has no `runHeader`. Admins and the env key are unaffected
+  either way; the answers line up once every isolate runs the new version.
+- **`createRunmillHandler({ auth: { dataRole } })` throws.** Runs are stamped
+  inside the engine, which reads `createRunmill({ auth: { dataRole } })`, so
+  a handler's own value would change nothing; set it there or on each task.
+- **`authorize` returning `undefined` answers `500`**, as any other answer
+  that isn't one does. Return `null` for a request the app doesn't know.
 
 ### Roles
 
@@ -56,7 +68,10 @@ credential is. What changes:
   snapshot), a replay keeps its source's stamp when that is stricter, and a
   batch outcome row keeps its member's. Readers take the stricter of the
   stamp and the task's current setting; a run with neither is admin-only.
-  The stamps ride on writes the engine already makes: no new rows.
+  The stamps ride on writes the engine already makes: no new rows. A run of
+  a task an app serves is stamped `admin` until its first pass reads the
+  app's manifest, so a run canceled or parked before then shows its payload
+  to admins only.
 - **Every response that carries run data is projected below that role**,
   writes included: the run and its logs, the trace, batch outcomes, bulk
   members and records (and what `confirm`, `abort` and `kick` return),
@@ -65,7 +80,9 @@ credential is. What changes:
   in `redacted`; `runmill/client` keeps its types and passes `redacted`,
   `dataRole` and `metadataKeys` through on a run. The projections are
   allowlists in `@runmill/engine` (`redactRunSnapshot` and the rest), so a
-  field added later stays hidden. A live tail below the run's `dataRole`
+  field added later stays hidden. Below admin, run listings, batch detail
+  and listings, bulk listings, waitpoint rows, queues, metrics and preflight
+  go through allowlists too, though they carry no run data. A live tail below the run's `dataRole`
   gets the snapshot redacted, status frames without output or error message,
   and no log, stream or metadata frame. The dashboard shows a withheld field
   as "hidden for your role".
