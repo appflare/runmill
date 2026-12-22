@@ -341,8 +341,11 @@ The CLI asks the Cloudflare API which Worker serves that host and which
 namespace it binds as `RUNMILL_LOGIN_KV`, writes a short-lived entry there
 that names the mount, and signs in with the secret only it holds. The
 Cloudflare credential never goes to the Worker, and a mistyped or look-alike
-URL stops at the first step: no Worker in your account serves it. The deploy
-prints the same command, and the dashboard's sign-in screen shows it.
+URL stops at the first step: no Worker in your account serves it. The plan
+and the deploy print the command for the mount (`basePath` with `engine()`),
+with a placeholder for the host, because the Worker's URL isn't known until
+the deploy finishes. `GET <mount>/api/auth/methods` and the dashboard's
+sign-in screen give it with the real URL. The deployed Worker never prints it.
 
 Then create an admin key for yourself, in **Settings → API keys** or with:
 
