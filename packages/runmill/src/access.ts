@@ -108,11 +108,9 @@ async function assertion(req: Request, access: CompiledAccess): Promise<Assertio
       response: json({ error: "forbidden", why: "no-role", hint: `signed in as ${verdict.name}, who has no Runmill role` }, 403),
     };
   }
-  const email = verdict.claims.email;
-  if (typeof email !== "string" || email === "") {
-    return { response: json({ error: "this Cloudflare Access identity has no email, so it has no Runmill role" }, 403) };
-  }
-  return { ok: true, sub: verdict.id, email, role: verdict.role, exp: verdict.exp };
+  // The preset maps only an email to a role, so an identity without one
+  // (an Access service token) is `noRole` above.
+  return { ok: true, sub: verdict.id, email: verdict.claims.email as string, role: verdict.role, exp: verdict.exp };
 }
 
 /** What an Access login stores as its principal. */
@@ -139,7 +137,10 @@ async function closeFor(ctx: AccessRouteContext, principal: StoredPrincipal): Pr
  * mount, else the mount itself. `raw` must start with exactly one `/` and
  * hold no `\` or control character; it is resolved against the mount's
  * public URL, so `..` is resolved first, and the result must keep the
- * mount's origin. The redirect is built from the parsed path and query.
+ * mount's origin and a path that starts with exactly one `/`: a path that
+ * normalizes to `//host` (through `..`, `x/..` or `%2e` segments) would be a
+ * protocol-relative `Location` on a root mount, where every path is under the
+ * mount. The redirect is built from the parsed path and query.
  */
 export function safeReturn(raw: string | null, publicMountUrl: string): string {
   const mount = new URL(`${publicMountUrl}/`);
@@ -154,6 +155,7 @@ export function safeReturn(raw: string | null, publicMountUrl: string): string {
     return home;
   }
   if (target.origin !== mount.origin) return home;
+  if (!target.pathname.startsWith("/") || target.pathname.startsWith("//")) return home;
   const base = home.replace(/\/$/, "");
   if (base !== "" && target.pathname !== base && !target.pathname.startsWith(`${base}/`)) return home;
   return `${target.pathname}${target.search}`;
@@ -238,8 +240,14 @@ function browserSent(req: Request): string | undefined {
  * too, so a script on the host's origin could otherwise turn that cookie into
  * a bearer it keeps. The route refuses, with 403, anything a browser sends:
  * `Origin` or `Referer`, any `Sec-Fetch-*` header, or the `CF_Authorization`
- * cookie, and requires the `cf-access-token` header, which is how a command
- * line client presents the token `cloudflared access token` prints.
+ * cookie. Browsers send `Origin` on every POST and the `Sec-Fetch-*` headers
+ * on every request, and a script can't remove either.
+ *
+ * The CLI sends the token `cloudflared access token` prints as the
+ * `cf-access-token` header, which is how Access reads a command-line
+ * client's token. The route doesn't require that header: any client can
+ * set it, so it proves nothing, and Cloudflare documents forwarding the
+ * assertion to the origin, not that header. The body is ignored.
  */
 export async function accessCli(ctx: AccessRouteContext): Promise<Response> {
   const refused = notConfigured(ctx.access);
@@ -256,24 +264,6 @@ export async function accessCli(ctx: AccessRouteContext): Promise<Response> {
       403
     );
   }
-  if (!ctx.req.headers.has("cf-access-token")) {
-    return json(
-      {
-        error:
-          "send the Access token as the cf-access-token header, as runmill login does with the token " +
-          "`cloudflared access token -app=<mount>/auth/access` prints",
-      },
-      401
-    );
-  }
-  let body: { name?: unknown };
-  try {
-    const text = await ctx.req.text();
-    body = text.trim() === "" ? {} : JSON.parse(text);
-  } catch {
-    return json({ error: "request body is not valid JSON" }, 400);
-  }
-  if (typeof body !== "object" || body === null || Array.isArray(body)) return json({ error: "request body must be a JSON object" }, 400);
   const who = await assertion(ctx.req, access);
   if ("response" in who) return who.response;
   const now = sessionNow();

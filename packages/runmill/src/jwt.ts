@@ -38,6 +38,7 @@ import {
 } from "jose";
 import { isRole, parseDuration, type DurationInput, type Role } from "@runmill/engine";
 import { sessionNow } from "./sessions";
+import { ACCESS_EMAIL_ENTRY, accessTeamName } from "./access-names";
 
 /** The signature algorithms a `jwt` method may accept: every asymmetric one Workers implements. */
 export const JWS_ALGORITHMS = [
@@ -182,6 +183,15 @@ export function compileJwt(configs: JwtConfig | JwtConfig[] | undefined): Compil
   if (configs === undefined) return [];
   const list = Array.isArray(configs) ? configs : [configs];
   const compiled = list.map((c, i) => compileOne(c, Array.isArray(configs) ? `[${i}]` : ""));
+  const schemes = new Map<string, "Bearer" | null>();
+  for (const c of compiled) {
+    if (c.source.kind !== "header") continue;
+    const scheme = schemes.get(c.source.name);
+    if (scheme !== undefined && scheme !== c.source.scheme) {
+      fail("", `two configurations read the header ${c.source.name} with different schemes; give them the same scheme`);
+    }
+    schemes.set(c.source.name, c.source.scheme);
+  }
   const seen = new Set<string>();
   for (const c of compiled) {
     const where = c.source.kind === "cookie" ? `cookie ${c.source.name}` : c.source.kind === "header" ? `header ${c.source.name}` : "Authorization";
@@ -207,8 +217,8 @@ function compileOne(c: JwtConfig, where: string): CompiledJwt {
     }
     for (const [name, value] of Object.entries(c.requiredClaims)) {
       const values = typeof value === "string" ? [value] : value;
-      if (!Array.isArray(values) || values.length === 0 || values.some((v) => typeof v !== "string")) {
-        fail(where, `requiredClaims.${name} must be a string or a non-empty list of strings`);
+      if (!Array.isArray(values) || values.length === 0 || values.some((v) => typeof v !== "string" || v === "")) {
+        fail(where, `requiredClaims.${name} must be a non-empty string or a non-empty list of them`);
       }
       requiredClaims.push([name, values]);
     }
@@ -323,8 +333,10 @@ function compileRoles(c: JwtConfig, where: string): (claims: JWTPayload) => Role
     const fallback = c.defaultRole ?? null;
     return (claims) => {
       const role = fn(claims);
-      if (role === null || role === undefined) return fallback;
-      if (!isRole(role)) throw new Error(`auth.jwt role() answered ${JSON.stringify(role)}, which is not viewer, operator, admin or null`);
+      // Only null is "no role"; undefined is a missing return, refused like
+      // any other answer that isn't a role.
+      if (role === null) return fallback;
+      if (!isRole(role)) throw new Error(`auth.jwt role() answered ${String(JSON.stringify(role))}, which is not viewer, operator, admin or null`);
       return role;
     };
   }
@@ -382,13 +394,8 @@ function claimValues(value: unknown): string[] {
 
 /** A team domain as `acme`, from `acme`, `acme.cloudflareaccess.com` or its https URL. */
 export function accessTeam(value: string): string {
-  const team = value
-    .trim()
-    .toLowerCase()
-    .replace(/^https:\/\//, "")
-    .replace(/\/+$/, "")
-    .replace(/\.cloudflareaccess\.com$/, "");
-  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(team)) {
+  const team = accessTeamName(value);
+  if (team === undefined) {
     throw new JwtConfigError(
       `the Cloudflare Access team domain ${JSON.stringify(value)} is not a team name such as "acme" or "acme.cloudflareaccess.com"`
     );
@@ -396,8 +403,7 @@ export function accessTeam(value: string): string {
   return team;
 }
 
-/** An Access role entry: an email, or `*@domain`. */
-const EMAIL_ENTRY = /^(?:\*|[^@\s*]+)@[^@\s*]+$/;
+const EMAIL_ENTRY = ACCESS_EMAIL_ENTRY;
 
 /** Cloudflare Access, resolved from its configuration and the deploy's variables. */
 export interface CompiledAccess {
@@ -430,7 +436,8 @@ export function resolveAccess(config: AccessConfig | false | undefined, vars: Re
   const teamRaw = config?.teamDomain ?? str(vars.RUNMILL_ACCESS_TEAM_DOMAIN);
   const audRaw = config?.aud ?? str(vars.RUNMILL_ACCESS_AUD);
   const rolesRaw = config?.roles ?? str(vars.RUNMILL_ACCESS_ROLES);
-  if (config === undefined && teamRaw === undefined && audRaw === undefined) return { off: true };
+  // Roles alone are a half-done configuration, reported as one, not Access off.
+  if (config === undefined && teamRaw === undefined && audRaw === undefined && rolesRaw === undefined) return { off: true };
   const key = JSON.stringify([teamRaw, audRaw, rolesRaw, config?.defaultRole]);
   if (accessMemo?.key === key) return accessMemo.value;
   const value = compileAccess(teamRaw, audRaw, rolesRaw, config?.defaultRole);
@@ -652,14 +659,17 @@ export function tokenFrom(req: Request, source: CompiledJwt["source"]): string |
   if (source.kind === "cookie") {
     const header = req.headers.get("Cookie");
     if (header === null) return undefined;
+    const values: string[] = [];
     for (const part of header.split(";")) {
       const eq = part.indexOf("=");
-      if (eq !== -1 && part.slice(0, eq).trim() === source.name) {
-        const value = part.slice(eq + 1).trim();
-        return value === "" ? undefined : value;
-      }
+      if (eq !== -1 && part.slice(0, eq).trim() === source.name) values.push(part.slice(eq + 1).trim());
     }
-    return undefined;
+    if (values.length === 0) return undefined;
+    // Two values under one name mean something set one that the issuer's
+    // own cookie didn't (a sibling subdomain, say): refused, as the session
+    // cookie is, rather than picking one.
+    if (values.length > 1) return "";
+    return values[0] === "" ? undefined : values[0];
   }
   const raw = req.headers.get(source.name)?.trim();
   if (raw === undefined || raw === "") return undefined;

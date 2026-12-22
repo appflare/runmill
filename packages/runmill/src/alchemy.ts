@@ -75,6 +75,7 @@ import * as Redacted from "effect/Redacted";
 import { type EngineInstance, rpcMethods, shapeOf } from "./alchemy-bridge";
 import { mount as mountHandler, type RunmillHttpHandler } from "./effect/http";
 import { SECURITY_HEADERS } from "./security-headers";
+import { ACCESS_EMAIL_ENTRY, accessTeamName } from "./access-names";
 import { Bindings } from "./effect/services";
 import { withHostServices } from "./effect/host";
 import type { RunmillConfig } from "./runmill";
@@ -262,9 +263,6 @@ const variablesAt = (mount: string | undefined, options: EnvOptions = {}) =>
     return vars;
   });
 
-/** An Access role entry: an email, or `*@domain`. */
-const ACCESS_ENTRY = /^(?:\*|[^@\s*]+)@[^@\s*]+$/;
-
 /**
  * The Access application of {@link EnvOptions.access}: self-hosted, one
  * public destination per hostname at the mount's login path, and an allow
@@ -273,13 +271,8 @@ const ACCESS_ENTRY = /^(?:\*|[^@\s*]+)@[^@\s*]+$/;
 const accessApplication = (options: AccessOptions, mount: string | undefined) =>
   Effect.gen(function* () {
     const die = (message: string) => Effect.die(new Error(`runmill/alchemy: access.${message}`));
-    const team = String(options.teamDomain ?? "")
-      .trim()
-      .toLowerCase()
-      .replace(/^https:\/\//, "")
-      .replace(/\/+$/, "")
-      .replace(/\.cloudflareaccess\.com$/, "");
-    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(team)) {
+    const team = accessTeamName(String(options.teamDomain ?? ""));
+    if (team === undefined) {
       return yield* die(`teamDomain must be the Zero Trust team, such as "acme" or "acme.cloudflareaccess.com"`);
     }
     const hostnames = options.hostnames ?? [];
@@ -299,12 +292,15 @@ const accessApplication = (options: AccessOptions, mount: string | undefined) =>
     ] as const) {
       const entries = (options[field] ?? []).map((e) => String(e).trim().toLowerCase());
       for (const e of entries) {
-        if (!ACCESS_ENTRY.test(e)) return yield* die(`${field}: ${JSON.stringify(e)} is not an email or "*@domain"`);
+        if (!ACCESS_EMAIL_ENTRY.test(e)) return yield* die(`${field}: ${JSON.stringify(e)} is not an email or "*@domain"`);
       }
       if (entries.length > 0) roles[role] = entries;
     }
     const everyone = [...new Set(Object.values(roles).flat())];
     if (everyone.length === 0) return yield* die("gives nobody a role: list someone in admins, operators or viewers");
+    if (options.basePath !== undefined && (typeof options.basePath !== "string" || !options.basePath.startsWith("/"))) {
+      return yield* die(`basePath must be a path that starts with "/", such as "/admin/runmill"`);
+    }
     const base = (options.basePath ?? mount ?? "/admin/runmill").replace(/\/+$/, "");
     const uris = hostnames.map((h) => `${h.toLowerCase()}${base}/auth/access`);
     const app = yield* Cloudflare.Access.Application("RunmillAccess", {

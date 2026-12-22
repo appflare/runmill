@@ -246,6 +246,7 @@ describe("env({ access })", () => {
       [{ hostnames: ["https://jobs.example.com"] }, "hostnames"],
       [{ admins: ["owner"], viewers: [] }, "admins"],
       [{ admins: [], viewers: [] }, "nobody"],
+      [{ basePath: "admin/runmill" }, "basePath"],
     ] as const) {
       await expect(plan(RunmillAlchemy.env({ access: { ...access, ...bad } }), { dev: false })).rejects.toThrow(message);
     }

@@ -11,7 +11,9 @@
  * first when there is none), and posts it to `{mount}/auth/access/cli` as the
  * `cf-access-token` header. That route refuses anything a browser sends, and
  * Node's own `fetch` sends `Sec-Fetch-Mode`, so the post goes through
- * `node:https` instead, with only the headers it needs.
+ * `node:https` instead, with only the headers it needs. It connects
+ * directly: `HTTPS_PROXY` and `NO_PROXY` are not read for this one request
+ * (`cloudflared` follows its own proxy settings).
  */
 import { spawn } from "node:child_process";
 import http from "node:http";
@@ -120,7 +122,7 @@ function run(bin, args, { inherit = false, spawnImpl = spawn } = {}) {
     let out = "";
     let child;
     try {
-      child = spawnImpl(bin, args, { stdio: inherit ? "inherit" : ["ignore", "pipe", "pipe"] });
+      child = spawnImpl(bin, args, { stdio: inherit ? "inherit" : ["ignore", "pipe", "ignore"] });
     } catch (err) {
       resolve({ error: err });
       return;
@@ -161,15 +163,31 @@ export async function cloudflaredToken(appUrl, { bin = process.env.CLOUDFLARED |
   return second.token !== undefined ? second : { error: `cloudflared signed in, but has no token for ${appUrl}` };
 }
 
+/** How long the post to the CLI route may take, from connecting to the last byte of the answer. */
+export const ACCESS_CLI_TIMEOUT_MS = 30_000;
+
 /**
  * POST `body` to `url` with the Access token as `cf-access-token`, and no
  * header a browser would send: not `Origin`, not `Referer`, no `Sec-Fetch-*`.
+ * Settles with `{ error }` on a network error, an error in the answer's
+ * stream, or no answer within `timeoutMs`.
  */
-export function postAccessCli(url, token, body, { userAgent = "runmill-cli" } = {}) {
+export function postAccessCli(url, token, body, { userAgent = "runmill-cli", timeoutMs = ACCESS_CLI_TIMEOUT_MS } = {}) {
   const target = new URL(url);
   const client = target.protocol === "https:" ? https : http;
   const payload = JSON.stringify(body);
   return new Promise((resolve) => {
+    let settled = false;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      settle({ error: new Error(`no answer within ${Math.round(timeoutMs / 1000)} seconds`) });
+      req.destroy();
+    }, timeoutMs);
     const req = client.request(
       target,
       {
@@ -188,6 +206,7 @@ export function postAccessCli(url, token, body, { userAgent = "runmill-cli" } = 
         res.on("data", (d) => {
           text += d;
         });
+        res.on("error", (err) => settle({ error: err }));
         res.on("end", () => {
           let parsed;
           try {
@@ -195,11 +214,11 @@ export function postAccessCli(url, token, body, { userAgent = "runmill-cli" } = 
           } catch {
             parsed = undefined;
           }
-          resolve({ status: res.statusCode ?? 0, ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300, body: parsed });
+          settle({ status: res.statusCode ?? 0, ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300, body: parsed });
         });
       }
     );
-    req.on("error", (err) => resolve({ error: err }));
+    req.on("error", (err) => settle({ error: err }));
     req.end(payload);
   });
 }

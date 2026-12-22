@@ -227,6 +227,14 @@ describe("loading a jwt configuration", () => {
     expect(() => compileJwt([BASE_JWT, BASE_JWT])).toThrow(/two configurations/);
     expect(compileJwt([BASE_JWT, { ...BASE_JWT, from: { cookie: "idp_session" } }])).toHaveLength(2);
   });
+
+  it("refuses two configurations that read one header with different schemes, and an empty required claim", () => {
+    const header = (issuer: string, scheme: "Bearer" | null): JwtConfig => ({ ...BASE_JWT, issuer, from: { header: "X-Token", scheme } });
+    expect(() => compileJwt([header("https://a.example/", "Bearer"), header("https://b.example/", null)])).toThrow(/different schemes/);
+    expect(compileJwt([header("https://a.example/", null), header("https://b.example/", null)])).toHaveLength(2);
+    refused({ requiredClaims: { azp: "" } }, /requiredClaims\.azp/);
+    refused({ requiredClaims: { azp: ["https://app.example.com", ""] } }, /requiredClaims\.azp/);
+  });
 });
 
 describe("a bearer token from an identity provider", () => {
@@ -350,6 +358,18 @@ describe("a bearer token from an identity provider", () => {
     const withDefault = createRunmillHandler({ auth: { jwt: { ...BASE_JWT, defaultRole: "viewer" } } });
     expect((await me(withDefault, { headers: bearer(await token(rsa, { roles: [] })) })).body.principal?.role).toBe("viewer");
   });
+
+  it("answers 500 for a role() that returns undefined, and takes null as no role", async () => {
+    const { roleClaim: _c, roles: _r, ...rest } = BASE_JWT;
+    const missing = createRunmillHandler({ auth: { jwt: { ...rest, role: () => undefined as never, defaultRole: "viewer" } } });
+    const res = await me(missing, { headers: bearer(await token(rsa)) });
+    expect(res.status).toBe(500);
+    expect(res.body.error).toBe("auth.jwt role() failed; see the Worker's logs");
+    const none = createRunmillHandler({ auth: { jwt: { ...rest, role: () => null } } });
+    expect((await me(none, { headers: bearer(await token(rsa)) })).status).toBe(403);
+    const fallback = createRunmillHandler({ auth: { jwt: { ...rest, role: () => null, defaultRole: "viewer" } } });
+    expect((await me(fallback, { headers: bearer(await token(rsa)) })).body.principal?.role).toBe("viewer");
+  });
 });
 
 describe("role claims", () => {
@@ -424,6 +444,10 @@ describe("ambient tokens", () => {
     expect((await me(h, { headers: { Cookie: "idp_session=not-a-token" } })).status).toBe(401);
     // A Bearer decides alone: a bad one beside a good cookie is refused.
     expect((await me(h, { headers: { Cookie: `idp_session=${t}`, Authorization: "Bearer rmk_nonsense" } })).status).toBe(401);
+    // Two values under the cookie's name are refused, rather than one picked.
+    const other = await token(rsa, { sub: "user-2", roles: ["runmill-admin"] });
+    expect((await me(h, { headers: { Cookie: `idp_session=${t}; idp_session=${other}` } })).status).toBe(401);
+    expect((await me(h, { headers: { Cookie: `idp_session=${other}; x=1; idp_session=${other}` } })).status).toBe(401);
   });
 
   it("ends keyless open mode, and lifts the production lock", async () => {
@@ -517,6 +541,11 @@ describe("the Access login path", () => {
     // A root mount takes any path on its origin.
     expect(safeReturn("/runs", ORIGIN)).toBe("/runs");
     expect(safeReturn("//evil.example", ORIGIN)).toBe("/");
+    // Nor a path that normalizes to //host there, through dot segments.
+    for (const value of ["/.//evil.example", "/x/..//evil.example", "/%2e//evil.example", "/x/%2e%2e//evil.example", "/x/%2E%2E//evil.example/p?q=1"]) {
+      expect(safeReturn(value, ORIGIN), value).toBe("/");
+      expect(safeReturn(value, BASE), value).toBe("/admin/runmill/");
+    }
   });
 
   it("comes back to the page the dashboard's sign-in button was on", async () => {
@@ -526,6 +555,29 @@ describe("the Access login path", () => {
       vars(accessVars())
     );
     expect(res!.headers.get("Location")).toBe("/admin/runmill/runs/run_1?tab=trace");
+  });
+
+  it("redirects a root mount's return only to a path on its own origin", async () => {
+    const root = createRunmillHandler({ basePath: "/" });
+    const a = await assertion("owner@example.com");
+    for (const [value, location] of [
+      ["/runs?status=failed", "/runs?status=failed"],
+      ["/.//evil.example", "/"],
+      ["/x/..//evil.example", "/"],
+      ["/%2e//evil.example", "/"],
+      ["/x/%2e%2e//evil.example", "/"],
+      ["//evil.example", "/"],
+    ]) {
+      const res = await root(
+        new Request(`${ORIGIN}/auth/access?return=${encodeURIComponent(value!)}`, {
+          headers: { ...navigate, "Cf-Access-Jwt-Assertion": a },
+          redirect: "manual",
+        }),
+        vars(accessVars())
+      );
+      expect(res!.status, value).toBe(302);
+      expect(res!.headers.get("Location"), value).toBe(location);
+    }
   });
 
   it("refuses a missing or invalid assertion, one for another application, and answers 503 without keys", async () => {
@@ -605,6 +657,9 @@ describe("the Access login path", () => {
     expect((await call(h, "/api/tasks", { headers: bearer(ENV_KEY), vars: half })).status).toBe(200);
     const listed = (await (await call(h, "/api/auth/methods", { vars: half })).json()) as { access: { error: string } };
     expect(listed.access.error).toContain("RUNMILL_ACCESS_AUD");
+    // Roles alone are half a configuration too, not Access off.
+    const rolesOnly = vars({ RUNMILL_ACCESS_ROLES: JSON.stringify({ admin: ["owner@example.com"] }) });
+    expect((await login(await assertion("owner@example.com"), { vars: rolesOnly })).status).toBe(500);
     // Not configured at all: not found.
     expect((await login(await assertion("owner@example.com"), { vars: vars() })).status).toBe(404);
   });
@@ -659,9 +714,33 @@ describe("the Access CLI route", () => {
       const res = await cli({ ...base, ...extra });
       expect(res.status, JSON.stringify(extra)).toBe(403);
     }
-    // Without cf-access-token, the way a command-line client presents its token, it is refused too.
-    expect((await cli({ "Cf-Access-Jwt-Assertion": a })).status).toBe(401);
+    // cf-access-token proves nothing (any client can set it), so it isn't
+    // required; the assertion Access attached is.
+    expect((await cli({ "Cf-Access-Jwt-Assertion": a })).status).toBe(200);
     expect((await cli({ "cf-access-token": a })).status).toBe(401);
+  });
+
+  it("refuses a sign-in link from an Access session whose email has no role any more, and spends it", async () => {
+    const a = await assertion("ada@example.com");
+    const v = vars(accessVars({ operator: ["ada@example.com"] }));
+    const cliSession = ((await (await cli({ "Cf-Access-Jwt-Assertion": a }, { vars: v })).json()) as { cli: { token: string } }).cli.token;
+    const mint = async () => {
+      const res = await call(h, "/api/auth/login", { headers: bearer(cliSession), body: { want: ["link"] }, vars: v });
+      return ((await res.json()) as { link: string }).link.split("#")[1]!;
+    };
+    const exchange = (link: string, over: Record<string, unknown>) =>
+      call(h, "/api/auth/login", { headers: { Origin: ORIGIN }, body: { link }, vars: over });
+    // Promoted since the link was minted: the cookie signs in as the new role.
+    const promoted = await exchange(await mint(), vars(accessVars({ admin: ["ada@example.com"] })));
+    expect(promoted.status).toBe(200);
+    expect(((await promoted.json()) as { principal: { role: string } }).principal.role).toBe("admin");
+    // Removed from every role: refused, no cookie, and the link is spent.
+    const link = await mint();
+    const removed = vars(accessVars({ admin: ["owner@example.com"] }));
+    const refused = await exchange(link, removed);
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("Set-Cookie")).toBeNull();
+    expect((await exchange(link, v)).status).toBe(401);
   });
 });
 

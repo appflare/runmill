@@ -10,7 +10,7 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error the CLI ships plain ESM without type declarations
-import { accessRoles, loginPathDomain, parseEmails, policyRules } from "../bin/access.mjs";
+import { accessRoles, loginPathDomain, parseEmails, policyRules, postAccessCli } from "../bin/access.mjs";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
 const AUD = "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2";
@@ -219,6 +219,33 @@ describe("runmill login through Cloudflare Access", () => {
       `access login ${mount}/auth/access`,
       `access token -app=${mount}/auth/access`,
     ]);
+  });
+
+  it("doesn't run cloudflared when the mount reports Access misconfigured, or doesn't offer it", async () => {
+    const fake = fakeCloudflared();
+    methods = { methods: ["key", "access"], cloudflareLogin: "none", access: { error: "RUNMILL_ACCESS_AUD is not set" } };
+    const broken = await cli(["login", "--url", mount, "--access", "--no-open"], { CLOUDFLARED: fake.bin });
+    expect(broken.code).toBe(1);
+    expect(broken.stderr).toContain("misconfigured");
+    expect(broken.stderr).toContain("RUNMILL_ACCESS_AUD is not set");
+    methods = { methods: ["key"], cloudflareLogin: "none" };
+    const absent = await cli(["login", "--url", mount, "--access", "--no-open"], { CLOUDFLARED: fake.bin });
+    expect(absent.code).toBe(1);
+    expect(absent.stderr).toContain("doesn't sign people in with Cloudflare Access");
+    expect(() => readFileSync(fake.log, "utf8")).toThrow();
+    expect(seen.some((r) => r.path.endsWith("/auth/access/cli"))).toBe(false);
+  });
+
+  it("gives up on the CLI route after its timeout, and settles", async () => {
+    const silent = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
+    try {
+      const res = await postAccessCli(`http://127.0.0.1:${silent.port}/admin/runmill/auth/access/cli`, ACCESS_TOKEN, {}, { timeoutMs: 200 });
+      expect(res.error?.message).toContain("no answer within");
+    } finally {
+      silent.stop(true);
+    }
+    const refused = await postAccessCli("http://127.0.0.1:9/x", ACCESS_TOKEN, {}, { timeoutMs: 2_000 });
+    expect(refused.error).toBeDefined();
   });
 
   it("says how to install cloudflared when it isn't there", async () => {

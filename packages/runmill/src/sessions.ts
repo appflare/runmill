@@ -797,7 +797,23 @@ export class SessionStore {
     const now = clock();
     const record = await this.#call((hub) => hub.authExchange({ env: this.#env, now, link: linkHash, bases, session, end }));
     if (record !== undefined && end !== undefined) this.forget([end]);
-    return record;
+    if (record === undefined || record.basis !== ACCESS_BASIS) return record;
+    // A link an Access session minted signs in as the role its email has
+    // now. One whose email has none any more is refused: the link is spent
+    // already, and the session the exchange just made ends at once, before
+    // any cookie names it.
+    let principal: StoredPrincipal;
+    try {
+      principal = JSON.parse(record.principal) as StoredPrincipal;
+    } catch {
+      principal = undefined as unknown as StoredPrincipal;
+    }
+    const role = principal?.email === undefined ? undefined : this.#accessRole?.(principal.email);
+    if (role === undefined) {
+      await this.revoke({ hash: session.hash });
+      return undefined;
+    }
+    return role === principal.role ? record : { ...record, principal: JSON.stringify({ ...principal, role }) };
   }
 
   /** Delete sessions, and forget them in this isolate at once. Returns how many ended. */

@@ -1059,7 +1059,7 @@ async function loginCommand(rest) {
     // Proofs in order: a key, Cloudflare credentials while that sign-in is
     // open, then Cloudflare Access through cloudflared.
     if (methods.cloudflareLogin !== "open" && Array.isArray(methods.methods) && methods.methods.includes("access")) {
-      await accessLogin(conn, flags);
+      await accessLogin(conn, flags, methods);
       return;
     }
     if (conn.refused !== undefined && methods.cloudflareLogin !== "open") fail(conn.refused);
@@ -1129,16 +1129,34 @@ async function loginCommand(rest) {
  * ends with the Access session, then a sign-in link from that session to open
  * the dashboard.
  */
-async function accessLogin(conn, flags) {
+async function accessLogin(conn, flags, known) {
   if (insecureRemote(conn.url)) fail(`${conn.url} is plain http on another machine; sign in with Access over the mount's https URL`);
+  // The mount says whether it offers Access, and what is wrong with it if
+  // its configuration is broken, before cloudflared opens a browser.
+  const methods = known ?? (await api({ ...conn, key: undefined, session: false }, "/api/auth/methods"));
+  if (typeof methods.access?.error === "string") fail(`Cloudflare Access is misconfigured on ${conn.url}: ${printable(methods.access.error)}`);
+  if (!Array.isArray(methods.methods) || !methods.methods.includes("access")) {
+    fail(`${conn.url} doesn't sign people in with Cloudflare Access; sign in with a key instead`);
+  }
   const appUrl = `${conn.url}/auth/access`;
   console.log(`Signing in with Cloudflare Access through cloudflared (${appUrl}).`);
   const got = await cloudflaredToken(appUrl);
   if (got.error !== undefined) fail(got.error);
-  const res = await postAccessCli(`${conn.url}/auth/access/cli`, got.token, { name: loginName(flags) });
-  if (res.error !== undefined) fail(`could not reach ${conn.url}: ${res.error.message}`);
+  const res = await postAccessCli(`${conn.url}/auth/access/cli`, got.token, {});
+  if (res.error !== undefined) fail(`could not reach ${conn.url}/auth/access/cli: ${res.error.message}`);
   if (!res.ok || typeof res.body?.cli?.token !== "string") {
     fail(`${res.status} from ${conn.url}/auth/access/cli: ${printable(res.body?.error ?? res.body?.hint ?? "not a Runmill answer")}`);
+  }
+  // A link from the new session, checked before anything is stored or the
+  // session it replaces is ended.
+  const minted = await api({ ...conn, key: res.body.cli.token, session: true }, "/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ want: ["link"] }),
+  });
+  const link = checkSignInLink(minted.link, conn.url);
+  if (link.error !== undefined) {
+    await endSession(conn.url, res.body.cli.token);
+    fail(link.error);
   }
   const previous = storedSession(conn.url);
   try {
@@ -1153,12 +1171,6 @@ async function accessLogin(conn, flags) {
     fail(`could not store the CLI session: ${err.message}`);
   }
   if (previous !== undefined && previous.token !== res.body.cli.token) await endSession(conn.url, previous.token);
-  const minted = await api({ ...conn, key: res.body.cli.token, session: true }, "/api/auth/login", {
-    method: "POST",
-    body: JSON.stringify({ want: ["link"] }),
-  });
-  const link = checkSignInLink(minted.link, conn.url);
-  if (link.error !== undefined) fail(link.error);
   if (flags["no-open"] !== true && (await openInBrowser(link.href))) {
     console.log(`Opening ${conn.url} signed in, in your browser.`);
   } else {
