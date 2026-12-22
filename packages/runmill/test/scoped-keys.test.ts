@@ -731,3 +731,25 @@ describe("review round 1: envKey false", () => {
 
 /** A well-formed run id that names no run. */
 const newRunIdLike = (): string => newRunId();
+
+describe("review round 3", () => {
+  it("keeps a queue its first user's through the API: an earlier-registered app can't declare it, and the user still can", async () => {
+    const old = await newKey({ role: "operator", apps: ["pz-old"] });
+    const young = await newKey({ role: "operator", apps: ["pz-young"] });
+    const youngTask = [{ id: "pz-y1", kind: "task", queue: "pz-y1", hasSchema: false }];
+    expect((await register("pz-old", { key: old.secret })).status).toBe(200);
+    expect((await register("pz-young", { key: young.secret, over: { tasks: youngTask } })).status).toBe(200);
+    // `pz-old` declares `pz-young`'s default queue, with no task on it: refused.
+    const taken = await register("pz-old", { key: old.secret, over: { queues: { "pz-y1": { concurrency: 1 } } } });
+    expect(taken.status).toBe(409);
+    expect(String((await json(taken)).error)).toContain('belongs to app "pz-young"');
+    const queues = await json<{ queues: Array<{ name: string; concurrency: number }> }>(await call("/api/queues", { key: KEY }));
+    expect(queues.queues.find((q) => q.name === "pz-y1")?.concurrency).not.toBe(1);
+    // `pz-old` only adds a task on the queue: allowed, and `pz-young` may still declare it.
+    const oldTask = [{ id: "pz-o1", kind: "task", queue: "pz-y1", hasSchema: false }];
+    expect((await register("pz-old", { key: old.secret, over: { tasks: oldTask } })).status).toBe(200);
+    expect(
+      (await register("pz-young", { key: young.secret, over: { tasks: youngTask, queues: { "pz-y1": { concurrency: 3 } } } })).status
+    ).toBe(200);
+  });
+});

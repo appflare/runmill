@@ -773,6 +773,18 @@ export const TABLES = {
       updated_at INTEGER NOT NULL
     ) WITHOUT ROWID`,
   },
+  // Which app owns each queue an app uses or declares settings for, from
+  // the first registration that met the queue unowned. A queue the Worker
+  // owns (its configuration names it, or one of its tasks runs on it) has no
+  // row here. Lazy: a hub from before ownership was recorded fills it from
+  // its registry on its next registration.
+  app_queue_owner: {
+    table: `CREATE TABLE IF NOT EXISTS app_queue_owner (
+      queue TEXT PRIMARY KEY,
+      app TEXT NOT NULL,
+      since INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
   // The pool lists its instances in the order they connected, and placement
   // breaks ties between equally loaded runners by that order, so the
   // instance table keeps its rowid.
@@ -855,7 +867,7 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   bulk: { eager: ["bulk_meta", "bulk_member"], lazy: [] },
   bulkdir: { eager: ["bulk_directory"], lazy: [] },
   destroyer: { eager: ["destroy_meta", "destroy_target"], lazy: [] },
-  apps: { eager: ["app_registry"], lazy: [] },
+  apps: { eager: ["app_registry"], lazy: ["app_queue_owner"] },
   pool: { eager: ["pool_instance", "pool_assignment", "pool_waiting"], lazy: [] },
   // Keys, their scopes, the bootstrap's closure and spent verifiers arrived
   // after the hub itself, so a hub created before them gains each on its

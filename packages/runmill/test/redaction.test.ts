@@ -599,14 +599,20 @@ describe("an app task's dataRole", () => {
   it("stamps a run admin until its first pass reads the manifest", async () => {
     expect((await register("viewer")).status).toBe(200);
     const m = marker("app");
-    // Nothing serves the app's URL here, so the run never gets its first pass.
-    const res = await call("/api/tasks/rd-app-task/trigger", { body: { payload: { marker: m } } });
+    // A pass is stamped from the manifest as it opens, whatever the app then
+    // answers, so the run must never get one: the app is removed before the
+    // run's delay ends, and the run parks with no pass, as it was created.
+    const res = await call("/api/tasks/rd-app-task/trigger", { body: { payload: { marker: m }, delay: "1s" } });
     expect(res.status).toBe(200);
     const { runId } = (await res.json()) as { runId: RunId };
+    expect((await call("/api/apps/rd-app", { method: "DELETE" })).status).toBe(200);
     const run = await until(async () => {
       const got = await call(`/api/runs/${runId}`);
-      return got.status === 200 ? ((await got.json()) as { run: { dataRole?: Role } }).run : undefined;
+      if (got.status !== 200) return undefined;
+      const read = ((await got.json()) as { run: { dataRole?: Role; status: string; session?: unknown } }).run;
+      return read.status === "pending-version" ? read : undefined;
     }, "the app run");
+    expect(run.session).toBeUndefined();
     expect(run.dataRole).toBe("admin");
     expect(await (await call(`/api/runs/${runId}`, { as: "operator" })).text()).not.toContain(m);
   });

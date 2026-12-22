@@ -6,7 +6,7 @@
  * registry that refuses another owner's queue, a task id with `::`, a
  * `dataRole` that isn't a role, and a `connect:` URL for another app.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
   appsDOName,
@@ -335,6 +335,127 @@ describe("the app registry, between apps", () => {
     await expect(
       appsHub(e).registerApp({ env: e, manifest: app("second", { queues: { used: { concurrency: 3 } }, tasks: [t("s1", "used")] }) })
     ).rejects.toThrow(/belongs to app "first"/);
+  });
+
+  it("keeps a used queue its first user's: a later declaration by an earlier-registered app is refused", async () => {
+    const e = newEnv();
+    const t = (id: string, queue: string) => ({ id, kind: "task" as const, queue, hasSchema: false });
+    await appsHub(e).registerApp({ env: e, manifest: app("pz-old") });
+    // `pz-young` runs a task on its default queue, with no settings.
+    await appsHub(e).registerApp({ env: e, manifest: app("pz-young", { tasks: [t("pz-y1", "pz-y1")] }) });
+    // `pz-old`, registered earlier, can't take it by declaring it, either way.
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("pz-old", { queues: { "pz-y1": { concurrency: 1 } } }) })
+    ).rejects.toThrow(/belongs to app "pz-young"/);
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("pz-old", { tasks: [{ ...t("o1", "pz-y1"), queueConfig: { concurrency: 1 } }] }) })
+    ).rejects.toThrow(/belongs to app "pz-young"/);
+    // Using it is fine, and doesn't block `pz-young` declaring it later.
+    await appsHub(e).registerApp({ env: e, manifest: app("pz-old", { tasks: [t("o1", "pz-y1")] }) });
+    await appsHub(e).registerApp({
+      env: e,
+      manifest: app("pz-young", { queues: { "pz-y1": { concurrency: 4 } }, tasks: [t("pz-y1", "pz-y1")] }),
+    });
+  });
+
+  it("frees an app's queues when it is removed, or when it stops using one", async () => {
+    const e = newEnv();
+    const t = (id: string, queue: string) => ({ id, kind: "task" as const, queue, hasSchema: false });
+    await appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { fq: { concurrency: 1 } }, tasks: [t("a1", "fq")] }) });
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { fq: { concurrency: 2 } } }) })).rejects.toThrow(
+      /belongs to app "a"/
+    );
+    // Removed, and registered again: the queue went to nobody in between.
+    await appsHub(e).removeApp({ env: e, app: "a" });
+    await appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { fq: { concurrency: 2 } } }) });
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { fq: { concurrency: 1 } } }) })).rejects.toThrow(
+      /belongs to app "b"/
+    );
+    // Dropped by a registration, and added back: whoever registers with it
+    // in between takes it, which is the hazard of dropping a queue.
+    await appsHub(e).registerApp({ env: e, manifest: app("b") });
+    await appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { fq: { concurrency: 1 } } }) });
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { fq: { concurrency: 2 } } }) })).rejects.toThrow(
+      /belongs to app "a"/
+    );
+  });
+
+  it("gives one winner to registrations racing for an unowned queue", async () => {
+    const e = newEnv();
+    const results = await Promise.allSettled(
+      ["r1", "r2", "r3"].map((name) => appsHub(e).registerApp({ env: e, manifest: app(name, { queues: { race: { concurrency: 1 } } }) }))
+    );
+    expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.filter((r) => r.status === "rejected").every((r) => /queue owned/.test(String((r as PromiseRejectedResult).reason)))).toBe(true);
+  });
+
+  it("ignores, and drops, an app's row for a queue the Worker now owns", async () => {
+    const e = newEnv();
+    // An app's row for `app-q`, as if it was recorded before the Worker declared the queue.
+    await appsHub(e).registerApp({ env: e, manifest: app("early") });
+    const raw = appsHub(e) as unknown as DurableObjectStub;
+    await runInDurableObject(raw, async (_i, state) => {
+      state.storage.sql.exec(`INSERT INTO app_queue_owner (queue, app, since) VALUES ('app-q', 'early', 1)`);
+    });
+    // The Worker's rules apply: another app may repeat its settings, not change them.
+    await appsHub(e).registerApp({ env: e, manifest: app("late", { queues: { "app-q": { concurrency: 2 } } }) });
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("late", { queues: { "app-q": { concurrency: 3 } } }) })).rejects.toThrow(
+      /belongs to the Worker/
+    );
+    const rows = await runInDurableObject(raw, async (_i, state) =>
+      state.storage.sql.exec(`SELECT queue FROM app_queue_owner WHERE queue = 'app-q'`).toArray()
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it("fills the owner record of a hub from before it, declarers first, then users, each by first registration and name", async () => {
+    const e = newEnv();
+    const t = (id: string, queue: string) => ({ id, kind: "task" as const, queue, hasSchema: false });
+    await appsHub(e).registerApp({ env: e, manifest: app("user-first", { tasks: [t("u1", "shared-used")] }) });
+    await appsHub(e).registerApp({ env: e, manifest: app("dec-a", { queues: { both: { concurrency: 1 } }, tasks: [t("d1", "shared-used")] }) });
+    await appsHub(e).registerApp({ env: e, manifest: app("dec-b") });
+    const raw = appsHub(e) as unknown as DurableObjectStub;
+    // As a hub from before the record: no table, and two apps that both
+    // declared `both` (which the old rules let a Worker queue's repeat do),
+    // registered at the same time so the name breaks the tie.
+    await runInDurableObject(raw, async (_i, state) => {
+      state.storage.sql.exec(`DROP TABLE app_queue_owner`);
+      const b = JSON.stringify(app("dec-b", { queues: { both: { concurrency: 1 } } }));
+      state.storage.sql.exec(`UPDATE app_registry SET manifest = ?, registered_at = 50 WHERE name = 'dec-b'`, b);
+      state.storage.sql.exec(`UPDATE app_registry SET registered_at = 50 WHERE name = 'dec-a'`);
+      state.storage.sql.exec(`UPDATE app_registry SET registered_at = 10 WHERE name = 'user-first'`);
+      await state.storage.sync();
+    });
+    // A new instance, so the hub reads its tables afresh.
+    await runInDurableObject(raw, async (_i, state) => {
+      try {
+        state.abort("forget the table list");
+      } catch {
+        // abort() throws once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    // The next registration fills the record first. A call that meets the
+    // instance being reset is refused with its reason, and asks again.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await appsHub(e).registerApp({ env: e, manifest: app("newcomer") });
+        break;
+      } catch (err) {
+        if (attempt > 20 || !String(err).includes("forget the table list")) throw err;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+    const owners = await runInDurableObject(appsHub(e) as unknown as DurableObjectStub, async (_i, state) =>
+      Object.fromEntries(
+        state.storage.sql.exec(`SELECT queue, app FROM app_queue_owner ORDER BY queue`).toArray().map((r) => [r.queue, r.app])
+      )
+    );
+    // `both`: two declarers at the same time, the first by name wins.
+    // `shared-used`: used only, the earliest-registered user wins.
+    expect(owners).toMatchObject({ both: "dec-a", "shared-used": "user-first" });
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("dec-b", { queues: { both: { concurrency: 1 } } }) })).rejects.toThrow(
+      /belongs to app "dec-a"/
+    );
   });
 
   it("refuses queues that aren't an object", async () => {

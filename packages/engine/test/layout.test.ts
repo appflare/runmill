@@ -243,7 +243,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   bulk: { tables: ["_rm_meta", "bulk_member", "bulk_meta"], indexes: ["bulk_member_run", "bulk_member_state"] },
   bulkdir: { tables: ["_rm_meta", "bulk_directory"], indexes: ["bulk_directory_created"] },
   destroyer: { tables: ["_rm_meta", "destroy_meta", "destroy_target"], indexes: ["destroy_target_todo"] },
-  apps: { tables: ["_rm_meta", "app_registry"] },
+  apps: { tables: ["_rm_meta", "app_registry"], lazy: ["app_queue_owner"] },
   pool: { tables: ["_rm_meta", "pool_assignment", "pool_instance", "pool_waiting"] },
   auth: {
     tables: ["_rm_meta", "auth_session"],

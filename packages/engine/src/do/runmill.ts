@@ -10655,32 +10655,26 @@ export function defineRunmill<Env = unknown>(
       // with a limit their shards would then refuse one by one.
       for (const [queue, config] of declared) checkQueueConfig(queue, config);
       // One read of every other app's manifest serves the checks below.
-      const others: Array<{ manifest: AppManifest; registeredAt: number; name: string }> = [];
-      let existing: { manifest: string; bypass: string | null; registeredAt: number } | undefined;
-      for (const raw of this.#sql.exec(`SELECT name, manifest, bypass, registered_at FROM app_registry`).toArray()) {
-        const r = raw as { name: string; manifest: string; bypass: string | null; registered_at: number };
-        if (r.name === manifest.app) existing = { manifest: r.manifest, bypass: r.bypass, registeredAt: Number(r.registered_at) };
-        else {
-          others.push({
-            manifest: JSON.parse(String(r.manifest)) as AppManifest,
-            registeredAt: Number(r.registered_at),
-            name: String(r.name),
-          });
-        }
+      const others: AppManifest[] = [];
+      let existing: { manifest: string; bypass: string | null } | undefined;
+      for (const raw of this.#sql.exec(`SELECT name, manifest, bypass FROM app_registry`).toArray()) {
+        const r = raw as { name: string; manifest: string; bypass: string | null };
+        if (r.name === manifest.app) existing = { manifest: r.manifest, bypass: r.bypass };
+        else others.push(JSON.parse(String(r.manifest)) as AppManifest);
       }
-      // A queue's settings are declared in one place: by the Worker, for every
+      // A queue's settings are declared in one place. The Worker owns every
       // queue its configuration names or one of its tasks runs on (a task's
-      // default queue is its id); otherwise by the app that declares settings
-      // for it (in `queues` or a task's `queueConfig`), whenever it did so;
-      // and, for a queue nobody declares, by the app that uses it, the
-      // earliest registered first, then by name. One app's registration
-      // can't change another app's limits, or the Worker's. A manifest may
-      // repeat the Worker's own declared settings exactly, which changes
-      // nothing (an app built beside the Worker declares the queue it
-      // shares). Using another owner's queue without settings is fine.
-      // Removing an app frees its queues.
-      const workerQueues = new Set<string>(Object.keys(opts.queues ?? {}));
-      for (const [id, def] of Object.entries(registry)) workerQueues.add(def.queue ?? id);
+      // default queue is its id), and a manifest may only repeat the Worker's
+      // own declared settings for it exactly, which changes nothing. Every
+      // other queue is owned by the app recorded for it in `app_queue_owner`:
+      // the first app whose registration used or declared it while nobody
+      // owned it. Another app may use it but not declare its settings, so one
+      // app's registration can't change another app's limits, or the
+      // Worker's. An app keeps its queues while it uses or declares them, and
+      // releases them when a registration drops them or the app is removed;
+      // a released queue goes to the next app that registers with it.
+      const workerQueues = this.#workerQueues();
+      const owners = this.#queueOwners(workerQueues);
       for (const [queue, config] of declared) {
         if (workerQueues.has(queue)) {
           const worker = opts.queues?.[queue];
@@ -10689,29 +10683,16 @@ export function defineRunmill<Env = unknown>(
             `queue "${queue}" belongs to the Worker; app "${manifest.app}" can't declare ${worker === undefined ? "settings" : "other settings"} for it (queue owned)`
           );
         }
-        // An app that declares the queue's settings owns it, whenever it
-        // registered: a declaration always wins over use.
-        const declarer = others.find(
-          ({ manifest: other }) =>
-            Object.hasOwn(other.queues ?? {}, queue) ||
-            other.tasks.some((t) => t.queue === queue && t.queueConfig !== undefined)
-        );
-        // Nobody declares it: the earliest-registered app that uses it owns
-        // it, then the first by name, and this app only if it comes first.
-        const before = (a: { registeredAt: number; name: string }, b: { registeredAt: number; name: string }) =>
-          a.registeredAt < b.registeredAt || (a.registeredAt === b.registeredAt && a.name < b.name);
-        const self = existing === undefined ? undefined : { registeredAt: existing.registeredAt, name: manifest.app };
-        const user = others
-          .filter(({ manifest: other }) => other.tasks.some((t) => t.queue === queue))
-          .sort((a, b) => (before(a, b) ? -1 : before(b, a) ? 1 : 0))[0];
-        const owner = declarer ?? (user !== undefined && (self === undefined || before(user, self)) ? user : undefined);
-        if (owner !== undefined) {
+        const owner = owners.get(queue);
+        if (owner !== undefined && owner !== manifest.app) {
           throw new EngineError(
-            `queue "${queue}" belongs to app "${owner.manifest.app}"; app "${manifest.app}" can't declare its settings (queue owned)`
+            `queue "${queue}" belongs to app "${owner}"; app "${manifest.app}" can't declare its settings (queue owned)`
           );
         }
       }
-      for (const { manifest: other } of others) {
+      // The queues this registration holds a stake in, outside the Worker's.
+      const staked = new Set<string>([...manifest.tasks.map((t) => t.queue ?? t.id), ...declared.map(([q]) => q)]);
+      for (const other of others) {
         for (const task of other.tasks) {
           if (manifest.tasks.some((t) => t.id === task.id)) {
             throw new EngineError(
@@ -10750,6 +10731,24 @@ export function defineRunmill<Env = unknown>(
         now,
         now
       );
+      // Claimed in the same write as the registration, with no await since
+      // the check above, so two registrations racing for a queue have one
+      // winner. A queue this app no longer uses or declares is released, and
+      // a row for a queue the Worker now owns is stale and goes.
+      this.#need("app_queue_owner");
+      for (const queue of staked) {
+        if (workerQueues.has(queue)) {
+          this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
+          continue;
+        }
+        if (!owners.has(queue)) {
+          this.#sql.exec(`INSERT INTO app_queue_owner (queue, app, since) VALUES (?, ?, ?)`, queue, manifest.app, now);
+        }
+      }
+      for (const raw of this.#sql.exec(`SELECT queue FROM app_queue_owner WHERE app = ?`, manifest.app).toArray()) {
+        const queue = String(raw.queue);
+        if (!staked.has(queue)) this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
+      }
       // A changed manifest owes the steps the Worker takes after this call:
       // queue limits and schedules. (Waking the runs parked for its tasks is
       // not owed: the queue shards' own checks find a missed wake.)
@@ -10833,7 +10832,50 @@ export function defineRunmill<Env = unknown>(
       const before = this.#sql.exec(`SELECT COUNT(*) AS n FROM app_registry WHERE name = ?`, args.app).toArray()[0];
       this.#sql.exec(`DELETE FROM app_registry WHERE name = ?`, args.app);
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, `app_owed:${args.app}`);
+      // Its queues are free for the next app that registers with them.
+      if (this.#has("app_queue_owner")) this.#sql.exec(`DELETE FROM app_queue_owner WHERE app = ?`, args.app);
       return Number(before?.n ?? 0) > 0;
+    }
+
+    /** The queues the Worker owns: those its configuration names, and those its tasks run on. */
+    #workerQueues(): Set<string> {
+      const queues = new Set<string>(Object.keys(opts.queues ?? {}));
+      for (const [id, def] of Object.entries(registry)) queues.add(def.queue ?? id);
+      return queues;
+    }
+
+    /**
+     * Each app-owned queue's owner, from `app_queue_owner`. A hub that has
+     * apps but no table yet (one from before ownership was recorded) fills
+     * it first from its registry, deterministically: apps that declare a
+     * queue's settings claim it before apps that only use it, each group in
+     * order of first registration, then by name. That keeps the owners a
+     * hub had in practice, and gives one winner where two apps both declared
+     * a queue. Rows for queues the Worker owns are ignored.
+     */
+    #queueOwners(workerQueues: Set<string>): Map<string, string> {
+      if (!this.#has("app_queue_owner")) {
+        this.#need("app_queue_owner");
+        const apps = this.#sql
+          .exec(`SELECT name, manifest, registered_at FROM app_registry ORDER BY registered_at, name`)
+          .toArray()
+          .map((r) => ({ manifest: JSON.parse(String(r.manifest)) as AppManifest, at: Number(r.registered_at) }));
+        const claim = (queue: string, app: string, at: number) => {
+          if (workerQueues.has(queue)) return;
+          this.#sql.exec(`INSERT OR IGNORE INTO app_queue_owner (queue, app, since) VALUES (?, ?, ?)`, queue, app, at);
+        };
+        for (const { manifest, at } of apps) {
+          for (const queue of Object.keys(manifest.queues ?? {})) claim(queue, manifest.app, at);
+          for (const t of manifest.tasks) if (t.queueConfig !== undefined) claim(t.queue, manifest.app, at);
+        }
+        for (const { manifest, at } of apps) for (const t of manifest.tasks) claim(t.queue ?? t.id, manifest.app, at);
+      }
+      const owners = new Map<string, string>();
+      for (const raw of this.#sql.exec(`SELECT queue, app FROM app_queue_owner`).toArray()) {
+        const queue = String(raw.queue);
+        if (!workerQueues.has(queue)) owners.set(queue, String(raw.app));
+      }
+      return owners;
     }
 
     #appRows(): AppRecord[] {
