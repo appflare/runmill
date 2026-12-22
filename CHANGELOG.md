@@ -327,9 +327,10 @@ setup that registered before (breaking). What changes:
   `action` (or a family, `run.`), `since` and `until`, paged by `before`. An
   operator's; a viewer's for one run that exists (`target=run:<id>`).
 - **A key's machine-rate actions fold**: its `token.mint` entries for one
-  scope kind, and its `run.replay` entries for one run, within an hour are
-  one entry with a `count` and a `last` time. A person's never fold, and a
-  trigger token's follow token records no mint.
+  scope (a run's or a waitpoint's by kind, a tag, task or app by name), and
+  its `run.replay` entries for one run, within an hour are one entry with a
+  `count` and a `last` time. A session's never fold, even one that began
+  with a key, and a trigger token's follow token records no mint.
 - **A run read with its public token names its actors by `source` only**
   (`initiator`, `canceledBy`, `completedBy`), on `GET /api/runs/:id` and the
   live tail; a principal sees them whole.

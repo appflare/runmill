@@ -669,12 +669,14 @@ whose `scope` it names); `login` is how a session began; `session` is its
 public id. `detail` holds small facts (a count, a method, a reason), never a
 payload, a key or a token. `ip` is present only with `auth.audit.ip`, and only
 for an admin. A folded entry (a key's or the env key's `token.mint` for one
-scope kind, or `run.replay` of one run, within one clock hour) adds `count`,
-how many actions it stands for, and `last`, the latest one's time; `at` is
-the first one's, and `detail` the latest one's. A machine's `token.mint`
-target names the scope's kind (`token:run:`), or the task or app
-(`token:trigger:<task>`, `token:runner:<app>`), never a run, tag or
-waitpoint id. A viewer reading `target=run:<id>` gets `404` for a run that
+scope, or `run.replay` of one run, within one clock hour, from one address
+when `ip` is recorded; never a session's) adds `count`, how many actions it
+stands for, and `last`, the latest one's time; `at` and `ray` are the first
+one's, `detail` the latest one's with the longest `expiresInMs`, and
+`since` matches it by `last`. A machine's `token.mint` target names the
+scope's kind for a run or a waitpoint (`token:run:`, `token:waitpoint:`),
+else the tag, task or app (`token:tag:<tag>`, `token:trigger:<task>`,
+`token:runner:<app>`), never a run or waitpoint id. A viewer reading `target=run:<id>` gets `404` for a run that
 doesn't exist. One request reads at most 5,000 entries, so a filter that
 matches little answers a page with fewer entries and a `next` to go on from;
 a page with no `next` is the last.
