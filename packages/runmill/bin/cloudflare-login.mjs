@@ -1,0 +1,323 @@
+/**
+ * `runmill login`'s Cloudflare proof, for a Worker whose generated key nobody
+ * can read.
+ *
+ * With the user's Cloudflare credentials, the CLI asks the Cloudflare API
+ * which Worker serves the `--url` host, reads the `RUNMILL_LOGIN_KV`
+ * namespace from the bindings of that Worker's active deployment, and writes
+ * `login:<sha256(verifier)>` naming the mount, with a two-minute TTL. It then
+ * posts the verifier to the mount, which reads the entry once and spends its
+ * hash. The namespace never comes from the server, and the Cloudflare
+ * credential never goes to it: a look-alike URL finds no Worker in the
+ * user's account, and an entry names the mount it was written for.
+ *
+ * Every Cloudflare call goes through `cloudflareApi`, whose `fetch` and base
+ * URL tests replace (`CLOUDFLARE_API_BASE_URL`, which Wrangler reads too).
+ */
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import process from "node:process";
+import { normalizeMount } from "./credentials.mjs";
+
+export const DEFAULT_API_BASE = "https://api.cloudflare.com/client/v4";
+
+/** How long the CLI waits after a write is acknowledged before it signs in. */
+export const SETTLE_MS = 2_000;
+
+/** The waits between attempts, each with a new verifier, when the entry hasn't reached the mount's location. */
+export const RETRY_WAITS_MS = [2_000, 5_000, 15_000, 45_000];
+
+/** An entry lasts this long: it is spent at the first sign-in, and the TTL removes it anyway. */
+export const ENTRY_TTL_S = 120;
+
+const base64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/** A new verifier, and the KV key its entry is written under. */
+export function newVerifier() {
+  const verifier = base64url(randomBytes(32));
+  return { verifier, entryKey: `login:${base64url(createHash("sha256").update(verifier).digest())}` };
+}
+
+/**
+ * Where Wrangler keeps its login: `~/.wrangler` when that directory exists
+ * (older Wrangler), else `.wrangler` in the platform's config directory, as
+ * Wrangler's own `xdg-app-paths` places it.
+ */
+export function wranglerConfigPath(env = process.env, platform = process.platform, home = env.HOME || homedir()) {
+  const legacy = join(home, ".wrangler");
+  let base;
+  try {
+    if (statSync(legacy).isDirectory()) base = legacy;
+  } catch {
+    base = undefined;
+  }
+  if (base === undefined) {
+    const config =
+      env.XDG_CONFIG_HOME ||
+      (platform === "darwin"
+        ? join(home, "Library", "Preferences")
+        : platform === "win32"
+          ? join(env.APPDATA || join(home, "AppData", "Roaming"), "xdg.config")
+          : join(home, ".config"));
+    base = join(config, ".wrangler");
+  }
+  return join(base, "config", "default.toml");
+}
+
+/** A string value from Wrangler's flat TOML login file. */
+function tomlString(text, key) {
+  const m = new RegExp(`^\\s*${key}\\s*=\\s*"([^"]*)"\\s*$`, "m").exec(text);
+  return m === null ? undefined : m[1];
+}
+
+/**
+ * The Cloudflare credential to use: `CLOUDFLARE_API_TOKEN` (with
+ * `CLOUDFLARE_ACCOUNT_ID`, when set) when it is set, else the OAuth token of
+ * `wrangler login`. `{ token, accountId?, source }`, or `{ error }` saying
+ * how to get one.
+ */
+export function cloudflareCredential({ env = process.env, platform = process.platform, now = Date.now() } = {}) {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID || undefined;
+  if (env.CLOUDFLARE_API_TOKEN) {
+    return { token: env.CLOUDFLARE_API_TOKEN, accountId, source: "CLOUDFLARE_API_TOKEN" };
+  }
+  const path = wranglerConfigPath(env, platform);
+  if (existsSync(path)) {
+    let text;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch (err) {
+      return { error: `could not read Wrangler's login (${path}): ${err.message}` };
+    }
+    const token = tomlString(text, "oauth_token");
+    const expires = Date.parse(tomlString(text, "expiration_time") ?? "");
+    if (token) {
+      if (Number.isFinite(expires) && expires <= now + 30_000) {
+        return {
+          error:
+            "Wrangler's Cloudflare login has expired. Run `npx wrangler whoami`, which renews it, " +
+            "or `npx wrangler login`, then run runmill login again.",
+        };
+      }
+      return { token, accountId, source: "wrangler login" };
+    }
+    const apiToken = tomlString(text, "api_token");
+    if (apiToken) return { token: apiToken, accountId, source: "wrangler's stored API token" };
+  }
+  return {
+    error:
+      "no Cloudflare credentials: set CLOUDFLARE_API_TOKEN (with Workers Scripts read and Workers KV Storage write, " +
+      "and CLOUDFLARE_ACCOUNT_ID when the token reaches several accounts), or run `npx wrangler login`. " +
+      "Or sign in with a key: runmill login --key <key>.",
+  };
+}
+
+/** A Cloudflare API error, with the API's own messages. */
+export class CloudflareApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = "CloudflareApiError";
+    this.status = status;
+  }
+}
+
+/**
+ * The Cloudflare API with one credential. `get` and `put` return the
+ * envelope's `result`; a 404 from `get` is `undefined` when `optional`.
+ */
+export function cloudflareApi({ token, base = DEFAULT_API_BASE, fetch: doFetch = fetch }) {
+  const root = String(base).replace(/\/+$/, "");
+  async function request(method, path, { body, contentType, optional } = {}) {
+    let res;
+    try {
+      res = await doFetch(`${root}${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          ...(contentType === undefined ? {} : { "Content-Type": contentType }),
+        },
+        body,
+      });
+    } catch (err) {
+      throw new CloudflareApiError(`could not reach the Cloudflare API: ${err.message}`);
+    }
+    const envelope = await res.json().catch(() => undefined);
+    if (optional && res.status === 404) return undefined;
+    if (!res.ok || envelope?.success === false) {
+      const messages = (envelope?.errors ?? []).map((e) => e?.message).filter(Boolean);
+      const what = `${method} ${path.split("?")[0]}`;
+      throw new CloudflareApiError(
+        `the Cloudflare API answered ${res.status} to ${what}${messages.length ? `: ${messages.join("; ")}` : ""}`,
+        res.status
+      );
+    }
+    return envelope?.result;
+  }
+  return {
+    get: (path, opts) => request("GET", path, opts),
+    put: (path, body, contentType) => request("PUT", path, { body, contentType }),
+  };
+}
+
+/** The accounts a credential reaches: the one it names, or every one the API lists. */
+export async function accountsOf(api, { accountId } = {}) {
+  if (accountId !== undefined) return [accountId];
+  const result = await api.get("/accounts?per_page=50");
+  return (Array.isArray(result) ? result : []).map((a) => a?.id).filter((id) => typeof id === "string");
+}
+
+/**
+ * Whether a Workers route pattern (`example.com/admin/*`, `*.example.com/*`)
+ * matches `hostPath`, a host followed by a path. A leading `*` in the host
+ * and a trailing `*` in the path are the only wildcards Cloudflare allows.
+ */
+export function routeMatches(pattern, hostPath) {
+  const bare = String(pattern).replace(/^https?:\/\//i, "");
+  const re = new RegExp(`^${bare.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "i");
+  return re.test(hostPath);
+}
+
+/** The Worker that serves `host` in one account, or undefined. `path` is the mount's path. */
+async function workerInAccount(api, accountId, host, path) {
+  const acct = `/accounts/${encodeURIComponent(accountId)}`;
+  if (host.endsWith(".workers.dev")) {
+    const subdomain = (await api.get(`${acct}/workers/subdomain`, { optional: true }))?.subdomain;
+    if (typeof subdomain !== "string") return undefined;
+    const suffix = `.${subdomain}.workers.dev`.toLowerCase();
+    if (!host.endsWith(suffix)) return undefined;
+    const script = host.slice(0, -suffix.length);
+    return /^[a-z0-9-_]+$/.test(script) ? script : undefined;
+  }
+  const domains = await api.get(`${acct}/workers/domains?hostname=${encodeURIComponent(host)}`, { optional: true });
+  const domain = (Array.isArray(domains) ? domains : []).find((d) => String(d?.hostname).toLowerCase() === host);
+  if (typeof domain?.service === "string") return domain.service;
+  // A route: the zone is the longest suffix of the host that this account has.
+  const labels = host.split(".");
+  for (let i = 0; i < labels.length - 1; i++) {
+    const name = labels.slice(i).join(".");
+    const zones = await api.get(`/zones?name=${encodeURIComponent(name)}&account.id=${encodeURIComponent(accountId)}`);
+    const zone = (Array.isArray(zones) ? zones : []).find((z) => z?.name === name);
+    if (zone === undefined) continue;
+    const routes = await api.get(`/zones/${encodeURIComponent(zone.id)}/workers/routes`);
+    const target = `${host}${path}/api/auth/login`;
+    const matching = (Array.isArray(routes) ? routes : [])
+      .filter((r) => typeof r?.pattern === "string" && routeMatches(r.pattern, target))
+      // The most specific pattern wins: the most characters that aren't wildcards.
+      .sort((a, b) => b.pattern.replace(/\*/g, "").length - a.pattern.replace(/\*/g, "").length);
+    const script = matching[0]?.script;
+    return typeof script === "string" && script !== "" ? script : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * The account and Worker that serve `url`: `{ accountId, script }`, or
+ * `{ error }`. `worker` names the Worker directly, for a mount reached
+ * through a proxy. With several accounts, each is searched, and a host found
+ * in more than one needs `--account`.
+ */
+export async function findWorker(api, { url, accounts, worker }) {
+  const { hostname, pathname } = new URL(url);
+  const host = hostname.toLowerCase();
+  const path = pathname.replace(/\/+$/, "");
+  const found = [];
+  for (const accountId of accounts) {
+    if (worker !== undefined) {
+      const deployments = await api.get(
+        `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(worker)}/deployments`,
+        { optional: true }
+      );
+      if (deployments !== undefined) found.push({ accountId, script: worker });
+      continue;
+    }
+    const script = await workerInAccount(api, accountId, host, path);
+    if (script !== undefined) found.push({ accountId, script });
+  }
+  if (found.length === 1) return found[0];
+  if (found.length > 1) {
+    return {
+      error: `${worker ?? host} is in more than one of your Cloudflare accounts; pass --account <id> to pick one`,
+    };
+  }
+  return {
+    error:
+      worker !== undefined
+        ? `no Worker named ${worker} in your Cloudflare account${accounts.length === 1 ? "" : "s"}`
+        : `no Worker in your Cloudflare account${accounts.length === 1 ? "" : "s"} serves ${host}. ` +
+          "Check the URL. For a mount reached through a proxy, pass --worker <name>.",
+  };
+}
+
+/**
+ * The id of the namespace the Worker binds as `RUNMILL_LOGIN_KV`, read from
+ * every version of its active deployment, which must all bind the same one.
+ * `{ namespaceId }` or `{ error }`.
+ */
+export async function loginNamespace(api, { accountId, script }) {
+  const base = `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(script)}`;
+  const result = await api.get(`${base}/deployments`, { optional: true });
+  if (result === undefined) return { error: `no Worker named ${script} in that account` };
+  const deployments = result.deployments;
+  const active = Array.isArray(deployments) ? deployments[0] : undefined;
+  const versions = Array.isArray(active?.versions) ? active.versions : [];
+  if (versions.length === 0) return { error: `the Worker ${script} has no active deployment` };
+  const ids = new Set();
+  for (const v of versions) {
+    const version = await api.get(`${base}/versions/${encodeURIComponent(v.version_id)}`);
+    const bindings = version?.resources?.bindings ?? [];
+    const binding = bindings.find((b) => b?.name === "RUNMILL_LOGIN_KV");
+    ids.add(binding?.type === "kv_namespace" && typeof binding.namespace_id === "string" ? binding.namespace_id : undefined);
+  }
+  if (ids.has(undefined)) {
+    return {
+      error:
+        ids.size === 1
+          ? `the Worker ${script} binds no RUNMILL_LOGIN_KV namespace, so it has no Cloudflare sign-in. Sign in with a key: runmill login --key <key>.`
+          : `not every version of ${script}'s active deployment binds RUNMILL_LOGIN_KV; finish the deployment, then try again`,
+    };
+  }
+  if (ids.size > 1) {
+    return { error: `the versions of ${script}'s active deployment bind different RUNMILL_LOGIN_KV namespaces; finish the deployment, then try again` };
+  }
+  return { namespaceId: [...ids][0] };
+}
+
+/**
+ * Write an entry and sign in with its verifier, starting over with a new
+ * verifier while the mount answers that the entry hasn't reached it. Returns
+ * the login's response body, or throws with what went wrong.
+ *
+ * `signIn(verifier)` posts the proof and returns `{ status, body }`.
+ */
+export async function proveWithCloudflare({
+  api,
+  accountId,
+  namespaceId,
+  url,
+  signIn,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = () => Date.now(),
+  log = () => {},
+}) {
+  const aud = normalizeMount(url);
+  const values = `/accounts/${encodeURIComponent(accountId)}/storage/kv/namespaces/${encodeURIComponent(namespaceId)}/values`;
+  for (let attempt = 0; ; attempt++) {
+    const { verifier, entryKey } = newVerifier();
+    const entry = JSON.stringify({ v: 1, aud, exp: now() + ENTRY_TTL_S * 1000 });
+    await api.put(`${values}/${encodeURIComponent(entryKey)}?expiration_ttl=${ENTRY_TTL_S}`, entry, "text/plain");
+    await sleep(SETTLE_MS);
+    const res = await signIn(verifier);
+    if (res.status !== 409 || res.body?.retry !== "new-verifier") return res;
+    const wait = RETRY_WAITS_MS[attempt];
+    if (wait === undefined) {
+      throw new Error(
+        "the sign-in entry did not reach the Worker's location in about 90 seconds; Workers KV can take that long " +
+          "to propagate. Try again in a minute."
+      );
+    }
+    log(`The sign-in entry hasn't reached the Worker yet; trying again with a new one in ${wait / 1000}s.`);
+    await sleep(wait);
+  }
+}

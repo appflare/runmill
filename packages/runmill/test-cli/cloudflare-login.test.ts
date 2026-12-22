@@ -1,0 +1,456 @@
+/**
+ * `runmill login`'s Cloudflare proof and `runmill keys`, against a fake
+ * Cloudflare API: finding the Worker that serves a host and the namespace it
+ * binds as `RUNMILL_LOGIN_KV`, the entry the CLI writes, the retry with a new
+ * verifier, and the commands end to end as child processes against a server
+ * that plays both the Cloudflare API (`CLOUDFLARE_API_BASE_URL`) and the
+ * mount. Nothing here reaches the real Cloudflare API.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  accountsOf,
+  cloudflareApi,
+  cloudflareCredential,
+  findWorker,
+  loginNamespace,
+  newVerifier,
+  proveWithCloudflare,
+  RETRY_WAITS_MS,
+  routeMatches,
+  SETTLE_MS,
+  wranglerConfigPath,
+  // @ts-expect-error the CLI ships plain ESM without type declarations
+} from "../bin/cloudflare-login.mjs";
+
+const BIN = join(import.meta.dir, "../bin/runmill.mjs");
+const sha = (v: string) => createHash("sha256").update(v).digest("base64url");
+
+/** A fake Cloudflare API: what each account has, and every request it was sent. */
+interface FakeAccount {
+  id: string;
+  subdomain?: string;
+  domains?: Array<{ hostname: string; service: string }>;
+  zones?: Array<{ id: string; name: string; routes: Array<{ pattern: string; script: string | null }> }>;
+  /** Worker name to the bindings of each version of its active deployment. */
+  workers?: Record<string, Array<Array<Record<string, unknown>>>>;
+}
+
+function fakeCloudflare(accounts: FakeAccount[]) {
+  const seen: Array<{ method: string; path: string; auth: string | null; body?: string }> = [];
+  const kv = new Map<string, { value: string; ttl: string | null; namespace: string }>();
+  const ok = (result: unknown) => Response.json({ success: true, errors: [], result });
+  const notFound = () => Response.json({ success: false, errors: [{ code: 10007, message: "not found" }] }, { status: 404 });
+  const handle = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    const path = url.pathname.replace(/^\/client\/v4/, "");
+    const body = req.method === "PUT" ? await req.text() : undefined;
+    seen.push({ method: req.method, path: `${path}${url.search}`, auth: req.headers.get("Authorization"), body });
+    if (req.headers.get("Authorization") !== "Bearer cf-token") {
+      return Response.json({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, { status: 403 });
+    }
+    if (path === "/accounts") return ok(accounts.map((a) => ({ id: a.id, name: a.id })));
+    let m = /^\/accounts\/([^/]+)\/(.*)$/.exec(path);
+    if (m !== null) {
+      const account = accounts.find((a) => a.id === m![1]);
+      if (account === undefined) return notFound();
+      const rest = m[2]!;
+      if (rest === "workers/subdomain") return account.subdomain ? ok({ subdomain: account.subdomain }) : notFound();
+      if (rest === "workers/domains") {
+        return ok((account.domains ?? []).filter((d) => d.hostname === url.searchParams.get("hostname")));
+      }
+      const w = /^workers\/scripts\/([^/]+)\/(deployments|versions\/([^/]+))$/.exec(rest);
+      if (w !== null) {
+        const versions = account.workers?.[decodeURIComponent(w[1]!)];
+        if (versions === undefined) return notFound();
+        if (w[2] === "deployments") {
+          return ok({ deployments: [{ id: "d1", versions: versions.map((_b, i) => ({ version_id: `v${i}`, percentage: 100 / versions.length })) }] });
+        }
+        const bindings = versions[Number(w[3]!.slice(1))];
+        return bindings === undefined ? notFound() : ok({ id: w[3], resources: { bindings } });
+      }
+      const k = /^storage\/kv\/namespaces\/([^/]+)\/values\/(.+)$/.exec(rest);
+      if (k !== null && req.method === "PUT") {
+        kv.set(decodeURIComponent(k[2]!), { value: body!, ttl: url.searchParams.get("expiration_ttl"), namespace: k[1]! });
+        return ok(null);
+      }
+      return notFound();
+    }
+    if (path === "/zones") {
+      const name = url.searchParams.get("name");
+      const account = accounts.find((a) => a.id === url.searchParams.get("account.id"));
+      return ok((account?.zones ?? []).filter((z) => z.name === name).map((z) => ({ id: z.id, name: z.name })));
+    }
+    m = /^\/zones\/([^/]+)\/workers\/routes$/.exec(path);
+    if (m !== null) {
+      const zone = accounts.flatMap((a) => a.zones ?? []).find((z) => z.id === m![1]);
+      return zone === undefined ? notFound() : ok(zone.routes.map((r, i) => ({ id: `r${i}`, ...r })));
+    }
+    return notFound();
+  };
+  const api = cloudflareApi({
+    token: "cf-token",
+    base: "https://cf.test/client/v4",
+    fetch: (input: string, init: RequestInit) => handle(new Request(input, init)),
+  });
+  return { api, handle, seen, kv };
+}
+
+const bound = (namespace_id: string) => [{ type: "kv_namespace", name: "RUNMILL_LOGIN_KV", namespace_id }];
+
+describe("finding the Worker", () => {
+  const account: FakeAccount = {
+    id: "acc1",
+    subdomain: "acme",
+    domains: [{ hostname: "jobs.example.com", service: "jobs" }],
+    zones: [
+      {
+        id: "z1",
+        name: "example.com",
+        routes: [
+          { pattern: "example.com/*", script: "site" },
+          { pattern: "example.com/admin/*", script: "jobs" },
+          { pattern: "*.example.com/off/*", script: null },
+        ],
+      },
+    ],
+    workers: { jobs: [bound("ns1")], site: [[]] },
+  };
+
+  it("matches route patterns with a leading host wildcard and a trailing path wildcard", () => {
+    expect(routeMatches("example.com/admin/*", "example.com/admin/runmill/api/auth/login")).toBe(true);
+    expect(routeMatches("*.example.com/*", "a.example.com/x")).toBe(true);
+    expect(routeMatches("*example.com/*", "example.com/x")).toBe(true);
+    expect(routeMatches("example.com/admin/*", "example.com.evil/admin/x")).toBe(false);
+    expect(routeMatches("example.com/admin/*", "evil.com/example.com/admin/x")).toBe(false);
+  });
+
+  it("by its workers.dev name, a custom domain, or the most specific route", async () => {
+    const { api } = fakeCloudflare([account]);
+    const find = (url: string) => findWorker(api, { url, accounts: ["acc1"] });
+    expect(await find("https://jobs.acme.workers.dev/admin/runmill")).toEqual({ accountId: "acc1", script: "jobs" });
+    expect(await find("https://jobs.example.com/admin/runmill")).toEqual({ accountId: "acc1", script: "jobs" });
+    expect(await find("https://example.com/admin/runmill")).toEqual({ accountId: "acc1", script: "jobs" });
+    expect(await find("https://EXAMPLE.com/elsewhere")).toEqual({ accountId: "acc1", script: "site" });
+  });
+
+  it("stops at a host no Worker in the account serves: a look-alike, another subdomain, a disabled route", async () => {
+    const { api, seen } = fakeCloudflare([account]);
+    for (const url of [
+      "https://jobs.examp1e.com/admin/runmill",
+      "https://jobs.other.workers.dev/admin/runmill",
+      "https://a.example.com/off/runmill",
+    ]) {
+      const found = await findWorker(api, { url, accounts: ["acc1"] });
+      expect(found.error, url).toContain("no Worker in your Cloudflare account serves");
+    }
+    expect(seen.some((r) => r.method === "PUT")).toBe(false);
+  });
+
+  it("looks in every account, and asks for --account when two serve the host", async () => {
+    const twin = { ...account, id: "acc2" };
+    const { api } = fakeCloudflare([{ id: "empty" }, account]);
+    expect(await accountsOf(api)).toEqual(["empty", "acc1"]);
+    expect(await findWorker(api, { url: "https://jobs.example.com/admin/runmill", accounts: ["empty", "acc1"] })).toEqual({
+      accountId: "acc1",
+      script: "jobs",
+    });
+    const both = fakeCloudflare([account, twin]);
+    const found = await findWorker(both.api, { url: "https://jobs.example.com/admin/runmill", accounts: ["acc1", "acc2"] });
+    expect(found.error).toContain("--account");
+    expect(await accountsOf(both.api, { accountId: "acc2" })).toEqual(["acc2"]);
+  });
+
+  it("by --worker, for a mount behind a proxy", async () => {
+    const { api } = fakeCloudflare([account]);
+    expect(await findWorker(api, { url: "https://proxy.example.net/ops", accounts: ["acc1"], worker: "jobs" })).toEqual({
+      accountId: "acc1",
+      script: "jobs",
+    });
+    expect((await findWorker(api, { url: "https://x.example.net", accounts: ["acc1"], worker: "nope" })).error).toContain(
+      "no Worker named nope"
+    );
+  });
+});
+
+describe("the namespace", () => {
+  it("is the one every version of the active deployment binds as RUNMILL_LOGIN_KV", async () => {
+    const { api } = fakeCloudflare([
+      {
+        id: "a",
+        workers: {
+          one: [bound("ns1")],
+          split: [bound("ns1"), bound("ns2")],
+          half: [bound("ns1"), []],
+          none: [[{ type: "kv_namespace", name: "OTHER", namespace_id: "x" }]],
+        },
+      },
+    ]);
+    const of = (script: string) => loginNamespace(api, { accountId: "a", script });
+    expect(await of("one")).toEqual({ namespaceId: "ns1" });
+    expect((await of("split")).error).toContain("different RUNMILL_LOGIN_KV namespaces");
+    expect((await of("half")).error).toContain("not every version");
+    expect((await of("none")).error).toContain("binds no RUNMILL_LOGIN_KV");
+  });
+});
+
+describe("the entry and the retry", () => {
+  it("writes login:<sha256(verifier)> naming the mount, with a 120 s TTL, and starts over with a new verifier on a 409", async () => {
+    const { api, kv } = fakeCloudflare([{ id: "a" }]);
+    const sleeps: number[] = [];
+    const verifiers: string[] = [];
+    let now = 1_000_000;
+    const res = await proveWithCloudflare({
+      api,
+      accountId: "a",
+      namespaceId: "ns1",
+      url: "HTTPS://Jobs.Example.com/admin/runmill/",
+      now: () => now,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        now += ms;
+      },
+      signIn: async (verifier: string) => {
+        verifiers.push(verifier);
+        const entry = kv.get(`login:${sha(verifier)}`);
+        expect(entry).toBeDefined();
+        return verifiers.length < 3
+          ? { status: 409, body: { retry: "new-verifier" } }
+          : { status: 200, ok: true, body: { entry: JSON.parse(entry!.value), ttl: entry!.ttl } };
+      },
+    });
+    expect(new Set(verifiers).size).toBe(3);
+    expect(verifiers.every((v) => /^[A-Za-z0-9_-]{43}$/.test(v))).toBe(true);
+    expect(sleeps).toEqual([SETTLE_MS, RETRY_WAITS_MS[0], SETTLE_MS, RETRY_WAITS_MS[1], SETTLE_MS]);
+    expect(res.body).toEqual({
+      entry: { v: 1, aud: "https://jobs.example.com/admin/runmill", exp: now - SETTLE_MS + 120_000 },
+      ttl: "120",
+    });
+  });
+
+  it("gives up after about 90 seconds, naming KV propagation", async () => {
+    const { api } = fakeCloudflare([{ id: "a" }]);
+    let waited = 0;
+    await expect(
+      proveWithCloudflare({
+        api,
+        accountId: "a",
+        namespaceId: "ns1",
+        url: "https://jobs.example.com/admin/runmill",
+        sleep: async (ms: number) => void (waited += ms),
+        signIn: async () => ({ status: 409, body: { retry: "new-verifier" } }),
+      })
+    ).rejects.toThrow(/Workers KV/);
+    expect(waited).toBe(5 * SETTLE_MS + RETRY_WAITS_MS.reduce((a: number, b: number) => a + b, 0));
+    expect(waited).toBeLessThan(90_000);
+  });
+
+  it("makes each verifier from 32 random bytes", () => {
+    const { verifier, entryKey } = newVerifier();
+    expect(Buffer.from(verifier, "base64url")).toHaveLength(32);
+    expect(entryKey).toBe(`login:${sha(verifier)}`);
+  });
+});
+
+describe("the Cloudflare credential", () => {
+  const home = () => mkdtempSync(join(tmpdir(), "runmill-cfhome-"));
+
+  it("is CLOUDFLARE_API_TOKEN first, with CLOUDFLARE_ACCOUNT_ID", () => {
+    expect(cloudflareCredential({ env: { CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_ACCOUNT_ID: "a", HOME: home() } })).toEqual({
+      token: "t",
+      accountId: "a",
+      source: "CLOUDFLARE_API_TOKEN",
+    });
+  });
+
+  it("is wrangler login's OAuth token while it is fresh, from where Wrangler keeps it on each platform", () => {
+    const h = home();
+    expect(wranglerConfigPath({ HOME: h }, "linux")).toBe(join(h, ".config", ".wrangler", "config", "default.toml"));
+    expect(wranglerConfigPath({ HOME: h, XDG_CONFIG_HOME: "/x" }, "linux")).toBe(join("/x", ".wrangler", "config", "default.toml"));
+    expect(wranglerConfigPath({ HOME: h }, "darwin")).toBe(join(h, "Library", "Preferences", ".wrangler", "config", "default.toml"));
+    expect(wranglerConfigPath({ HOME: h, APPDATA: "C:\\A" }, "win32")).toBe(join("C:\\A", "xdg.config", ".wrangler", "config", "default.toml"));
+
+    const path = wranglerConfigPath({ HOME: h }, "linux");
+    mkdirSync(join(path, ".."), { recursive: true });
+    const now = Date.parse("2026-12-22T10:00:00Z");
+    writeFileSync(path, `oauth_token = "oauth-t"\nexpiration_time = "2026-12-22T11:00:00.000Z"\nrefresh_token = "r"\n`);
+    expect(cloudflareCredential({ env: { HOME: h }, platform: "linux", now })).toMatchObject({ token: "oauth-t", source: "wrangler login" });
+    writeFileSync(path, `oauth_token = "oauth-t"\nexpiration_time = "2026-12-22T09:00:00.000Z"\n`);
+    expect(cloudflareCredential({ env: { HOME: h }, platform: "linux", now }).error).toContain("wrangler whoami");
+    // An older Wrangler's ~/.wrangler wins, as it does for Wrangler.
+    mkdirSync(join(h, ".wrangler", "config"), { recursive: true });
+    expect(wranglerConfigPath({ HOME: h }, "linux")).toBe(join(h, ".wrangler", "config", "default.toml"));
+  });
+
+  it("says how to get one when there is none", () => {
+    expect(cloudflareCredential({ env: { HOME: home() }, platform: "linux" }).error).toContain("CLOUDFLARE_API_TOKEN");
+  });
+});
+
+// End to end, as child processes against one server that is both the
+// Cloudflare API and the mount.
+
+let server: ReturnType<typeof Bun.serve>;
+let cloudflare: ReturnType<typeof fakeCloudflare>;
+let mount = "";
+let config = "";
+let mountSeen: Array<{ path: string; authorization: string | null; body: unknown }> = [];
+let bootstrap: "open" | "closed" = "open";
+const cliSessions = new Map<string, { login: string }>();
+
+beforeAll(() => {
+  server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname.startsWith("/client/v4/")) return cloudflare.handle(req);
+      const text = await req.text();
+      const auth = req.headers.get("Authorization");
+      mountSeen.push({ path: url.pathname, authorization: auth, body: text === "" ? undefined : JSON.parse(text) });
+      const route = url.pathname.replace(/^\/admin\/runmill/, "");
+      if (route === "/api/auth/methods") return Response.json({ cloudflareLogin: bootstrap, methods: ["key", ...(bootstrap === "open" ? ["cloudflare"] : [])] });
+      if (route === "/api/auth/login") {
+        const body = JSON.parse(text) as { cloudflare?: { verifier: string; name: string }; want: string[] };
+        let login = "key";
+        if (body.cloudflare !== undefined) {
+          // As the handler does: the entry must exist and name this mount.
+          const entry = cloudflare.kv.get(`login:${sha(body.cloudflare.verifier)}`);
+          if (entry === undefined) return Response.json({ retry: "new-verifier", error: "not yet" }, { status: 409 });
+          if (JSON.parse(entry.value).aud !== mount) return Response.json({ error: "another mount" }, { status: 401 });
+          cloudflare.kv.delete(`login:${sha(body.cloudflare.verifier)}`);
+          login = "cloudflare";
+        } else if (auth !== "Bearer rmk_new") {
+          return Response.json({ error: "unauthorized" }, { status: 401 });
+        }
+        const token = `rmc_${login}${cliSessions.size}`;
+        cliSessions.set(`Bearer ${token}`, { login });
+        return Response.json({
+          principal: { id: login, role: "admin", source: "cli-session", login },
+          ...(body.want.includes("link") ? { link: `${mount}/login#rml_${"A".repeat(43)}`, linkExpiresAt: Date.now() + 120_000 } : {}),
+          cli: { token, id: `s_${cliSessions.size}`, expiresAt: Date.now() + 86_400_000 },
+        });
+      }
+      if (route === "/api/keys" && req.method === "POST") {
+        if (!cliSessions.has(auth ?? "")) return Response.json({ error: "unauthorized" }, { status: 401 });
+        // The first admin key closes the bootstrap and ends Cloudflare sessions.
+        for (const [k, v] of cliSessions) if (v.login === "cloudflare") cliSessions.delete(k);
+        const closed = bootstrap === "open";
+        bootstrap = "closed";
+        return Response.json(
+          { id: "k_1", name: (JSON.parse(text) as { name: string }).name, role: "admin", key: "rmk_new", closedCloudflareLogin: closed, ended: 1 },
+          { status: 201 }
+        );
+      }
+      if (route === "/api/keys") {
+        if (!cliSessions.has(auth ?? "")) return Response.json({ error: "unauthorized" }, { status: 401 });
+        return Response.json({
+          keys: [
+            { id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false },
+            { id: "k_1", name: "laptop", role: "admin", createdAt: 0, createdBy: { id: "cloudflare", name: "me@box" }, revocable: true },
+          ],
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
+    },
+  });
+  mount = `http://127.0.0.1:${server.port}/admin/runmill`;
+});
+afterAll(() => {
+  server.stop(true);
+});
+beforeEach(() => {
+  cloudflare = fakeCloudflare([{ id: "acc1", workers: { jobs: [bound("ns-login")] } }]);
+  mountSeen = [];
+  bootstrap = "open";
+  cliSessions.clear();
+  config = mkdtempSync(join(tmpdir(), "runmill-cflogin-"));
+});
+
+async function cli(argv: string[], extraEnv: Record<string, string> = {}) {
+  const cwd = mkdtempSync(join(tmpdir(), "runmill-cwd-"));
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "",
+    HOME: config,
+    XDG_CONFIG_HOME: config,
+    CLOUDFLARE_API_TOKEN: "cf-token",
+    CLOUDFLARE_API_BASE_URL: `http://127.0.0.1:${server.port}/client/v4`,
+    ...extraEnv,
+  };
+  const child = Bun.spawn(["node", BIN, ...argv], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, code };
+}
+
+const stored = () => JSON.parse(readFileSync(join(config, "runmill", "credentials.json"), "utf8"));
+
+describe("runmill login with Cloudflare credentials", () => {
+  it(
+    "writes the entry to the Worker's namespace, signs in, and keeps the CLI session; keys create then replaces it",
+    async () => {
+      const out = await cli(["login", "--url", mount, "--worker", "jobs", "--no-open", "--name", "me@box"]);
+      expect(out.stderr).toBe("");
+      expect(out.code).toBe(0);
+      expect(out.stdout).toContain("Signing in with your Cloudflare login (CLOUDFLARE_API_TOKEN), through the Worker jobs.");
+      expect(out.stdout).toContain(`${mount}/login#rml_`);
+      expect(out.stdout).toContain("runmill keys create <name>");
+      const put = cloudflare.seen.find((r) => r.method === "PUT")!;
+      expect(put.path).toMatch(/^\/accounts\/acc1\/storage\/kv\/namespaces\/ns-login\/values\/login%3A[A-Za-z0-9_-]{43}\?expiration_ttl=120$/);
+      expect(JSON.parse(put.body!)).toMatchObject({ v: 1, aud: mount });
+      const login = mountSeen.find((r) => r.path.endsWith("/api/auth/login"))!;
+      expect(login.authorization).toBeNull();
+      expect(login.body).toMatchObject({ cloudflare: { name: "me@box" }, want: ["link", "cli"] });
+      // The Cloudflare credential never goes to the mount.
+      expect(mountSeen.every((r) => r.authorization !== "Bearer cf-token")).toBe(true);
+      expect(stored()[mount]).toMatchObject({ token: "rmc_cloudflare0", principal: { login: "cloudflare" } });
+
+      const created = await cli(["keys", "create", "laptop", "--url", mount]);
+      expect(created.code).toBe(0);
+      expect(created.stdout).toContain("this first admin key closes it for good");
+      expect(created.stdout.indexOf("closes it for good")).toBeLessThan(created.stdout.indexOf("rmk_new"));
+      expect(created.stdout).toContain("rmk_new");
+      expect(created.stdout).toContain("Cloudflare sign-in is now closed for good");
+      expect(created.stdout).toContain("now signed in");
+      expect(stored()[mount]).toMatchObject({ token: "rmc_key0", principal: { login: "key" } });
+      expect((await cli(["keys", "list", "--url", mount])).stdout).toContain("k_1");
+    },
+    30_000
+  );
+
+  it("stops before writing anything when no Worker in the account serves the host", async () => {
+    const out = await cli(["login", "--url", mount, "--no-open"]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("no Worker in your Cloudflare account serves 127.0.0.1");
+    expect(cloudflare.seen.some((r) => r.method === "PUT")).toBe(false);
+    expect(mountSeen.some((r) => r.path.endsWith("/api/auth/login"))).toBe(false);
+  });
+
+  it("writes to --namespace-id without reading the Worker's settings", async () => {
+    const out = await cli(["login", "--url", mount, "--namespace-id", "ns-given", "--no-open"]);
+    expect(out.code).toBe(0);
+    expect(cloudflare.seen.some((r) => r.path.includes("/workers/"))).toBe(false);
+    expect(cloudflare.seen.find((r) => r.method === "PUT")!.path).toContain("/namespaces/ns-given/");
+  }, 30_000);
+
+  it("says so when Cloudflare sign-in is closed, and asks for a key", async () => {
+    bootstrap = "closed";
+    const out = await cli(["login", "--url", mount, "--no-open"]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("Cloudflare sign-in is closed");
+    expect(cloudflare.seen).toHaveLength(0);
+  });
+
+  it("names the permissions a refused Cloudflare credential lacks", async () => {
+    const out = await cli(["login", "--url", mount, "--worker", "jobs", "--no-open"], { CLOUDFLARE_API_TOKEN: "wrong" });
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("403");
+    expect(out.stderr).toContain("--namespace-id");
+  });
+});

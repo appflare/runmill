@@ -16,6 +16,7 @@
  *   npx runmill login      opens the dashboard signed in, and signs the CLI in
  *   npx runmill logout     ends the CLI's session
  *   npx runmill whoami     says who the CLI is signed in as
+ *   npx runmill keys       creates, lists and revokes admin keys
  *
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
@@ -42,6 +43,16 @@ import {
   storeSession,
 } from "./credentials.mjs";
 import { checkSignInLink, openInBrowser } from "./browser.mjs";
+import {
+  accountsOf,
+  CloudflareApiError,
+  cloudflareApi,
+  cloudflareCredential,
+  DEFAULT_API_BASE,
+  findWorker,
+  loginNamespace,
+  proveWithCloudflare,
+} from "./cloudflare-login.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -887,34 +898,119 @@ async function endSession(url, token, body = {}) {
   }
 }
 
+/** Who this is, for a login's display name: `--name`, else `user@host`. */
+function loginName(flags) {
+  if (typeof flags.name === "string") return flags.name;
+  try {
+    return `${userInfo().username}@${hostname()}`;
+  } catch {
+    return hostname();
+  }
+}
+
+/**
+ * The Cloudflare proof (see cloudflare-login.mjs): for a mount with no key
+ * at hand, while its Cloudflare sign-in is open. Returns the login's body.
+ */
+async function cloudflareLogin(conn, flags, name) {
+  const methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
+  const noKey = `no key for ${conn.url}. Pass it with --key, or set RUNMILL_API_KEY with RUNMILL_URL=${conn.url}.`;
+  if (methods.cloudflareLogin === "closed") {
+    fail(
+      `${noKey}\nCloudflare sign-in is closed for this deployment: an admin key was created, or an admin closed it. ` +
+        `Sign in with an admin key.`
+    );
+  }
+  if (methods.cloudflareLogin === "unavailable") fail(`${noKey}\n${conn.url} could not say whether Cloudflare sign-in is open; try again shortly.`);
+  if (methods.cloudflareLogin !== "open") fail(`${noKey}\nThe key is RUNMILL_API_KEY as the Worker has it.`);
+  for (const flag of ["account", "worker", "namespace-id"]) {
+    if (flags[flag] === true || flags[flag] === "") fail(`--${flag} needs a value`);
+  }
+
+  const credential = cloudflareCredential();
+  if (credential.error !== undefined) fail(credential.error);
+  const cf = cloudflareApi({ token: credential.token, base: process.env.CLOUDFLARE_API_BASE_URL || DEFAULT_API_BASE });
+  try {
+    const accounts = await accountsOf(cf, { accountId: flags.account ?? credential.accountId });
+    if (accounts.length === 0) fail(`your Cloudflare credentials (${credential.source}) reach no account`);
+    let accountId;
+    let namespaceId;
+    let script;
+    if (typeof flags["namespace-id"] === "string") {
+      // A token that can write KV but can't read Workers settings: the
+      // entry's audience alone stops a relay to another mount.
+      if (accounts.length !== 1) fail("--namespace-id needs --account <id> when your credentials reach several accounts");
+      accountId = accounts[0];
+      namespaceId = flags["namespace-id"];
+    } else {
+      const found = await findWorker(cf, { url: conn.url, accounts, worker: flags.worker });
+      if (found.error !== undefined) fail(found.error);
+      ({ accountId, script } = found);
+      const ns = await loginNamespace(cf, found);
+      if (ns.error !== undefined) fail(ns.error);
+      namespaceId = ns.namespaceId;
+    }
+    console.log(
+      `Signing in with your Cloudflare login (${credential.source})` +
+        (script === undefined ? "" : `, through the Worker ${script}`) +
+        "."
+    );
+    const res = await proveWithCloudflare({
+      api: cf,
+      accountId,
+      namespaceId,
+      url: conn.url,
+      log: (line) => console.log(line),
+      signIn: async (verifier) => {
+        let r;
+        try {
+          r = await fetch(`${conn.url}/api/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cloudflare: { verifier, name }, want: ["link", "cli"] }),
+          });
+        } catch (err) {
+          fail(`could not reach ${conn.url}: ${err.message}`);
+        }
+        return { status: r.status, ok: r.ok, body: await r.json().catch(() => undefined) };
+      },
+    });
+    if (!res.ok) {
+      fail(`${res.status} from ${conn.url}/api/auth/login: ${printable(res.body?.error ?? "not a Runmill answer")}`);
+    }
+    return res.body;
+  } catch (err) {
+    if (err instanceof CloudflareApiError) {
+      fail(
+        `${err.message}.` +
+          (err.status === 401 || err.status === 403
+            ? "\nThe credential needs to read Workers settings and write Workers KV in the Worker's account " +
+              "(Wrangler's login can; for an API token, start from the Edit Cloudflare Workers template). " +
+              "A token that can only write KV can pass --namespace-id <id> instead."
+            : "")
+      );
+    }
+    fail(err.message);
+  }
+}
+
 /**
  * `runmill login`: prove who you are with a key (`--key`, or one configured
- * for this URL), or with the CLI session a previous login stored, and get a
- * sign-in link that opens the dashboard signed in, plus, from a key, a CLI
- * session the later commands use.
+ * for this URL), with the CLI session a previous login stored, or, on a
+ * fresh deployment whose generated key nobody can read, with your Cloudflare
+ * credentials. Get a sign-in link that opens the dashboard signed in, plus,
+ * from a key or Cloudflare, a CLI session the later commands use.
  */
 async function loginCommand(rest) {
   const { flags } = parseFlags(rest);
   const conn = connection(flags);
-  if (conn.key === undefined) {
-    fail(
-      `no key for ${conn.url}. Pass it with --key, or set RUNMILL_API_KEY with RUNMILL_URL=${conn.url}.\n` +
-        `The key is RUNMILL_API_KEY as the Worker has it.`
-    );
-  }
-  const name =
-    typeof flags.name === "string"
-      ? flags.name
-      : (() => {
-          try {
-            return `${userInfo().username}@${hostname()}`;
-          } catch {
-            return hostname();
-          }
-        })();
+  const name = loginName(flags);
   const want = conn.session ? ["link"] : ["link", "cli"];
   const previous = conn.session ? undefined : storedSession(conn.url);
-  const body = await api(conn, "/api/auth/login", { method: "POST", body: JSON.stringify({ want, name }) });
+  const body =
+    conn.key === undefined
+      ? await cloudflareLogin(conn, flags, name)
+      : await api(conn, "/api/auth/login", { method: "POST", body: JSON.stringify({ want, name }) });
   // Checked before anything is stored, printed or opened.
   const link = checkSignInLink(body.link, conn.url);
   if (link.error !== undefined) {
@@ -950,6 +1046,75 @@ async function loginCommand(rest) {
     );
   } else {
     console.log(`The CLI was already signed in to ${conn.url} (${conn.keySource}).`);
+  }
+  if (body.principal?.login === "cloudflare") {
+    console.log(
+      "Cloudflare sign-in stays open until an admin key exists. Create one for yourself with\n" +
+        `  runmill keys create <name> --url ${conn.url}\n` +
+        "which closes it for good and ends every Cloudflare session."
+    );
+  }
+}
+
+/** `runmill keys create <name> | list | revoke <id>`: admin keys. */
+async function keysCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const [sub, arg] = positional;
+  const conn = connection(flags);
+  if (sub === "list") {
+    const { keys } = await api(conn, "/api/keys");
+    printTable(
+      ["ID", "NAME", "CREATED", "BY"],
+      keys.map((k) => [
+        printable(k.id),
+        printable(k.name),
+        k.createdAt === undefined ? "" : new Date(k.createdAt).toISOString(),
+        k.revocable === false ? "(the Worker's RUNMILL_API_KEY)" : printable(k.createdBy?.name ?? k.createdBy?.id ?? ""),
+      ])
+    );
+    return;
+  }
+  if (sub === "revoke") {
+    if (arg === undefined) fail("usage: runmill keys revoke <id>   (the k_… id from runmill keys list)");
+    const body = await api(conn, `/api/keys/${encodeURIComponent(arg)}`, { method: "DELETE" });
+    console.log(`Revoked ${arg}; ${Number(body.ended ?? 0)} session(s) it began have ended. Other isolates stop accepting it within a minute.`);
+    return;
+  }
+  if (sub !== "create" || arg === undefined) {
+    fail("usage: runmill keys create <name> | runmill keys list | runmill keys revoke <id>");
+  }
+  const stored = conn.session ? storedSession(conn.url) : undefined;
+  // Said before the key exists, since creating it is what closes sign-in.
+  const methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
+  if (methods.cloudflareLogin === "open") {
+    console.log(
+      "Cloudflare sign-in is open, so this first admin key closes it for good, and ends every session it began" +
+        (stored?.principal?.login === "cloudflare" ? ", this CLI's included (it signs in again with the new key)." : ".")
+    );
+  }
+  const created = await api(conn, "/api/keys", { method: "POST", body: JSON.stringify({ name: arg }) });
+  console.log(`Created the admin key "${printable(created.name)}" (${printable(created.id)}). It is shown this once:\n`);
+  console.log(`  ${created.key}\n`);
+  console.log("Keep it in a password manager or a secret store; Runmill keeps only its hash.");
+  if (created.closedCloudflareLogin) {
+    console.log("Cloudflare sign-in is now closed for good, and every session it began has ended.");
+  }
+  // The CLI's own Cloudflare session ended with the bootstrap: replace it
+  // with one from the new key, so the next command still works.
+  if (stored !== undefined && stored.principal?.login === "cloudflare") {
+    const res = await fetch(`${conn.url}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${created.key}` },
+      body: JSON.stringify({ want: ["cli"], name: loginName(flags) }),
+    }).catch(() => undefined);
+    const body = await res?.json().catch(() => undefined);
+    if (res?.ok && typeof body?.cli?.token === "string") {
+      storeSession(conn.url, { token: body.cli.token, id: body.cli.id, expiresAt: body.cli.expiresAt, principal: body.principal });
+      console.log(`The CLI is now signed in to ${conn.url} with the new key.`);
+    } else {
+      forgetSession(conn.url);
+      console.log(`Sign the CLI in again with: runmill login --url ${conn.url} --key <the key above>`);
+    }
   }
 }
 
@@ -996,9 +1161,11 @@ async function whoamiCommand(rest) {
   const how =
     p.source === "open"
       ? "open mode (no API key)"
-      : p.source === "cli-session"
-        ? `a CLI session${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
-        : (conn.keySource ?? printable(p.source));
+      : p.source === "key"
+        ? `the admin key ${printable(p.id.replace(/^key:/, ""))}`
+        : p.source === "cli-session"
+          ? `a CLI session${p.login === "cloudflare" ? " from a Cloudflare login" : ""}${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
+          : (conn.keySource ?? printable(p.source));
   console.log(`${conn.url}: ${printable(p.name ?? p.id)} (${printable(p.role)}), with ${how}`);
 }
 
@@ -1034,11 +1201,21 @@ Usage:
                                             they last ran on, before a deploy changes a task;
                                             --fail-on-runs exits 2 when any are found
   runmill login [--url <mount>] [--key <key>] [--name n] [--no-open]
+                [--account <id>] [--worker <name>] [--namespace-id <id>]
                                             open the dashboard signed in, and keep a CLI session
-                                            (7 days unused, 30 at most) for the commands here
+                                            (7 days unused, 30 at most) for the commands here;
+                                            with no key, on a fresh deployment whose key nobody
+                                            can read, prove access with your Cloudflare login
+                                            (CLOUDFLARE_API_TOKEN, or wrangler login) until the
+                                            first admin key exists
   runmill logout [--all]                    end the CLI session; --all ends every session that
                                             began the same way, in every browser and CLI
   runmill whoami                            say who the CLI is signed in as
+  runmill keys create <name>                create an admin key, shown once; the first one closes
+                                            Cloudflare sign-in for good
+  runmill keys list                         list the admin keys
+  runmill keys revoke <id>                  revoke a key and end its sessions, everywhere within
+                                            a minute
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
 RUNMILL_API_KEY from the process environment, then from the files a local dev
@@ -1095,6 +1272,9 @@ switch (command) {
     break;
   case "whoami":
     await whoamiCommand(args.slice(1));
+    break;
+  case "keys":
+    await keysCommand(args.slice(1));
     break;
   case undefined:
   case "help":
