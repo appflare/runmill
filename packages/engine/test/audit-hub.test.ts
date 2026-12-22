@@ -250,6 +250,28 @@ describe("the audit log", () => {
     }
   });
 
+  it("folds a service binding's machine-rate entries by caller, apart from every other caller's", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const at = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 10;
+    const billing: AuditActor = { id: "internal:billing", name: "billing", source: "internal", role: "operator" };
+    const search: AuditActor = { id: "internal:search", name: "search", source: "internal", role: "operator" };
+    const fold = (actor: AuditActor, i: number): AuditEntryInput => ({
+      ...entry("token.mint", "token:trigger:send-receipt", at + i, actor),
+      fold: true,
+    });
+    await append(stub, e, [fold(billing, 0), fold(billing, 1), fold(billing, 2)]);
+    await append(stub, e, [fold(search, 3)]);
+    // A key with the same action and target folds on its own too.
+    await append(stub, e, [fold(ci, 4), fold(ci, 5)]);
+    const rows = (await stub.auditList({ env: e, query: { target: "token:trigger:send-receipt" } })).entries;
+    expect(rows.map((x) => [x.actor.id, x.count])).toEqual([
+      ["key:k_ci", 2],
+      ["internal:search", undefined],
+      ["internal:billing", 3],
+    ]);
+  });
+
   it("keeps a folded entry's longest lifetime, its first ray, and folds per IP address", async () => {
     const e = freshEnv();
     const stub = hub(env.RUNMILL, e);
