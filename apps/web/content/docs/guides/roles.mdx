@@ -13,10 +13,10 @@ roles, lowest first:
 | `operator` | Everything a viewer can, and trigger, cancel, replay, cancel or replay a selection of runs in bulk, complete waitpoints, pause and resume queues and schedules, kick stuck objects, acknowledge and snooze alerts, and mint public tokens lasting up to 24 hours. |
 | `admin` | Everything an operator can, and bulk actions over a filter, define and delete schedules, register and remove apps, destroy environments, `force` a trigger, mint longer tokens, and manage keys, sessions and sign-in. |
 
-The env key (`RUNMILL_API_KEY`), admin keys, open mode, and every session they
-begin are admins. Lower roles come from the host app's
-[`authorize`](/docs/guides/authorize), which says who a request is and its
-role. Named keys with lower roles come later.
+The env key (`RUNMILL_API_KEY`), open mode, and every session they begin are
+admins. A named key has the role it was created with (below), and so does
+every session it begins. The host app's [`authorize`](/docs/guides/authorize)
+says who a request is and its role.
 
 A principal below a route's role gets `403`:
 
@@ -34,6 +34,126 @@ A bulk action over a **filter** needs an admin: nothing bounds how many runs a
 filter resolves to, so it is the one action that can cancel or replay an
 environment's whole history at once. Over a **selection** of run ids, it is
 an operator's.
+
+## Keys
+
+An admin creates keys in **Settings → API keys** or with
+[`runmill keys create`](/docs/reference/cli#runmill-keys), each with a role,
+optional app grants, and an optional expiry:
+
+```sh
+runmill keys create support --role viewer
+runmill keys create ci --role operator --expires 90d
+runmill keys create billing-app --role operator --apps billing
+```
+
+| | |
+|---|---|
+| Role | `viewer`, `operator` or `admin` (the default). It never changes: a different role is a different key. |
+| Apps | Only on an `operator` key: app names, or `*` for every app. An admin holds every grant already, and a viewer may hold none. See [Apps and isolation](#apps-and-isolation). |
+| Expiry | A duration from now, such as `90d`. Past it the key is refused with `401`, and the sessions it began end at their next check. |
+
+A key is shown once. Runmill keeps its SHA-256, its name, role, grants and
+expiry, who created it, and when it was last used, to within an hour. Names
+are labels: two keys may share one.
+
+**Rotating** a key is creating one with the same name, role and grants,
+moving its users to it, and then expiring the old one:
+
+```sh
+runmill keys update k_… --expires 24h
+```
+
+or **Expire** in Settings, which sets 24 hours. The list shows both keys
+until the old one is revoked, the expired one marked. `PATCH /api/keys/:id`
+sets `name` and `expiresIn` (`null` for no expiry); it never changes a role or
+grants. **Revoking** a key ends it at once. Either way, every isolate of the
+Worker stops accepting the key, and its sessions, within a minute.
+
+Only an admin key closes the Cloudflare-login bootstrap: a key below admin is
+no way back in for the owner.
+
+### Turning the env key off
+
+`RUNMILL_API_KEY` is an unnamed admin key that can't be revoked from the API.
+Once your people and apps use named keys, turn it off:
+
+```ts
+createRunmill({ tasks, auth: { envKey: false } });
+```
+
+It then signs nobody in and signs nothing: public tokens, completion URLs and
+the app protocol are signed with `RUNMILL_SIGNING_KEY` alone, which must be
+set and differ from `RUNMILL_API_KEY`. Without that, every `/api` request
+answers `500` with the reason. Sessions that began with the env key end at
+their next check, within a minute. Turning it off never turns keyless open
+mode on. Apps that sign or verify the protocol need the same
+`RUNMILL_SIGNING_KEY`. `envKey` is read from `createRunmill` only, since the
+engine signs passes too; a handler's own `auth.envKey` throws.
+
+## Apps and isolation
+
+An app reaches the API with a key like any other client. Give each app an
+`operator` key granted that app alone, and the key may act **as** that app and
+no other:
+
+- register or refresh it, with `PUT /api/apps` or the identity headers an app
+  sends on every call (`x-runmill-app`, `x-runmill-app-url`);
+- connect its [runners](/docs/guides/apps#connected-runners) and mint their
+  `runner:<app>` tokens;
+- pass trigger parentage (`parentRunId`), which an app's passes send, when the
+  parent run's task is the app's own;
+- read its own tasks' runs whole, whatever their `dataRole`, since an app
+  reads its own runs' outputs, and mint `run:` and `trigger:` tokens for them.
+
+Without the grant each of those is `403`
+`{ "error": "forbidden", "why": "app", "app": "…" }`. An admin holds every
+grant, and the env key is an admin.
+
+What a grant doesn't do: roles are environment-wide. An operator key granted
+`billing` may still cancel or replay any app's runs, as every operator may,
+and sees other apps' run data as its role and their `dataRole` allow. A grant
+isolates acting as an app, not operations on other apps' runs.
+
+The app still needs `RUNMILL_SIGNING_KEY` for the protocol, the same secret
+the engine signs passes with. So a named app key buys revocation of one app's
+API access, an identity of its own, and isolation through the API. It doesn't
+contain a compromised app, which holds the protocol secret and could mint any
+public token with it.
+
+The rules that make a grant hold, whatever credential registers:
+
+- **A manifest names one app.** A manifest fetched from `x-runmill-app-url`
+  must name the app in `x-runmill-app`, and a URL header without an app
+  header is `400`.
+- **App URLs.** A manifest's `url` is `https:` (plain `http:` only for a
+  loopback host outside production, as `next dev` is), with no user name or
+  password, and not an IP address in a private, loopback or link-local range;
+  or exactly `connect:<app>` for an app whose runners connect. The URL header
+  must be such an `https:` URL, never `connect:`. A manifest fetch follows no
+  redirects, gives up after 5 seconds and reads at most 1 MB.
+- **Queues have one owner.** A queue's settings (`concurrency`, `shards`,
+  `rateLimit`) are declared by the Worker, for the queues its configuration
+  names, or by the first app whose manifest declares them. A manifest that
+  declares settings for a queue another app owns, or other settings than the
+  Worker's for a queue the Worker owns, is refused with `409`; repeating the
+  Worker's settings exactly changes nothing and is accepted.
+  `DELETE /api/apps/:name` frees the app's queues.
+- **Task ids** in a manifest may not contain `::`, which separates a dynamic
+  schedule's task id from its own id. A task id still belongs to one app.
+- **`dataRole`** in a manifest must be a role; anything else is `400`.
+- **Runner sockets are bound to their app.** A runner registers as the app
+  its socket was authorized for, or is disconnected. Runners are keyed by app
+  and instance, so one app's runner can't replace another's by reusing its
+  instance id, and a pass is offered only to runners of the app that serves
+  its task. A runner's socket closes with `4001` when the credential it
+  connected with expires (a `runner:` token's 24 hours, a key's 15-minute
+  check), and the runner reconnects with a fresh token minted with its key, so
+  revoking an app's key disconnects its runners within a day. A pass already
+  running keeps its own socket.
+
+`GET /api/apps` and `GET /api/runners` are open to viewers, through
+allowlists: an app record says only whether a bypass secret is on file.
 
 ## Who sees run data: `dataRole`
 
@@ -146,7 +266,7 @@ route's `token` alike:
   effective `dataRole`. Below admin, a run with no object yet, or a task
   nobody serves, is `404`.
 - `tag:` and `waitpoint:` need `operator`. `runner:<app>` needs the app's
-  grant, which only admins hold for now.
+  grant. A key granted an app meets the `dataRole` of that app's tasks.
 - Below admin, a token lasts at most 24 hours: an `expiresIn` or
   `publicTokenExpiresIn` past that is `400`, before anything starts.
 - A trigger returns a `token` below admin only at the task's `dataRole`, and

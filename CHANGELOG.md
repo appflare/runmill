@@ -8,7 +8,45 @@ dashboard would notice. Internal fixes that change no answer are left out.
 ### Upgrading
 
 Nothing that works today stops working for an admin, which every existing
-credential is. What changes:
+credential is, except the app isolation rules below, which can refuse a
+setup that registered before (breaking). What changes:
+
+- **App URLs must be `https:` in production** (breaking, #53). A manifest's
+  `url`, and the `x-runmill-app-url` an app sends, must be `https:`, with no
+  user name or password and no IP address in a private, loopback or
+  link-local range. Plain `http:` stays allowed for a loopback host outside
+  production (`next dev`). A connected runner's `connect:<app>` must name its
+  own app exactly. Fix: serve the app's route over `https:`.
+- **A queue's settings are declared in one place** (breaking, #53). A
+  manifest that declares `concurrency`, `shards` or `rateLimit` for a queue
+  another app declared first, or other settings than the Worker's own
+  configuration gives a queue it declares, is refused with `409`; it used to
+  be accepted, with the Worker's numbers winning. Repeating the Worker's
+  settings exactly is still accepted. Fix: declare the queue's settings in
+  one place, and have the other side use the queue without settings.
+  `DELETE /api/apps/:name` frees an app's queues.
+- **Manifest task ids may not contain `::`** (breaking, #53), the separator
+  of dynamic schedule keys. Fix: rename the task.
+- **A manifest fetched from `x-runmill-app-url` must name the app in
+  `x-runmill-app`**, and a request with the URL header and no app header is
+  `400`. Runmill's own apps always send both. The fetch follows no redirects,
+  gives up after 5 seconds and reads at most 1 MB.
+- **A manifest's `dataRole` must be a role**: anything else is `400` at
+  `PUT /api/apps` (#77). SDK-built manifests always are.
+- **`destroyEnvironment` refuses another environment outside production**
+  (#73), as `POST /api/environments/:name/destroy` already did: a branch or
+  preview deployment may destroy only its own environment. Destroying
+  production from one would have wiped production's sign-in store, the
+  Cloudflare-login closure included. Fix: destroy the environment from the
+  production deployment, or from its own.
+- **A runner's control socket closes with `4001` when its credential
+  expires**: a `runner:` token at its `exp`, a key or session 15 minutes after
+  connecting. `runmill/node`'s `connect()` reconnects with a fresh token, as
+  after any close, and a pass already running is unaffected. A runner that
+  registers as an app other than the one in `?app=` is disconnected.
+- **`runmill/client` subscriptions reconnect on `4001`** by themselves (#73).
+  Pass `reconnect: false` to get the `SubscriptionClosedError` as before.
+- **`GET /api/connect` needs `?app=`.** Every runner sends it.
 
 - **A run object sends a live-tail socket that doesn't say otherwise the
   redacted view.** Sockets the handler forwards carry the view it decided,
@@ -91,13 +129,45 @@ credential is. What changes:
 
 - **Minting follows the role and the data** (#53, #73), on `POST /api/tokens`
   and the trigger's `token` alike: below admin, `run:` and `trigger:` need
-  the run's or task's effective `dataRole` (`403`, or `404` for a run with no
-  object or a task nobody serves), `runner:` needs an admin, and a token
-  lasts at most 24 hours (a longer `expiresIn` or `publicTokenExpiresIn` is
+  the run's or task's effective `dataRole`, which a key granted the task's
+  app meets too (`403`, or `404` for a run with no object or a task nobody
+  serves), `runner:<app>` needs that app's grant, and a token lasts at most
+  24 hours (a longer `expiresIn` or `publicTokenExpiresIn` is
   `400`, before anything starts). A trigger returns a `token` below admin
   only at the task's `dataRole`, never for a deduplicated run, and only when
   a signing secret exists. Revoking a key doesn't void the public tokens it
   minted; rotating the signing secret does, which the docs now say.
+
+### Keys and apps
+
+- **Keys with a role, app grants and an expiry** (#53). `POST /api/keys`
+  takes `role` (`viewer`, `operator`, or `admin`, the default), `apps` (on an
+  operator key: app names or `"*"`) and `expiresIn`; `runmill keys create`
+  takes `--role`, `--apps` and `--expires`; **Settings → API keys** has all
+  three. A key below admin doesn't close the Cloudflare-login bootstrap. An
+  expired key is `401` and its sessions end at their next check.
+- **`PATCH /api/keys/:id`** sets a key's `name` or `expiresIn` (`null` for
+  none), and `runmill keys update <id> --expires 24h` or **Expire** in
+  Settings does it for a rotation. A key's role and grants never change.
+- **`lastUsedAt`** on each key in `GET /api/keys` and `runmill keys list`,
+  moved at most once an hour per key.
+- **`createRunmill({ auth: { envKey: false } })`** stops `RUNMILL_API_KEY`
+  signing anyone in and signing anything. `RUNMILL_SIGNING_KEY` must then be
+  set and differ from it, or every `/api` request answers `500`; sessions that
+  began with the env key end at their next check. A handler's own
+  `auth.envKey` throws.
+- **Isolation between apps** (#53): registering an app (`PUT /api/apps` and
+  the identity headers), connecting its runners and minting `runner:<app>`
+  tokens, and trigger parentage onto its runs need an admin or a key granted
+  that app (`403` with `"why": "app"` otherwise). A key granted an app reads
+  that app's runs whole and mints `run:` and `trigger:` tokens for them.
+  Runner sockets are bound to the app they were authorized for, runners are
+  keyed by app and instance, and a pass goes only to a runner of its task's
+  app. Roles stay environment-wide: a grant isolates acting as an app, not
+  operations on other apps' runs. See Apps and isolation in the Roles guide.
+- **`GET /api/apps` and `GET /api/runners` are projected below admin**
+  through allowlists (#77), and `PUT /api/apps` is open to a granted
+  operator key.
 
 ### Sign-in
 

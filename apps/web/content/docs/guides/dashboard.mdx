@@ -531,18 +531,23 @@ dashboard signs itself in again with it, since creating it ended the
 Cloudflare session. If that response is lost, the bootstrap is closed anyway:
 recover by setting a key of your own (`env({ apiKey })`) and deploying.
 
-### Admin keys
+### API keys
 
-**Settings → API keys** (admins) creates, lists and revokes admin keys, and
-so does [`runmill keys`](/docs/reference/cli#runmill-keys). A key looks like
-`rmk_` and 36 letters and digits, the last six a checksum, so a mistyped key
-is refused at once and secret scanners can find a leaked one. Runmill keeps
-only its SHA-256. Names are labels: two keys may share one, which is how you
-rotate (create the new one, move to it, revoke the old one). Revoking a key
-ends it and the sessions it began, everywhere within a minute.
-`RUNMILL_API_KEY` is listed too, as a key you rotate in the Worker's secrets
-rather than revoke here. Every key is an admin for now; keys with lower roles
-come later.
+**Settings → API keys** (admins) creates, lists, expires and revokes keys,
+and so does [`runmill keys`](/docs/reference/cli#runmill-keys). Each key has a
+role (viewer, operator or admin), and an operator key may be granted apps,
+which it may then register, connect runners for and read whole (see
+[Keys](/docs/guides/roles#keys) and
+[Apps and isolation](/docs/guides/roles#apps-and-isolation)). A key may expire
+after 7, 30 or 90 days or a year, or never. A key looks like `rmk_` and 36
+letters and digits, the last six a checksum, so a mistyped key is refused at
+once and secret scanners can find a leaked one. Runmill keeps only its
+SHA-256. The list shows each key's role, apps, expiry and when it was last
+used, to within an hour. Names are labels: two keys may share one, which is
+how you rotate (create the new one, move to it, then **Expire** the old one,
+which stops it in 24 hours). Revoking or expiring a key ends it and the
+sessions it began, everywhere within a minute. `RUNMILL_API_KEY` is listed
+too, as a key you rotate in the Worker's secrets rather than revoke here.
 
 Either way the browser gets a session cookie, and the dashboard holds no
 credential: nothing is kept in `sessionStorage` or `localStorage`. A session
@@ -555,7 +560,7 @@ session on the server, and only then shows the sign-in screen; a page that
 was using a key from memory asks the server too, in case the browser holds a
 session cookie as well. **Sign out everywhere** ends every session that began
 the same way: for the env key or a Cloudflare login, every browser and CLI
-session anyone opened that way; for an admin key, every session of that key.
+session anyone opened that way; for a named key, every session of that key.
 **Settings** lists the environment's sessions (who, how, when they
 were created and last seen, the client) and ends any of them. Ending a session
 reaches every isolate of the Worker within a minute.
