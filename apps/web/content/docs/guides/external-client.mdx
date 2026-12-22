@@ -24,6 +24,17 @@ Pass a custom `(input, init) => Promise<Response>` as `fetch` when the caller
 does not use the global implementation or when a test needs to intercept
 requests.
 
+From another Worker in the same account, call through a
+[service binding](/docs/guides/service-bindings) instead of a key: pass the
+binding's `fetch` and leave `apiKey` out.
+
+```ts
+const client = createClient<typeof jobs>({
+  url: "https://internal/admin/runmill",
+  fetch: env.JOBS.fetch.bind(env.JOBS),
+});
+```
+
 ## Triggering
 
 ```ts

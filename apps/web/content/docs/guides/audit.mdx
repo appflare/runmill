@@ -77,14 +77,17 @@ action.
 
 ### Machine-rate actions fold
 
-A key or the env key can do some logged actions at machine rate: a backend
-minting a long-lived token per user session, or a script replaying the same
-run. Those fold: a key's `token.mint` entries for one scope (`run:` and
-`waitpoint:` by kind only, `tag:<tag>`, `trigger:<task>` and
-`runner:<app>`) within one clock hour are one entry, and so are a key's
-`run.replay` entries for one run. Only a key's and the env key's entries
-fold, never a session's, though a session that began with a key carries
-the key's id; and with `audit.ip` on, only entries from one address. A
+A key, the env key or a [service binding](/docs/guides/service-bindings)
+can do some logged actions at machine rate: a backend minting a long-lived
+token per user session, or a script replaying the same run. Those fold: a
+key's `token.mint` entries for one scope (`run:` and `waitpoint:` by kind
+only, `tag:<tag>`, `trigger:<task>` and `runner:<app>`) within one clock
+hour are one entry, and so are a key's `run.replay` entries for one run.
+Only a key's, the env key's and an internal caller's entries fold, each
+actor apart (one binding's `internal:billing` never folds into
+`internal:search`), never a session's, though a session that began with a
+key carries the key's id; and with `audit.ip` on, only entries from one
+address. A
 folded entry has `count`, how many actions it stands for, `at`, the first
 one's time, `last`, the latest's, the latest's `detail` but the longest
 `expiresInMs` any of them asked for, and the first one's `ray`. A

@@ -29,15 +29,28 @@ function createClient<M = Record<string, unknown>>(opts: ClientOptions): Runmill
 `M` is the type of your jobs module, usually `typeof jobs`. `runs.get` handles
 a `404` by returning `undefined`. `waitpoints.complete` handles one by
 returning `false`. Other non-success responses throw `RunmillClientError`. A
-`401` uses the message `"unauthorized. Check the apiKey"`.
+`401` uses the message `"unauthorized. Check the apiKey"`, or, for a client
+with no `apiKey`, one that says to pass a key or a `fetch` that reaches
+`RunmillInternal`.
+
+Over a [service binding](/docs/guides/service-bindings) to `RunmillInternal`,
+pass the binding's `fetch` and no key. The binding's `props` say who the
+caller is:
+
+```ts
+const client = createClient<typeof jobs>({
+  url: "https://internal/admin/runmill", // the host is not looked up; the path is the mount path
+  fetch: env.JOBS.fetch.bind(env.JOBS),
+});
+```
 
 ### ClientOptions
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `url` | `string` | required | Absolute handler mount, such as `"https://myapp.com/admin/runmill"`. The client strips trailing slashes. |
-| `apiKey` | `string` | required | Value sent as `Authorization: Bearer <apiKey>`. Use the `RUNMILL_API_KEY` secret. |
-| `fetch` | `(input: string, init?: RequestInit) => Promise<Response>` | global `fetch` | Custom request function for tests or runtimes without global `fetch`. |
+| `apiKey` | `string` | required, unless `fetch` is given | Value sent as `Authorization: Bearer <apiKey>`. Use the `RUNMILL_API_KEY` secret or a named key. Leave it out over a service binding: no `Authorization` header is sent. |
+| `fetch` | `(input: string, init?: RequestInit) => Promise<Response>` | global `fetch` | Custom request function: a service binding's `fetch`, bound to it (`env.JOBS.fetch.bind(env.JOBS)`), or one for tests and runtimes without global `fetch`. |
 
 ## client.trigger
 

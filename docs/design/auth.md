@@ -900,6 +900,31 @@ A calling Worker binds to it by name:
   method off. An Effect-native Alchemy Worker can't export a class of its own
   (`alchemy.ts` explains why), so this method is not available there yet.
 
+#### As implemented in P6
+
+- **`props.caller` is required**: printable ASCII with no spaces, at most
+  128 characters. Without it, or with a `props.role` that isn't a role, the
+  call answers 403 naming the prop, rather than a principal with no name or
+  a role silently dropped. The principal's `name` is the caller.
+- **Where it serves**: the same routes as the handler, at the mount path
+  `createRunmillHandler` registered (`basePath`, default `/admin/runmill`),
+  without the dashboard, and with `createRunmill`'s `auth` alone. A path
+  outside the mount answers 404.
+- **What it skips**: open mode, the production lock and the loopback rule,
+  which are about HTTP callers, and `authenticate()`: no credential, cookie
+  or `?token=` in the request is read. So a call through the entrypoint
+  never signs with open mode's fallback secret. The `auth.envKey: false`
+  configuration error still applies, since it is a misconfiguration of
+  signing, not a lock.
+- **Folding**: an internal caller's machine-rate entries (`token.mint`,
+  `run.replay`) fold like a key's, keyed by the actor's source and id, so
+  `internal:billing` and `internal:search` fold apart and never into a key's
+  entry. Every Worker in the account can bind with any props, so an
+  unfolded caller could fill the log's cap as a key could.
+- **Tests** run in a suite of their own (`vitest.internal.config.ts`):
+  `ctx.exports` needs the `experimental` flag in the workerd the test pool
+  ships, and the main suite does not run under it.
+
 ### 4.5 Named, scoped, rotatable keys
 
 **Format.** `rmk_` + 30 random base62 characters (about 178 bits) + a

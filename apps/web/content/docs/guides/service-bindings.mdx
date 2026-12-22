@@ -1,0 +1,153 @@
+---
+title: Service bindings
+description: Call Runmill from another Worker in the account, or from the Worker itself, with no key, through the RunmillInternal entrypoint.
+---
+
+Another Worker in the same Cloudflare account can call Runmill's HTTP API
+through a [service binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/)
+with no key. The Worker that hosts Runmill can call itself the same way
+through `ctx.exports`. Each call is an **internal principal**,
+`internal:<caller>`, with a role the binding asks for and the host caps.
+
+## Turn it on
+
+In the Worker that hosts Runmill, re-export the entrypoint and name the
+highest role a binding may have:
+
+```ts
+// src/index.ts of the "jobs" Worker
+import { createRunmill, createRunmillHandler } from "runmill/worker";
+import * as tasks from "./tasks";
+
+export { RunmillInternal } from "runmill/worker";
+
+export const Runmill = createRunmill({
+  tasks: Object.values(tasks),
+  auth: { internal: { role: "operator" } },
+});
+```
+
+`auth.internal` is set on `createRunmill` only. `RunmillInternal` runs
+outside any handler, so a handler's own `auth` doesn't reach it, and
+`createRunmillHandler({ auth: { internal } })` throws. There is no default
+role. Without `auth.internal`, or with `auth.internal: false`, every call
+through the entrypoint answers `403` with a message naming the setting.
+
+## Bind to it
+
+The calling Worker binds to the entrypoint by name, and says who it is and
+the role it wants in `props`:
+
+```jsonc
+// wrangler.jsonc of the "billing" Worker
+{
+  "services": [
+    {
+      "binding": "JOBS",
+      "service": "jobs",
+      "entrypoint": "RunmillInternal",
+      "props": { "caller": "billing", "role": "viewer" }
+    }
+  ]
+}
+```
+
+| Prop | Required | What it does |
+| --- | --- | --- |
+| `caller` | yes | Who is calling. The principal is `internal:<caller>`, and the dashboard and the audit trail show it as `billing (service binding)`. Printable ASCII with no spaces, at most 128 characters. Without it the call answers `403`. |
+| `role` | no | The role the caller asks for: `viewer`, `operator` or `admin`. It is capped at `auth.internal.role`. Without it the caller gets `auth.internal.role`. Any other value answers `403`. |
+
+The binding asks and the host caps. With `auth.internal: { role: "operator" }`,
+a binding asking for `admin` is an operator, and one asking for `viewer` is a
+viewer.
+
+## Call it with the typed client
+
+`runmill/client` takes the binding's `fetch` and no key:
+
+```ts
+import { createClient } from "runmill/client";
+import type * as jobs from "../../jobs/src/tasks";
+
+export default {
+  async fetch(req: Request, env: { JOBS: Fetcher }) {
+    const client = createClient<typeof jobs>({
+      url: "https://internal/admin/runmill", // the host is not looked up; the path is the mount path
+      fetch: env.JOBS.fetch.bind(env.JOBS),
+    });
+    const { runId } = await client.trigger("send-receipt", { orderId: "o1", to: "a@b.c" });
+    return Response.json({ runId });
+  },
+};
+```
+
+`RunmillInternal` serves the same routes as the Worker's handler, at the
+mount path the handler registered (`/admin/runmill` by default, or its
+`basePath`), so a raw `env.JOBS.fetch("https://internal/admin/runmill/api/runs")`
+works too. It does not serve the dashboard.
+
+## Same-Worker calls
+
+The Worker that hosts Runmill can reach its own entrypoint through
+`ctx.exports`, with props it chooses. This needs a compatibility date of
+2025-11-17 or later. The cap still applies.
+
+```ts
+export default {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext) {
+    const jobs = ctx.exports.RunmillInternal({ props: { caller: "admin-panel", role: "viewer" } });
+    return jobs.fetch("https://internal/admin/runmill/api/runs?since=1h");
+  },
+};
+```
+
+## How a call is told apart
+
+Requests from routes, custom domains and `workers.dev` run the Worker's
+default export. A named entrypoint runs only when a service binding or
+`ctx.exports` names it. Whether a call is internal is decided by which
+entrypoint ran, never by the request:
+
+- The default export ignores every header, query parameter and cookie that
+  claims to be internal. A public request can't become an internal principal.
+- A call through `RunmillInternal` reads no credential from the request. An
+  `Authorization` header or a cookie it carries can't raise or replace the
+  binding's role.
+- No CSRF check applies, since no browser is involved, and the production
+  lock doesn't apply either: a call through the entrypoint has its
+  principal. `auth.internal` alone doesn't lift the lock for HTTP callers.
+  A deployment that has only it still answers them with the `403` that says
+  what to set.
+
+## Who can bind
+
+Only Workers in the same account can bind to an entrypoint, and only someone
+allowed to deploy a Worker can set its binding's `props`. Workers deploy
+permission is granted per account, so anyone who can deploy any Worker in
+the account can bind to `RunmillInternal` with any `props`, a role
+included. That is why the host's cap is the setting that matters. Choose it
+as the most you would grant every Worker in the account.
+
+Where an account runs code it doesn't fully trust (Workers for Platforms
+user Workers, for example), leave `auth.internal` unset, or don't export
+`RunmillInternal`.
+
+## In the audit trail
+
+A call's actor is `{ id: "internal:<caller>", name: "<caller>", source: "internal", role }`.
+Like a key's, an internal caller's triggers, batch triggers and waitpoint
+completions are recorded on the run (its `initiator`, `completedBy`) and not
+in the log. Its machine-rate actions fold, one caller apart from another: a
+caller's `token.mint` entries for one scope, and its `run.replay` entries for
+one run, within one clock hour are one entry with a `count`. See
+[the audit trail](/docs/guides/audit#machine-rate-actions-fold).
+
+## Limits
+
+- Typed RPC methods on the entrypoint aren't there yet. Calls go through
+  `fetch`, the HTTP API.
+- An Effect-native Alchemy Worker can't export a class of its own, so
+  `RunmillInternal` isn't available there yet.
+- The client's `fetch` carries its HTTP calls only. The realtime
+  subscription classes open their sockets through their own `connect`
+  option (see [`runmill/client`](/docs/reference/sdk/client#subscriptionoptions)).
