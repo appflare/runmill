@@ -32,6 +32,7 @@ import {
   type Role,
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
+import type { AuditOptions } from "./audit";
 import { isLoopbackHost } from "./env";
 import { compileJwt, type AccessConfig, type CompiledJwt, type JwtConfig } from "./jwt";
 
@@ -114,6 +115,14 @@ export interface AuthOptions {
    * even where they are set.
    */
   cloudflareAccess?: AccessConfig | false;
+  /**
+   * The audit log: how long its entries are kept (`retention`, default
+   * `"90d"`), how many it holds at most (`maxEntries`, default 1,000,000),
+   * and whether they record the caller's IP address (`ip`, default `false`).
+   * `false` writes no log at all; what a run records about who started,
+   * canceled and completed it stays on the run either way.
+   */
+  audit?: AuditOptions | false;
   sessions?: {
     /** How long a browser session lasts. Default `"24h"`; there is no idle timeout. */
     absolute?: DurationInput;
@@ -531,7 +540,7 @@ interface AuthHubStub {
     end?: string;
     parent?: string;
     close?: { by: string; reason: "jwt" | "access" };
-  }): Promise<{ ids: string[]; hashes?: string[] } | { refused: "revoked" | "closed" | "ended" }>;
+  }): Promise<{ ids: string[]; hashes?: string[]; closed?: true } | { refused: "revoked" | "closed" | "ended" }>;
   authExchange(args: {
     env: string;
     now: number;
@@ -762,7 +771,7 @@ export class SessionStore {
   async create(
     rows: AuthRowInput[],
     opts: { end?: string; parent?: string; keyHash?: string; close?: { by: string; reason: "jwt" | "access" } } = {}
-  ): Promise<{ ids: string[] } | { refused: "revoked" | "closed" | "ended" }> {
+  ): Promise<{ ids: string[]; closed?: boolean } | { refused: "revoked" | "closed" | "ended" }> {
     const { end, parent, close } = opts;
     const result = await this.#call((hub) =>
       hub.authCreate({ env: this.#env, now: clock(), rows, end, parent, ...(close === undefined ? {} : { close }) })
@@ -779,7 +788,7 @@ export class SessionStore {
       this.#markClosed();
       this.forget(result.hashes ?? []);
     }
-    return { ids: result.ids };
+    return result.closed === true ? { ids: result.ids, closed: true } : { ids: result.ids };
   }
 
   /**
@@ -791,7 +800,7 @@ export class SessionStore {
     link: string,
     session: Omit<AuthRowInput, "kind" | "principal" | "group" | "basis" | "sessionUntil">,
     end?: string
-  ): Promise<AuthRecord | undefined> {
+  ): Promise<AuthRecord | undefined | { orphan: AuthRecord }> {
     const linkHash = await hashSecret(link);
     const bases = await this.#bases();
     const now = clock();
@@ -810,7 +819,15 @@ export class SessionStore {
     }
     const role = principal?.email === undefined ? undefined : this.#accessRole?.(principal.email);
     if (role === undefined) {
-      await this.revoke({ hash: session.hash });
+      try {
+        await this.revoke({ hash: session.hash });
+      } catch (err) {
+        if (!(err instanceof SessionStoreUnavailable)) throw err;
+        // The session row stays until it expires. No cookie names it, and
+        // its recheck maps the email to no role, so it signs nobody in; the
+        // caller records it, so it can be found and revoked by hand.
+        return { orphan: record };
+      }
       return undefined;
     }
     return role === principal.role ? record : { ...record, principal: JSON.stringify({ ...principal, role }) };

@@ -1,0 +1,372 @@
+/**
+ * The audit log (`${env}:audit:hub`), and what a run records of who started,
+ * canceled and completed it (design §8).
+ *
+ * The log appends entries in order and lists them newest first, filtered and
+ * paged by `seq`. Age is the only reason an entry goes: a daily alarm prunes
+ * those past retention, oldest first. At its cap the log refuses new entries
+ * rather than evict any, and raises `audit.full` once each time it fills.
+ *
+ * The run-side fields ride on writes the run already makes: `initiator` on
+ * its queue item and record, `canceledBy` on its status write, and
+ * `completedBy` on the wait a token completion settles.
+ *
+ * The destroy walk's wipe of the log, and its keeping it on a deployment's
+ * own environment, is in destroy-environment.test.ts.
+ */
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { describe, expect, it } from "vitest";
+import {
+  AUDIT_DEFAULT_RETENTION_MS,
+  auditDOName,
+  authDOName,
+  cancelByActor,
+  queueDOName,
+  runDOName,
+  storedInitiatorText,
+  tokenDOName,
+  type AuditActor,
+  type AuditAppendResult,
+  type AuditEntryInput,
+  type AuditPage,
+  type AuditQuery,
+  type RunId,
+  type RunSnapshot,
+} from "../src/index";
+import { alertDeliveries } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+    RUNMILL_ALERT: DurableObjectNamespace;
+  }
+}
+
+interface AuditStub {
+  auditAppend(args: {
+    env: string;
+    entries: AuditEntryInput[];
+    retentionMs: number;
+    maxEntries: number;
+  }): Promise<AuditAppendResult>;
+  auditList(args: { env: string; query: AuditQuery }): Promise<AuditPage>;
+}
+
+const DAY = 86_400_000;
+let n = 0;
+const freshEnv = () => `audit-${Date.now()}-${n++}`;
+const hub = (ns: DurableObjectNamespace, e: string) => ns.get(ns.idFromName(auditDOName(e))) as unknown as AuditStub;
+
+const alice: AuditActor = { id: "access:alice", name: "alice@example.com", source: "session", role: "operator", login: "access", session: "s_1" };
+const ci: AuditActor = { id: "key:k_ci", name: "ci", source: "key", role: "operator" };
+
+const entry = (action: string, target: string, at = Date.now(), actor: AuditActor = alice): AuditEntryInput => ({
+  at,
+  actor,
+  action,
+  target: { kind: target.split(":")[0]!, id: target.slice(target.indexOf(":") + 1) },
+});
+
+const append = (stub: AuditStub, e: string, entries: AuditEntryInput[], maxEntries = 1_000_000) =>
+  stub.auditAppend({ env: e, entries, retentionMs: AUDIT_DEFAULT_RETENTION_MS, maxEntries });
+
+async function waitFor<T>(fn: () => T | Promise<T>, pred: (v: T) => boolean, ms = 10_000): Promise<T> {
+  const until = Date.now() + ms;
+  for (;;) {
+    const v = await fn();
+    if (pred(v)) return v;
+    if (Date.now() > until) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+describe("the audit log", () => {
+  it("appends in order and lists newest first, by target, actor and action, paged by seq", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const { seqs } = await append(stub, e, [
+      entry("run.cancel", "run:run_a"),
+      entry("run.replay", "run:run_a"),
+      entry("key.create", "key:k_1", Date.now(), ci),
+      entry("run.cancel", "run:run_b"),
+    ]);
+    expect(seqs).toEqual([1, 2, 3, 4]);
+    const all = await stub.auditList({ env: e, query: {} });
+    expect(all.entries.map((x) => x.seq)).toEqual([4, 3, 2, 1]);
+    expect(all.next).toBeUndefined();
+    expect(all.entries[0]).toMatchObject({ seq: 4, action: "run.cancel", target: { kind: "run", id: "run_b" }, actor: alice });
+
+    const run = await stub.auditList({ env: e, query: { target: "run:run_a" } });
+    expect(run.entries.map((x) => x.action)).toEqual(["run.replay", "run.cancel"]);
+    const byCi = await stub.auditList({ env: e, query: { actor: "key:k_ci" } });
+    expect(byCi.entries.map((x) => x.seq)).toEqual([3]);
+    const runFamily = await stub.auditList({ env: e, query: { action: "run." } });
+    expect(runFamily.entries.map((x) => x.seq)).toEqual([4, 2, 1]);
+    const exact = await stub.auditList({ env: e, query: { action: "run.cancel" } });
+    expect(exact.entries.map((x) => x.seq)).toEqual([4, 1]);
+
+    const first = await stub.auditList({ env: e, query: { limit: 2 } });
+    expect(first.entries.map((x) => x.seq)).toEqual([4, 3]);
+    expect(first.next).toBe(3);
+    const second = await stub.auditList({ env: e, query: { limit: 2, before: first.next } });
+    expect(second.entries.map((x) => x.seq)).toEqual([2, 1]);
+  });
+
+  it("keeps entries in time order whatever clock each isolate sent", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const now = Date.now();
+    await append(stub, e, [entry("a.one", "x:1", now), entry("a.two", "x:2", now - 5_000)]);
+    const { entries } = await stub.auditList({ env: e, query: {} });
+    // The later entry is never dated before the one ahead of it.
+    expect(entries.map((x) => x.at)).toEqual([now, now]);
+    const since = await stub.auditList({ env: e, query: { since: now - 1 } });
+    expect(since.entries).toHaveLength(2);
+  });
+
+  it("prunes entries past retention on its alarm, oldest first, and goes on from the last seq", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const now = Date.now();
+    // The handler's clock is the one entries are dated by, so a fake clock
+    // is entries dated in the past.
+    await append(stub, e, [
+      entry("old.one", "x:1", now - 91 * DAY),
+      entry("old.two", "x:2", now - 90 * DAY - 1_000),
+      entry("kept", "x:3", now - 89 * DAY),
+      entry("new", "x:4", now),
+    ]);
+    await runDurableObjectAlarm(stub as unknown as DurableObjectStub);
+    const left = await stub.auditList({ env: e, query: {} });
+    expect(left.entries.map((x) => x.action)).toEqual(["new", "kept"]);
+
+    // A shorter retention, which the next append carries, prunes the rest.
+    await stub.auditAppend({ env: e, entries: [entry("newest", "x:5", now)], retentionMs: DAY, maxEntries: 1_000_000 });
+    await runInDurableObject(stub as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE audit_entry SET at = ?`, now - 2 * DAY);
+    });
+    await runDurableObjectAlarm(stub as unknown as DurableObjectStub);
+    expect((await stub.auditList({ env: e, query: {} })).entries).toEqual([]);
+    // An emptied log never hands a seq out twice.
+    const { seqs } = await append(stub, e, [entry("after", "x:6", now)]);
+    expect(seqs).toEqual([6]);
+  });
+
+  it("refuses entries at its cap without evicting any, and raises audit.full once each time it fills", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL_ALERT, e);
+    const now = Date.now();
+    const kept = await append(stub, e, [entry("one", "x:1", now - 100 * DAY), entry("two", "x:2", now)], 3);
+    expect(kept).toEqual({ seqs: [1, 2] });
+    // One fits; the rest are refused, and nothing older goes to make room.
+    const over = await append(stub, e, [entry("three", "x:3", now), entry("four", "x:4", now)], 3);
+    expect(over).toEqual({ seqs: [3], full: true });
+    expect(await append(stub, e, [entry("five", "x:5", now)], 3)).toEqual({ seqs: [], full: true });
+    expect((await stub.auditList({ env: e, query: {} })).entries.map((x) => x.action)).toEqual(["three", "two", "one"]);
+
+    const full = () => alertDeliveries.filter((d) => d.delivery.env === e && d.delivery.event.type === "audit.full");
+    const raised = await waitFor(full, (d) => d.length === 1);
+    expect(raised[0]!.delivery.event).toMatchObject({ type: "audit.full", entries: 3, cap: 3 });
+
+    // Age frees room, which arms the alert again for the next fill.
+    await runDurableObjectAlarm(stub as unknown as DurableObjectStub);
+    expect(await append(stub, e, [entry("six", "x:6", now)], 3)).toEqual({ seqs: [4] });
+    expect(await append(stub, e, [entry("seven", "x:7", now)], 3)).toEqual({ seqs: [], full: true });
+    await waitFor(full, (d) => d.length === 2);
+  });
+
+});
+
+interface QueueStub {
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+    runId?: RunId;
+    delay?: number;
+    replayOf?: RunId;
+    initiator?: string;
+  }): Promise<{ runId: RunId; deduplicated: boolean }>;
+}
+
+interface RunStub {
+  getState(): Promise<RunSnapshot>;
+  cancel(args?: { by?: string }): Promise<{ canceled: boolean }>;
+}
+
+const queueOf = (e: string, q: string) => env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(e, q))) as unknown as QueueStub;
+const runOf = (e: string, id: RunId) => env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(e, id))) as unknown as RunStub;
+
+async function settled(e: string, id: RunId, pred: (s: RunSnapshot) => boolean = (s) => s.finishedAt !== undefined) {
+  return waitFor(
+    async () => {
+      try {
+        return await runOf(e, id).getState();
+      } catch {
+        return undefined;
+      }
+    },
+    (s): s is RunSnapshot => s !== undefined && pred(s)
+  ) as Promise<RunSnapshot>;
+}
+
+describe("a run's own record of who started and canceled it", () => {
+  it("reads as code with no initiator, and keeps a request's actor through a start at once and a queued one", async () => {
+    const e = freshEnv();
+    const queue = queueOf(e, "simple");
+    const fromCode = await queue.enqueue({ env: e, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 1 }) });
+    expect((await settled(e, fromCode.runId)).initiator).toEqual({ kind: "code" });
+
+    const initiator = storedInitiatorText({ by: alice })!;
+    const now = await queue.enqueue({ env: e, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 2 }), initiator });
+    expect((await settled(e, now.runId)).initiator).toEqual({ kind: "request", by: alice });
+    // A delayed item is stored and dispatched later, from its row.
+    const later = await queue.enqueue({
+      env: e,
+      queue: "simple",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 3 }),
+      delay: 50,
+      initiator,
+    });
+    expect((await settled(e, later.runId)).initiator).toEqual({ kind: "request", by: alice });
+
+    // A replay, and a bulk action's replay, say what they replayed.
+    const replay = await queue.enqueue({
+      env: e,
+      queue: "simple",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 2 }),
+      replayOf: now.runId,
+      initiator,
+    });
+    expect((await settled(e, replay.runId)).initiator).toEqual({ kind: "replay", runId: now.runId, by: alice });
+    const bulk = await queue.enqueue({
+      env: e,
+      queue: "simple",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 2 }),
+      replayOf: now.runId,
+      initiator: storedInitiatorText({ bulk: "bulk_01jx0000000000000000000000" as never }),
+    });
+    expect((await settled(e, bulk.runId)).initiator).toEqual({
+      kind: "bulk",
+      bulkId: "bulk_01jx0000000000000000000000",
+      runId: now.runId,
+    });
+  });
+
+  it("gives a shard created before the initiator column the column on its first item that carries one", async () => {
+    const e = freshEnv();
+    const queue = queueOf(e, "simple");
+    const first = await queue.enqueue({ env: e, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 1 }) });
+    await settled(e, first.runId);
+    const stub = env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(e, "simple")));
+    // As a shard created at format 1 before this release has it. This
+    // instance has not been handed an initiator yet, so it checks the table.
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(`ALTER TABLE queue_item DROP COLUMN initiator`);
+    });
+    const after = await queue.enqueue({
+      env: e,
+      queue: "simple",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 2 }),
+      initiator: storedInitiatorText({ by: ci })!,
+    });
+    expect((await settled(e, after.runId)).initiator).toEqual({ kind: "request", by: ci });
+  });
+
+  it("records who canceled it on the status write, for a request's actor and a bulk action", async () => {
+    const e = freshEnv();
+    const queue = queueOf(e, "simple");
+    const parked = await queue.enqueue({ env: e, queue: "simple", taskId: "gate", payload: superjson.stringify({ token: `hold-${e}` }) });
+    await settled(e, parked.runId, (s) => s.status === "waiting" || s.status === "running");
+    expect((await runOf(e, parked.runId).cancel({ by: cancelByActor(alice) })).canceled).toBe(true);
+    expect((await settled(e, parked.runId, (s) => s.status === "canceled")).canceledBy).toEqual({ kind: "request", by: alice });
+
+    // A cancel that came before the run started keeps who planted it.
+    const early = "run_01jx0000000000000000000001" as RunId;
+    await runOf(e, early).cancel({ by: "bulk_01jx0000000000000000000002" });
+    await queue.enqueue({ env: e, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 1 }), runId: early });
+    expect((await settled(e, early, (s) => s.status === "canceled")).canceledBy).toEqual({
+      kind: "bulk",
+      bulkId: "bulk_01jx0000000000000000000002",
+    });
+  });
+});
+
+interface TokenStub {
+  completeTokenById(args: { env: string; key: string; resultJson: string; completedBy?: string }): Promise<boolean>;
+}
+
+describe("a wait's record of who completed it", () => {
+  it("rides on the token's delivery to the wait, and on a completion kept before the run parked", async () => {
+    const e = freshEnv();
+    const queue = queueOf(e, "simple");
+    const waiting = await queue.enqueue({ env: e, queue: "simple", taskId: "gate", payload: superjson.stringify({ token: "approve-1" }) });
+    await settled(e, waiting.runId, (s) => s.status === "waiting");
+    const token = (key: string) => env.RUNMILL.get(env.RUNMILL.idFromName(tokenDOName(e, key))) as unknown as TokenStub;
+    const grant: AuditActor = { id: "grant", source: "grant", scope: "waitpoint:approve-1" };
+    expect(
+      await token("approve-1").completeTokenById({
+        env: e,
+        key: "approve-1",
+        resultJson: superjson.stringify({ ok: true }),
+        completedBy: JSON.stringify(grant),
+      })
+    ).toBe(true);
+    const done = await settled(e, waiting.runId);
+    expect(done.steps.find((s) => s.tokenId === "approve-1")?.completedBy).toEqual(grant);
+
+    // Completed before anyone waits: kept, and handed over with who did it.
+    expect(
+      await token("approve-2").completeTokenById({
+        env: e,
+        key: "approve-2",
+        resultJson: superjson.stringify({ ok: true }),
+        completedBy: JSON.stringify(alice),
+      })
+    ).toBe(true);
+    const late = await queue.enqueue({ env: e, queue: "simple", taskId: "gate", payload: superjson.stringify({ token: "approve-2" }) });
+    const lateDone = await settled(e, late.runId);
+    expect(lateDone.steps.find((s) => s.tokenId === "approve-2")?.completedBy).toEqual(alice);
+
+    // Code that completes a token names nobody.
+    const third = await queue.enqueue({ env: e, queue: "simple", taskId: "gate", payload: superjson.stringify({ token: "approve-3" }) });
+    await settled(e, third.runId, (s) => s.status === "waiting");
+    await token("approve-3").completeTokenById({ env: e, key: "approve-3", resultJson: superjson.stringify({}) });
+    const thirdDone = await settled(e, third.runId);
+    expect(thirdDone.steps.find((s) => s.tokenId === "approve-3")?.completedBy).toBeUndefined();
+  });
+});
+
+describe("the sign-in hub's new keys", () => {
+  it("raise auth.key-created, never with the key itself", async () => {
+    const e = freshEnv();
+    const auth = env.RUNMILL_ALERT.get(env.RUNMILL_ALERT.idFromName(authDOName(e))) as unknown as {
+      authKeyCreate(args: { env: string; now: number; key: Record<string, unknown> }): Promise<{ key: { id: string } }>;
+    };
+    const created = await auth.authKeyCreate({
+      env: e,
+      now: Date.now(),
+      key: { hash: `hash-${e}`, name: "ci", role: "operator", createdBy: JSON.stringify({ id: "env-key", name: "owner" }) },
+    });
+    const raised = await waitFor(
+      () => alertDeliveries.filter((d) => d.delivery.env === e && d.delivery.event.type === "auth.key-created"),
+      (d) => d.length === 1
+    );
+    expect(raised[0]!.delivery.event).toMatchObject({ keyId: created.key.id, name: "ci", role: "operator", createdBy: "owner" });
+    expect(JSON.stringify(raised[0]!.delivery.event)).not.toContain(`hash-${e}`);
+    // A retried create finds the key it made and raises nothing again.
+    await auth.authKeyCreate({
+      env: e,
+      now: Date.now(),
+      key: { hash: `hash-${e}`, name: "ci", role: "operator", createdBy: "{}" },
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(alertDeliveries.filter((d) => d.delivery.env === e && d.delivery.event.type === "auth.key-created")).toHaveLength(1);
+  });
+});

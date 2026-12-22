@@ -307,6 +307,7 @@ const SAMPLES: Record<RouteId, [method: string, path: string]> = {
   "DELETE /api/schedules/:task/:id": ["DELETE", "/api/schedules/t/s"],
   "PUT|PATCH /api/schedules/:task/:id": ["PATCH", "/api/schedules/t/s"],
   "POST /api/schedules/:id/kick": ["POST", "/api/schedules/s/kick"],
+  "GET /api/audit": ["GET", "/api/audit"],
   "GET /api/auth/methods": ["GET", "/api/auth/methods"],
   "GET /api/auth/me": ["GET", "/api/auth/me"],
   "POST /api/auth/login": ["POST", "/api/auth/login"],

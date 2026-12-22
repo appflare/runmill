@@ -38,6 +38,15 @@ export interface RouteDef {
   /** Matched against the path below the mount. */
   path: string | RegExp;
   need: Requirement;
+  /**
+   * The actions a call that succeeds records in the environment's audit log
+   * (design §8.1). Some record only sometimes: a trigger, batch trigger or
+   * waitpoint completion only for a person (never a key, the env key or a
+   * public token, which are on the run alone), a token mint only from a CLI
+   * session or past an hour, an app registration only when the manifest
+   * changed.
+   */
+  audit?: readonly string[];
 }
 
 const decode = (s: string | undefined) => decodeURIComponent(s!);
@@ -50,7 +59,7 @@ const decode = (s: string | undefined) => decodeURIComponent(s!);
 export const ROUTES = [
   // Minting needs an explicit credential: the route refuses a session
   // cookie, and the trigger route returns one no token.
-  { id: "POST /api/tokens", methods: ["POST"], path: "/api/tokens", need: { role: "operator" } },
+  { id: "POST /api/tokens", methods: ["POST"], path: "/api/tokens", need: { role: "operator" }, audit: ["token.mint"] },
   {
     id: "POST /api/tasks/:id/trigger",
     methods: ["POST"],
@@ -58,12 +67,14 @@ export const ROUTES = [
     // `force` needs an admin, and parentage the grant of the parent run's
     // app; the route checks both itself.
     need: { role: "operator", grant: (m) => `trigger:${decode(m[1])}` },
+    audit: ["run.trigger", "token.mint"],
   },
   {
     id: "POST /api/tasks/:id/batch-trigger",
     methods: ["POST"],
     path: /^\/api\/tasks\/([^/]+)\/batch-trigger$/,
     need: { role: "operator", grant: (m) => `trigger:${decode(m[1])}` },
+    audit: ["batch.trigger"],
   },
   {
     id: "GET /api/runs",
@@ -102,8 +113,20 @@ export const ROUTES = [
     path: /^\/api\/runs\/([^/]+)\/trace$/,
     need: { role: "viewer", grant: (m) => `run:${decode(m[1])}` },
   },
-  { id: "POST /api/runs/:id/cancel", methods: ["POST"], path: /^\/api\/runs\/([^/]+)\/cancel$/, need: { role: "operator" } },
-  { id: "POST /api/runs/:id/replay", methods: ["POST"], path: /^\/api\/runs\/([^/]+)\/replay$/, need: { role: "operator" } },
+  {
+    id: "POST /api/runs/:id/cancel",
+    methods: ["POST"],
+    path: /^\/api\/runs\/([^/]+)\/cancel$/,
+    need: { role: "operator" },
+    audit: ["run.cancel"],
+  },
+  {
+    id: "POST /api/runs/:id/replay",
+    methods: ["POST"],
+    path: /^\/api\/runs\/([^/]+)\/replay$/,
+    need: { role: "operator" },
+    audit: ["run.replay"],
+  },
   { id: "GET /api/waitpoints", methods: ["GET"], path: "/api/waitpoints", need: { role: "viewer" } },
   { id: "GET /api/waitpoints/:id", methods: ["GET"], path: /^\/api\/waitpoints\/([^/]+)$/, need: { role: "viewer" } },
   {
@@ -111,6 +134,7 @@ export const ROUTES = [
     methods: ["POST"],
     path: /^\/api\/waitpoints\/([^/]+)\/complete$/,
     need: { role: "operator", grant: (m) => `waitpoint:${decode(m[1])}` },
+    audit: ["waitpoint.complete"],
   },
   { id: "GET /api/batches", methods: ["GET"], path: "/api/batches", need: { role: "viewer" } },
   {
@@ -119,22 +143,41 @@ export const ROUTES = [
     path: /^\/api\/batches\/([^/]+)\/outcomes$/,
     need: { role: "viewer" },
   },
-  { id: "POST /api/batches/:id/kick", methods: ["POST"], path: /^\/api\/batches\/([^/]+)\/kick$/, need: { role: "operator" } },
+  {
+    id: "POST /api/batches/:id/kick",
+    methods: ["POST"],
+    path: /^\/api\/batches\/([^/]+)\/kick$/,
+    need: { role: "operator" },
+    audit: ["batch.kick"],
+  },
   { id: "GET /api/batches/:id", methods: ["GET"], path: /^\/api\/batches\/([^/]+)$/, need: { role: "viewer" } },
   // A selection is an operator's; an action over a filter is an admin's,
   // which the route checks itself (design §5.1).
-  { id: "POST /api/bulk", methods: ["POST"], path: "/api/bulk", need: { role: "operator" } },
+  { id: "POST /api/bulk", methods: ["POST"], path: "/api/bulk", need: { role: "operator" }, audit: ["bulk.create"] },
   { id: "GET /api/bulk", methods: ["GET"], path: "/api/bulk", need: { role: "viewer" } },
   // Only a filter action waits for confirmation, so confirming one is admin.
-  { id: "POST /api/bulk/:id/confirm", methods: ["POST"], path: /^\/api\/bulk\/([^/]+)\/(confirm)$/, need: { role: "admin" } },
+  {
+    id: "POST /api/bulk/:id/confirm",
+    methods: ["POST"],
+    path: /^\/api\/bulk\/([^/]+)\/(confirm)$/,
+    need: { role: "admin" },
+    audit: ["bulk.confirm"],
+  },
   {
     id: "POST /api/bulk/:id/abort|kick",
     methods: ["POST"],
     path: /^\/api\/bulk\/([^/]+)\/(abort|kick)$/,
     need: { role: "operator" },
+    audit: ["bulk.abort", "bulk.kick"],
   },
   { id: "GET /api/bulk/:id", methods: ["GET"], path: /^\/api\/bulk\/([^/]+)$/, need: { role: "viewer" } },
-  { id: "POST /api/alerts/test", methods: ["POST"], path: "/api/alerts/test", need: { role: "operator" } },
+  {
+    id: "POST /api/alerts/test",
+    methods: ["POST"],
+    path: "/api/alerts/test",
+    need: { role: "operator" },
+    audit: ["alert.test"],
+  },
   { id: "GET /api/alerts/activity", methods: ["GET"], path: "/api/alerts/activity", need: { role: "viewer" } },
   { id: "GET /api/alerts/groups", methods: ["GET"], path: "/api/alerts/groups", need: { role: "viewer" } },
   {
@@ -142,14 +185,21 @@ export const ROUTES = [
     methods: ["POST"],
     path: /^\/api\/alerts\/groups\/([^/]+)\/(ack|snooze)$/,
     need: { role: "operator" },
+    audit: ["alert.ack", "alert.snooze"],
   },
   { id: "GET /api/alerts/channels", methods: ["GET"], path: "/api/alerts/channels", need: { role: "viewer" } },
   { id: "GET /api/tasks", methods: ["GET"], path: "/api/tasks", need: { role: "viewer" } },
   // An admin, or an operator whose key is granted the manifest's app: the
   // route checks the grant itself (design §5.4).
-  { id: "PUT /api/apps", methods: ["PUT"], path: "/api/apps", need: { role: "operator" } },
+  { id: "PUT /api/apps", methods: ["PUT"], path: "/api/apps", need: { role: "operator" }, audit: ["app.register"] },
   { id: "GET /api/apps", methods: ["GET"], path: "/api/apps", need: { role: "viewer" } },
-  { id: "DELETE /api/apps/:name", methods: ["DELETE"], path: /^\/api\/apps\/([^/]+)$/, need: { role: "admin" } },
+  {
+    id: "DELETE /api/apps/:name",
+    methods: ["DELETE"],
+    path: /^\/api\/apps\/([^/]+)$/,
+    need: { role: "admin" },
+    audit: ["app.remove"],
+  },
   // `runner:<app>`, or a principal granted `<app>`, which the route checks
   // itself: an operator without the grant is refused there.
   {
@@ -191,12 +241,14 @@ export const ROUTES = [
     methods: ["POST"],
     path: /^\/api\/queues\/([^/]+)\/(pause|resume)$/,
     need: { role: "operator" },
+    audit: ["queue.pause", "queue.resume"],
   },
   {
     id: "POST /api/environments/:name/destroy",
     methods: ["POST"],
     path: /^\/api\/environments\/([^/]+)\/destroy$/,
     need: { role: "admin" },
+    audit: ["environment.destroy"],
   },
   {
     id: "GET /api/environments/:name/destroy",
@@ -210,6 +262,7 @@ export const ROUTES = [
     methods: ["POST"],
     path: /^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume)$/,
     need: { role: "operator" },
+    audit: ["schedule.pause", "schedule.resume"],
   },
   { id: "GET /api/schedules/:task/:id", methods: ["GET"], path: /^\/api\/schedules\/([^/]+)\/([^/]+)$/, need: { role: "viewer" } },
   {
@@ -217,36 +270,101 @@ export const ROUTES = [
     methods: ["DELETE"],
     path: /^\/api\/schedules\/([^/]+)\/([^/]+)$/,
     need: { role: "admin" },
+    audit: ["schedule.delete"],
   },
   {
     id: "PUT|PATCH /api/schedules/:task/:id",
     methods: ["PUT", "PATCH"],
     path: /^\/api\/schedules\/([^/]+)\/([^/]+)$/,
     need: { role: "admin" },
+    audit: ["schedule.update"],
   },
-  { id: "POST /api/schedules/:id/kick", methods: ["POST"], path: /^\/api\/schedules\/([^/]+)\/kick$/, need: { role: "operator" } },
+  {
+    id: "POST /api/schedules/:id/kick",
+    methods: ["POST"],
+    path: /^\/api\/schedules\/([^/]+)\/kick$/,
+    need: { role: "operator" },
+    audit: ["schedule.kick"],
+  },
+  // The audit log. An operator reads all of it; a viewer, a single run's
+  // entries (`target=run:<id>`), which the route checks itself.
+  { id: "GET /api/audit", methods: ["GET"], path: "/api/audit", need: { role: "viewer" } },
   // Signing in. `methods` says how, to anyone; `me` says who a request is.
   { id: "GET /api/auth/methods", methods: ["GET"], path: "/api/auth/methods", need: { public: true } },
   { id: "GET /api/auth/me", methods: ["GET"], path: "/api/auth/me", need: { any: true } },
-  { id: "POST /api/auth/login", methods: ["POST"], path: "/api/auth/login", need: { login: true } },
+  {
+    id: "POST /api/auth/login",
+    methods: ["POST"],
+    path: "/api/auth/login",
+    need: { login: true },
+    audit: ["session.login", "session.orphaned"],
+  },
   // A session or CLI session ends itself; the route refuses anything else.
-  { id: "POST /api/auth/logout", methods: ["POST"], path: "/api/auth/logout", need: { role: "viewer" } },
+  {
+    id: "POST /api/auth/logout",
+    methods: ["POST"],
+    path: "/api/auth/logout",
+    need: { role: "viewer" },
+    audit: ["session.logout"],
+  },
   // An admin lists and ends any session, anyone else their own.
   { id: "GET /api/sessions", methods: ["GET"], path: "/api/sessions", need: { role: "viewer" } },
-  { id: "DELETE /api/sessions/:id", methods: ["DELETE"], path: /^\/api\/sessions\/([^/]+)$/, need: { role: "viewer" } },
+  {
+    id: "DELETE /api/sessions/:id",
+    methods: ["DELETE"],
+    path: /^\/api\/sessions\/([^/]+)$/,
+    need: { role: "viewer" },
+    audit: ["session.revoke"],
+  },
   // Closing the Cloudflare-login bootstrap, and keys, which only an admin
   // manages, whatever role the key it creates has.
-  { id: "POST /api/auth/cloudflare/close", methods: ["POST"], path: "/api/auth/cloudflare/close", need: { role: "admin" } },
+  {
+    id: "POST /api/auth/cloudflare/close",
+    methods: ["POST"],
+    path: "/api/auth/cloudflare/close",
+    need: { role: "admin" },
+    audit: ["auth.bootstrap-close"],
+  },
   { id: "GET /api/keys", methods: ["GET"], path: "/api/keys", need: { role: "admin" } },
-  { id: "POST /api/keys", methods: ["POST"], path: "/api/keys", need: { role: "admin" } },
-  { id: "PATCH /api/keys/:id", methods: ["PATCH"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
-  { id: "DELETE /api/keys/:id", methods: ["DELETE"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
+  {
+    id: "POST /api/keys",
+    methods: ["POST"],
+    path: "/api/keys",
+    need: { role: "admin" },
+    audit: ["key.create", "auth.bootstrap-close"],
+  },
+  {
+    id: "PATCH /api/keys/:id",
+    methods: ["PATCH"],
+    path: /^\/api\/keys\/([^/]+)$/,
+    need: { role: "admin" },
+    audit: ["key.update"],
+  },
+  {
+    id: "DELETE /api/keys/:id",
+    methods: ["DELETE"],
+    path: /^\/api\/keys\/([^/]+)$/,
+    need: { role: "admin" },
+    audit: ["key.revoke"],
+  },
   // Cloudflare Access's login paths, which an Access application covers:
   // each checks the assertion Access attaches itself, so neither is
   // authenticated beforehand. The page load signs a browser in; the CLI
   // route refuses anything a browser sends.
-  { id: "GET {mount}/auth/access", methods: ["GET"], path: "/auth/access", need: { login: true } },
-  { id: "POST {mount}/auth/access/cli", methods: ["POST"], path: "/auth/access/cli", need: { login: true } },
+  {
+    id: "GET {mount}/auth/access",
+    methods: ["GET"],
+    path: "/auth/access",
+    need: { login: true },
+    audit: ["session.login", "auth.bootstrap-close"],
+  },
+  {
+    id: "POST {mount}/auth/access/cli",
+    methods: ["POST"],
+    path: "/auth/access/cli",
+    need: { login: true },
+    audit: ["session.login", "auth.bootstrap-close"],
+  },
   // The page a sign-in link opens: the dashboard reads the link from the
   // fragment, which never reaches the server.
   { id: "GET {mount}/login", methods: ["GET"], path: "/login", need: { public: true } },

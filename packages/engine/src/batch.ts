@@ -65,6 +65,12 @@ export interface BatchMemberOptions {
   priority?: number;
   /** Fairness lane on the member's queue. */
   concurrencyKey?: string;
+  /**
+   * Who started the batch through a request, as `StoredInitiator` text,
+   * which the member's run keeps as its `initiator`: bytes on the member's
+   * row, never a row of its own.
+   */
+  initiator?: string;
 }
 
 /** One member as the caller streams it to the batch object. */

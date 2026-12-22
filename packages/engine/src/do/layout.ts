@@ -254,6 +254,12 @@ export const TABLES = {
   // - A keyed lane has a record only while it has a waiting item or two or
   //   more executing (`LANE_TRIGGERS`), so a quiet lane writes none; the
   //   default lane never has one.
+  // - `initiator` is who started the run through a request (see
+  //   `StoredInitiator`), set only on such an item. It arrived after format 1,
+  //   so a shard created before it gains the column the first time it is
+  //   handed an item that carries one (`#initiatorColumn`); an item without
+  //   one is written as before. Both an older and a newer engine read the
+  //   table either way, so it needs no format of its own.
   queue_item: {
     table: `CREATE TABLE IF NOT EXISTS queue_item (
       run_id TEXT PRIMARY KEY,
@@ -283,7 +289,8 @@ export const TABLES = {
       dispatch_lease INTEGER,
       schedule_tick TEXT,
       seq INTEGER NOT NULL,
-      idem_key TEXT
+      idem_key TEXT,
+      initiator TEXT
     ) WITHOUT ROWID`,
     indexes: [
       // Waiting items. Admission: a lane's head and the resumable head, each
@@ -676,6 +683,27 @@ export const TABLES = {
     indexes: [`CREATE INDEX IF NOT EXISTS destroy_target_todo ON destroy_target (kind, done)`],
   },
 
+  // The audit log: one row per entry, `seq` its order in the environment
+  // (and its rowid). `entry` is the whole entry as JSON; the columns beside
+  // it are what a listing filters on. The two indexes make listing by target
+  // (a run's activity) and by actor seeks, and are two of the three rows an
+  // append writes. Rows are only ever deleted from the low end, by age, so
+  // the `seq` range is contiguous and its ends say how many rows there are.
+  audit_entry: {
+    table: `CREATE TABLE IF NOT EXISTS audit_entry (
+      seq INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      actor TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      entry TEXT NOT NULL
+    )`,
+    indexes: [
+      `CREATE INDEX IF NOT EXISTS audit_entry_target ON audit_entry (target, seq)`,
+      `CREATE INDEX IF NOT EXISTS audit_entry_actor ON audit_entry (actor, seq)`,
+    ],
+  },
+
   // The sign-in hub: sessions and links, keyed by the SHA-256 of their
   // secret. `id` is what a person lists and revokes; `grp` is what "sign out
   // everywhere" ends together.
@@ -873,6 +901,7 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   // after the hub itself, so a hub created before them gains each on its
   // first write.
   auth: { eager: ["auth_session"], lazy: ["auth_key", "auth_key_scope", "auth_bootstrap", "auth_spent", "auth_link"] },
+  audit: { eager: ["audit_entry"], lazy: [] },
 };
 
 /** Create one table in its current shape, with its indexes and triggers. */

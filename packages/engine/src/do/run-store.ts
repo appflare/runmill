@@ -6,6 +6,7 @@ import type { RunAttemptRecord, SpanRow } from "./trace";
 import { EngineError } from "../errors";
 import { MAX_INLINE_BYTES } from "../storage/spill";
 import { hashStepId } from "../hash";
+import { auditActorOf, type AuditActor } from "../audit";
 
 /**
  * A run object's own storage: its record and its steps in the object's
@@ -151,6 +152,9 @@ export const RUN_INFO_KEYS = [
   // read the manifest: the floor it keeps (a replay's source stamp), or "-"
   // for none. Until then `data_role` is "admin".
   "data_role_pending",
+  // Who started the run through a request, as `StoredInitiator` text (see
+  // `audit.ts`). Absent for a run code started, which is most of them.
+  "initiator",
 ] as const;
 export type RunInfoKey = (typeof RUN_INFO_KEYS)[number];
 /** The run row's `info`: its start facts. */
@@ -285,6 +289,11 @@ export interface StoredMemo {
   span?: StoredSpan;
   /** The delivery a token wait took (see `RunMemoStore.complete`). */
   took?: string;
+  /**
+   * Who completed a token wait through a request, as `AuditActor` JSON,
+   * written with the result. Absent when code completed it.
+   */
+  completedBy?: string;
 }
 
 /** The run's steps in key-value storage, by memo key. */
@@ -808,12 +817,13 @@ export class RunMemoStore implements MemoStore {
    * wait ended (the pass that resumes the run finds it closed, and writes
    * nothing for it). Returns false when the wait is not pending.
    */
-  complete(key: string, resultJson: string, delivery: string | undefined, at: number): boolean {
+  complete(key: string, resultJson: string, delivery: string | undefined, at: number, completedBy?: string): boolean {
     const row = this.#rows.get(key);
     if (row === undefined || row.status !== "pending") return false;
     const next: StoredMemo = { ...row, status: "completed", result: utf8(resultJson) };
     delete next.resumeAt;
     if (delivery !== undefined) next.took = delivery;
+    if (completedBy !== undefined && auditActorOf(safeJson(completedBy)) !== undefined) next.completedBy = completedBy;
     if (next.span !== undefined && next.span.ended_at === undefined) {
       next.span = { ...next.span, status: "completed", ended_at: at };
     }
@@ -956,5 +966,21 @@ function toEntry(key: string, m: StoredMemo): MemoEntry {
     ...(m.bodyAttempt === undefined ? {} : { bodyAttempt: m.bodyAttempt }),
     ...(m.startedAt === undefined ? {} : { startedAt: m.startedAt }),
     ...(m.startId === undefined ? {} : { startId: m.startId }),
+    ...completedByOf(m),
   };
+}
+
+/** A token wait's `completedBy`, read from its stored JSON. */
+function completedByOf(m: StoredMemo): { completedBy?: AuditActor } {
+  if (m.completedBy === undefined) return {};
+  const actor = auditActorOf(safeJson(m.completedBy));
+  return actor === undefined ? {} : { completedBy: actor };
+}
+
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }

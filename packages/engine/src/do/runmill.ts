@@ -228,7 +228,27 @@ import {
   type AuthRowInput,
 } from "../auth";
 import {
+  AUDIT_APPEND_MAX,
+  AUDIT_DEFAULT_RETENTION_MS,
+  AUDIT_LIST_MAX,
+  AUDIT_PRUNE_BATCH,
+  AUDIT_PRUNE_MS,
+  AUDIT_SCAN_MAX,
+  parseStoredInitiator,
+  runCancelerOf,
+  runInitiatorOf,
+  storedInitiatorText,
+  type AuditAppendResult,
+  type AuditEntry,
+  type AuditEntryInput,
+  type AuditPage,
+  type AuditQuery,
+  type RunCanceler,
+  type RunInitiator,
+} from "../audit";
+import {
   alertDOName,
+  auditDOName,
   authDOName,
   batchDirDOName,
   batchDOName,
@@ -715,6 +735,15 @@ export interface RunSnapshot {
    * first pass, for a run of a task an app serves.
    */
   dataRole?: Role;
+  /**
+   * How the run started: a request's principal or grant, a schedule, a
+   * parent run, a replay, a batch, a bulk action, or the Worker's own code
+   * (design §8.2). A run created before this was recorded reads as what its
+   * other start facts say, else `code`.
+   */
+  initiator?: RunInitiator;
+  /** Who canceled the run, when its cancel named someone: a request's actor, or a bulk action. */
+  canceledBy?: RunCanceler;
 }
 
 /** Where a `pending-version` run stands, as its snapshot reports it. */
@@ -1398,6 +1427,8 @@ interface QueueRow {
    * before a derived `child:` one (see `itemKeys`).
    */
   idemKey?: string;
+  /** Who started the run through a request, as `StoredInitiator` text. */
+  initiator?: string;
 }
 
 /** The single row a batch object keeps about itself, decoded. */
@@ -1585,6 +1616,11 @@ interface CompleteWaitpointOptions {
    * child's notify that wakes its parent inline (see `DISPATCH_CHAIN_MAX`).
    */
   chain?: number;
+  /**
+   * Who completed the token through a request, as `AuditActor` JSON, which
+   * the wait records as its `completedBy` in the write that completes it.
+   */
+  completedBy?: string;
 }
 
 /**
@@ -1723,6 +1759,7 @@ interface RunStubApi {
     parentRunId?: RunId;
     rootRunId?: RunId;
     batchId?: BatchId;
+    initiator?: string;
     createdAt?: number;
     dequeuedAt?: number;
     lease?: number;
@@ -1909,7 +1946,7 @@ interface TokenStubApi {
     runId: RunId;
     waitKey: string;
     createdAt: number;
-  }): Promise<{ buffered?: string }>;
+  }): Promise<{ buffered?: string; bufferedBy?: string }>;
   unregisterToken(args: { env: string; key: string; runId: RunId; waitKey: string }): Promise<void>;
 }
 
@@ -1918,7 +1955,7 @@ interface TokenStubApi {
  * `#registerParkedToken` finds it. `waitKey` names the wait a token object's
  * buffered completion was handed over for.
  */
-type EarlyCompletion = { tokenId: string; result: string; kept?: true; waitKey?: string };
+type EarlyCompletion = { tokenId: string; result: string; kept?: true; waitKey?: string; completedBy?: string };
 
 interface TokenDirectoryStubApi {
   registerWaitpoint(args: {
@@ -2098,6 +2135,7 @@ interface QueueEnqueueStubApi {
     tags?: string[];
     replayOf?: RunId;
     scheduleTick?: ScheduleTick;
+    initiator?: string;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
 
@@ -2766,6 +2804,8 @@ interface TokenWaiterRow {
   done?: string;
   /** A delivery whose offer to this wait failed, and which it is still owed. */
   owe?: string;
+  /** Who completed the delivery `owe` names, as `AuditActor` JSON, offered with it. */
+  cb?: string;
   /** When `owe` was set, so the oldest debts are retried first. */
   since?: number;
   /** Retries of `owe` that failed, for the retry ladder. */
@@ -2787,6 +2827,8 @@ interface TokenDelivery {
   cursor: string;
   /** Some run resumed with it. */
   accepted: boolean;
+  /** Who completed the token through a request, as `AuditActor` JSON: each wait it settles records it. */
+  cb?: string;
 }
 
 /** The head of a kept completion's row (see `TOKEN_KEPT_PREFIX`). */
@@ -2798,6 +2840,8 @@ interface KeptHead {
   at: number;
   /** The delivery that offered it to the runs waiting then, when there were any. */
   d?: string;
+  /** Who completed the token through a request, as `AuditActor` JSON. */
+  cb?: string;
   /** The run and wait that took it, which are handed it again until they are past it. */
   by?: { runId: RunId; waitKey: string };
   /**
@@ -3381,6 +3425,8 @@ export function defineRunmill<Env = unknown>(
     #laneCheckAt?: number;
     /** Real time until which this shard is taken to hold nothing the lane check reads; see `#laneCheckEmpty`. */
     #laneEmptyUntil = 0;
+    /** Whether this shard's `queue_item` is known to have its `initiator` column (see `#initiatorColumn`). */
+    #hasInitiatorColumn = false;
     /**
      * Set while a dispatch pass too deep to start runs has left admissible
      * items to the alarm, until a pass that can start them takes its turn at
@@ -4267,6 +4313,7 @@ export function defineRunmill<Env = unknown>(
       else if (role === "destroyer") await this.#destroyAlarm();
       else if (role === "token") await this.#tokenAlarm();
       else if (role === "auth") await this.#authAlarm();
+      else if (role === "audit") await this.#auditAlarm();
       else {
         this.#chain = 0;
         // Terminal duties first. Retention sits days out, so letting the prune
@@ -4469,8 +4516,10 @@ export function defineRunmill<Env = unknown>(
       // An environment destroy is the same shape again: a walk that ticks on
       // its own alarm, so an advance that deleted one runs the tick it took.
       else if (role === "destroyer") await this.#destroyAlarm();
-      // The sign-in hub prunes expired rows on its alarm.
+      // The sign-in hub prunes expired rows on its alarm, and the audit log
+      // entries past retention.
       else if (role === "auth") await this.#authAlarm();
+      else if (role === "audit") await this.#auditAlarm();
       // Runs due work or restores the alarm. A duty pass already out has not
       // armed its retry alarm yet, so the touch joins it and waits, see
       // `#driveDuties`; a read of a settled run returns without waiting.
@@ -4548,6 +4597,8 @@ export function defineRunmill<Env = unknown>(
        * made the batch call and carried down on the queue item.
        */
       batchId?: BatchId;
+      /** Who started the run through a request, as `StoredInitiator` text, carried on the queue item. */
+      initiator?: string;
       /**
       /**
        * Time the queue accepted the item. Without it, the run counts its own
@@ -4666,6 +4717,7 @@ export function defineRunmill<Env = unknown>(
       parentRunId?: RunId;
       rootRunId?: RunId;
       batchId?: BatchId;
+      initiator?: string;
       createdAt?: number;
       dequeuedAt?: number;
       lease?: number;
@@ -4734,6 +4786,11 @@ export function defineRunmill<Env = unknown>(
       if (parentRunId) info.parent_run_id = parentRunId;
       if (startOpts.rootRunId) info.root_run_id = startOpts.rootRunId;
       if (startOpts.batchId) info.batch_id = startOpts.batchId;
+      // Who started it through a request: bytes on the write that creates
+      // the run, never a row of its own.
+      if (startOpts.initiator !== undefined && parseStoredInitiator(startOpts.initiator) !== undefined) {
+        info.initiator = startOpts.initiator;
+      }
       // Who may see the run's data, stamped on the write that creates it (see
       // `TaskDefinition.dataRole`). A task this Worker doesn't register is an
       // app's, whose `dataRole` is in a manifest this object hasn't read yet:
@@ -5191,7 +5248,7 @@ export function defineRunmill<Env = unknown>(
       )?.key;
       // One write: the result, the delivery taken, the registration's end,
       // and the wait's span.
-      const ok = key !== undefined && store.complete(key, resultJson, delivery, this.#now());
+      const ok = key !== undefined && store.complete(key, resultJson, delivery, this.#now(), completeOpts?.completedBy);
       if (!ok) {
         return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
       }
@@ -5326,7 +5383,7 @@ export function defineRunmill<Env = unknown>(
       const key = store
         .waitsOn(early.tokenId)
         .find((w) => w.status === "pending" && (early.waitKey === undefined || w.key === early.waitKey))?.key;
-      const taken = key !== undefined && store.complete(key, early.result, undefined, this.#now());
+      const taken = key !== undefined && store.complete(key, early.result, undefined, this.#now(), early.completedBy);
       if (isEngineWaitToken(early.tokenId)) this.#dropKeptCompletion(early.tokenId);
       if (taken && early.tokenId.startsWith("$batch:")) {
         await this.#ackBatchWake(early.tokenId);
@@ -5416,7 +5473,26 @@ export function defineRunmill<Env = unknown>(
         drift: this.#hasDrift() ? this.#driftRecords() : undefined,
         interrupted: this.#interruptedPasses(run),
         ...(isRole(run.info.data_role) ? { dataRole: run.info.data_role } : {}),
+        initiator: this.#initiatorOf(run),
+        ...(run.status === "canceled" && runCancelerOf(run.canceledBy) !== undefined
+          ? { canceledBy: runCancelerOf(run.canceledBy) }
+          : {}),
       };
+    }
+
+    /** How this run started, from its start facts (see `runInitiatorOf`). */
+    #initiatorOf(run: RunRow): RunInitiator {
+      const stored = parseStoredInitiator(run.info.initiator);
+      const replayOf = run.info.replay_of as RunId | undefined;
+      const parentRunId = this.#parentRunId();
+      const batchId = run.info.batch_id as BatchId | undefined;
+      return runInitiatorOf({
+        ...(stored === undefined ? {} : { stored }),
+        ...(replayOf === undefined ? {} : { replayOf }),
+        ...(run.info.schedule_key === undefined ? {} : { scheduleKey: run.info.schedule_key }),
+        ...(parentRunId === undefined ? {} : { parentRunId }),
+        ...(batchId === undefined ? {} : { batchId }),
+      });
     }
 
     /**
@@ -8741,7 +8817,12 @@ export function defineRunmill<Env = unknown>(
           // undone should the wait end without the token (see
           // `#endedTokenWaits`).
           if (registered.buffered !== undefined) {
-            early = { tokenId, result: registered.buffered, waitKey: entry.key };
+            early = {
+              tokenId,
+              result: registered.buffered,
+              waitKey: entry.key,
+              ...(registered.bufferedBy === undefined ? {} : { completedBy: registered.bufferedBy }),
+            };
           }
           if (this.#meta("token_reg_streak") !== undefined) {
             this.#dropMeta("token_reg_streak");
@@ -10006,11 +10087,11 @@ export function defineRunmill<Env = unknown>(
       end?: string;
       parent?: string;
       close?: { by: string; reason: "jwt" | "access" };
-    }): Promise<{ ids: string[]; hashes?: string[] } | { refused: "revoked" | "closed" | "ended" }> {
+    }): Promise<{ ids: string[]; hashes?: string[]; closed?: true } | { refused: "revoked" | "closed" | "ended" }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authCreate");
-      const result = this.#tx((): { ids: string[]; hashes?: string[] } | { refused: "revoked" | "closed" | "ended" } => {
+      const result = this.#tx((): { ids: string[]; hashes?: string[]; closed?: true } | { refused: "revoked" | "closed" | "ended" } => {
         const done = args.rows.map((row) => this.#authRow(row.hash)?.id);
         if (args.rows.length > 0 && done.every((id) => id !== undefined)) return { ids: done as string[] };
         // The group first, so a closed bootstrap answers as closed, though
@@ -10028,7 +10109,9 @@ export function defineRunmill<Env = unknown>(
             : this.#closeBootstrap(args.now, args.close.by, args.close.reason === "access" ? "access" : "jwt");
         const ids = args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
         this.#tieLinks(args.rows, args.parent);
-        return closed === undefined ? { ids } : { ids, hashes: closed.hashes };
+        return closed === undefined
+          ? { ids }
+          : { ids, hashes: closed.hashes, ...(closed.closed ? { closed: true as const } : {}) };
       });
       if ("ids" in result) await this.#armAuthPrune();
       return result;
@@ -10286,7 +10369,8 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authKeyCreate");
-      return this.#tx((): { key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" } => {
+      let created = false;
+      const result = this.#tx((): { key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" } => {
         const existing = this.#keyRow(args.key.hash);
         if (existing !== undefined) return { key: this.#keyRecord(existing), closed: false, hashes: [] };
         if (!isRole(args.key.role)) throw new EngineError(`a key's role must be viewer, operator or admin`);
@@ -10325,8 +10409,38 @@ export function defineRunmill<Env = unknown>(
           args.key.role === "admin"
             ? this.#closeBootstrap(args.now, args.key.createdBy, "admin-key")
             : { closed: false, hashes: [] };
+        created = true;
         return { key: this.#keyRecord(this.#keyRow(args.key.hash)!), ...closure };
       });
+      // A retried create that finds its key stored raises nothing again.
+      if (created && "key" in result) this.#raiseKeyCreated(args.env, result.key);
+      return result;
+    }
+
+    /** Raise `auth.key-created` on the alert hub, when a rule names it. Never the key itself. */
+    #raiseKeyCreated(env: string, key: AuthKeyRecord): void {
+      if (!alertRules.some((r) => r.on === "auth.key-created")) return;
+      let createdBy: string | undefined;
+      try {
+        const by = JSON.parse(key.createdBy) as { id?: unknown; name?: unknown };
+        createdBy = typeof by.name === "string" ? by.name : typeof by.id === "string" ? by.id : undefined;
+      } catch {
+        createdBy = undefined;
+      }
+      const event: AlertEvent = {
+        type: "auth.key-created",
+        keyId: key.id,
+        name: key.name,
+        role: key.role,
+        ...(createdBy === undefined ? {} : { createdBy }),
+        at: Date.now(),
+      };
+      this.ctx.waitUntil(
+        retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(env)) as AlertStubApi;
+          return hub.notifyAlert({ env, event });
+        }).catch((err) => console.error(`[runmill] auth.key-created alert failed`, err))
+      );
     }
 
     /**
@@ -10615,6 +10729,188 @@ export function defineRunmill<Env = unknown>(
         Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM auth_session`).toArray()[0]?.n ?? 0) +
         Number(this.#read("auth_spent", `SELECT COUNT(*) AS n FROM auth_spent`)[0]?.n ?? 0);
       if (left > 0) await this.#setAlarm(Date.now() + scaledMs(AUTH_PRUNE_MS));
+    }
+
+    // Audit log methods. The handler appends an entry after the action it
+    // records succeeds, and lists them for `GET /api/audit`. Nothing updates
+    // an entry, and nothing deletes one but the age prune (design §8.3).
+
+    /**
+     * Append entries, in order. Each gets the next `seq` and an `at` no
+     * earlier than the entry before it, so the oldest rows are always the
+     * lowest seqs and the prune only ever removes a prefix. At `maxEntries`
+     * the log stops accepting entries instead of evicting any: those that
+     * don't fit are refused (`full`), the caller writes them to the Worker's
+     * log, and the first refusal raises `audit.full`. `retentionMs` is the
+     * deployment's `audit.retention`, which the prune alarm reads.
+     */
+    async auditAppend(args: {
+      env: string;
+      entries: AuditEntryInput[];
+      retentionMs: number;
+      maxEntries: number;
+    }): Promise<AuditAppendResult> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "audit", key: "hub" });
+      this.#assertRole("audit", "auditAppend");
+      const entries = args.entries.slice(0, AUDIT_APPEND_MAX);
+      if (entries.length === 0) return { seqs: [] };
+      const cap = Math.max(0, Math.floor(args.maxEntries));
+      let raise: number | undefined;
+      const result = this.#tx((): AuditAppendResult => {
+        const low = this.#sql.exec(`SELECT seq FROM audit_entry ORDER BY seq LIMIT 1`).toArray()[0];
+        const high = this.#sql.exec(`SELECT seq, at FROM audit_entry ORDER BY seq DESC LIMIT 1`).toArray()[0];
+        // An empty log continues after the last seq the prune removed, so
+        // a seq is never handed out twice.
+        const lastSeq = high === undefined ? Number(this.#meta("audit_seq_floor") ?? 0) : Number(high.seq);
+        let lastAt = high === undefined ? 0 : Number(high.at);
+        const held = low === undefined ? 0 : lastSeq - Number(low.seq) + 1;
+        const room = Math.max(0, cap - held);
+        const seqs: number[] = [];
+        for (const [i, entry] of entries.slice(0, room).entries()) {
+          const seq = lastSeq + i + 1;
+          lastAt = Math.max(lastAt, Math.floor(entry.at));
+          const stored = { ...entry, at: lastAt };
+          this.#sql.exec(
+            `INSERT INTO audit_entry (seq, at, actor, action, target, entry) VALUES (?, ?, ?, ?, ?, ?)`,
+            seq,
+            lastAt,
+            entry.actor.id,
+            entry.action,
+            `${entry.target.kind}:${entry.target.id}`,
+            JSON.stringify(stored)
+          );
+          seqs.push(seq);
+        }
+        if (this.#meta("audit_retention_ms") !== String(args.retentionMs)) {
+          this.#setMeta("audit_retention_ms", String(args.retentionMs));
+        }
+        if (seqs.length === entries.length) return { seqs };
+        // Refused for space. The alert goes out once each time the log
+        // fills: the flag is cleared when the prune makes room.
+        if (this.#meta("audit_full") === undefined) {
+          this.#setMeta("audit_full", String(Date.now()));
+          raise = held + seqs.length;
+        }
+        return { seqs, full: true };
+      });
+      await this.#armAlarmAt(Date.now() + scaledMs(AUDIT_PRUNE_MS));
+      if (raise !== undefined) this.#raiseAuditFull(args.env, raise, cap);
+      return result;
+    }
+
+    /** Raise `audit.full` on the alert hub, when a rule names it. */
+    #raiseAuditFull(env: string, entries: number, cap: number): void {
+      console.error(
+        `[runmill] the audit log of "${env}" holds ${entries} entries, its cap of ${cap}: new entries go to the Worker's log ` +
+          `until older ones age out (raise audit.maxEntries or lower audit.retention to change this)`
+      );
+      if (!alertRules.some((r) => r.on === "audit.full")) return;
+      const event: AlertEvent = { type: "audit.full", entries, cap, at: Date.now() };
+      this.ctx.waitUntil(
+        retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(env)) as AlertStubApi;
+          return hub.notifyAlert({ env, event });
+        }).catch((err) => console.error(`[runmill] audit.full alert failed`, err))
+      );
+    }
+
+    /**
+     * Entries newest first, filtered by `query`. One call reads at most
+     * `AUDIT_SCAN_MAX` rows, so a filter that matches little stops early and
+     * answers a `next` to go on from; a page with no `next` is the last.
+     */
+    async auditList(args: { env: string; query: AuditQuery }): Promise<AuditPage> {
+      if (!this.#hasStorage()) return { entries: [] };
+      this.#adopt({ env: args.env, role: "audit", key: "hub" });
+      this.#assertRole("audit", "auditList");
+      const q = args.query;
+      const limit = Math.min(Math.max(1, Math.floor(q.limit ?? 50)), AUDIT_LIST_MAX);
+      const where: string[] = [];
+      const params: SqlStorageValue[] = [];
+      if (q.before !== undefined) {
+        where.push(`seq < ?`);
+        params.push(q.before);
+      }
+      // The target and actor filters are seeks on their indexes.
+      if (q.target !== undefined) {
+        where.push(`target = ?`);
+        params.push(q.target);
+      } else if (q.actor !== undefined) {
+        where.push(`actor = ?`);
+        params.push(q.actor);
+      }
+      const cursor = this.#sql.exec(
+        `SELECT seq, at, actor, action, entry FROM audit_entry ${where.length === 0 ? "" : `WHERE ${where.join(" AND ")}`}
+         ORDER BY seq DESC LIMIT ?`,
+        ...params,
+        AUDIT_SCAN_MAX
+      );
+      const family = q.action !== undefined && q.action.endsWith(".");
+      const entries: AuditEntry[] = [];
+      let scanned = 0;
+      let lowest: number | undefined;
+      let exhausted = true;
+      for (const row of cursor) {
+        scanned++;
+        lowest = Number(row.seq);
+        const at = Number(row.at);
+        // `at` never decreases with `seq`, so everything past here is older.
+        if (q.since !== undefined && at < q.since) break;
+        if (q.until !== undefined && at >= q.until) continue;
+        if (q.target !== undefined && q.actor !== undefined && String(row.actor) !== q.actor) continue;
+        if (q.action !== undefined) {
+          const action = String(row.action);
+          if (family ? !action.startsWith(q.action) : action !== q.action) continue;
+        }
+        entries.push({ ...(JSON.parse(String(row.entry)) as AuditEntryInput), seq: lowest });
+        if (entries.length === limit) {
+          exhausted = false;
+          break;
+        }
+      }
+      if (exhausted && scanned === AUDIT_SCAN_MAX) exhausted = false;
+      // A full page, or a scan that stopped at its budget, may have more.
+      return !exhausted && lowest !== undefined ? { entries, next: lowest } : { entries };
+    }
+
+    /**
+     * Delete entries older than the retention, oldest first, a batch at a
+     * time, and come back while any are left. Age is the only reason an
+     * entry is removed.
+     */
+    async #auditAlarm(): Promise<void> {
+      if (!this.#hasStorage()) return;
+      const retention = Number(this.#meta("audit_retention_ms") ?? AUDIT_DEFAULT_RETENTION_MS);
+      const cutoff = Date.now() - (Number.isFinite(retention) ? retention : AUDIT_DEFAULT_RETENTION_MS);
+      const high = this.#sql.exec(`SELECT seq FROM audit_entry ORDER BY seq DESC LIMIT 1`).toArray()[0];
+      // The lowest seqs are the oldest (`auditAppend`), so this removes a
+      // prefix, and the seq range stays contiguous.
+      const deleted = this.#tx(() => {
+        const rows = this.#sql
+          .exec(
+            `DELETE FROM audit_entry WHERE seq IN (SELECT seq FROM audit_entry ORDER BY seq LIMIT ?) AND at < ? RETURNING seq`,
+            AUDIT_PRUNE_BATCH,
+            cutoff
+          )
+          .toArray().length;
+        if (rows > 0 && high !== undefined) {
+          // Kept so an emptied log goes on from the next seq.
+          if (this.#sql.exec(`SELECT 1 FROM audit_entry LIMIT 1`).toArray().length === 0) {
+            this.#setMeta("audit_seq_floor", String(high.seq));
+          }
+          // Room again: the next fill raises `audit.full` again.
+          if (this.#meta("audit_full") !== undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'audit_full'`);
+        }
+        return rows;
+      });
+      if (deleted === AUDIT_PRUNE_BATCH) {
+        await this.#setAlarm(Date.now());
+        return;
+      }
+      if (this.#sql.exec(`SELECT 1 FROM audit_entry LIMIT 1`).toArray().length > 0) {
+        await this.#setAlarm(Date.now() + scaledMs(AUDIT_PRUNE_MS));
+      }
     }
 
     // App registry methods
@@ -11131,6 +11427,12 @@ export function defineRunmill<Env = unknown>(
        * body's trigger sends one more than its run's (see `EngineLink`).
        */
       chain?: number;
+      /**
+       * Who started the run through a request, as `StoredInitiator` text,
+       * which the run keeps as its `initiator`. Absent for a trigger from
+       * code, which is most of them, and then nothing is stored.
+       */
+      initiator?: string;
     }): Promise<{ runId: RunId; deduplicated: boolean }> {
       this.#ensure("queue");
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
@@ -11247,6 +11549,8 @@ export function defineRunmill<Env = unknown>(
         /** Record the child as one its parent parks on. */
         waited?: boolean;
         scheduleTick?: ScheduleTick;
+        /** Who started the run through a request (see `enqueue`). */
+        initiator?: string;
       }>;
       /**
        * Engine calls between this one and the start of its call chain: a run
@@ -11470,6 +11774,21 @@ export function defineRunmill<Env = unknown>(
       return String(hit.run_id) as RunId;
     }
 
+    /**
+     * Give `queue_item` its `initiator` column, once per instance, on the
+     * first item that carries one. A shard created at format 1 before the
+     * column existed lacks it; adding a nullable column changes nothing an
+     * older or a newer engine reads (see `queue_item` in `layout.ts`).
+     */
+    #initiatorColumn(): void {
+      if (this.#hasInitiatorColumn) return;
+      const ddl = String(
+        this.#sql.exec(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_item'`).toArray()[0]?.sql ?? ""
+      );
+      if (!/\binitiator\b/.test(ddl)) this.#sql.exec(`ALTER TABLE queue_item ADD COLUMN initiator TEXT`);
+      this.#hasInitiatorColumn = true;
+    }
+
     #admit(item: {
       taskId: string;
       payload: string;
@@ -11487,6 +11806,7 @@ export function defineRunmill<Env = unknown>(
       rootRunId?: RunId;
       batchId?: BatchId;
       scheduleTick?: ScheduleTick;
+      initiator?: string;
     }, admitNow?: {
       chain?: number;
       checked?: boolean;
@@ -11539,6 +11859,7 @@ export function defineRunmill<Env = unknown>(
         admitNow !== undefined &&
         (admitNow.checked === true || this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain, item.taskId));
       const rate = direct ? this.#rateLimit() : undefined;
+      if (item.initiator !== undefined) this.#initiatorColumn();
       let lease: number | undefined;
       let existed = false;
       let heldKey: string | undefined;
@@ -11578,9 +11899,12 @@ export function defineRunmill<Env = unknown>(
         const inserted = this.#moving(
           runId,
           () => {
+            // An item with no initiator is written exactly as before, so a
+            // trigger from code costs no byte more.
+            const withInitiator = item.initiator !== undefined;
             const cur = this.#sql.exec(
-              `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack, seq, idem_key)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+              `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, schedule_tick, leased_at, dispatch_lease, token_at, dispatch_ack, seq, idem_key${withInitiator ? ", initiator" : ""})
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?${withInitiator ? ", ?" : ""})`,
               runId,
               item.taskId,
               item.payload,
@@ -11600,7 +11924,8 @@ export function defineRunmill<Env = unknown>(
               direct ? now : null,
               direct && rate ? now : null,
               seq,
-              itemKey
+              itemKey,
+              ...(withInitiator ? [item.initiator!] : [])
             );
             cur.toArray();
             return cur;
@@ -11647,6 +11972,7 @@ export function defineRunmill<Env = unknown>(
           enqueuedAt: now,
           dispatchLease: lease,
           idemKey: heldKey,
+          ...(item.initiator === undefined ? {} : { initiator: item.initiator }),
         };
         return rate && admitNow?.spendLater === true
           ? { runId, deduplicated: false, lease, tokenAt: now, row, heldKey }
@@ -13462,6 +13788,9 @@ export function defineRunmill<Env = unknown>(
         dispatchLease:
           r.dispatch_lease === null || r.dispatch_lease === undefined ? undefined : Number(r.dispatch_lease),
         idemKey: nullableText(r.idem_key),
+        // A shard created before the column has none until it is first
+        // handed an initiator (see `#initiatorColumn`).
+        initiator: nullableText(r.initiator),
       };
     }
 
@@ -13791,6 +14120,7 @@ export function defineRunmill<Env = unknown>(
         batchId: row.batchId,
         createdAt: row.enqueuedAt,
         dequeuedAt: now,
+        ...(row.initiator === undefined ? {} : { initiator: row.initiator }),
       };
     }
 
@@ -17825,7 +18155,7 @@ export function defineRunmill<Env = unknown>(
       runId: RunId;
       waitKey: string;
       createdAt: number;
-    }): Promise<{ buffered?: string }> {
+    }): Promise<{ buffered?: string; bufferedBy?: string }> {
       this.#ensure("token");
       const fresh = !this.#hasStorage("token");
       if (fresh) {
@@ -17839,13 +18169,15 @@ export function defineRunmill<Env = unknown>(
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       const used = this.#tokenUsed();
-      const buffered = this.#tokenKeptKnownEmpty
+      const taken = this.#tokenKeptKnownEmpty
         ? undefined
         : this.#takeKept(args.runId, args.waitKey, used ? args.createdAt : undefined);
-      if (buffered !== undefined) {
+      if (taken !== undefined) {
         // A run handed a result leaves no waiter row to say it registered.
         if (!used) this.#setMeta(TOKEN_USED, TOKEN_IDLE);
-        return { buffered };
+        return taken.completedBy === undefined
+          ? { buffered: taken.result }
+          : { buffered: taken.result, bufferedBy: taken.completedBy };
       }
       // Its waiter row says the id is used from here on (`#tokenUsed`).
       const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
@@ -17890,7 +18222,17 @@ export function defineRunmill<Env = unknown>(
      * completion, retried from the alarm on the run retry ladder until the
      * run answers; the delivery finishes for every other run meanwhile.
      */
-    async completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean> {
+    async completeTokenById(args: {
+      env: string;
+      key: string;
+      resultJson: string;
+      /**
+       * Who completed it through a request, as `AuditActor` JSON: each wait
+       * it settles records it as `completedBy`, on the writes the delivery
+       * makes anyway. Absent for a completion from code.
+       */
+      completedBy?: string;
+    }): Promise<boolean> {
       this.#ensure("token");
       const fresh = !this.#hasStorage("token");
       this.#adopt({ env: args.env, role: "token", key: args.key });
@@ -17929,12 +18271,13 @@ export function defineRunmill<Env = unknown>(
               TOKEN_DELIVERY_BATCH
             )
             .toArray();
-      if (firstRows.length === 0) return this.#keep(args.key, args.resultJson, at, false);
+      if (firstRows.length === 0) return this.#keep(args.key, args.resultJson, at, false, undefined, args.completedBy);
       const delivery: TokenDelivery = {
         id: crypto.randomUUID(),
         at,
         cursor: TOKEN_WAITER_PREFIX,
         accepted: false,
+        ...(args.completedBy === undefined ? {} : { cb: args.completedBy }),
       };
       this.#writeTokenDelivery(delivery, args.resultJson);
       // Nothing resumes a delivery its caller abandoned but this alarm. One
@@ -18037,8 +18380,11 @@ export function defineRunmill<Env = unknown>(
 
     /** Write the delivery in progress, with its result, to the state row: one row. */
     #writeTokenDelivery(delivery: TokenDelivery, result: string): void {
-      const { id, at, cursor, accepted } = delivery;
-      this.#setMeta(TOKEN_USED, `${JSON.stringify({ id, at, cursor, accepted } satisfies TokenDelivery)}\n${result}`);
+      const { id, at, cursor, accepted, cb } = delivery;
+      this.#setMeta(
+        TOKEN_USED,
+        `${JSON.stringify({ id, at, cursor, accepted, ...(cb === undefined ? {} : { cb }) } satisfies TokenDelivery)}\n${result}`
+      );
     }
 
     /**
@@ -18179,7 +18525,12 @@ export function defineRunmill<Env = unknown>(
         delivery.cursor = String(rows[rows.length - 1]!.key);
         if (waiters.length === 0) continue;
         const outcomes = await Promise.allSettled(
-          waiters.map((w) => this.#offer(w.runId, result, { delivery: delivery.id }))
+          waiters.map((w) =>
+            this.#offer(w.runId, result, {
+              delivery: delivery.id,
+              ...(delivery.cb === undefined ? {} : { completedBy: delivery.cb }),
+            })
+          )
         );
         const unchanged = this.#tokenWaiterSeq === seqStart;
         let allDropped = waiters.length === rows.length;
@@ -18208,7 +18559,13 @@ export function defineRunmill<Env = unknown>(
               this.#tokenOwedKnownEmpty = false;
               this.#setMeta(`${TOKEN_OWED_PREFIX}${delivery.id}`, result);
               const now = this.#now();
-              return mark({ owe: delivery.id, since: now, tries: 0, due: now + runRetryBackoff(0) });
+              return mark({
+                owe: delivery.id,
+                since: now,
+                tries: 0,
+                due: now + runRetryBackoff(0),
+                ...(delivery.cb === undefined ? {} : { cb: delivery.cb }),
+              });
             }
             const answer = outcome.value;
             if (answer === true || typeof answer === "string") {
@@ -18230,7 +18587,7 @@ export function defineRunmill<Env = unknown>(
         });
         if (fastFinished) {
           if (!delivery.accepted) {
-            const answer = await this.#keep(key, result, delivery.at, answered, delivery.id);
+            const answer = await this.#keep(key, result, delivery.at, answered, delivery.id, delivery.cb);
             return { finished: true, answer };
           }
           await Promise.all([this.#armTokenAlarm(), this.#unregisterWaitpoint(key)]);
@@ -18281,7 +18638,14 @@ export function defineRunmill<Env = unknown>(
      * take: any run created before one arrived may still register, and the
      * token object has no record of runs that have not.
      */
-    async #keep(key: string, result: string, at: number, answered: boolean, delivery?: string): Promise<boolean> {
+    async #keep(
+      key: string,
+      result: string,
+      at: number,
+      answered: boolean,
+      delivery?: string,
+      completedBy?: string
+    ): Promise<boolean> {
       const kept = this.#keptEntries();
       if (kept.filter((e) => e.handed === undefined).length >= TOKEN_KEPT_CAP) {
         const owed = delivery !== undefined && this.#meta(`${TOKEN_OWED_PREFIX}${delivery}`) !== undefined;
@@ -18304,7 +18668,11 @@ export function defineRunmill<Env = unknown>(
       const stamp = `${TOKEN_KEPT_PREFIX}${String(at).padStart(16, "0")}`;
       const seq = kept.filter((e) => e.metaKey.startsWith(stamp)).length;
       this.#tokenKeptKnownEmpty = false;
-      this.#writeKept(`${stamp}:${String(seq).padStart(4, "0")}`, { at, d: delivery }, result);
+      this.#writeKept(
+        `${stamp}:${String(seq).padStart(4, "0")}`,
+        { at, d: delivery, ...(completedBy === undefined ? {} : { cb: completedBy }) },
+        result
+      );
       await this.#armTokenAlarm();
       // A completion with nobody waiting stays listed, as `buffered`: the
       // result is now owed to a run rather than by one, and someone reading
@@ -18355,7 +18723,11 @@ export function defineRunmill<Env = unknown>(
         .filter((w) => w.row.owe !== undefined && results.has(w.row.owe));
       const outcomes = await Promise.allSettled(
         owing.map((w) =>
-          this.#offer(w.runId, results.get(w.row.owe!)!, { delivery: w.row.owe, waitKey: w.row.w })
+          this.#offer(w.runId, results.get(w.row.owe!)!, {
+            delivery: w.row.owe,
+            waitKey: w.row.w,
+            ...(w.row.cb === undefined ? {} : { completedBy: w.row.cb }),
+          })
         )
       );
       outcomes.forEach((outcome, i) => {
@@ -18446,12 +18818,17 @@ export function defineRunmill<Env = unknown>(
      * The completion stays, marked with who took it, so the same run and
      * wait can register again and be handed it again.
      */
-    #takeKept(runId: RunId, waitKey: string, createdAfter: number | undefined): string | undefined {
+    #takeKept(
+      runId: RunId,
+      waitKey: string,
+      createdAfter: number | undefined
+    ): { result: string; completedBy?: string } | undefined {
       let kept = this.#keptEntries();
       const mine = kept.find((e) => e.by?.runId === runId);
+      const withBy = (e: KeptEntry, result: string) => (e.cb === undefined ? { result } : { result, completedBy: e.cb });
       if (mine !== undefined) {
         const result = this.#keptResult(mine.metaKey);
-        if (mine.by!.waitKey === waitKey) return result;
+        if (mine.by!.waitKey === waitKey) return withBy(mine, result);
         this.#dropKept(mine.metaKey);
         kept = kept.filter((e) => e !== mine);
       }
@@ -18460,8 +18837,12 @@ export function defineRunmill<Env = unknown>(
       );
       if (pick === undefined) return undefined;
       const result = this.#keptResult(pick.metaKey);
-      this.#writeKept(pick.metaKey, { at: pick.at, d: pick.d, by: { runId, waitKey } }, result);
-      return result;
+      this.#writeKept(
+        pick.metaKey,
+        { at: pick.at, d: pick.d, by: { runId, waitKey }, ...(pick.cb === undefined ? {} : { cb: pick.cb }) },
+        result
+      );
+      return withBy(pick, result);
     }
 
     /**
@@ -18477,7 +18858,12 @@ export function defineRunmill<Env = unknown>(
       const offer = this.#keptEntries().filter((e) => e.by !== undefined && e.handed === undefined);
       if (offer.length === 0) return false;
       const outcomes = await Promise.allSettled(
-        offer.map((e) => this.#offer(e.by!.runId, this.#keptResult(e.metaKey), { waitKey: e.by!.waitKey }))
+        offer.map((e) =>
+          this.#offer(e.by!.runId, this.#keptResult(e.metaKey), {
+            waitKey: e.by!.waitKey,
+            ...(e.cb === undefined ? {} : { completedBy: e.cb }),
+          })
+        )
       );
       outcomes.forEach((outcome, i) => {
         const entry = offer[i]!;
@@ -19367,6 +19753,7 @@ export function defineRunmill<Env = unknown>(
                   delay: member.options?.delay,
                   priority: member.options?.priority,
                   concurrencyKey: member.options?.concurrencyKey,
+                  ...(member.options?.initiator === undefined ? {} : { initiator: member.options.initiator }),
                   parentRunId: meta.parentRunId,
                   rootRunId: meta.rootRunId,
                   // Repoints the child's terminal notification at this object
@@ -20837,6 +21224,9 @@ export function defineRunmill<Env = unknown>(
           tags: source.tags,
           replayOf: runId,
           scheduleTick: source.scheduleTick,
+          // The replay records the action that made it, which the log
+          // names who started (`bulk.create`).
+          initiator: storedInitiatorText({ bulk: this.#who().key as BulkId }),
         });
       }, 3, bulkRetriesAtOnce);
       return { outcome: "done", taskId: source.taskId, createdRunId: enqueued.runId };
@@ -21383,9 +21773,11 @@ export function defineRunmill<Env = unknown>(
        */
       full?: boolean;
       /**
-       * Leave the sign-in hub in place: the deployment destroying this
-       * environment serves it, and goes on running. Wiping the hub would sign
-       * everyone out of a deployment that keeps serving them.
+       * Leave the sign-in hub and the audit log in place: the deployment
+       * destroying this environment serves it, and goes on running. Wiping
+       * the hub would sign everyone out of a deployment that keeps serving
+       * them, and wiping the log would take the entry that records this
+       * destroy with it.
        */
       keepAuth?: boolean;
     }): Promise<DestroyHandle> {
@@ -22141,6 +22533,15 @@ export function defineRunmill<Env = unknown>(
             if (this.#meta("destroy_keep_auth") !== "1") {
               budget.calls -= 1;
               await this.#wipeObject(authDOName(env));
+            }
+            break;
+          case 13:
+            // The audit log, kept with the sign-in hub (`keepAuth`): the
+            // entry recording this destroy, and every entry before it,
+            // outlive a deployment destroying its own environment.
+            if (this.#meta("destroy_keep_auth") !== "1") {
+              budget.calls -= 1;
+              await this.#wipeObject(auditDOName(env));
             }
             break;
           default:

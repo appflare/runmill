@@ -48,6 +48,7 @@ import {
   type RunSubscriptionState,
 } from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
+import { RunActivity } from "@/components/audit/run-activity";
 import { EmptyState } from "@/components/shared/empty-state";
 import { JsonEditor } from "@/components/shared/json-editor";
 import { JsonPanel } from "@/components/shared/json-panel";
@@ -1434,6 +1435,8 @@ function RunOverview({
           </span>
         </InfoRow>
       </div>
+
+      <RunActivity runId={trace.run.id} detail={detail} />
 
       {error !== undefined && (
         <div className="shrink-0">

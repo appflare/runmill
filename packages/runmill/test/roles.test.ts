@@ -157,6 +157,7 @@ describe("the route table", () => {
       "DELETE /api/schedules/:task/:id": "admin",
       "PUT|PATCH /api/schedules/:task/:id": "admin",
       "POST /api/schedules/:id/kick": "operator",
+      "GET /api/audit": "viewer",
       "GET /api/auth/methods": "public",
       "GET /api/auth/me": "any",
       "POST /api/auth/login": "login",
@@ -230,6 +231,9 @@ const SAMPLES: Record<string, { method: string; path: string; body?: unknown }> 
   "PUT|PATCH /api/schedules/:task/:id": { method: "PUT", path: "/api/schedules/no-such-task/none", body: {} },
   "POST /api/schedules/:id/kick": { method: "POST", path: "/api/schedules/no-such-schedule/kick", body: {} },
   "POST /api/auth/logout": { method: "POST", path: "/api/auth/logout", body: {} },
+  // A viewer reads one run's entries; the whole log is an operator's (see
+  // test/audit.test.ts).
+  "GET /api/audit": { method: "GET", path: `/api/audit?target=run:${newRunId()}` },
   "GET /api/sessions": { method: "GET", path: "/api/sessions" },
   "DELETE /api/sessions/:id": { method: "DELETE", path: "/api/sessions/s_none" },
   "POST /api/auth/cloudflare/close": { method: "POST", path: "/api/auth/cloudflare/close", body: {} },

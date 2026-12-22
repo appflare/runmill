@@ -19,6 +19,7 @@ import type { RunChildRef, RunTrace, TraceSpan } from "./do/trace";
 import type { RunSessionInfo } from "./protocol";
 import type { CodeVersion, RunCodeVersions, RunVersionChange } from "./version";
 import { RUN_STATUSES } from "./do/model";
+import { auditActorOf, type RunCanceler, type RunInitiator } from "./audit";
 
 /** Who may do what, lowest first. */
 export type Role = "viewer" | "operator" | "admin";
@@ -129,6 +130,8 @@ export interface RedactedStep {
   startedAt?: number;
   bodyAttempt?: number;
   error?: { name: string };
+  /** Who completed a token wait: the audit trail's, which every role sees. */
+  completedBy?: RunSnapshot["steps"][number]["completedBy"];
 }
 
 const RUN_KEPT = [
@@ -150,6 +153,43 @@ const RUN_KEPT = [
   "finishedAt",
   "dataRole",
 ] as const satisfies readonly (keyof RunSnapshot)[];
+
+/**
+ * How a run started, copied field by field: who and what started it is the
+ * audit trail's, not run data, so every role sees it (design §8.4).
+ */
+export function initiatorView(i: RunInitiator): RunInitiator {
+  const by = "by" in i && i.by !== undefined ? auditActorOf(i.by) : undefined;
+  const withBy = by === undefined ? {} : { by };
+  switch (i.kind) {
+    case "request":
+      return by === undefined ? { kind: "code" } : { kind: "request", by };
+    case "replay":
+      return { kind: "replay", runId: String(i.runId) as typeof i.runId, ...withBy };
+    case "bulk":
+      return {
+        kind: "bulk",
+        bulkId: String(i.bulkId) as typeof i.bulkId,
+        ...(i.runId === undefined ? {} : { runId: String(i.runId) as typeof i.runId }),
+        ...withBy,
+      };
+    case "batch":
+      return { kind: "batch", batchId: String(i.batchId) as typeof i.batchId, ...withBy };
+    case "schedule":
+      return { kind: "schedule", schedule: String(i.schedule) };
+    case "parent":
+      return { kind: "parent", runId: String(i.runId) as typeof i.runId, ...withBy };
+    default:
+      return { kind: "code" };
+  }
+}
+
+/** Who canceled a run, copied field by field, as `initiatorView` does. */
+export function cancelerView(c: RunCanceler): RunCanceler | undefined {
+  if (c.kind === "bulk") return { kind: "bulk", bulkId: String(c.bulkId) as typeof c.bulkId };
+  const by = auditActorOf(c.by);
+  return by === undefined ? undefined : { kind: "request", by };
+}
 
 const STEP_KEPT = [
   "key",
@@ -210,8 +250,13 @@ export function redactRunSnapshot(run: RunSnapshot): RedactedRunSnapshot {
     const kept = pick(s, STEP_KEPT) as RedactedStep;
     const e = errorName(s.error);
     if (e !== undefined) kept.error = e;
+    const completedBy = s.completedBy === undefined ? undefined : auditActorOf(s.completedBy);
+    if (completedBy !== undefined) kept.completedBy = completedBy;
     return kept;
   });
+  if (run.initiator !== undefined) out.initiator = initiatorView(run.initiator);
+  const canceledBy = run.canceledBy === undefined ? undefined : cancelerView(run.canceledBy);
+  if (canceledBy !== undefined) out.canceledBy = canceledBy;
   if (run.pendingVersion !== undefined) out.pendingVersion = pick(run.pendingVersion, ["since"] as const);
   if (run.session !== undefined) out.session = pick(run.session, SESSION_KEPT);
   if (run.version !== undefined) {
@@ -592,6 +637,10 @@ export function redactAlertEvent(event: AlertEvent): AlertEvent {
       return pick(event, ["type", "taskId", "queue", "runId", "at"] as const) as AlertEvent;
     case "engine.fault":
       return pick(event, ["type", "kind", "queue", "at"] as const) as AlertEvent;
+    case "auth.key-created":
+      return pick(event, ["type", "keyId", "name", "role", "createdBy", "at"] as const) as AlertEvent;
+    case "audit.full":
+      return pick(event, ["type", "entries", "cap", "at"] as const) as AlertEvent;
     case "test":
       return pick(event, ["type", "at"] as const) as AlertEvent;
     default:

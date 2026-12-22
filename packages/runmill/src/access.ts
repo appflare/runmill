@@ -15,6 +15,7 @@
  * RS256, the team's issuer, a configured audience tag, and the team's
  * published keys.
  */
+import { sessionActor, type AuditTrail } from "./audit";
 import type { AuthRowInput, Role } from "@runmill/engine";
 import { jwtKeysUnavailable, sessionsUnavailable } from "./auth";
 import { verifyJwt, type AccessResolution, type CompiledAccess } from "./jwt";
@@ -51,6 +52,8 @@ export interface AccessRouteContext {
    * bootstrap.
    */
   closesBootstrap: boolean;
+  /** The request's audit trail, which records the login. */
+  audit: AuditTrail;
 }
 
 const json = (body: unknown, status = 200): Response =>
@@ -142,6 +145,20 @@ async function closeFor(ctx: AccessRouteContext, principal: StoredPrincipal): Pr
  * protocol-relative `Location` on a root mount, where every path is under the
  * mount. The redirect is built from the parsed path and query.
  */
+/** Record an Access login, and the bootstrap closure it made in the same write. */
+function noteLogin(ctx: AccessRouteContext, principal: StoredPrincipal, kind: "browser" | "cli", id: string, closed: boolean): void {
+  const actor = sessionActor(principal, kind, id);
+  ctx.audit.note({ action: "session.login", target: { kind: "session", id }, detail: { method: "access" }, actor });
+  if (closed) {
+    ctx.audit.note({
+      action: "auth.bootstrap-close",
+      target: { kind: "auth", id: "cloudflare-login" },
+      detail: { reason: "access" },
+      actor,
+    });
+  }
+}
+
 export function safeReturn(raw: string | null, publicMountUrl: string): string {
   const mount = new URL(`${publicMountUrl}/`);
   const home = mount.pathname;
@@ -209,6 +226,7 @@ export async function accessLogin(ctx: AccessRouteContext): Promise<Response> {
       ...(close === undefined ? {} : { close }),
     });
     if ("refused" in created) return json({ error: "unauthorized" }, 401);
+    noteLogin(ctx, principal, "browser", created.ids[0]!, created.closed === true);
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
     throw err;
@@ -289,6 +307,7 @@ export async function accessCli(ctx: AccessRouteContext): Promise<Response> {
     const created = await ctx.sessions.create([row], close === undefined ? {} : { close });
     if ("refused" in created) return json({ error: "unauthorized" }, 401);
     ids = created.ids;
+    noteLogin(ctx, principal, "cli", ids[0]!, created.closed === true);
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
     throw err;

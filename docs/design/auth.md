@@ -1973,6 +1973,35 @@ ends early.
 
 There is no route that deletes an entry. Pruning by age is the only removal.
 
+### 8.5 As implemented in P5
+
+- **The cap is `audit.maxEntries`** (default 1,000,000), beside `retention`
+  and `ip`. An append that would cross it stores the entries that fit and
+  refuses the rest; `audit.full` goes out on the first refusal after the log
+  last had room.
+- **The row count costs two seeks.** The log keeps `at` from decreasing as
+  `seq` grows (an entry from an isolate whose clock is behind takes the time
+  of the entry before it), so the prune only ever removes the lowest seqs,
+  the range stays contiguous, and its two ends give the count without a
+  scan. An emptied log goes on from the last seq it handed out.
+- **A listing reads at most 5,000 rows**, so a filter that matches little
+  answers a short page with a `next` instead of reading the whole log.
+- **`initiator` on the queue item** is a nullable `initiator` column, set
+  only for an item a request started. A shard created before it gains the
+  column the first time it is handed such an item; an item without one is
+  written exactly as before. A nullable column is read the same by an older
+  and a newer engine, so it takes no format of its own (a format change
+  would also need run objects to climb, which they can't yet). Batch members
+  carry it in their existing `options`, and bulk replays name their action.
+- **`completedBy`** rides on the token object's delivery row, its kept
+  completions and its owed offers, and on the wait's memo write in the run.
+- **`ip`** is shown by `GET /api/audit` to admins only.
+- **A refused Access link exchange** whose session can't be ended records
+  `session.orphaned` with the session's public id; the row expires on its
+  own and no recheck accepts it. `jwt` makes no session, so it has no login
+  to record; the bootstrap closure an `authorize`, `jwt` or Access admin
+  makes is recorded as `auth.bootstrap-close`.
+
 ## 9. Deploy integrations
 
 ### 9.1 `runmill/alchemy`: the default

@@ -14,6 +14,9 @@
  * page's session; **Sign out everywhere** ends every session that began the
  * same way (for the env key, everyone who signed in with it). An admin sees
  * every session and can end any of them; anyone else sees their own.
+ *
+ * **Audit log**, for operators and admins, lists who did what in this
+ * environment (see `components/audit/audit-log.tsx`).
  */
 import { KeyRound, LogOut, RefreshCw } from "lucide-react";
 import { useState } from "react";
@@ -53,6 +56,8 @@ import {
   type SessionRow,
 } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
+import { roleMeets, type Role } from "@/lib/role";
+import { AuditLog } from "@/components/audit/audit-log";
 import { formatAbsoluteTime, formatRelativeTime } from "@/lib/utils";
 
 const POLL_MS = 30_000;
@@ -62,6 +67,9 @@ export function SettingsPage() {
   const methods = usePoll(() => api.auth.methods(), [], POLL_MS);
   const sessions = usePoll(() => api.sessions.list(), [], POLL_MS);
   const admin = me.data?.principal?.role === "admin";
+  // The whole audit log is an operator's to read (a viewer sees a run's own entries on the run page).
+  const role = me.data?.principal?.role as Role | undefined;
+  const readsAudit = role !== undefined && roleMeets(role, "operator");
   const [error, setError] = useState<string | undefined>(undefined);
   // The command palette sends a failed sign out here.
   const location = useLocation();
@@ -229,6 +237,8 @@ export function SettingsPage() {
             </div>
           )}
         </section>
+
+        {readsAudit && <AuditLog />}
       </div>
     </>
   );

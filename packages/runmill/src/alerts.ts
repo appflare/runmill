@@ -142,6 +142,19 @@ export function formatAlertText(delivery: AlertDelivery): string {
         `This should never happen; please report it.`
       );
     }
+    case "auth.key-created": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return `${prefix} ${delivery.count} more API key(s) created in the last ${window} (latest: "${e.name}", ${e.keyId})`;
+      }
+      const by = e.createdBy === undefined ? "" : ` by ${e.createdBy}`;
+      return `${prefix} API key "${e.name}" (${e.keyId}, ${e.role}) created${by}.`;
+    }
+    case "audit.full":
+      return (
+        `${prefix} the audit log holds ${e.entries} entries, its cap of ${e.cap}. ` +
+        `New entries go to the Worker's log until older ones age out; raise auth.audit.maxEntries or lower auth.audit.retention.`
+      );
     case "test":
       return `${prefix} test alert. Delivery succeeded.`;
   }

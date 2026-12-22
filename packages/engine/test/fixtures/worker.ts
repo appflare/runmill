@@ -1414,6 +1414,9 @@ export const TestRunmillAlert = defineRunmill(registry, {
       // Unthrottled, for the hub's occurrence keys. Silent unless armed.
       { on: "run.failed", channels: ["gate1", "gate2"] },
       { on: "engine.fault", channels: ["ops"] },
+      // For the audit log's cap and the sign-in hub's new keys.
+      { on: "audit.full", channels: ["ops"] },
+      { on: "auth.key-created", channels: ["ops"] },
     ],
   },
 });
