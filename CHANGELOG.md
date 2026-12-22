@@ -110,6 +110,18 @@ credential is. What changes:
 - **Pass tickets are compared in time that doesn't depend on the guess**
   (#60).
 
+### Alchemy
+
+- **The Cloudflare sign-in hint is printed only by the plan or the deploy.**
+  Since alpha.4, `env()` and `variables()` also logged it from the deployed
+  Worker, each time an isolate built its props, which on a quiet app was most
+  of Workers Logs. The hint now names the mount `engine({ basePath })` answers
+  at, instead of always `/admin/runmill`. It also says the Worker's URL isn't
+  known until the deploy finishes, and that `GET <mount>/api/auth/methods`
+  returns the exact `runmill login` command. Its wording is conditional: it
+  says sign-in stays open until the first admin key is created, because the
+  deploy can't tell whether one has been (#76).
+
 ## 0.1.0-alpha.4
 
 A fifth preview under the `next` tag.
