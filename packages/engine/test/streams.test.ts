@@ -98,7 +98,7 @@ describe("streams persisted by the run object", () => {
     });
     expect(snap.status).toBe("waiting");
 
-    const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket" } });
+    const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket", "x-runmill-view": "full" } });
     expect(res.status).toBe(101);
     const ws = res.webSocket!;
     ws.accept();

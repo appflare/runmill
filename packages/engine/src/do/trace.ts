@@ -1,4 +1,5 @@
 import type { RunId } from "../id";
+import type { Role } from "../redact";
 import type { SerializedError } from "../serialize";
 import type { RunStatus } from "./model";
 import type { LogLine } from "./runmill";
@@ -75,6 +76,8 @@ export interface RunTraceHeader {
   finishedAt?: number;
   /** App that serves the task, when one does. */
   app?: string;
+  /** The run's `dataRole` stamp (see `RunSnapshot.dataRole`). */
+  dataRole?: Role;
 }
 
 /** A run started by this run, awaited or not. */

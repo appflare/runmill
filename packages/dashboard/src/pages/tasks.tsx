@@ -31,6 +31,7 @@ import {
   type TriggerOptions,
 } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
+import { may, useRole } from "@/lib/role";
 import { searchParser, triggerTaskParser } from "@/lib/url-state";
 
 /** The registry only changes on deploy, so this is a slow poll. */
@@ -44,7 +45,7 @@ function KindIcon({ kind }: { kind: TaskInfo["kind"] }) {
   );
 }
 
-function TaskCard({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void }) {
+function TaskCard({ task, onTrigger }: { task: TaskInfo; onTrigger: (() => void) | undefined }) {
   return (
     <RecordCard
       title={
@@ -70,16 +71,18 @@ function TaskCard({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void }
           <Button variant="outline" size="sm" className="tap h-9 px-3 text-xs" asChild>
             <Link to={`/runs?task=${encodeURIComponent(task.id)}`}>View runs</Link>
           </Button>
-          <Button variant="outline" size="sm" className="tap h-9 px-3 text-xs" onClick={onTrigger}>
-            Trigger
-          </Button>
+          {onTrigger !== undefined && (
+            <Button variant="outline" size="sm" className="tap h-9 px-3 text-xs" onClick={onTrigger}>
+              Trigger
+            </Button>
+          )}
         </>
       }
     />
   );
 }
 
-function TaskRow({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void }) {
+function TaskRow({ task, onTrigger }: { task: TaskInfo; onTrigger: (() => void) | undefined }) {
   return (
     <tr className="border-b border-border/60">
       <td className="py-1.5 pr-4">
@@ -114,9 +117,11 @@ function TaskRow({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void })
           <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" asChild>
             <Link to={`/runs?task=${encodeURIComponent(task.id)}`}>View runs</Link>
           </Button>
-          <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={onTrigger}>
-            Trigger
-          </Button>
+          {onTrigger !== undefined && (
+            <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={onTrigger}>
+              Trigger
+            </Button>
+          )}
         </span>
       </td>
     </tr>
@@ -124,6 +129,7 @@ function TaskRow({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void })
 }
 
 export function TasksPage() {
+  const role = useRole();
   const [state, setState] = useQueryStates({ q: searchParser, trigger: triggerTaskParser });
   const tasksState = usePoll(() => api.tasks.list(), [], POLL_MS);
 
@@ -214,7 +220,11 @@ export function TasksPage() {
                 <TaskCard
                   key={task.id}
                   task={task}
-                  onTrigger={() => void setState({ trigger: task.id })}
+                  onTrigger={
+                    may(role, "POST", `/api/tasks/${encodeURIComponent(task.id)}/trigger`)
+                      ? () => void setState({ trigger: task.id })
+                      : undefined
+                  }
                 />
               ))}
             </CardList>
@@ -233,7 +243,11 @@ export function TasksPage() {
                   <TaskRow
                     key={task.id}
                     task={task}
-                    onTrigger={() => void setState({ trigger: task.id })}
+                    onTrigger={
+                    may(role, "POST", `/api/tasks/${encodeURIComponent(task.id)}/trigger`)
+                      ? () => void setState({ trigger: task.id })
+                      : undefined
+                  }
                   />
                 ))}
               </tbody>

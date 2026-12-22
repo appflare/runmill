@@ -13,6 +13,7 @@ import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import {
   EngineError,
+  HEADERS,
   isRetryableDOError,
   isTerminalStatus,
   runDOName,
@@ -155,10 +156,12 @@ function feedOf(
   if (!ns) return Effect.fail(new EngineError(missingNamespaceMessage()));
   const name = runDOName(resolveEnvInfo(vars).name, handle.runId as RunId);
   const stub = ns.get(ns.idFromName(name));
+  // Code holding the binding is the Worker itself, which sees every run
+  // whole; the run object sends any socket that doesn't say so redacted.
   return Effect.succeed({
     baseUrl: "https://runmill",
     token: undefined,
-    connect: (url) => upgrade(stub.fetch(url, { headers: { Upgrade: "websocket" } })),
+    connect: (url) => upgrade(stub.fetch(url, { headers: { Upgrade: "websocket", [HEADERS.view]: "full" } })),
   });
 }
 

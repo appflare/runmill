@@ -452,6 +452,13 @@ is pointed at `127.0.0.1` to look same-origin. A frontend on `localhost:3000`
 talking to an engine on `localhost:8787` keeps working. This design keeps both
 checks as part of §7.6.
 
+Open mode still mints public tokens, on `POST /api/tokens` and in a trigger's
+response, though it is ambient. Its two checks above already keep other sites
+out, and a local frontend that follows its runs with `runmill/react` needs the
+token. Refusing it would break that flow for no protection the loopback rule
+doesn't already give. (Decided in P2; §5.3's refusal of ambient principals
+covers the session cookie and `authorize` answers read from a cookie.)
+
 Named keys and sessions in storage don't switch open mode off. Checking for
 them would cost a storage read on every request a local dev server serves.
 Configuring a method in code does: a project that sets `authorize` signs in

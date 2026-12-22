@@ -526,6 +526,12 @@ describe("review round 1: the CLI", () => {
     expect(cloudflare.seen).toHaveLength(0);
   });
 
+  it("warns before creating a key over plain http to another machine, where the key travels back unencrypted", async () => {
+    const plain = mount.replace("127.0.0.1", "0.0.0.0");
+    const out = await cli(["keys", "create", "laptop", "--url", plain, "--key", FAKE_KEY]);
+    expect(out.stderr).toContain("the new admin key travels back unencrypted");
+  });
+
   it("tries Cloudflare sign-in instead of stopping on a key configured for another URL, and never sends it", async () => {
     const out = await cli(["login", "--url", "https://runmill-test.invalid/admin/runmill", "--no-open"], {
       RUNMILL_API_KEY: "the-other-key",

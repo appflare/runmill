@@ -16,6 +16,9 @@
  *   packages/engine/src/do/trace.ts       (RunTrace and its parts, RunAttemptRecord)
  *   packages/engine/src/version.ts        (CodeVersion, RunCodeVersions, RunVersionChange)
  */
+/** Who may do what, lowest first. See packages/engine/src/redact.ts. */
+export type Role = "viewer" | "operator" | "admin";
+
 export type RunId = `run_${string}`;
 export type WaitpointId = `wpt_${string}`;
 export type BatchId = `batch_${string}`;
@@ -132,6 +135,18 @@ export interface RunSnapshot {
   pendingVersion?: RunPendingVersionInfo;
   /** Passes that ended without settling, oldest first. Absent for a run with none. */
   interrupted?: RunInterruptedPass[];
+  /** The lowest role that sees this run's data, stamped when it was created. */
+  dataRole?: Role;
+  /**
+   * Set when the signed-in role is below the run's `dataRole`: the fields the
+   * server withheld (`payload`, `output`, `error.message`, `metadata`, ...),
+   * which are absent here. See packages/engine/src/redact.ts.
+   */
+  redacted?: string[];
+  /** For a redacted run: the metadata keys, without values. */
+  metadataKeys?: string[];
+  /** For a redacted run: how many chunks each stream holds. */
+  streamChunks?: Record<string, number>;
 }
 
 /** Where a `pending-version` run stands. */
@@ -610,6 +625,7 @@ export interface RunTraceHeader {
   finishedAt?: number;
   /** App that serves the task, when one does. */
   app?: string;
+  dataRole?: Role;
 }
 
 /** Latest pass of a task an app serves. See packages/engine/src/protocol.ts. */
@@ -664,4 +680,7 @@ export interface RunTrace {
   truncated: boolean;
   /** Where the run's code changed between passes, oldest first. */
   versions: RunVersionChange[];
+  /** Set for a redacted trace: what was withheld, and how many log lines there were. */
+  redacted?: string[];
+  logCount?: number;
 }

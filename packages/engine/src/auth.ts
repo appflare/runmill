@@ -98,8 +98,11 @@ export type AuthBootstrap =
   | { closed: false }
   | { closed: true; closedAt: number; closedBy: string; reason: AuthClosureReason };
 
-/** Why the bootstrap closed: the first admin key, or someone closing it by hand. */
-export type AuthClosureReason = "admin-key" | "closed";
+/**
+ * Why the bootstrap closed: the first admin key, someone closing it by hand,
+ * or the first admin the host app's `authorize` signed in.
+ */
+export type AuthClosureReason = "admin-key" | "closed" | "authorize";
 
 /**
  * The session group of every session a Cloudflare login began, which closing

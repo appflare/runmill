@@ -33,8 +33,10 @@ status `401` with this body:
 ## Authentication
 
 Runmill accepts the env key (`RUNMILL_API_KEY`), an [admin key](#admin-keys)
-(`rmk_…`), a scoped public token, a CLI session from `runmill login`, and the
-dashboard's session cookie. The handler checks these locations in order:
+(`rmk_…`), a scoped public token, a CLI session from `runmill login`, the
+dashboard's session cookie, and whatever the host app's
+[`authorize`](/docs/guides/authorize) recognizes. The handler checks these
+locations in order:
 
 1. `Authorization: Bearer <credential>` header, which carries the env key, an
    admin key, a CLI session (`rmc_…`) or a scoped public token. The scheme matches in
@@ -43,7 +45,9 @@ dashboard's session cookie. The handler checks these locations in order:
    holds a valid token or the request carries a session cookie. A browser
    session (`rms_…`) or a sign-in link (`rml_…`) as a bearer returns `401`: a
    session is accepted only as its cookie, and a link only by
-   [`POST /api/auth/login`](#post-apiauthlogin).
+   [`POST /api/auth/login`](#post-apiauthlogin). A bearer none of these
+   recognizes goes to `authorize`, when one is configured, and counts only
+   when it answers `via: "header"`; otherwise it is `401`.
 2. The `?token=<jwt>` query parameter, read as a scoped public token only.
    Browser WebSocket constructors cannot set upgrade headers, so subscriptions
    use this form. The admin API key presented here returns `401`: query strings
@@ -53,8 +57,15 @@ dashboard's session cookie. The handler checks these locations in order:
    holds after signing in. See [Sessions](#sessions). A cookie that names no
    session is ignored, and the response clears it; two values under the name
    are no session at all.
+4. `authorize`, the host app's answer. `null` passes; a throw, or an answer
+   that isn't one, returns `500` and lets nobody in:
 
-A request the session cookie authenticates is refused with `403` when it
+   ```json
+   { "error": "the host app's authorize failed; see the Worker's logs" }
+   ```
+
+A request the session cookie, or an `authorize` answer read from a cookie
+(the default `via`), authenticates is refused with `403` when it
 could change something (any method but `GET`, `HEAD` and `OPTIONS`, and every
 WebSocket upgrade) and a page on another site sent it: its `Origin` is not the
 mount's public origin (`RUNMILL_PUBLIC_URL`), the request's own origin, or an
@@ -85,6 +96,33 @@ credential with no scheme (`Authorization: <key>`) returns `401`. A header
 with another scheme, such as `Basic`, is left alone, so the routes still read
 `?token=`.
 
+### Roles
+
+Every principal has a role: `viewer`, `operator` or `admin`. The env key, admin
+keys, open mode and every session they begin are admins; `authorize` names its
+own. Each route below names the lowest role that passes it, or the public
+token scope that does. A principal below it gets `403`:
+
+```json
+{ "error": "forbidden", "role": "viewer", "need": "operator" }
+```
+
+A token that doesn't cover the route keeps getting `401`. Reads are
+`viewer`, except the key and sign-in settings routes (`admin`). Writes are
+`operator`: triggering, cancel and replay, bulk actions over a selection,
+completing waitpoints, pausing and resuming queues and schedules, kicks,
+acknowledging and snoozing alerts, a test alert, and minting public tokens.
+`admin`: bulk actions over a filter and confirming them, creating, replacing
+and deleting schedules, registering and removing apps, destroying
+environments, `force` on a trigger, runner connections, and keys, sessions of
+others and closing Cloudflare sign-in. See
+[Roles and redaction](/docs/guides/roles).
+
+A principal below a run's `dataRole` gets that run's data withheld from every
+response that carries it, writes included. The response names what it
+withheld in `redacted`; see each route, and
+[What a redacted view keeps](/docs/guides/roles#what-a-redacted-view-keeps).
+
 ### Admin API key
 
 Set the Worker secret `RUNMILL_API_KEY`. Its exact value grants access to every
@@ -96,8 +134,8 @@ every deployed environment.
 
 The key is compared in constant time.
 
-In production, if none of `RUNMILL_API_KEY`, `RUNMILL_SIGNING_KEY` and a
-`RUNMILL_LOGIN_KV` binding is set, every `/api` request returns status `403`
+In production, if none of `RUNMILL_API_KEY`, `RUNMILL_SIGNING_KEY`, a
+`RUNMILL_LOGIN_KV` binding and `authorize` is set, every `/api` request returns status `403`
 with this body:
 
 ```json
@@ -106,7 +144,8 @@ with this body:
 
 ### Open mode
 
-With no key and no `RUNMILL_LOGIN_KV` binding, a non-production environment is
+With no key, no `RUNMILL_LOGIN_KV` binding and no `authorize` (nor an Effect
+`Authorizer` in the mount's context), a non-production environment is
 in open mode: it answers `/api`
 requests without a credential, on a loopback host only (`localhost`,
 `*.localhost`, `127.0.0.0/8`, `[::1]`). On any other host they return `403`,
@@ -176,6 +215,11 @@ Each public token has these claims:
 | `env` | string | Environment in which the token is valid. It must equal the deployment's resolved environment name. Runmill checks `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, then uses `"production"`. |
 | `iat` | number | Issue time as an RFC 7519 NumericDate in epoch seconds |
 | `exp` | number | Expiry in epoch seconds. The default lifetime is 15 minutes. |
+
+Public tokens are stateless: revoking a key, or ending a session, doesn't void
+a token it minted, which works until its `exp`. Rotating the signing secret
+(`RUNMILL_SIGNING_KEY`, or `RUNMILL_API_KEY` when it signs) voids every
+outstanding token at once.
 
 Runmill verifies the signature, expiry, and `env` claim. A token is taken as
 one of Runmill's only in the form Runmill mints: three dot-separated parts,
@@ -380,6 +424,11 @@ says whether this one did, and `ended` how many sessions ended. If this
 response is lost, sign-in is closed regardless; recover with a key of your own
 set in the Worker's secrets.
 
+A Cloudflare session whose bootstrap closed elsewhere (another admin created
+the first key, or closed it) gets the `403` a Cloudflare login gets, with
+`"cloudflareLogin": "closed"`. A key or session that ended a moment ago, but
+that this isolate still held, gets `401`.
+
 ### DELETE /api/keys/:id
 
 Admin. Revokes a key and ends every session it began: at once in the isolate
@@ -430,9 +479,18 @@ session clears its cookie.
 
 ## POST /api/tokens
 
-Mints a scoped public token. Authentication requires admin credentials, so a
-scoped token cannot mint another one. Browser code that needs a query-string
-credential for a WebSocket asks a backend holding the key to call this route.
+Mints a scoped public token. It needs an `operator` or admin principal with an
+explicit credential, so a scoped token cannot mint another one, and neither
+can the dashboard's cookie. Browser code that needs a query-string credential
+for a WebSocket asks a backend holding a key to call this route.
+
+Below admin, a token reads only what its minter may:
+
+- `run:<id>` and `trigger:<taskId>` need the run's or task's effective
+  `dataRole`, and answer `403` with `"why": "dataRole"` otherwise. A run with
+  no object yet, or a task nobody serves, is `404`.
+- `runner:<app>` needs the app's grant, which only admins hold for now: `403`.
+- `expiresIn` is at most `"24h"`; longer is `400`. Admins choose any lifetime.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
@@ -453,14 +511,15 @@ Response `200`:
 ```
 
 A missing scope, an unknown scope prefix, an invalid `expiresIn`, or malformed
-JSON returns `400`. A non-admin caller returns `401`. A request the session
-cookie authenticates returns `403`: a token outlives the browser tab that
-would ask for it, so mint tokens from a backend with the API key.
+JSON returns `400`. A caller with no principal returns `401`, and a viewer
+`403`. A request the session cookie, or an `authorize` answer read from a
+cookie, authenticates returns `403`: a token outlives the browser tab that
+would ask for it, so mint tokens from a backend with a key.
 
 ## POST /api/tasks/:id/trigger
 
-Triggers a registered task. Authentication requires admin credentials or a
-`trigger:<taskId>` token that matches the route's task id.
+Triggers a registered task. It needs an `operator` or a `trigger:<taskId>`
+token that matches the route's task id.
 
 Every request body field is optional. An empty body becomes `{}`. Malformed
 JSON returns `400`.
@@ -474,8 +533,8 @@ JSON returns `400`.
 | `tags` | string[] | No | Tags used to filter runs and maintain live tag lists |
 | `concurrencyKey` | string | No | Fairness lane on the queue. Runs sharing a key share one concurrency budget, and every distinct key gets the queue's full limit. 1 to 128 characters |
 | `queue` | string | No | A different configured queue for this run. An unconfigured queue returns `400` |
-| `publicTokenExpiresIn` | string | No | Lifetime of the auto-minted `token` in the response. Default `"15m"` |
-| `force` | boolean | No | Trigger even when the task's `enabled` predicate rejects this environment. Admin only: a `trigger:` token sending `force: true` gets `403` |
+| `publicTokenExpiresIn` | string | No | Lifetime of the auto-minted `token` in the response. Default `"15m"`. At most `"24h"` below admin: longer is a `400`, and no run starts |
+| `force` | boolean | No | Trigger even when the task's `enabled` predicate rejects this environment. Admin only: a `trigger:` token or a lower role sending `force: true` gets `403` |
 
 ```bash
 curl -X POST https://example.com/admin/runmill/api/tasks/send-email/trigger \
@@ -494,7 +553,7 @@ Response `200`:
 |---|---|---|
 | `runId` | string | The new run id, or the existing run id when deduplicated |
 | `deduplicated` | boolean | `true` when the `idempotencyKey` matched an existing run and no new run was created |
-| `token` | string? | A `run:<runId>` token for following the new run. When the caller uses a trigger token, this token has the same expiry, and it is absent when the trigger was deduplicated: the existing run may be another caller's. For admin and open-mode callers, `publicTokenExpiresIn` controls its lifetime. Absent when the session cookie authenticated the trigger. The server does not require it in keyless development mode. |
+| `token` | string? | A `run:<runId>` token for following the new run. When the caller uses a trigger token, this token has the same expiry. Below admin, it is present only at the task's `dataRole`, and absent when the trigger was deduplicated: the existing run may be another caller's. For an admin, `publicTokenExpiresIn` controls its lifetime, and below admin too, up to 24 hours. Absent when an ambient credential (the session cookie, an `authorize` cookie answer) authenticated the trigger, and when the deployment has no signing secret, in which case the run still starts. |
 
 Errors:
 
@@ -734,6 +793,14 @@ Response `200`:
 
 `logs` is omitted unless `logs=1` was passed.
 
+Below the run's effective `dataRole`, the run comes back redacted: no
+`payloadJson`, `output`, `metadata` or `streams`, errors with their `name`
+only, step results left out, and `metadataKeys`, `streamChunks` and `redacted`
+added. With `logs=1` the lines are withheld and `logCount` says how many there
+are. The trace route answers the same way, with `logCount` and `redacted` on
+the trace. A run's own `run:` token, and an admin, always see it whole. See
+[What a redacted view keeps](/docs/guides/roles#what-a-redacted-view-keeps).
+
 The `run` object has these `RunSnapshot` fields:
 
 | Field | Type | Description |
@@ -744,6 +811,8 @@ The `run` object has these `RunSnapshot` fields:
 | `output` | string? | SuperJSON-encoded output. Present only when completed. Decode with `superjson.parse` |
 | `error` | object? | `{ name, message, stack? }` of the final failure. A canceled run stores `{ name: "RunCanceled", message: "run canceled" }` |
 | `runAttempts` | number | Run-level attempt count |
+| `dataRole` | string? | The lowest role that saw this run's data when it was created. Absent for a run created before stamps, and for one of an app's task until its first pass |
+| `redacted` | string[]? | Present when the caller is below the run's `dataRole`: the fields withheld |
 | `steps` | MemoEntry[] | Memoized step entries |
 | `metadata` | object | Map of keys to SuperJSON-encoded values written by `metadata.set` or `metadata.append` |
 | `tags` | string[] | Trigger-time tags |
@@ -1971,8 +2040,10 @@ Response `200`:
 
 ## POST /api/bulk
 
-Starts one bulk action over runs that already exist. Authentication requires
-admin credentials, like the cancel and replay routes it drives.
+Starts one bulk action over runs that already exist. A selection (`runIds`)
+needs an `operator`, like the cancel and replay routes it drives. A `filter`
+needs an admin, since nothing bounds how many runs it resolves to: below
+admin it is `403` `{ "error": "forbidden", "role": "operator", "need": "admin" }`.
 
 A bulk action is not a batch. A batch is runs created together by code and has a
 waiting parent; a bulk replay mints ordinary runs, stamps no batch id, and wakes

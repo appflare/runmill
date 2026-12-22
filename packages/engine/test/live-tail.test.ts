@@ -64,8 +64,9 @@ describe("run live-tail", () => {
     });
     expect(snap.status).toBe("waiting");
 
+    // The view the handler sets for a caller who sees the run's data.
     const res = await stub.fetch("https://runmill/stream", {
-      headers: { Upgrade: "websocket" },
+      headers: { Upgrade: "websocket", "x-runmill-view": "full" },
     });
     expect(res.status).toBe(101);
     const ws = res.webSocket!;
@@ -102,7 +103,7 @@ describe("run live-tail", () => {
       payload: superjson.stringify({ token: "lt-3-tok" }),
     });
 
-    const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket" } });
+    const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket", "x-runmill-view": "full" } });
     const ws = res.webSocket!;
     ws.accept();
     const tail = collectMessages(ws);
@@ -132,7 +133,7 @@ describe("run live-tail", () => {
     const fresh = env.RUNMILL.get(
       env.RUNMILL.idFromName(runDOName("production", "run_lt-never-started"))
     ) as unknown as RunStub;
-    const res = await fresh.fetch("https://runmill/stream", { headers: { Upgrade: "websocket" } });
+    const res = await fresh.fetch("https://runmill/stream", { headers: { Upgrade: "websocket", "x-runmill-view": "full" } });
     expect(res.status).toBe(409);
   });
 });

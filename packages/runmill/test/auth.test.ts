@@ -413,6 +413,7 @@ describe("forwarded upgrades", () => {
           seen.push({ name, req });
           return new Response("forwarded");
         },
+        runHeader: async () => undefined,
       }),
     };
     return { seen, vars: { RUNMILL: ns, RUNMILL_ENV: "fwd", RUNMILL_API_KEY: "k" } };
@@ -439,10 +440,29 @@ describe("forwarded upgrades", () => {
     await send(vars, `/api/runs/${runId}/stream?${injected}`);
     await send(vars, `/api/connect?app=bots&${injected}`);
     expect(seen.map((s) => new URL(s.req.url).search)).toEqual(["?env=fwd&tag=t1", "", "?env=fwd&pool=1"]);
-    for (const { req } of seen) {
-      expect(forwardedHeaders(req)).toEqual(["upgrade"]);
-      expect(req.headers.get("Upgrade")).toBe("websocket");
-    }
+    // The run stream carries the view the handler decided, never the
+    // client's: an admin's is full.
+    expect(seen.map(({ req }) => forwardedHeaders(req))).toEqual([["upgrade"], ["upgrade", "x-runmill-view"], ["upgrade"]]);
+    expect(seen[1]!.req.headers.get("x-runmill-view")).toBe("full");
+    for (const { req } of seen) expect(req.headers.get("Upgrade")).toBe("websocket");
+  });
+
+  it("forwards a lower principal's run stream with the view the run's dataRole allows, never the client's", async () => {
+    const { seen, vars } = recordingNamespace();
+    const viewerHandler = createRunmillHandler({
+      auth: { authorize: () => ({ id: "v", role: "viewer", via: "header" }) },
+    });
+    await viewerHandler(
+      new Request(`https://app/admin/runmill/api/runs/${newRunId()}/stream`, {
+        headers: { Upgrade: "websocket", Authorization: "Bearer app-token", ...trusted },
+      }),
+      vars
+    );
+    expect(seen).toHaveLength(1);
+    // The recording namespace has no run, so its header is unknown: redacted.
+    expect(seen[0]!.req.headers.get("x-runmill-view")).toBe("redacted");
+    expect(seen[0]!.req.headers.get("x-runmill-until")).not.toBe(trusted["x-runmill-until"]);
+    expect(seen[0]!.req.headers.get("x-runmill-authorized-app")).toBeNull();
   });
 
   it("keeps the executor socket's ticket and pass, and nothing else", async () => {

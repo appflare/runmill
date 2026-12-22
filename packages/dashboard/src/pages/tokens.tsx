@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError, api, type WaitpointRow } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
+import { may, useRole } from "@/lib/role";
 import { tokenIdParser } from "@/lib/url-state";
 import { cn, formatAbsoluteTime, formatRelativeTime } from "@/lib/utils";
 
@@ -34,6 +35,8 @@ const DIRECTORY_CAP = 2000;
 const POLL_MS = 20_000;
 
 export function TokensPage() {
+  // Completing a token is an operator's.
+  const canComplete = may(useRole(), "POST", "/api/waitpoints/x/complete");
   const [tokenId, setTokenId] = useQueryState("token", tokenIdParser);
 
   const listState = usePoll(() => api.waitpoints.list(LIST_LIMIT), [], POLL_MS);
@@ -60,11 +63,13 @@ export function TokensPage() {
       </PageHeader>
 
       <div className="min-h-0 flex-1 space-y-8 overflow-auto px-3 py-4 sm:px-6">
-        <CompleteSection
-          tokenId={tokenId}
-          onTokenIdChange={(next) => void setTokenId(next === "" ? null : next)}
-          onCompleted={listState.refresh}
-        />
+        {canComplete && (
+          <CompleteSection
+            tokenId={tokenId}
+            onTokenIdChange={(next) => void setTokenId(next === "" ? null : next)}
+            onCompleted={listState.refresh}
+          />
+        )}
 
         <section>
           <div className="mb-2 flex items-baseline gap-3">
@@ -107,7 +112,7 @@ export function TokensPage() {
                 <TokenCard
                   key={row.tokenId}
                   row={row}
-                  onComplete={() => void setTokenId(row.tokenId)}
+                  onComplete={canComplete ? () => void setTokenId(row.tokenId) : undefined}
                 />
               ))}
             </CardList>
@@ -126,7 +131,7 @@ export function TokensPage() {
               </thead>
               <tbody>
                 {rows.map((row) => (
-                  <TokenRow key={row.tokenId} row={row} onComplete={() => void setTokenId(row.tokenId)} />
+                  <TokenRow key={row.tokenId} row={row} onComplete={canComplete ? () => void setTokenId(row.tokenId) : undefined} />
                 ))}
               </tbody>
             </table>
@@ -140,7 +145,7 @@ export function TokensPage() {
 
 /* -------------------------------------------------------------- one token */
 
-function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: () => void }) {
+function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: (() => void) | undefined }) {
   return (
     <RecordCard
       title={
@@ -168,20 +173,22 @@ function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: () => v
         },
       ]}
       actions={
-        <Button
-          variant="outline"
-          size="sm"
-          className="tap h-9 px-3 text-xs"
-          onClick={onComplete}
-        >
-          Complete
-        </Button>
+        onComplete === undefined ? undefined : (
+          <Button
+            variant="outline"
+            size="sm"
+            className="tap h-9 px-3 text-xs"
+            onClick={onComplete}
+          >
+            Complete
+          </Button>
+        )
       }
     />
   );
 }
 
-function TokenRow({ row, onComplete }: { row: WaitpointRow; onComplete: () => void }) {
+function TokenRow({ row, onComplete }: { row: WaitpointRow; onComplete: (() => void) | undefined }) {
   return (
     <tr className="border-b border-border/60">
       <td className="py-1.5 pr-4">
@@ -213,9 +220,11 @@ function TokenRow({ row, onComplete }: { row: WaitpointRow; onComplete: () => vo
         {row.timeoutAt === undefined ? "never" : formatRelativeTime(row.timeoutAt)}
       </td>
       <td className="py-1.5 text-right">
-        <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={onComplete}>
-          Complete
-        </Button>
+        {onComplete !== undefined && (
+          <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={onComplete}>
+            Complete
+          </Button>
+        )}
       </td>
     </tr>
   );

@@ -115,6 +115,17 @@ export function SettingsPage() {
               </Button>
             </div>
           )}
+          {session === undefined && me.data?.principal?.source === "authorize" && methods.data?.logoutUrl !== undefined && (
+            // Signed in by the host app's own session, which only the app ends.
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" asChild>
+                <a href={methods.data.logoutUrl}>
+                  <LogOut className="mr-2 h-3.5 w-3.5" />
+                  Sign out
+                </a>
+              </Button>
+            </div>
+          )}
           {signOutError && <p className="text-sm text-status-error">{signOutError}</p>}
         </section>
 
