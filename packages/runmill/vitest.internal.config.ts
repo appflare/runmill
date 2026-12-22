@@ -8,6 +8,11 @@ import { kCurrentWorker } from "miniflare";
  * `experimental` flag in the workerd this pool runs (it predates the
  * 2025-11-17 compatibility date that turns it on), and the default suite
  * should not run under experimental flags.
+ *
+ * `kCurrentWorker` comes from `miniflare`, a devDependency pinned to the
+ * version `@cloudflare/vitest-pool-workers` depends on (4.20250906.0 for
+ * 0.8.71): the pool matches the symbol by identity, so the two must be one
+ * package. Move the pin with the pool.
  */
 export default defineWorkersConfig({
   test: {

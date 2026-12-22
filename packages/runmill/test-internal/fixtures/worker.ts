@@ -19,7 +19,11 @@ export const parked = task({
   },
 });
 
-export const Runmill = createRunmill({ tasks: [greet, parked], auth: { internal: { role: "operator" } } });
+// `audit.ip` on, so the tests can see that an internal call records none.
+export const Runmill = createRunmill({
+  tasks: [greet, parked],
+  auth: { internal: { role: "operator" }, audit: { ip: true } },
+});
 
 const api = createRunmillHandler();
 

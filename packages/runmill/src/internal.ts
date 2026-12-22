@@ -16,6 +16,7 @@ import type { Principal } from "./auth";
 import { sdkConfig } from "./config";
 import { withRunmill } from "./context";
 import { createInternalHandler, type RunmillRequestContext } from "./handler";
+import { SECURITY_HEADERS } from "./security-headers";
 
 /** What a service binding to `RunmillInternal` sets in its `props`. */
 export interface RunmillInternalProps {
@@ -25,13 +26,14 @@ export interface RunmillInternalProps {
   role?: Role;
 }
 
-/** A caller's name: printable ASCII without spaces, at most 128 characters. */
-const CALLER = /^[\x21-\x7e]{1,128}$/;
+/** A caller's name: letters, digits, `.`, `_` and `-`, at most 64 characters. */
+const CALLER = /^[A-Za-z0-9._-]{1,64}$/;
 
 /**
  * The principal a call through `RunmillInternal` is, or the 403 that says
  * why there is none: the entrypoint is off (no `auth.internal`), or the
  * binding's `props` don't name a caller or name a role that isn't one.
+ * Only the props' own fields count, never ones inherited from a prototype.
  */
 export function internalPrincipal(props: unknown): Principal | Response {
   const setting = sdkConfig().auth?.internal;
@@ -41,24 +43,38 @@ export function internalPrincipal(props: unknown): Principal | Response {
         "to accept calls through service bindings and ctx.exports, at most at that role"
     );
   }
-  const p = (typeof props === "object" && props !== null ? props : {}) as Record<string, unknown>;
-  const caller = p.caller;
+  const p = typeof props === "object" && props !== null ? props : {};
+  const caller = Object.hasOwn(p, "caller") ? (p as { caller?: unknown }).caller : undefined;
   if (typeof caller !== "string" || !CALLER.test(caller)) {
     return refuse(
-      "a call through RunmillInternal needs props.caller, the calling Worker's name (printable ASCII, no spaces, " +
-        "at most 128 characters), set on the service binding or on ctx.exports.RunmillInternal({ props })"
+      "a call through RunmillInternal needs props.caller, the calling Worker's name (letters, digits, '.', '_' " +
+        "and '-', at most 64 characters), set on the service binding or on ctx.exports.RunmillInternal({ props })"
     );
   }
-  const asked = p.role;
+  const asked = Object.hasOwn(p, "role") ? (p as { role?: unknown }).role : undefined;
   if (asked !== undefined && !isRole(asked)) {
-    return refuse(`props.role must be "viewer", "operator" or "admin" (got ${JSON.stringify(asked)})`);
+    return refuse(`props.role must be "viewer", "operator" or "admin" (got ${describe(asked)})`);
   }
   // The binding asks, and the target caps.
   const role: Role = asked === undefined || roleMeets(asked, setting.role) ? setting.role : asked;
   return { id: `internal:${caller}`, name: caller, role, source: "internal" };
 }
 
-const refuse = (error: string) => Response.json({ error }, { status: 403 });
+/** A value for an error message, whatever it is: `JSON.stringify` throws on some and answers undefined for others. */
+function describe(value: unknown): string {
+  try {
+    const text = JSON.stringify(value);
+    if (text !== undefined) return text.length > 100 ? `${text.slice(0, 100)}…` : text;
+  } catch {
+    // A BigInt or a cycle: named by its type below.
+  }
+  return typeof value;
+}
+
+const refuse = (error: string) => answer({ error }, 403);
+
+/** A JSON answer with the headers every response under the mount carries. */
+const answer = (body: unknown, status: number) => Response.json(body, { status, headers: SECURITY_HEADERS });
 
 // Built on the first call, after `createRunmill` and the Worker's handler
 // have registered their settings, and again if the mount path changes.
@@ -79,7 +95,7 @@ export async function serveInternal(
   const res = await withRunmill(env, ctx as { waitUntil(p: Promise<unknown>): void } | undefined, () =>
     handle(req, env, ctx, principal)
   );
-  return res ?? Response.json({ error: `not found: RunmillInternal serves the API under ${basePath}` }, { status: 404 });
+  return res ?? answer({ error: `not found: RunmillInternal serves the API under ${basePath}` }, 404);
 }
 
 /**

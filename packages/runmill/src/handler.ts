@@ -779,9 +779,15 @@ function buildHandler(opts: HandlerOptions) {
       // every recheck; with Access gone, or misconfigured, they end.
       ...("access" in access ? { accessRole: access.access.roleOf } : {}),
     });
+    // The sign-in routes read a key, a cookie or an Access assertion from
+    // the request, and a call through RunmillInternal reads no credential:
+    // they are not served there, as the dashboard isn't.
+    if (internal !== undefined && matched !== undefined && "login" in matched.route.need) {
+      return json({ error: "not found" }, 404);
+    }
     const needsAuth = matched !== undefined && ("role" in matched.route.need || "any" in matched.route.need);
     const isLogin = matched?.route.id === "POST /api/auth/login" || matched?.route.id === "GET {mount}/auth/access";
-    const wantsCookie = isLogin || ((needsAuth || notices) && req.headers.has("Cookie"));
+    const wantsCookie = internal === undefined && (isLogin || ((needsAuth || notices) && req.headers.has("Cookie")));
     const publicMountUrl = wantsCookie ? mountPublicUrl(vars, url, basePath) : undefined;
     const cookie = publicMountUrl !== undefined ? await sessionCookie(url, publicMountUrl) : undefined;
     const cookieHeld = cookie === undefined ? [] : cookieValues(req, cookie.name);

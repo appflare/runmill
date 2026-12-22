@@ -348,6 +348,14 @@ export class RunmillClientError extends Error {
 }
 
 export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
+  // A key that is undefined at runtime (`apiKey: env.KEY!` with no such
+  // secret, or untyped JavaScript) would otherwise send every request with
+  // no Authorization header. Only a service binding's fetch goes without one.
+  if (opts.apiKey === undefined && opts.fetch === undefined) {
+    throw new TypeError(
+      "createClient needs an apiKey, or the fetch of a service binding to RunmillInternal: apiKey is undefined"
+    );
+  }
   const base = opts.url.replace(/\/+$/, "");
   const doFetch = opts.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
   const headers: Record<string, string> =

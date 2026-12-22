@@ -12,7 +12,7 @@ import { createClient, RunmillClientError } from "../src/client/index";
 import { configureSdk, sdkConfig } from "../src/config";
 import { createRunmill } from "../src/runmill";
 import { createRunmillHandler } from "../src/handler";
-import { serveInternal } from "../src/internal";
+import { internalPrincipal, serveInternal } from "../src/internal";
 import * as tasks from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -128,6 +128,29 @@ describe("the role", () => {
     expect(badRole.body.error).toMatch(/props\.role/);
   });
 
+  it("refuses a caller outside letters, digits, '.', '_' and '-', or longer than 64", async () => {
+    for (const caller of ["has space", "a/b", "ünï", "x".repeat(65), "", 7]) {
+      const res = await serveInternal(new Request(`${MOUNT}/api/auth/me`), env, undefined, { caller });
+      expect(res.status).toBe(403);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    }
+    expect(internalPrincipal({ caller: "billing-v2.eu_1" })).toMatchObject({ id: "internal:billing-v2.eu_1" });
+  });
+
+  it("reads only the props' own fields, and refuses an odd role with a 403", async () => {
+    const inherited = Object.create({ caller: "billing", role: "admin" }) as object;
+    expect((internalPrincipal(inherited) as Response).status).toBe(403);
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    for (const role of [10n, cyclic, Symbol("admin"), () => "admin", ["admin"]]) {
+      const res = internalPrincipal({ caller: "billing", role });
+      expect(res).toBeInstanceOf(Response);
+      expect((res as Response).status).toBe(403);
+      expect(((await (res as Response).json()) as { error: string }).error).toMatch(/props\.role/);
+    }
+  });
+
   it("is not raised, or replaced, by a credential the call carries", async () => {
     // The env key is an admin on the public mount; through the entrypoint it is not read.
     const withKey = await me(env.JOBS_VIEWER, { headers: { Authorization: `Bearer ${KEY}` } });
@@ -165,6 +188,27 @@ describe("the default export", () => {
       const res = await SELF.fetch(`https://jobs.example.com/admin/runmill/api/runs${query}`);
       expect(res.status).toBe(401);
     }
+  });
+});
+
+describe("the sign-in routes", () => {
+  it("are not served through the entrypoint, which reads no credential from the request", async () => {
+    for (const [method, path, init] of [
+      ["POST", "/api/auth/login", { body: JSON.stringify({ key: KEY }) }],
+      ["GET", "/auth/access", { headers: { "Cf-Access-Jwt-Assertion": "a.b.c" } }],
+      ["POST", "/auth/access/cli", { body: "{}" }],
+    ] as const) {
+      const res = await env.JOBS_ADMIN.fetch(`${MOUNT}${path}`, { method, ...init });
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get("Set-Cookie"), path).toBeNull();
+    }
+    // The public mount still serves them: a key login there signs in.
+    const login = await SELF.fetch("https://jobs.example.com/admin/runmill/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://jobs.example.com" },
+      body: JSON.stringify({ key: KEY }),
+    });
+    expect(login.status).not.toBe(404);
   });
 });
 
@@ -235,5 +279,34 @@ describe("the audit actor", () => {
     expect(total("internal:search")).toBe(1);
     expect(after.filter((e) => e.actor.id === "internal:billing").length).toBeLessThanOrEqual(2);
     expect(Object.keys(counts).sort()).toEqual(["internal:billing", "internal:search"]);
+  });
+
+  it("records no IP address or ray from a call's headers, which the calling Worker set, and still folds", async () => {
+    const scope = `tag:p6-ip-${crypto.randomUUID().slice(0, 8)}`;
+    const target = `?target=${encodeURIComponent(`token:${scope}`)}`;
+    for (let i = 0; i < 4; i++) {
+      const res = await env.JOBS_OPERATOR.fetch(`${MOUNT}/api/tokens`, {
+        method: "POST",
+        headers: { "CF-Connecting-IP": `203.0.113.${i}`, "cf-ray": `ray-${i}` },
+        body: JSON.stringify({ scope, expiresIn: "2h" }),
+      });
+      expect(res.status).toBe(200);
+    }
+    const entries = await log(target);
+    expect(entries.reduce((n, e) => n + (e.count ?? 1), 0)).toBe(4);
+    expect(entries.length).toBeLessThanOrEqual(2); // two only across an hour boundary
+    for (const e of entries) {
+      expect(e.ip).toBeUndefined();
+      expect(e.ray).toBeUndefined();
+    }
+    // The public mount, behind Cloudflare's edge, records both.
+    const res = await asAdmin("/api/tokens", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.7", "cf-ray": "ray-edge" },
+      body: JSON.stringify({ scope, expiresIn: "2h" }),
+    });
+    expect(res.status).toBe(200);
+    const edge = (await log(target)).find((e) => e.actor.id === "env-key");
+    expect(edge).toMatchObject({ ip: "198.51.100.7", ray: "ray-edge" });
   });
 });
