@@ -344,7 +344,15 @@ async function loginWithBearer(
   if (wants.has("cli")) {
     await add("cli", { kind: "cli", expiresAt: now + ctx.lifetimes.cliAbsolute, idleMs: ctx.lifetimes.cliIdle, ...ua });
   }
-  const ids = await ctx.sessions.create(rows, wants.has("cookie") ? await replacedSession(ctx) : undefined);
+  const created = await ctx.sessions.create(rows, {
+    end: wants.has("cookie") ? await replacedSession(ctx) : undefined,
+    parent: fromCli?.hash,
+    keyHash: bearer.startsWith(KEY_PREFIX) ? await hashSecret(bearer) : undefined,
+  });
+  // The key, the CLI session or the bootstrap ended a moment ago, though this
+  // isolate's cache still held it: nothing was created.
+  if ("refused" in created) return created.refused === "closed" ? cloudflareClosed() : json({ error: "unauthorized" }, 401);
+  const { ids } = created;
   const idOf = (kind: AuthRowInput["kind"]) => ids[rows.findIndex((r) => r.kind === kind)]!;
   const expiryOf = (kind: AuthRowInput["kind"]) => rows.find((r) => r.kind === kind)!.expiresAt;
   const response: Record<string, unknown> = {
@@ -456,6 +464,8 @@ async function loginWithCloudflare(ctx: AuthRouteContext, proof: unknown, wants:
   if (aud !== ctx.publicMountUrl && aud !== ctx.ownMountUrl) {
     return json({ error: "the sign-in entry names another mount than this one" }, 401);
   }
+  // The link opens the mount the CLI named, which it checks before opening.
+  const mount = aud;
   const now = sessionNow();
   if (entry.exp <= now) return json({ error: "the sign-in entry has expired; run runmill login again" }, 401);
   if (entry.exp > now + ENTRY_MAX_AHEAD_MS) {
@@ -509,7 +519,7 @@ async function loginWithCloudflare(ctx: AuthRouteContext, proof: unknown, wants:
   const response: Record<string, unknown> = { principal: principalView({ ...principal, source: "cli-session" }) };
   rows.forEach((row, i) => {
     if (row.kind === "link") {
-      response.link = `${ctx.publicMountUrl}/login#${secrets.link}`;
+      response.link = `${mount}/login#${secrets.link}`;
       response.linkExpiresAt = row.expiresAt;
     } else {
       response.cli = { token: secrets.cli, id: result.ids[i], expiresAt: row.expiresAt };

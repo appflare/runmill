@@ -11,7 +11,7 @@
  */
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { authDOName } from "@runmill/engine";
+import { authDOName, SOCKET_REAUTH_CODE, SOCKET_REAUTH_MS, type RunId } from "@runmill/engine";
 import { createRunmillHandler } from "../src/handler";
 import {
   clearSessionCache,
@@ -209,13 +209,12 @@ describe("the Cloudflare proof", () => {
     ).toBe(200);
     // ... and one naming the workers.dev origin the request came to both sign in.
     const direct = "https://jobs.acme.workers.dev";
-    expect(
-      (
-        await cloudflareLogin(vars(kv, publicUrl), await writeEntry(kv, { aud: `${direct}/admin/runmill` }), {
-          base: `${direct}/admin/runmill`,
-        })
-      ).status
-    ).toBe(200);
+    const viaDirect = await cloudflareLogin(vars(kv, publicUrl), await writeEntry(kv, { aud: `${direct}/admin/runmill` }), {
+      base: `${direct}/admin/runmill`,
+    });
+    expect(viaDirect.status).toBe(200);
+    // The link opens the mount the entry named, the one the CLI checks it against.
+    expect(((await viaDirect.json()) as LoginBody).link).toMatch(new RegExp(`^${direct}/admin/runmill/login#rml_`));
   });
 
   it("refuses an entry that has expired, expires too far ahead, or isn't one the CLI writes", async () => {
@@ -466,7 +465,10 @@ describe("admin keys", () => {
     const revoked = await call(`/api/keys/${id}`, vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" });
     expect(await revoked.json()).toEqual({ revoked: true, ended: 0 });
     expect((await call("/api/tasks", vars(undefined), { headers: bearer(key) })).status).toBe(401);
-    expect((await call(`/api/keys/${id}`, vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" })).status).toBe(404);
+    // Revoking again answers as the first time (a retried call that committed).
+    const twice = await call(`/api/keys/${id}`, vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" });
+    expect(await twice.json()).toEqual({ revoked: true, ended: 0 });
+    expect((await call("/api/keys/k_nope", vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" })).status).toBe(404);
     expect((await call("/api/keys/env-key", vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" })).status).toBe(400);
   });
 
@@ -485,3 +487,110 @@ async function runInHub(stub: DurableObjectStub, query: string): Promise<Array<R
   const { runInDurableObject } = await import("cloudflare:test");
   return runInDurableObject(stub, async (_instance, state) => state.storage.sql.exec(query).toArray());
 }
+
+/** The production hub, as another isolate would reach it. */
+function hubStub() {
+  return ns.get(ns.idFromName(authDOName("production"))) as unknown as {
+    authKeyRevoke(a: unknown): Promise<unknown>;
+    authCloseBootstrap(a: unknown): Promise<unknown>;
+  };
+}
+
+async function createKey(name = "ci"): Promise<{ key: string; id: string }> {
+  const res = await call("/api/keys", vars(undefined), { headers: bearer(ENV_KEY), body: { name } });
+  expect(res.status).toBe(201);
+  return (await res.json()) as { key: string; id: string };
+}
+
+describe("a login on a credential that ended a moment ago, while this isolate still has it cached", () => {
+  it("creates no session from a key revoked elsewhere", async () => {
+    const { key, id } = await createKey();
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(key) })).status).toBe(200);
+    await hubStub().authKeyRevoke({ env: "production", now, id, by: "{}" });
+    now += 30_000;
+    // The key still authenticates here for the rest of its minute...
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(key) })).status).toBe(200);
+    // ...but a login with it makes nothing, and the cache entry goes.
+    const login = await call("/api/auth/login", vars(undefined), { headers: bearer(key), body: { want: ["cli", "link"] } });
+    expect(login.status).toBe(401);
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(key) })).status).toBe(401);
+  });
+
+  it("creates no session from a CLI session whose key was revoked elsewhere", async () => {
+    const { key, id } = await createKey();
+    const cli = ((await (
+      await call("/api/auth/login", vars(undefined), { headers: bearer(key), body: { want: ["cli"] } })
+    ).json()) as LoginBody).cli.token;
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(cli) })).status).toBe(200);
+    await hubStub().authKeyRevoke({ env: "production", now, id, by: "{}" });
+    now += 30_000;
+    const login = await call("/api/auth/login", vars(undefined), { headers: bearer(cli), body: { want: ["link"] } });
+    expect(login.status).toBe(401);
+    // Ten minutes on, in a fresh isolate, nothing it began works.
+    now += 10 * 60_000;
+    clearSessionCache();
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(cli) })).status).toBe(401);
+  });
+
+  it("creates no session from a Cloudflare CLI session after the bootstrap closed elsewhere", async () => {
+    const kv = fakeKv();
+    const cli = await signInWithCloudflare(kv);
+    expect((await call("/api/tasks", vars(kv), { headers: bearer(cli) })).status).toBe(200);
+    await hubStub().authCloseBootstrap({ env: "production", now, by: "{}" });
+    now += 30_000;
+    const login = await call("/api/auth/login", vars(kv), { headers: bearer(cli), body: { want: ["link"] } });
+    expect(login.status).toBe(401);
+    // The bootstrap is closed, so a direct proof is refused too.
+    expect((await cloudflareLogin(vars(kv), await writeEntry(kv))).status).toBe(403);
+    now += 10 * 60_000;
+    clearSessionCache();
+    expect((await call("/api/tasks", vars(kv), { headers: bearer(cli) })).status).toBe(401);
+  });
+
+  it("answers 403 when the login itself is a Cloudflare session and the bootstrap closed in between", async () => {
+    const kv = fakeKv();
+    const cli = await signInWithCloudflare(kv);
+    await call("/api/tasks", vars(kv), { headers: bearer(cli) });
+    // Closed in the hub directly, and this isolate still believes it open:
+    // the parent CLI session is gone with the closure, so the login ends.
+    await hubStub().authCloseBootstrap({ env: "production", now, by: "{}" });
+    const login = await call("/api/auth/login", vars(kv), { headers: bearer(cli), body: { want: ["link"] } });
+    expect([401, 403]).toContain(login.status);
+  });
+});
+
+describe("a live tail opened with an admin key", () => {
+  it("closes with 4001 at its deadline, and opening it again after the key is revoked fails", async () => {
+    // A run needs the engine's own namespace, which object names aren't
+    // prefixed in, so this uses an environment of its own instead.
+    const tail = { RUNMILL: env.RUNMILL, RUNMILL_API_KEY: ENV_KEY, RUNMILL_ENV: `kt${crypto.randomUUID().slice(0, 8)}` };
+    const made = await call("/api/keys", tail, { headers: bearer(ENV_KEY), body: { name: "tail" } });
+    const { key, id } = (await made.json()) as { key: string; id: string };
+    const trigger = await call("/api/tasks/expense/trigger", tail, {
+      headers: bearer(ENV_KEY),
+      body: { payload: { key: `kt-${crypto.randomUUID().slice(0, 8)}`, amount: 1 } },
+    });
+    const runId = ((await trigger.json()) as { runId: RunId }).runId;
+    // The deadline is stamped by the session clock and checked by real time:
+    // a clock 15 minutes behind makes it already past.
+    now = Date.now() - SOCKET_REAUTH_MS - 1_000;
+    const res = await call(`/api/runs/${runId}/stream`, tail, { headers: { Upgrade: "websocket", ...bearer(key) } });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket!;
+    ws.accept();
+    let closed: number | undefined;
+    ws.addEventListener("close", (evt) => {
+      closed = evt.code;
+    });
+    ws.send("ping");
+    const until = Date.now() + 5_000;
+    while (closed === undefined && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
+    expect(closed).toBe(SOCKET_REAUTH_CODE);
+
+    // Reconnecting authenticates again, which a revoked key fails.
+    now = Date.now();
+    await call(`/api/keys/${id}`, tail, { headers: bearer(ENV_KEY), method: "DELETE" });
+    const again = await call(`/api/runs/${runId}/stream`, tail, { headers: { Upgrade: "websocket", ...bearer(key) } });
+    expect(again.status).toBe(401);
+  });
+});

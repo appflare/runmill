@@ -422,7 +422,9 @@ export function clearSessionCache(): void {
 
 /** The hub the environment's sessions live in, as the handler calls it. */
 interface AuthHubStub {
-  authCreate(args: { env: string; now: number; rows: AuthRowInput[]; end?: string }): Promise<{ ids: string[] }>;
+  authCreate(args: { env: string; now: number; rows: AuthRowInput[]; end?: string; parent?: string }): Promise<
+    { ids: string[] } | { refused: "revoked" | "closed" | "ended" }
+  >;
   authExchange(args: {
     env: string;
     now: number;
@@ -559,6 +561,11 @@ export class SessionStore {
    * - a Cloudflare session needs its row, which closing the bootstrap
    *   deletes, and a deployment that still offers Cloudflare login. An
    *   isolate that knows the bootstrap closed refuses one at once.
+   *
+   * The rows are the source of truth, not this isolate's caches: the hub
+   * refuses at lookup, exchange and create a row whose key is revoked or
+   * whose bootstrap is closed, so a cache that hasn't heard yet bounds how
+   * long an existing session is accepted (a minute), never what is made.
    */
   async #basisHolds(basis: SessionBasis): Promise<boolean> {
     switch (basis?.kind) {
@@ -585,11 +592,28 @@ export class SessionStore {
     return bases;
   }
 
-  /** Create the outputs of one login in one call, ending the session `end` names. */
-  async create(rows: AuthRowInput[], end?: string): Promise<string[]> {
+  /**
+   * Create the outputs of one login in one call, ending the session `end`
+   * names. The hub checks in the same write that what the login stood on
+   * still holds: the key (`keyHash`, the hash of the key presented), the
+   * bootstrap, and `parent`, the hash of the CLI session that authorized it.
+   * A refusal also evicts this isolate's stale answer, so the next request
+   * asks the hub.
+   */
+  async create(
+    rows: AuthRowInput[],
+    opts: { end?: string; parent?: string; keyHash?: string } = {}
+  ): Promise<{ ids: string[] } | { refused: "revoked" | "closed" | "ended" }> {
+    const { end, parent } = opts;
+    const result = await this.#call((hub) => hub.authCreate({ env: this.#env, now: clock(), rows, end, parent }));
+    if ("refused" in result) {
+      if (result.refused === "closed") this.#markClosed();
+      if (opts.keyHash !== undefined) knownKeys.delete(`${this.#env}\0${opts.keyHash}`);
+      if (parent !== undefined) this.forget([parent]);
+      return result;
+    }
     if (end !== undefined) this.forget([end]);
-    const { ids } = await this.#call((hub) => hub.authCreate({ env: this.#env, now: clock(), rows, end }));
-    return ids;
+    return result;
   }
 
   /**

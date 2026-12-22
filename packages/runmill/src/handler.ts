@@ -614,14 +614,17 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     /**
      * When a live tail must authenticate again: for a session, the earlier of
      * its expiry and 15 minutes from now, so a logout or an expired session
-     * reaches an open socket by then. A token's socket, and one opened with
-     * the env key or in open mode, has none: neither can be revoked without a
+     * reaches an open socket by then; for an admin key, 15 minutes from now,
+     * so a revoked key does too. A token's socket, and one opened with the
+     * env key or in open mode, has none: neither can be revoked without a
      * deploy, which closes every socket anyway.
      */
     const socketDeadline = (): Record<string, string> => {
-      const session = auth === undefined || auth.refused ? undefined : auth.session;
-      if (session === undefined) return {};
-      return { [HEADERS.until]: String(Math.min(session.expiresAt, sessionNow() + SOCKET_REAUTH_MS)) };
+      if (auth === undefined || auth.refused) return {};
+      const reauth = sessionNow() + SOCKET_REAUTH_MS;
+      if (auth.session !== undefined) return { [HEADERS.until]: String(Math.min(auth.session.expiresAt, reauth)) };
+      if (auth.principal?.source === "key") return { [HEADERS.until]: String(reauth) };
+      return {};
     };
 
     // POST /api/tokens mints a scoped JWT for a browser. WebSocket clients
