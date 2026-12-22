@@ -12,7 +12,11 @@ import {
   closeCloudflareSignIn,
   closingWarning,
   createAdminKey,
+  createKey,
+  describeApps,
+  expireKey,
   lastKeyWarning,
+  parseAppsInput,
   revokeAdminKey,
   showCloudflareBanner,
   type KeyDeps,
@@ -221,5 +225,66 @@ describe("review round 1: Settings", () => {
     expect(result).toMatchObject({ ok: true, signedIn: true });
     expect(signIns).toBe(1);
     expect((await p.me()).principal).toMatchObject({ login: "key" });
+  });
+});
+
+describe("Settings → API keys, with roles, apps and expiry", () => {
+  it("creates a key below admin, which closes nothing and signs no Cloudflare page in again", async () => {
+    const p = await cloudflarePage();
+    const me = await p.me();
+    const result = await createKey(
+      { ...p.deps, signIn: async () => ({ ok: false, error: "not called" }) },
+      { name: "billing-app", role: "operator", apps: parseAppsInput(" billing, reports ,billing"), expiresIn: "30d" },
+      me
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      signedIn: false,
+      key: { role: "operator", apps: ["billing", "reports"], expired: false, closedCloudflareLogin: false },
+    });
+    // The page's Cloudflare session goes on, and sign-in stays open.
+    expect((await p.me()).principal).toMatchObject({ login: "cloudflare" });
+    expect(await (await p.send("/api/auth/methods")).json()).toMatchObject({ cloudflareLogin: "open" });
+  });
+
+  it("refuses apps on an admin or a viewer key without a request", async () => {
+    const p = page();
+    let requests = 0;
+    const counted: KeyDeps = { ...p.deps, request: (path, init) => (requests++, p.deps.request(path, init)) };
+    expect(await createKey(counted, { name: "x", role: "admin", apps: ["a"] }, undefined)).toMatchObject({ ok: false });
+    expect(await createKey(counted, { name: "x", role: "viewer", apps: "*" }, undefined)).toMatchObject({ ok: false });
+    expect(requests).toBe(0);
+  });
+
+  it("expires a key in a day, for a rotation, and says what each key may act as", async () => {
+    const p = page();
+    expect((await p.deps.signIn(ENV_KEY)).ok).toBe(true);
+    const made = await createKey(p.deps, { name: "old", role: "operator", apps: "*" }, await p.me());
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    const expired = await expireKey(p.deps, made.key.id, "24h");
+    expect(expired.ok).toBe(true);
+    if (!expired.ok) return;
+    expect(expired.key.expiresAt).toBeGreaterThan(Date.now() + 23 * 3_600_000);
+    expect(await expireKey(p.deps, "k_none", "24h")).toMatchObject({ ok: false });
+    expect(describeApps({ role: "admin" })).toBe("every app");
+    expect(describeApps({ role: "operator", apps: "*" })).toBe("every app");
+    expect(describeApps({ role: "operator", apps: ["a", "b"] })).toBe("a, b");
+    expect(describeApps({ role: "viewer" })).toBe("none");
+    expect(parseAppsInput("  ")).toBeUndefined();
+    expect(parseAppsInput("*")).toBe("*");
+  });
+
+  it("warns about the last admin key only, not a key below admin or an expired one", () => {
+    const closed: MethodsState = { cloudflareLogin: "closed" };
+    const keys = [
+      { id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false },
+      { id: "k_admin", name: "a", role: "admin", revocable: true },
+      { id: "k_old", name: "b", role: "admin", expired: true, revocable: true },
+      { id: "k_op", name: "c", role: "operator", revocable: true },
+    ];
+    expect(lastKeyWarning(keys, "k_admin", closed)).toBeDefined();
+    expect(lastKeyWarning(keys, "k_op", closed)).toBeUndefined();
+    expect(lastKeyWarning(keys, "k_old", closed)).toBeUndefined();
   });
 });

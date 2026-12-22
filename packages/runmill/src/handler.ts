@@ -49,6 +49,8 @@ import {
   redactIndexRow,
   redactPreflightReport,
   redactQueueInfo,
+  redactAppRecord,
+  redactRunnerInstance,
   redactQueuesMetrics,
   redactRunsMetrics,
   redactWaitpointRow,
@@ -85,7 +87,9 @@ import {
   type MemoEntry,
 } from "@runmill/engine";
 import {
+  AppRegistrationError,
   appTaskHandle,
+  checkAppUrl,
   listApps,
   listRunners,
   noticeApp,
@@ -100,6 +104,7 @@ import { isLoopbackHost, keylessAccess, missingNamespaceMessage, resolveEnvInfo,
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
+  envKeyOff,
   mintPublicToken,
   parseScopeString,
   signingSecret,
@@ -109,6 +114,7 @@ import {
 import {
   authenticate,
   authorizeRoute,
+  holdsApp,
   isAmbientPrincipal,
   matchRoute,
   mountPublicUrl,
@@ -119,7 +125,7 @@ import {
   type Principal,
   type RouteId,
 } from "./auth";
-import { currentDataRole, roleSeesData } from "./data-roles";
+import { appOfTask, currentDataRole, roleSeesData } from "./data-roles";
 import {
   actor,
   authLogin,
@@ -133,6 +139,7 @@ import {
   listSessions,
   loginKvOf,
   revokeKey,
+  updateKey,
   type AuthRouteContext,
 } from "./auth-routes";
 import {
@@ -188,9 +195,10 @@ export interface HandlerOptions {
    * `authorize`, `loginUrl` and `logoutUrl`, sessions and cross-site origins.
    * `dataRole` is not one of them: each run is stamped inside the engine,
    * which reads `createRunmill`'s, so a handler's own would change nothing it
-   * stamps. Passing one throws.
+   * stamps. Nor is `envKey`, since the engine signs passes too. Passing
+   * either throws.
    */
-  auth?: Omit<AuthOptions, "dataRole">;
+  auth?: Omit<AuthOptions, "dataRole" | "envKey">;
 }
 
 /**
@@ -248,6 +256,19 @@ const json = (body: unknown, status = 200): Response =>
  */
 const forbidden = (role: Role, need: Role, why?: "dataRole"): Response =>
   json({ error: "forbidden", role, need, ...(why === undefined ? {} : { why }) }, 403);
+
+/** A 403 for a principal without the grant of `app`, which an admin, or a key granted it, holds. */
+const forbiddenApp = (role: Role, app: string): Response =>
+  json(
+    {
+      error: "forbidden",
+      role,
+      app,
+      why: "app",
+      hint: `this needs an admin, or a key of at least operator granted the app "${app}"`,
+    },
+    403
+  );
 
 /**
  * A 400 for a public token lifetime past the cap below admin, or one that
@@ -525,6 +546,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         "which the engine reads; set it there, or on each task"
     );
   }
+  if (opts.auth !== undefined && "envKey" in opts.auth) {
+    throw new EngineError(
+      "createRunmillHandler({ auth: { envKey } }) is not supported: the engine signs passes too, so set it once, " +
+        "with createRunmill({ auth: { envKey } })"
+    );
+  }
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
   // Waitpoint URL builders use the registered mount path. A handler that
   // names none keeps the one another handler (or the default) registered.
@@ -548,7 +575,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (!ns) return json({ error: missingNamespaceMessage() }, 500);
 
     const rawKey = vars.RUNMILL_API_KEY;
-    const apiKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : undefined;
+    const configuredKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : undefined;
+    // With `auth.envKey: false`, RUNMILL_API_KEY authenticates nothing and
+    // signs nothing. It still counts as configured below, so turning it off
+    // never turns keyless open mode on.
+    const keyOff = envKeyOff();
+    const apiKey = keyOff ? undefined : configuredKey;
     authOptions ??= resolveAuthOptions(opts.auth);
     // The host app's own sign-in: one the mount passes for this request (the
     // Effect mount's `Authorizer`), else the configured one. Either is a way
@@ -562,7 +594,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
     const keyless =
-      apiKey === undefined && loginKv === undefined && authorizeFn === undefined
+      configuredKey === undefined && !keyOff && loginKv === undefined && authorizeFn === undefined
         ? keylessAccess(vars, envInfo, url)
         : "locked";
     const openMode = keyless === "open";
@@ -570,11 +602,28 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     const rest = url.pathname.slice(basePath.length);
 
+    // `auth.envKey: false` needs a signing secret of its own: otherwise the
+    // env key, no longer a credential, would still be what signs public
+    // tokens and passes (design §3.5). Refused like the production lock.
+    if (keyOff && rest.startsWith("/api")) {
+      const signing = vars.RUNMILL_SIGNING_KEY;
+      if (typeof signing !== "string" || signing.length === 0 || signing === configuredKey) {
+        return json(
+          {
+            error:
+              "auth.envKey is false, so RUNMILL_API_KEY no longer signs anything: set RUNMILL_SIGNING_KEY " +
+              "to a secret of its own, different from RUNMILL_API_KEY, for public tokens, completion URLs and the app protocol.",
+          },
+          500
+        );
+      }
+    }
+
     // Explain a production configuration with no usable credentials. If a
     // signing key exists, scoped JWT routes still work and admin routes return
     // 401 below.
     if (
-      apiKey === undefined &&
+      configuredKey === undefined &&
       loginKv === undefined &&
       authorizeFn === undefined &&
       envInfo.isProduction &&
@@ -633,9 +682,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const matched = matchRoute(req.method, rest);
     // An app names itself on every call, and the registry follows it: a
     // deployment the engine has not seen has its manifest fetched before the
-    // call is answered. Only an admin may do this, on any `/api` call but a
-    // token mint, the pass routes included; a refused credential only means
-    // the app isn't noticed.
+    // call is answered. Only a caller granted the app it names may do this
+    // (an admin, or a key granted it), on any `/api` call but a token mint,
+    // the pass routes included; a refused credential only means the app
+    // isn't noticed.
     const identity: AppIdentity = {
       app: req.headers.get(HEADERS.app) ?? undefined,
       appUrl: req.headers.get(HEADERS.appUrl) ?? undefined,
@@ -699,7 +749,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         throw err;
       }
     }
-    if (isAdmin && notices) {
+    // A URL with no app beside it would let what the URL answers name the
+    // app: refused, so a manifest can only register the app the caller named
+    // and was granted.
+    if (notices && principal !== undefined && !identity.app) {
+      return json({ error: `${HEADERS.appUrl} needs ${HEADERS.app} beside it, naming the app it serves` }, 400);
+    }
+    const noticed = notices && identity.app !== undefined && holdsApp(principal, identity.app);
+    if (noticed) {
       try {
         await noticeApp(vars, identity);
       } catch (err) {
@@ -744,15 +801,18 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (routeId === "POST /api/auth/cloudflare/close") return closeCloudflareLogin(authContext(), principal!);
     if (routeId === "GET /api/keys") return listKeys(authContext());
     if (routeId === "POST /api/keys") return createKey(authContext(), principal!);
+    if (routeId === "PATCH /api/keys/:id") return updateKey(authContext(), decodeURIComponent(m[1]!));
     if (routeId === "DELETE /api/keys/:id") return revokeKey(authContext(), principal!, decodeURIComponent(m[1]!));
 
     /**
-     * When a live tail must authenticate again: for a session, the earlier of
-     * its expiry and 15 minutes from now, so a logout or an expired session
-     * reaches an open socket by then; for an admin key, 15 minutes from now,
-     * so a revoked key does too. A token's socket, and one opened with the
-     * env key or in open mode, has none: neither can be revoked without a
-     * deploy, which closes every socket anyway.
+     * When a live tail, or a runner's control socket, must authenticate
+     * again: for a session, the earlier of its expiry and 15 minutes from
+     * now, so a logout or an expired session reaches an open socket by then;
+     * for a key, 15 minutes from now, so a revoked or expired key does too.
+     * A token's live tail, and a socket opened with the env key or in open
+     * mode, has none: neither can be revoked without a deploy, which closes
+     * every socket anyway. (A runner's token has its expiry: see
+     * `GET /api/connect`.)
      */
     const socketDeadline = (): Record<string, string> => {
       if (auth === undefined || auth.refused) return {};
@@ -769,10 +829,18 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Whether this request may see run data of `taskId` stamped `stamp`: an
     // admin always, a grant for the resource it names (the route checked
     // which), and a lower principal at the run's effective `dataRole`.
+    // A principal granted the app that serves the task reads its runs
+    // whole: an app reads its own runs' outputs.
     const seesData = async (taskId: string | undefined, stamp?: Role): Promise<boolean> => {
       if (isAdmin) return true;
       if (principal === undefined) return grant !== undefined;
-      return roleSeesData(vars, envInfo.name, principal.role, taskId, stamp);
+      if (await roleSeesData(vars, envInfo.name, principal.role, taskId, stamp)) return true;
+      return taskId !== undefined && principal.apps !== undefined && (await grantedTask(taskId));
+    };
+    // Whether the principal holds the grant of the app that serves `taskId`.
+    const grantedTask = async (taskId: string): Promise<boolean> => {
+      const app = await appOfTask(vars, envInfo.name, taskId);
+      return app !== undefined && holdsApp(principal, app);
     };
 
     // Below admin, shapes that carry no run data still go through their
@@ -784,24 +852,26 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     // Why a principal below admin may not mint `scope`, or nothing when it
     // may. `run:` and `trigger:` read run data whole, so they need the
-    // effective `dataRole`; a run with no object yet, or a task nobody
-    // serves, is a 404. `runner:<app>` needs that app's grant, which only an
-    // admin holds so far. `tag:` and `waitpoint:` need only the route's
-    // `operator`.
+    // effective `dataRole`, which the grant of the task's app meets too; a
+    // run with no object yet, or a task nobody serves, is a 404.
+    // `runner:<app>` needs that app's grant. `tag:` and `waitpoint:` need
+    // only the route's `operator`.
     const mintRefusal = async (scope: PublicScope, who: Principal): Promise<Response | undefined> => {
-      if ("runner" in scope) return forbidden(who.role, "admin");
+      if ("runner" in scope) return holdsApp(who, scope.runner) ? undefined : forbiddenApp(who.role, scope.runner);
       if ("run" in scope) {
         if (!isRunId(scope.run)) return json({ error: "run not found" }, 404);
         const stub = ns.get(ns.idFromName(runDOName(envInfo.name, scope.run))) as unknown as RunStub;
         const header = await stub.runHeader();
         if (header === undefined) return json({ error: "run not found" }, 404);
         const need = effectiveDataRole(header.dataRole, await currentDataRole(vars, envInfo.name, header.taskId));
-        return roleMeets(who.role, need) ? undefined : forbidden(who.role, need, "dataRole");
+        if (roleMeets(who.role, need) || (await grantedTask(header.taskId))) return undefined;
+        return forbidden(who.role, need, "dataRole");
       }
       if ("trigger" in scope) {
         const need = await currentDataRole(vars, envInfo.name, scope.trigger);
         if (need === undefined) return json({ error: `unknown task "${scope.trigger}"` }, 404);
-        return roleMeets(who.role, need) ? undefined : forbidden(who.role, need, "dataRole");
+        if (roleMeets(who.role, need) || (await grantedTask(scope.trigger))) return undefined;
+        return forbidden(who.role, need, "dataRole");
       }
       return undefined;
     };
@@ -868,7 +938,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     // A task the Worker registers, or one an app serves.
     const findTask = async (taskId: string) =>
-      getRegisteredTask(taskId) ?? (await appTaskHandle(vars, taskId, isAdmin ? identity : {}));
+      getRegisteredTask(taskId) ?? (await appTaskHandle(vars, taskId, noticed ? identity : {}));
 
     // POST /api/tasks/:id/trigger
     if (routeId === "POST /api/tasks/:id/trigger") {
@@ -887,13 +957,16 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         queue?: string;
         publicTokenExpiresIn?: string;
         force?: boolean;
-        /** Parentage, sent by a task body running in an app. Admin only. */
+        /**
+         * Parentage, sent by a task body running in an app: an admin's, or
+         * a key's granted the app that serves the parent run's task.
+         */
         parentRunId?: string;
         rootRunId?: string;
         /**
          * The call's key inside `parentRunId`, which the child's run id is
          * derived from, so an app pass that triggers again after a lost reply
-         * reaches the same run. Admin only, and only with `parentRunId`.
+         * reaches the same run. Only with `parentRunId`.
          */
         childKey?: string;
       };
@@ -933,7 +1006,31 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
       const payload =
         body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
-      const parentRunId = isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined;
+      // Parentage attaches the new run to another, so below admin it needs
+      // the grant of the app that serves the parent run's task: one app's key
+      // can't attach runs to another app's (design §5.4). A grant (a public
+      // token) never passes parentage, as before.
+      const parents = principal !== undefined && isRunId(body.parentRunId ?? "");
+      if (parents && !isAdmin) {
+        const stub = ns.get(ns.idFromName(runDOName(envInfo.name, body.parentRunId as RunId))) as unknown as RunStub;
+        const header = await stub.runHeader();
+        const parentApp = header === undefined ? undefined : await appOfTask(vars, envInfo.name, header.taskId);
+        if (parentApp === undefined || !holdsApp(principal, parentApp)) {
+          return json(
+            {
+              error: "forbidden",
+              role: principal!.role,
+              why: "app",
+              hint:
+                parentApp === undefined
+                  ? "parentRunId names a run no app of this key's serves; only an admin attaches runs to it"
+                  : `parentRunId names a run of app "${parentApp}", which this key isn't granted`,
+            },
+            403
+          );
+        }
+      }
+      const parentRunId = parents ? body.parentRunId : undefined;
       const childKey =
         parentRunId !== undefined &&
         typeof body.childKey === "string" &&
@@ -942,7 +1039,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           ? body.childKey
           : undefined;
       try {
-        const rootRunId = isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined;
+        const rootRunId = parentRunId !== undefined && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined;
         const child =
           parentRunId !== undefined && childKey !== undefined
             ? { parentRunId, rootRunId, key: childKey }
@@ -1665,18 +1762,30 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json({ error: "request body is not valid JSON" }, 400);
       }
       const manifest = body.manifest;
-      if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.tasks) || !manifest.app || !manifest.url) {
+      if (
+        !manifest ||
+        manifest.version !== 1 ||
+        !Array.isArray(manifest.tasks) ||
+        typeof manifest.app !== "string" ||
+        manifest.app === "" ||
+        typeof manifest.url !== "string" ||
+        manifest.url === ""
+      ) {
         return json({ error: "body must carry a version 1 app manifest with an app name, url, and tasks" }, 400);
       }
+      // An admin registers any app; anyone else only an app their key is
+      // granted (design §5.4).
+      if (!holdsApp(principal, manifest.app)) return forbiddenApp(principal!.role, manifest.app);
       try {
         const result = await registerApp(vars, manifest, body.bypassSecret);
         return json({ registered: true, changed: result.changed, app: manifest.app, tasks: manifest.tasks.length });
       } catch (err) {
+        if (err instanceof AppRegistrationError) return json({ error: err.message }, 400);
         return json({ error: err instanceof Error ? err.message : String(err) }, 409);
       }
     }
     if (routeId === "GET /api/apps") {
-      return json({ apps: await listApps(vars) });
+      return json({ apps: shapedRows(await listApps(vars), redactAppRecord) });
     }
     if (routeId === "DELETE /api/apps/:name") {
       const removed = await removeApp(vars, decodeURIComponent(m[1]!));
@@ -1688,17 +1797,30 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // socket straight to the run object, opened with the pass's own ticket.
     if (routeId === "GET /api/connect") {
       const app = url.searchParams.get("app") ?? "";
+      if (app === "") return json({ error: "name the app this runner serves: ?app=<app>" }, 400);
       // A runner is a process with a key or a runner token, never a browser
       // tab: a script on the host's page must not register one and receive
       // the passes it would be handed.
       if (isAmbientPrincipal(principal)) {
         return json({ error: "a runner connects with an API key or a runner token, not a browser session" }, 403);
       }
+      // The route passed a `runner:<app>` grant, or a principal: one that
+      // must hold the app's grant.
+      if (principal !== undefined && !holdsApp(principal, app)) return forbiddenApp(principal.role, app);
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected a websocket upgrade" }, 426);
       }
+      // The pool binds the socket to the app authorized here, and closes it
+      // with 4001 when the credential behind it expires: a grant at its
+      // `exp`, a principal at its 15-minute deadline. The runner reconnects,
+      // which mints a fresh grant with its key, so a revoked key's runners
+      // are gone within a grant's lifetime.
+      const until =
+        principal === undefined && grant !== undefined ? { [HEADERS.until]: String(grant.exp * 1000) } : socketDeadline();
       const stub = ns.get(ns.idFromName(poolDOName(envInfo.name))) as unknown as RunStub;
-      return stub.fetch(forwardedUpgrade(req, { env: envInfo.name, pool: "1" }));
+      return stub.fetch(
+        forwardedUpgrade(req, { env: envInfo.name, pool: "1" }, { ...until, [HEADERS.authorizedApp]: app })
+      );
     }
     if (routeId === "GET /api/runs/:id/execute") {
       const runId = decodeURIComponent(m[1]!);
@@ -1716,7 +1838,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       );
     }
     if (routeId === "GET /api/runners") {
-      return json({ runners: await listRunners(vars) });
+      return json({ runners: shapedRows(await listRunners(vars), redactRunnerInstance) });
     }
 
     // Pass routes: what an app pass needs an answer for, authenticated by

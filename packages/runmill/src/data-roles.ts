@@ -24,14 +24,14 @@ export function clearDataRoleCache(): void {
 }
 
 /**
- * A task's current `dataRole`: its own, else the environment's default, for a
- * task the Worker registers or an app serves; undefined for a task neither
- * knows. A registry that can't be read counts as `admin`, so a lookup that
- * failed never shows data to a lower role than the task may ask for.
+ * What the apps hub says about the tasks apps serve, from this isolate's
+ * cache when it was read within a minute: each task's `dataRole` and app.
+ * Undefined when the hub can't be read.
  */
-export async function currentDataRole(vars: Record<string, unknown>, envName: string, taskId: string): Promise<Role | undefined> {
-  const local = getRegisteredTask(taskId);
-  if (local !== undefined) return local.def.dataRole ?? defaultDataRole();
+async function appTasks(
+  vars: Record<string, unknown>,
+  envName: string
+): Promise<{ roles: Map<string, Role>; apps: Map<string, string> } | undefined> {
   const now = Date.now();
   let cached = appRoles.get(envName);
   if (cached === undefined || now - cached.at >= APP_ROLES_MS || now < cached.at) {
@@ -40,15 +40,45 @@ export async function currentDataRole(vars: Record<string, unknown>, envName: st
       apps = await listApps(vars);
     } catch (err) {
       console.warn("[runmill] could not read the apps' dataRoles; treating their runs as admin-only", err);
-      return "admin";
+      return undefined;
     }
     const roles = new Map<string, Role>();
-    for (const app of apps) for (const task of app.tasks) roles.set(task.id, task.dataRole ?? defaultDataRole());
+    const owners = new Map<string, string>();
+    for (const app of apps) {
+      for (const task of app.tasks) {
+        roles.set(task.id, task.dataRole ?? defaultDataRole());
+        owners.set(task.id, app.app);
+      }
+    }
     if (!appRoles.has(envName) && appRoles.size >= MAX_ENVS) appRoles.clear();
-    cached = { at: now, roles };
+    cached = { at: now, roles, apps: owners };
     appRoles.set(envName, cached);
   }
-  return cached.roles.get(taskId);
+  return cached;
+}
+
+/**
+ * A task's current `dataRole`: its own, else the environment's default, for a
+ * task the Worker registers or an app serves; undefined for a task neither
+ * knows. A registry that can't be read counts as `admin`, so a lookup that
+ * failed never shows data to a lower role than the task may ask for.
+ */
+export async function currentDataRole(vars: Record<string, unknown>, envName: string, taskId: string): Promise<Role | undefined> {
+  const local = getRegisteredTask(taskId);
+  if (local !== undefined) return local.def.dataRole ?? defaultDataRole();
+  const tasks = await appTasks(vars, envName);
+  if (tasks === undefined) return "admin";
+  return tasks.roles.get(taskId);
+}
+
+/**
+ * The app that serves `taskId`, or undefined for a task the Worker registers,
+ * one nobody serves, or when the apps hub can't be read: no app's grant
+ * reaches a task this can't name.
+ */
+export async function appOfTask(vars: Record<string, unknown>, envName: string, taskId: string): Promise<string | undefined> {
+  if (getRegisteredTask(taskId) !== undefined) return undefined;
+  return (await appTasks(vars, envName))?.apps.get(taskId);
 }
 
 /**

@@ -5,6 +5,7 @@
  * `RUNMILL_API_KEY`.
  */
 import { OPEN_MODE_SECRET, parseDuration, type DurationInput } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { ambientContext } from "./context";
 import { resolveEnvInfo } from "./env";
 
@@ -68,6 +69,9 @@ function hmacKey(secret: string): Promise<CryptoKey> {
 export function signingSecret(vars: Record<string, unknown>): string | undefined {
   const explicit = vars.RUNMILL_SIGNING_KEY;
   if (typeof explicit === "string" && explicit.length > 0) return explicit;
+  // With `auth.envKey: false` the env key neither signs people in nor signs
+  // anything (design §3.5).
+  if (envKeyOff()) return undefined;
   const apiKey = vars.RUNMILL_API_KEY;
   if (typeof apiKey === "string" && apiKey.length > 0) return apiKey;
   return undefined;
@@ -78,8 +82,18 @@ export function signingSecret(vars: Record<string, unknown>): string | undefined
  * handler never verifies the fallback secret, so the fallback token grants
  * no access in a deployment that enforces authentication.
  */
+/** Whether `createRunmill({ auth: { envKey: false } })` took `RUNMILL_API_KEY` out of signing in and signing. */
+export const envKeyOff = (): boolean => sdkConfig().auth?.envKey === false;
+
 export function signingSecretOrFallback(vars: Record<string, unknown>): string {
-  return signingSecret(vars) ?? OPEN_MODE_SECRET;
+  const secret = signingSecret(vars);
+  if (secret !== undefined) return secret;
+  // Never the placeholder once the env key is turned off: a deployment that
+  // did that is not a keyless local one.
+  if (envKeyOff()) {
+    throw new Error("Set RUNMILL_SIGNING_KEY: with auth.envKey false, public tokens are signed with it alone.");
+  }
+  return OPEN_MODE_SECRET;
 }
 
 export function scopeString(scope: PublicScope): string {

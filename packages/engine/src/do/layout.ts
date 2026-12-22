@@ -717,6 +717,19 @@ export const TABLES = {
     indexes: [`CREATE UNIQUE INDEX IF NOT EXISTS auth_key_id ON auth_key (id)`],
   },
 
+  // What a key holds beyond its role, from the release that brought keys
+  // below admin: its app grants (JSON, `"*"` or a list of names), its expiry
+  // and when it was last used. A key created before has no row here: no
+  // grants beyond its role, no expiry, never seen used.
+  auth_key_scope: {
+    table: `CREATE TABLE IF NOT EXISTS auth_key_scope (
+      hash TEXT PRIMARY KEY,
+      apps TEXT,
+      expires_at INTEGER,
+      last_used_at INTEGER
+    ) WITHOUT ROWID`,
+  },
+
   // The Cloudflare-login bootstrap's closure: one row, written once and never
   // deleted, so nothing reopens Cloudflare login.
   auth_bootstrap: {
@@ -844,9 +857,10 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   destroyer: { eager: ["destroy_meta", "destroy_target"], lazy: [] },
   apps: { eager: ["app_registry"], lazy: [] },
   pool: { eager: ["pool_instance", "pool_assignment", "pool_waiting"], lazy: [] },
-  // Keys, the bootstrap's closure and spent verifiers arrived after the hub
-  // itself, so a hub created before them gains each on its first write.
-  auth: { eager: ["auth_session"], lazy: ["auth_key", "auth_bootstrap", "auth_spent", "auth_link"] },
+  // Keys, their scopes, the bootstrap's closure and spent verifiers arrived
+  // after the hub itself, so a hub created before them gains each on its
+  // first write.
+  auth: { eager: ["auth_session"], lazy: ["auth_key", "auth_key_scope", "auth_bootstrap", "auth_spent", "auth_link"] },
 };
 
 /** Create one table in its current shape, with its indexes and triggers. */

@@ -396,12 +396,15 @@ export function redactBatchProgress(row: Loose): Loose {
 }
 
 /** `GET /api/batches/:id`: the headline, member index rows and live progress. */
+/** Where a batch detail was read from: one of a fixed set, never anything else. */
+const BATCH_DETAIL_SOURCES = ["object", "directory", "index"] as const;
+
 export function redactBatchDetail(detail: Loose): Loose {
   const out: Loose = {
     batch: redactBatchDirectoryRow((detail.batch ?? {}) as Loose),
     runs: each(detail.runs, redactIndexRow),
-    source: detail.source,
   };
+  if ((BATCH_DETAIL_SOURCES as readonly unknown[]).includes(detail.source)) out.source = detail.source;
   if (detail.progress !== undefined) out.progress = redactBatchProgress(detail.progress as Loose);
   return out;
 }
@@ -448,6 +451,47 @@ export function redactPreflightReport(r: Loose): Loose {
     ] as const),
     versions: each(t.versions, (v) => pick(v, ["codeVersion", "codeTag", "runs", "drifted"] as const)),
   }));
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// The app registry and the runner pool. Neither carries run data or secrets
+// (a bypass secret is listed only as `hasBypass`), and below admin they still
+// go through an allowlist, so a field added to either later stays out until
+// it is named here.
+
+const queueConfigOf = (c: Loose): Loose => {
+  const out: Loose = pick(c, ["concurrency", "shards"] as const);
+  if (c.rateLimit !== undefined) out.rateLimit = pick(c.rateLimit as Loose, ["max", "per"] as const);
+  return out;
+};
+
+/** An app manifest's task as the registry lists it below admin. */
+function redactAppTask(t: Loose): Loose {
+  const out: Loose = pick(t, ["id", "kind", "queue", "hasSchema", "dataRole"] as const);
+  if (t.queueConfig !== undefined) out.queueConfig = queueConfigOf(t.queueConfig as Loose);
+  // A retry policy's `onError` is a function, which never reaches the
+  // registry; only its numbers do.
+  if (t.retry !== undefined) out.retry = pick(t.retry as Loose, ["maxAttempts", "backoff", "minDelay", "maxDelay"] as const);
+  if (t.schedule !== undefined) {
+    out.schedule = pick(t.schedule as Loose, ["cron", "everyMs", "timezone", "active"] as const);
+  }
+  return out;
+}
+
+/** `GET /api/apps` below admin: an `AppRecord`, through its allowlist. */
+export function redactAppRecord(row: Loose): Loose {
+  const out: Loose = pick(row, [
+    "app", "url", "deploymentId", "branch", "sdk", "registeredAt", "updatedAt", "hasBypass", "settling",
+  ] as const);
+  out.tasks = each(row.tasks, redactAppTask);
+  return out;
+}
+
+/** `GET /api/runners` below admin: a `RunnerInstance`, through its allowlist. */
+export function redactRunnerInstance(row: Loose): Loose {
+  const out: Loose = pick(row, ["instance", "app", "capacity", "inFlight", "sdk", "connectedAt"] as const);
+  out.tasks = each(row.tasks, (t) => t).map(String);
   return out;
 }
 

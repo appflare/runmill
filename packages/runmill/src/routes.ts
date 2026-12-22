@@ -54,7 +54,8 @@ export const ROUTES = [
     id: "POST /api/tasks/:id/trigger",
     methods: ["POST"],
     path: /^\/api\/tasks\/([^/]+)\/trigger$/,
-    // `force` and parentage need an admin; the route checks that itself.
+    // `force` needs an admin, and parentage the grant of the parent run's
+    // app; the route checks both itself.
     need: { role: "operator", grant: (m) => `trigger:${decode(m[1])}` },
   },
   {
@@ -143,15 +144,19 @@ export const ROUTES = [
   },
   { id: "GET /api/alerts/channels", methods: ["GET"], path: "/api/alerts/channels", need: { role: "viewer" } },
   { id: "GET /api/tasks", methods: ["GET"], path: "/api/tasks", need: { role: "viewer" } },
-  { id: "PUT /api/apps", methods: ["PUT"], path: "/api/apps", need: { role: "admin" } },
+  // An admin, or an operator whose key is granted the manifest's app: the
+  // route checks the grant itself (design §5.4).
+  { id: "PUT /api/apps", methods: ["PUT"], path: "/api/apps", need: { role: "operator" } },
   { id: "GET /api/apps", methods: ["GET"], path: "/api/apps", need: { role: "viewer" } },
   { id: "DELETE /api/apps/:name", methods: ["DELETE"], path: /^\/api\/apps\/([^/]+)$/, need: { role: "admin" } },
+  // `runner:<app>`, or a principal granted `<app>`, which the route checks
+  // itself: an operator without the grant is refused there.
   {
     id: "GET /api/connect",
     methods: ["GET"],
     path: "/api/connect",
     need: {
-      role: "admin",
+      role: "operator",
       grant: (_m, url) => `runner:${url.searchParams.get("app") ?? ""}`,
     },
   },
@@ -228,11 +233,12 @@ export const ROUTES = [
   // An admin lists and ends any session, anyone else their own.
   { id: "GET /api/sessions", methods: ["GET"], path: "/api/sessions", need: { role: "viewer" } },
   { id: "DELETE /api/sessions/:id", methods: ["DELETE"], path: /^\/api\/sessions\/([^/]+)$/, need: { role: "viewer" } },
-  // Closing the Cloudflare-login bootstrap, and admin keys. Every key is an
-  // admin until keys with lower roles arrive.
+  // Closing the Cloudflare-login bootstrap, and keys, which only an admin
+  // manages, whatever role the key it creates has.
   { id: "POST /api/auth/cloudflare/close", methods: ["POST"], path: "/api/auth/cloudflare/close", need: { role: "admin" } },
   { id: "GET /api/keys", methods: ["GET"], path: "/api/keys", need: { role: "admin" } },
   { id: "POST /api/keys", methods: ["POST"], path: "/api/keys", need: { role: "admin" } },
+  { id: "PATCH /api/keys/:id", methods: ["PATCH"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
   { id: "DELETE /api/keys/:id", methods: ["DELETE"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
   // The page a sign-in link opens: the dashboard reads the link from the
   // fragment, which never reaches the server.

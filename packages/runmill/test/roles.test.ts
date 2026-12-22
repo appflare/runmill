@@ -134,10 +134,10 @@ describe("the route table", () => {
       "POST /api/alerts/groups/:key/ack|snooze": "operator",
       "GET /api/alerts/channels": "viewer",
       "GET /api/tasks": "viewer",
-      "PUT /api/apps": "admin",
+      "PUT /api/apps": "operator",
       "GET /api/apps": "viewer",
       "DELETE /api/apps/:name": "admin",
-      "GET /api/connect": "admin | runner:",
+      "GET /api/connect": "operator | runner:",
       "GET /api/runs/:id/execute": "ticket",
       "GET /api/runners": "viewer",
       "POST /api/runs/:id/passes/:n/children|batches|starts": "ticket",
@@ -166,6 +166,7 @@ describe("the route table", () => {
       "POST /api/auth/cloudflare/close": "admin",
       "GET /api/keys": "admin",
       "POST /api/keys": "admin",
+      "PATCH /api/keys/:id": "admin",
       "DELETE /api/keys/:id": "admin",
       "GET {mount}/login": "public",
       "GET {mount}/*": "public",
@@ -232,6 +233,7 @@ const SAMPLES: Record<string, { method: string; path: string; body?: unknown }> 
   "POST /api/auth/cloudflare/close": { method: "POST", path: "/api/auth/cloudflare/close", body: {} },
   "GET /api/keys": { method: "GET", path: "/api/keys" },
   "POST /api/keys": { method: "POST", path: "/api/keys", body: {} },
+  "PATCH /api/keys/:id": { method: "PATCH", path: "/api/keys/k_none", body: {} },
   "DELETE /api/keys/:id": { method: "DELETE", path: "/api/keys/k_none" },
 };
 
@@ -259,9 +261,12 @@ describe("every route, as each role", () => {
             body: { error: "forbidden", role, need },
           });
         } else {
-          expect({ id: route.id, status: res.status, forbidden: body?.error === "forbidden" }, JSON.stringify(body)).not.toEqual(
-            expect.objectContaining({ forbidden: true })
-          );
+          // A route that checks an app grant itself refuses a role that
+          // holds none (`why: "app"`), which is not the role table's 403.
+          expect(
+            { id: route.id, status: res.status, forbidden: body?.error === "forbidden" && body?.why !== "app" },
+            JSON.stringify(body)
+          ).not.toEqual(expect.objectContaining({ forbidden: true }));
           expect(res.status, route.id).not.toBe(401);
         }
       }

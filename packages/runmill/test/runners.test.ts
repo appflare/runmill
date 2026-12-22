@@ -17,6 +17,7 @@ import {
   tokenDOName,
   type RunId,
   type RunSnapshot, type RunTrace, type RunnerInstance } from "@runmill/engine";
+import { mintPublicToken } from "../src/public-tokens";
 import { connect, type Runner, type RunnerSocket } from "../src/runner";
 import { appControl, gpuHold, gpuQueued, gpuTask } from "./fixtures/worker";
 
@@ -51,7 +52,13 @@ async function selfSocket(url: string): Promise<RunnerSocket> {
 
 const runners: Runner[] = [];
 function startRunner(
-  over: { instance?: string; capacity?: number; tasks?: Record<string, unknown>; residentWaits?: false } = {}
+  over: {
+    instance?: string;
+    capacity?: number;
+    tasks?: Record<string, unknown>;
+    residentWaits?: false;
+    socket?: (url: string) => Promise<RunnerSocket>;
+  } = {}
 ): Runner {
   const runner = connect({
     tasks: { gpuTask },
@@ -224,6 +231,52 @@ describe("a connected runner", () => {
       headers: { Upgrade: "websocket" },
     });
     expect(missing.status).toBe(401);
+  });
+});
+
+describe("a connected runner's grant", () => {
+  it("closes its control socket with 4001 when it expires; the runner reconnects with a fresh token, and its pass goes on", async () => {
+    // The first dial's token lasts a second; every later dial keeps the
+    // token the runner minted with its key.
+    const dials: string[] = [];
+    const closes: number[] = [];
+    const short = await mintPublicToken({ runner: "gpu" }, { secret: "rm_test_key", env: "sdktest", expiresIn: "1s" });
+    const socket = async (url: string): Promise<RunnerSocket> => {
+      let target = url;
+      if (url.includes("/api/connect")) {
+        if (dials.length === 0) target = url.replace(/token=[^&]+/, `token=${encodeURIComponent(short)}`);
+        dials.push(target);
+      }
+      const res = await SELF.fetch(target, { headers: { Upgrade: "websocket" } });
+      if (res.status !== 101 || !res.webSocket) throw new Error(`upgrade to ${target} answered ${res.status}`);
+      const ws = res.webSocket;
+      ws.accept();
+      if (url.includes("/api/connect")) ws.addEventListener("close", (evt) => closes.push(evt.code));
+      return {
+        send: (data) => ws.send(data),
+        close: (code, reason) => ws.close(code, reason),
+        onMessage: (handler) => ws.addEventListener("message", (event) => handler(String(event.data))),
+        onClose: (handler) => ws.addEventListener("close", () => handler()),
+      };
+    };
+    const runner = startRunner({ instance: "gpu-grant", capacity: 2, socket });
+    await runner.ready();
+    // A pass that holds its step while the grant runs out.
+    const holding = await trigger({ n: 6, holdMs: 3_000 });
+    await waitRun(holding, (r) => r.session?.state === "attached", "attached");
+    await new Promise((r) => setTimeout(r, 1_600));
+    // The next offer finds the grant expired: the socket closes with 4001,
+    // and the runner dials again with a fresh token.
+    const next = await trigger({ n: 3 });
+    await waitRunners((list) => list.some((r) => r.instance === "gpu-grant") && dials.length >= 2, "reconnected");
+    expect(closes[0]).toBe(4001);
+    expect(dials[1]).not.toContain(encodeURIComponent(short));
+    const nextDone = await waitRun(next, (r) => r.status === "completed", "the next run");
+    expect(superjson.parse(nextDone.output!)).toEqual({ squared: 9 });
+    // The pass in flight kept its executor socket and finished in its one pass.
+    const done = await waitRun(holding, (r) => r.status === "completed", "the held run");
+    expect(superjson.parse(done.output!)).toEqual({ squared: 36 });
+    expect(done.session?.pass).toBe(1);
   });
 });
 

@@ -77,7 +77,7 @@ interface AuthStub {
     hashes: string[];
     refused?: "revoked" | "closed" | "ended";
   }>;
-  authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
+  authKeyLookup(args: { env: string; hash: string; now?: number }): Promise<AuthKeyRecord | undefined>;
   authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
   authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
     revoked: boolean;
@@ -380,7 +380,7 @@ describe("admin keys", () => {
     const e = newEnv();
     const a = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("ka", "ci") })).key;
     const b = (await hub(e).authKeyCreate({ env: e, now: T0 + 1, key: adminKey("kb", "laptop") })).key;
-    expect(await hub(e).authKeyLookup({ env: e, hash: "ka" })).toEqual(a);
+    expect(await hub(e).authKeyLookup({ env: e, hash: "ka", now: T0 + 2 })).toEqual({ ...a, lastUsedAt: T0 + 2 });
     expect(await hub(e).authKeyLookup({ env: e, hash: "nothing" })).toBeUndefined();
     expect((await hub(e).authKeyList({ env: e })).map((k) => k.name)).toEqual(["laptop", "ci"]);
 

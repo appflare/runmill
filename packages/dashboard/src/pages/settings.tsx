@@ -3,10 +3,11 @@
  * admin keys, and the sessions of this environment.
  *
  * **Sign-in** shows whether `runmill login` can still sign in with Cloudflare
- * credentials, and closes it for good. **API keys** creates admin keys, each
- * shown once, lists them, and revokes them; the first one closes Cloudflare
- * sign-in. Both say first that closing ends every Cloudflare session, this
- * page's own included.
+ * credentials, and closes it for good. **API keys** creates keys with a role,
+ * app grants and an expiry, each shown once, lists them, expires them (a
+ * rotation) and revokes them; the first admin key closes Cloudflare sign-in.
+ * Both say first that closing ends every Cloudflare session, this page's own
+ * included.
  *
  * A session is what `runmill login` or a pasted key turns into: a browser
  * session (the cookie this page holds) or a CLI session. **Sign out** ends this
@@ -22,14 +23,20 @@ import { CopyButton } from "@/components/shared/run-id";
 import { EmptyState } from "@/components/shared/empty-state";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   closeCloudflareSignIn,
   closingWarning,
-  createAdminKey,
+  createKey,
+  describeApps,
+  expireKey,
   lastKeyWarning,
+  parseAppsInput,
   revokeAdminKey,
+  roleTakesApps,
   type CreatedKey,
+  type KeyRole,
   type KeyRow,
 } from "@/lib/admin-keys";
 import {
@@ -287,7 +294,16 @@ function CloudflareSignIn({ methods, me, onChange }: { methods: AuthMethods; me:
   );
 }
 
-/** Settings → API keys: create an admin key (shown once), list, revoke. */
+/** How long a new key lasts, as the form offers it. */
+const EXPIRY_CHOICES: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "never", label: "Never expires" },
+  { value: "7d", label: "7 days" },
+  { value: "30d", label: "30 days" },
+  { value: "90d", label: "90 days" },
+  { value: "365d", label: "1 year" },
+];
+
+/** Settings → API keys: create a key (shown once), list, expire, revoke. */
 function ApiKeys({
   me,
   methods,
@@ -301,21 +317,35 @@ function ApiKeys({
 }) {
   const keys = usePoll(() => api.keys.list(), [], POLL_MS);
   const [name, setName] = useState("");
+  const [role, setRole] = useState<KeyRole>("admin");
+  const [apps, setApps] = useState("");
+  const [expiry, setExpiry] = useState("never");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const [created, setCreated] = useState<{ key: CreatedKey; note?: string } | undefined>(undefined);
   const [revoking, setRevoking] = useState<string | undefined>(undefined);
+  const [expiring, setExpiring] = useState<string | undefined>(undefined);
 
   const create = async () => {
     setBusy(true);
     setError(undefined);
-    const result = await createAdminKey(keyDeps(), name, me);
+    const result = await createKey(
+      keyDeps(),
+      {
+        name,
+        role,
+        ...(roleTakesApps(role) && parseAppsInput(apps) !== undefined ? { apps: parseAppsInput(apps) } : {}),
+        ...(expiry === "never" ? {} : { expiresIn: expiry }),
+      },
+      me
+    );
     setBusy(false);
     if (!result.ok) {
       setError(result.error);
       return;
     }
     setName("");
+    setApps("");
     setCreated({
       key: result.key,
       note: result.signedIn
@@ -340,34 +370,78 @@ function ApiKeys({
     onChange();
   };
 
+  // A rotation: the new key works, so the old one stops in a day.
+  const expireSoon = async (row: KeyRow) => {
+    setError(undefined);
+    const result = await expireKey(keyDeps(), row.id, "24h");
+    setExpiring(undefined);
+    if (!result.ok) setError(result.error);
+    keys.refresh();
+  };
+
   return (
     <section className="space-y-3">
       <h3 className="text-sm font-semibold">API keys</h3>
       <p className="max-w-2xl text-sm text-muted-foreground">
-        Admin keys sign in the CLI (<code>runmill login --key</code>), scripts and this dashboard. Each is shown
-        once, and Runmill keeps only its hash. Revoking one ends it, and the sessions it began, everywhere within a
-        minute.
+        Keys sign in the CLI (<code>runmill login --key</code>), scripts, apps and this dashboard, each with a role:
+        a viewer looks, an operator also acts on runs, an admin manages everything. An operator key granted apps may
+        register them, connect their runners, and read their runs whole. Each key is shown once, and Runmill keeps
+        only its hash. Revoking or expiring one ends it, and the sessions it began, everywhere within a minute.
       </p>
       <form
-        className="flex max-w-2xl flex-wrap gap-2"
+        className="flex max-w-3xl flex-wrap gap-2"
         onSubmit={(e) => {
           e.preventDefault();
           void create();
         }}
       >
         <Input
-          className="min-w-0 flex-1"
+          className="min-w-0 flex-1 basis-48"
           placeholder="Name, such as laptop or ci"
+          aria-label="Key name"
           maxLength={100}
           value={name}
           onChange={(e) => setName(e.target.value)}
         />
+        <Select value={role} onValueChange={(v) => setRole(v as KeyRole)}>
+          <SelectTrigger className="h-9 w-[8.5rem]" aria-label="Role">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="viewer">Viewer</SelectItem>
+            <SelectItem value="operator">Operator</SelectItem>
+            <SelectItem value="admin">Admin</SelectItem>
+          </SelectContent>
+        </Select>
+        {roleTakesApps(role) && (
+          <Input
+            className="min-w-0 basis-40"
+            placeholder="Apps: billing, reports or *"
+            aria-label="App grants"
+            value={apps}
+            onChange={(e) => setApps(e.target.value)}
+          />
+        )}
+        <Select value={expiry} onValueChange={setExpiry}>
+          <SelectTrigger className="h-9 w-[9.5rem]" aria-label="Expires">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {EXPIRY_CHOICES.map((c) => (
+              <SelectItem key={c.value} value={c.value}>
+                {c.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Button type="submit" size="sm" className="h-9" disabled={busy || name.trim() === ""}>
           <KeyRound className="mr-2 h-3.5 w-3.5" />
-          Create admin key
+          Create {role} key
         </Button>
       </form>
-      {cloudflareOpen && <p className="max-w-2xl text-xs text-muted-foreground">{closingWarning(me, "create")}</p>}
+      {cloudflareOpen && role === "admin" && (
+        <p className="max-w-2xl text-xs text-muted-foreground">{closingWarning(me, "create")}</p>
+      )}
       {error && <p className="text-sm text-status-error">{error}</p>}
       {created !== undefined && (
         <div className="max-w-2xl space-y-2 border border-border bg-muted p-3">
@@ -393,11 +467,15 @@ function ApiKeys({
         )
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[36rem] text-sm">
+          <table className="w-full min-w-[52rem] text-sm">
             <thead>
               <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                 <th className="py-2 pr-4 font-medium">Name</th>
                 <th className="py-2 pr-4 font-medium">ID</th>
+                <th className="py-2 pr-4 font-medium">Role</th>
+                <th className="py-2 pr-4 font-medium">Apps</th>
+                <th className="py-2 pr-4 font-medium">Expires</th>
+                <th className="py-2 pr-4 font-medium">Last used</th>
                 <th className="py-2 pr-4 font-medium">Created</th>
                 <th className="py-2 pr-4 font-medium">By</th>
                 <th className="py-2 text-right font-medium" />
@@ -405,9 +483,26 @@ function ApiKeys({
             </thead>
             <tbody>
               {keys.data.map((row) => (
-                <tr key={row.id} className="border-b border-border/60">
+                <tr key={row.id} className={`border-b border-border/60${row.expired ? " text-muted-foreground" : ""}`}>
                   <td className="py-2 pr-4">{row.name}</td>
                   <td className="py-2 pr-4 font-mono text-xs">{row.id}</td>
+                  <td className="py-2 pr-4">{row.role}</td>
+                  <td className="py-2 pr-4 text-xs">{describeApps(row)}</td>
+                  <td
+                    className={`py-2 pr-4 text-xs${row.expired ? " text-status-error" : ""}`}
+                    title={row.expiresAt === undefined ? undefined : formatAbsoluteTime(row.expiresAt)}
+                  >
+                    {row.expiresAt === undefined
+                      ? row.revocable
+                        ? "never"
+                        : ""
+                      : row.expired
+                        ? "expired"
+                        : formatRelativeTime(row.expiresAt)}
+                  </td>
+                  <td className="py-2 pr-4 text-xs" title={row.lastUsedAt === undefined ? undefined : formatAbsoluteTime(row.lastUsedAt)}>
+                    {row.lastUsedAt === undefined ? (row.revocable ? "never" : "") : formatRelativeTime(row.lastUsedAt)}
+                  </td>
                   <td className="py-2 pr-4" title={row.createdAt === undefined ? undefined : formatAbsoluteTime(row.createdAt)}>
                     {row.createdAt === undefined ? "" : formatRelativeTime(row.createdAt)}
                   </td>
@@ -431,10 +526,35 @@ function ApiKeys({
                           Cancel
                         </Button>
                       </span>
+                    ) : expiring === row.id ? (
+                      <span className="inline-flex flex-wrap items-center justify-end gap-1">
+                        <span className="max-w-xs text-left text-xs text-muted-foreground">
+                          It stops working in 24 hours, and its sessions with it.
+                        </span>
+                        <Button variant="outline" size="sm" className="h-7" onClick={() => void expireSoon(row)}>
+                          Expire in 24h
+                        </Button>
+                        <Button variant="ghost" size="sm" className="h-7" onClick={() => setExpiring(undefined)}>
+                          Cancel
+                        </Button>
+                      </span>
                     ) : (
-                      <Button variant="ghost" size="sm" className="h-7" onClick={() => setRevoking(row.id)}>
-                        Revoke
-                      </Button>
+                      <span className="inline-flex items-center justify-end gap-1">
+                        {!row.expired && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-7"
+                            title="For a rotation: once a new key works, the old one stops in 24 hours"
+                            onClick={() => setExpiring(row.id)}
+                          >
+                            Expire
+                          </Button>
+                        )}
+                        <Button variant="ghost" size="sm" className="h-7" onClick={() => setRevoking(row.id)}>
+                          Revoke
+                        </Button>
+                      </span>
                     )}
                   </td>
                 </tr>
@@ -491,7 +611,7 @@ function describePrincipal(p: { id?: string; name?: string; login?: string; sour
       : p.login === "cloudflare" || p.id === "cloudflare"
         ? "a Cloudflare login"
         : p.login === "key" || p.source === "key" || p.id?.startsWith("key:")
-          ? `the admin key ${p.id?.replace(/^key:/, "") ?? ""}`.trim()
+          ? `the key ${p.id?.replace(/^key:/, "") ?? ""}`.trim()
           : (p.id ?? "unknown");
   // A Cloudflare login's name is whatever the CLI declared.
   const name = p.name !== undefined && (p.login === "cloudflare" || p.id === "cloudflare") ? `${p.name} (self-declared)` : p.name;

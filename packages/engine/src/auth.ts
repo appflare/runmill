@@ -9,6 +9,7 @@
  * them as opaque JSON and hands them back, so the rules for re-deriving a
  * principal stay in one place, the handler.
  */
+import type { Role } from "./redact";
 
 /** What a row is: a browser session, a CLI session, or a sign-in link. */
 export type AuthRowKind = "browser" | "cli" | "link";
@@ -68,14 +69,23 @@ export const AUTH_PRUNE_MS = 60 * 60_000;
 /** How long a live-tail socket a principal opened may stay open before it authenticates again. */
 export const SOCKET_REAUTH_MS = 15 * 60_000;
 
-/** A stored admin key (`rmk_`), without its hash. */
+/** A stored key (`rmk_`), without its hash. */
 export interface AuthKeyRecord {
   /** Public id (`k_…`), for listing and revoking. */
   id: string;
   /** A label, not an identity: two keys may share one. */
   name: string;
-  /** Every key is `admin` until lower roles arrive. */
-  role: "admin";
+  role: Role;
+  /**
+   * The apps this key may register, take passes for and read whole: app
+   * names, or `"*"` for every app. Absent: none. An admin holds every grant
+   * whatever this says, and a key with grants is at least `operator`.
+   */
+  apps?: readonly string[] | "*";
+  /** When the key stops working, if it does. A key past it is refused, and so are its sessions. */
+  expiresAt?: number;
+  /** When the key last authenticated a request, to within an hour (`KEY_TOUCH_MS`). */
+  lastUsedAt?: number;
   /** Who created it, as the JSON the handler stored. */
   createdBy: string;
   createdAt: number;
@@ -86,9 +96,24 @@ export interface AuthKeyInput {
   /** base64url SHA-256 of the key. The key itself never reaches the hub. */
   hash: string;
   name: string;
-  role: "admin";
+  role: Role;
+  apps?: readonly string[] | "*";
+  expiresAt?: number;
   createdBy: string;
 }
+
+/** What `PATCH /api/keys/:id` may change: the name, and the expiry (`null` for none). */
+export interface AuthKeyPatch {
+  name?: string;
+  expiresAt?: number | null;
+}
+
+/**
+ * How stale a key's `lastUsedAt` may be before a lookup moves it. A lookup
+ * comes at most once a minute per isolate, so a busy key costs at most one
+ * write an hour.
+ */
+export const KEY_TOUCH_MS = 60 * 60_000;
 
 /**
  * Whether the environment's Cloudflare-login bootstrap is closed, and when,
@@ -110,7 +135,7 @@ export type AuthClosureReason = "admin-key" | "closed" | "authorize";
  */
 export const CLOUDFLARE_SESSION_GROUP = "cloudflare";
 
-/** The session group of every session that began with the key `id`, which revoking it deletes. */
+/** The session group of every session that began with the key `id`, which revoking it (or its expiry) ends. */
 export const keySessionGroup = (id: string): string => `${KEY_SESSION_GROUP_PREFIX}${id}`;
 
 /** What every admin key's session group starts with, before the key's id. */

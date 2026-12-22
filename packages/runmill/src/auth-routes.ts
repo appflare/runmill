@@ -13,10 +13,21 @@
  * open tab into a credential it keeps.
  *
  * Also here: closing the Cloudflare-login bootstrap
- * (`POST /api/auth/cloudflare/close`) and admin keys (`/api/keys`).
+ * (`POST /api/auth/cloudflare/close`) and keys (`/api/keys`).
  */
-import { CLOUDFLARE_SESSION_GROUP, keySessionGroup, type AuthKeyRecord, type AuthRecord, type AuthRowInput } from "@runmill/engine";
 import {
+  CLOUDFLARE_SESSION_GROUP,
+  isRole,
+  keySessionGroup,
+  parseDuration,
+  type AuthKeyPatch,
+  type AuthKeyRecord,
+  type AuthRecord,
+  type AuthRowInput,
+  type Role,
+} from "@runmill/engine";
+import {
+  keyApps,
   normalizeMountUrl,
   readAuthorization,
   roleMeets,
@@ -113,6 +124,7 @@ function principalView(p: Principal): Record<string, unknown> {
     source: p.source,
     ...(p.login === undefined ? {} : { login: p.login }),
     ...(p.via === undefined ? {} : { via: p.via }),
+    ...(p.apps === undefined ? {} : { apps: p.apps }),
   };
 }
 
@@ -310,7 +322,9 @@ async function loginWithBearer(
     // A key's sessions carry its name, and end when it is revoked.
     const key = await ctx.sessions.resolveKey(bearer);
     if (key === undefined) return json({ error: "unauthorized" }, 401);
-    principal = { id: `key:${key.id}`, name: key.name, role: key.role, login: "key" };
+    // A key's grants never change, so its sessions carry them as they are.
+    const apps = keyApps(key.role, key.apps);
+    principal = { id: `key:${key.id}`, name: key.name, role: key.role, login: "key", ...(apps === undefined ? {} : { apps }) };
     basis = { kind: "key" };
     group = keySessionGroup(key.id);
   } else if (bearer.startsWith(CLI_PREFIX)) {
@@ -666,7 +680,7 @@ export async function closeCloudflareLogin(ctx: AuthRouteContext, principal: Pri
 }
 
 /** A key as `GET /api/keys` lists it. */
-function keyView(k: AuthKeyRecord): Record<string, unknown> {
+function keyView(k: AuthKeyRecord, now = sessionNow()): Record<string, unknown> {
   let createdBy: Record<string, unknown> = {};
   try {
     const by = JSON.parse(k.createdBy) as { id?: unknown; name?: unknown };
@@ -677,12 +691,24 @@ function keyView(k: AuthKeyRecord): Record<string, unknown> {
   } catch {
     // A creator that can't be read is left out; the key is still listed.
   }
-  return { id: k.id, name: k.name, role: k.role, createdAt: k.createdAt, createdBy, revocable: true };
+  const apps = keyApps(k.role, k.apps);
+  return {
+    id: k.id,
+    name: k.name,
+    role: k.role,
+    ...(apps === undefined ? {} : { apps }),
+    ...(k.expiresAt === undefined ? {} : { expiresAt: k.expiresAt, expired: k.expiresAt <= now }),
+    ...(k.lastUsedAt === undefined ? {} : { lastUsedAt: k.lastUsedAt }),
+    createdAt: k.createdAt,
+    createdBy,
+    revocable: true,
+  };
 }
 
 /**
- * `GET /api/keys`: the admin keys, newest first, after `RUNMILL_API_KEY`,
- * which is listed as a key that can't be revoked from here.
+ * `GET /api/keys`: the keys, newest first, after `RUNMILL_API_KEY`, which is
+ * listed as a key that can't be revoked from here. An expired key is listed,
+ * marked `expired`, until it is revoked.
  */
 export async function listKeys(ctx: AuthRouteContext): Promise<Response> {
   let keys: AuthKeyRecord[];
@@ -693,20 +719,66 @@ export async function listKeys(ctx: AuthRouteContext): Promise<Response> {
     throw err;
   }
   const envKey =
-    ctx.apiKey === undefined ? [] : [{ id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false }];
-  return json({ keys: [...envKey, ...keys.map(keyView)] });
+    ctx.apiKey === undefined ? [] : [{ id: "env-key", name: "RUNMILL_API_KEY", role: "admin", apps: "*", revocable: false }];
+  const now = sessionNow();
+  return json({ keys: [...envKey, ...keys.map((k) => keyView(k, now))] });
 }
 
 /** Names are labels for people: printable, and short enough to show in a table. */
 const KEY_NAME = /^[^\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]{1,100}$/;
 
+/** An app name as a grant names it: what a manifest's `app` may be, printable and at most 100 characters. */
+const APP_NAME = /^[^\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]{1,100}$/;
+
+/** At most this many apps in one key's grants. */
+const MAX_KEY_APPS = 100;
+
 /**
- * `POST /api/keys` `{ name }`: create an admin key, returned once and never
- * again. The first one closes the Cloudflare-login bootstrap and ends every
- * Cloudflare session, the caller's own included, in the same write.
+ * A key's grants as a request asks for them: `"*"`, or a list of app names
+ * with no repeats. Undefined when none were asked for.
+ */
+function parseApps(value: unknown): { apps?: readonly string[] | "*" } | { error: string } {
+  if (value === undefined || value === null) return {};
+  if (value === "*") return { apps: "*" };
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_KEY_APPS ||
+    value.some((a) => typeof a !== "string" || !APP_NAME.test(a) || a === "*") ||
+    new Set(value).size !== value.length
+  ) {
+    return {
+      error: `apps must be "*" or a list of 1 to ${MAX_KEY_APPS} distinct app names, such as ["billing"]`,
+    };
+  }
+  return { apps: value as string[] };
+}
+
+/** A lifetime as a request gives one: a positive duration such as "90d", from now. */
+function expiryOf(value: unknown, now: number): { expiresAt?: number } | { error: string } {
+  if (value === undefined) return {};
+  let ms: number | undefined;
+  try {
+    ms = typeof value === "string" ? parseDuration(value) : undefined;
+  } catch {
+    ms = undefined;
+  }
+  if (ms === undefined || !Number.isFinite(ms) || ms <= 0) {
+    return { error: 'expiresIn must be a positive duration such as "24h" or "90d"' };
+  }
+  return { expiresAt: now + ms };
+}
+
+/**
+ * `POST /api/keys` `{ name, role?, apps?, expiresIn? }`: create a key,
+ * returned once and never again. `role` defaults to `admin`. App grants need
+ * at least `operator`, and an admin holds every grant already, so `apps` is
+ * refused on an admin key and on a viewer key. The first admin key closes the
+ * Cloudflare-login bootstrap and ends every Cloudflare session, the caller's
+ * own included, in the same write; a key below admin closes nothing.
  */
 export async function createKey(ctx: AuthRouteContext, principal: Principal): Promise<Response> {
-  let body: { name?: unknown; role?: unknown };
+  let body: { name?: unknown; role?: unknown; apps?: unknown; expiresIn?: unknown };
   try {
     const text = await ctx.req.text();
     body = text.trim() === "" ? {} : JSON.parse(text);
@@ -720,15 +792,30 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
   if (name === undefined || !KEY_NAME.test(name)) {
     return json({ error: "name must be 1 to 100 printable characters, such as \"laptop\" or \"ci\"" }, 400);
   }
-  if (body.role !== undefined && body.role !== "admin") {
-    return json({ error: 'every key is "admin" for now; keys with lower roles come later' }, 400);
+  if (body.role !== undefined && !isRole(body.role)) {
+    return json({ error: 'role must be "viewer", "operator" or "admin"' }, 400);
   }
+  const role: Role = body.role === undefined ? "admin" : body.role;
+  const grants = parseApps(body.apps);
+  if ("error" in grants) return json({ error: grants.error }, 400);
+  if (grants.apps !== undefined && role === "admin") {
+    return json({ error: "an admin key holds every app grant already; give apps to an operator key" }, 400);
+  }
+  if (grants.apps !== undefined && role === "viewer") {
+    return json({ error: "a key with app grants needs at least the operator role: registering an app is an operator's write at least" }, 400);
+  }
+  const now = sessionNow();
+  const expiry = expiryOf(body.expiresIn, now);
+  if ("error" in expiry) return json({ error: expiry.error }, 400);
   let created: Awaited<ReturnType<SessionStore["createKey"]>>;
   const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
   try {
     const bearer = readAuthorization(ctx.req.headers.get("Authorization"));
     created = await ctx.sessions.createKey({
       name,
+      role,
+      ...(grants.apps === undefined ? {} : { apps: grants.apps }),
+      ...(expiry.expiresAt === undefined ? {} : { expiresAt: expiry.expiresAt }),
       createdBy: actor(principal),
       // What the caller stands on, which the hub checks in the same write: a
       // session (whose check covers the key or bootstrap it began with), or
@@ -761,16 +848,72 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
     }
     return json({ error: "unauthorized" }, 401);
   }
-  clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
+  // Only an admin key closes the bootstrap, and with it this page's
+  // Cloudflare session; a key below admin leaves both alone.
+  if (created.closed) clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
   return json(
     {
-      ...keyView(created.key),
+      ...keyView(created.key, now),
       key: created.secret,
       closedCloudflareLogin: created.closed,
       ended: created.ended,
     },
     201
   );
+}
+
+/**
+ * `PATCH /api/keys/:id` `{ name?, expiresIn? }`: rename a key, or set when it
+ * expires, from now (`null` for never). Rotating is creating a key with the
+ * same name and grants, moving consumers to it, then expiring the old one
+ * here. A key's role and grants don't change: a different role is a
+ * different key. Its sessions end with it when it expires.
+ */
+export async function updateKey(ctx: AuthRouteContext, id: string): Promise<Response> {
+  if (id === "env-key") {
+    return json({ error: "RUNMILL_API_KEY is the Worker's secret: rotate it there, or turn it off with auth.envKey: false" }, 400);
+  }
+  let body: { name?: unknown; expiresIn?: unknown; role?: unknown; apps?: unknown };
+  try {
+    const text = await ctx.req.text();
+    body = text.trim() === "" ? {} : JSON.parse(text);
+  } catch {
+    return json({ error: "request body is not valid JSON" }, 400);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return json({ error: "request body must be a JSON object" }, 400);
+  }
+  if (body.role !== undefined || body.apps !== undefined) {
+    return json({ error: "a key's role and app grants don't change: create a key with the ones you want, then expire this one" }, 400);
+  }
+  const patch: AuthKeyPatch = {};
+  if (body.name !== undefined) {
+    const name = typeof body.name === "string" ? body.name.trim() : undefined;
+    if (name === undefined || !KEY_NAME.test(name)) {
+      return json({ error: "name must be 1 to 100 printable characters, such as \"laptop\" or \"ci\"" }, 400);
+    }
+    patch.name = name;
+  }
+  const now = sessionNow();
+  if (body.expiresIn === null) {
+    patch.expiresAt = null;
+  } else if (body.expiresIn !== undefined) {
+    const expiry = expiryOf(body.expiresIn, now);
+    if ("error" in expiry) return json({ error: `${expiry.error}, or null for no expiry` }, 400);
+    patch.expiresAt = expiry.expiresAt!;
+  }
+  if (patch.name === undefined && patch.expiresAt === undefined) {
+    return json({ error: "send name, expiresIn, or both" }, 400);
+  }
+  let key: AuthKeyRecord | undefined;
+  try {
+    key = await ctx.sessions.updateKey(id, patch);
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+    throw err;
+  }
+  if (key === undefined) return json({ error: `unknown key "${id}"` }, 404);
+  return json(keyView(key, now));
 }
 
 /** `DELETE /api/keys/:id`: revoke a key and end its sessions, everywhere within a minute. */

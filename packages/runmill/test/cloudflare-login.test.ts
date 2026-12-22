@@ -409,7 +409,7 @@ describe("admin keys", () => {
     clearSessionCache();
     hubCalls = 0;
     const me = await call("/api/auth/me", vars(undefined), { headers: bearer(key) });
-    expect(await me.json()).toEqual({ principal: { id: `key:${id}`, name: "laptop", role: "admin", source: "key" } });
+    expect(await me.json()).toEqual({ principal: { id: `key:${id}`, name: "laptop", role: "admin", source: "key", apps: "*" } });
     await call("/api/auth/me", vars(undefined), { headers: bearer(key) });
     expect(hubCalls).toBe(1);
 
@@ -472,8 +472,8 @@ describe("admin keys", () => {
     expect((await call("/api/keys/env-key", vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" })).status).toBe(400);
   });
 
-  it("refuse a bad name, a lower role, and a caller who isn't signed in", async () => {
-    for (const body of [{}, { name: "" }, { name: "x".repeat(101) }, { name: "a\u0007b" }, { name: "ci", role: "viewer" }]) {
+  it("refuse a bad name, a role that isn't one, and a caller who isn't signed in", async () => {
+    for (const body of [{}, { name: "" }, { name: "x".repeat(101) }, { name: "a\u0007b" }, { name: "ci", role: "root" }]) {
       const res = await call("/api/keys", vars(undefined), { headers: bearer(ENV_KEY), body });
       expect(res.status, JSON.stringify(body)).toBe(400);
     }

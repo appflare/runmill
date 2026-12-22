@@ -16,7 +16,7 @@
  *   npx runmill login      opens the dashboard signed in, and signs the CLI in
  *   npx runmill logout     ends the CLI's session
  *   npx runmill whoami     says who the CLI is signed in as
- *   npx runmill keys       creates, lists and revokes admin keys
+ *   npx runmill keys       creates, lists, expires and revokes keys
  *
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
@@ -1092,7 +1092,32 @@ async function loginCommand(rest) {
   }
 }
 
-/** `runmill keys create <name> | list | revoke <id>`: admin keys. */
+/** When a key expires, as `keys list` shows it: the time, and whether it has passed. */
+function keyExpiry(k) {
+  if (k.expiresAt === undefined) return k.revocable === false ? "" : "never";
+  return `${new Date(k.expiresAt).toISOString()}${k.expired ? " (expired)" : ""}`;
+}
+
+/** A key's app grants as the list shows them. */
+const keyApps = (k) => (k.apps === undefined ? "" : k.apps === "*" ? "*" : k.apps.map(printable).join(","));
+
+/**
+ * `--apps billing,reports` or `--apps '*'` as the request sends it. Refused
+ * here when it names nothing, so a typo is caught before the key exists.
+ */
+function appsFlag(value) {
+  if (value === undefined) return undefined;
+  if (value === true) fail("--apps needs a value: app names separated by commas, or '*' for every app");
+  if (value === "*") return "*";
+  const apps = String(value)
+    .split(",")
+    .map((a) => a.trim())
+    .filter((a) => a !== "");
+  if (apps.length === 0) fail("--apps needs a value: app names separated by commas, or '*' for every app");
+  return apps;
+}
+
+/** `runmill keys create <name> | list | update <id> | revoke <id>`: keys. */
 async function keysCommand(rest) {
   const { flags, positional } = parseFlags(rest);
   const [sub, arg] = positional;
@@ -1100,13 +1125,33 @@ async function keysCommand(rest) {
   if (sub === "list") {
     const { keys } = await api(conn, "/api/keys");
     printTable(
-      ["ID", "NAME", "CREATED", "BY"],
+      ["ID", "NAME", "ROLE", "APPS", "EXPIRES", "LAST USED", "CREATED", "BY"],
       keys.map((k) => [
         printable(k.id),
         printable(k.name),
+        printable(k.role ?? ""),
+        keyApps(k),
+        keyExpiry(k),
+        k.lastUsedAt === undefined ? "" : new Date(k.lastUsedAt).toISOString(),
         k.createdAt === undefined ? "" : new Date(k.createdAt).toISOString(),
         k.revocable === false ? "(the Worker's RUNMILL_API_KEY)" : printable(k.createdBy?.name ?? k.createdBy?.id ?? ""),
       ])
+    );
+    return;
+  }
+  if (sub === "update") {
+    if (arg === undefined || (flags.expires === undefined && flags.name === undefined)) {
+      fail("usage: runmill keys update <id> [--expires <duration>|never] [--name <name>]   (the k_… id from runmill keys list)");
+    }
+    if (flags.expires === true || flags.name === true) fail("--expires and --name each need a value");
+    const body = {
+      ...(flags.name === undefined ? {} : { name: String(flags.name) }),
+      ...(flags.expires === undefined ? {} : { expiresIn: flags.expires === "never" ? null : String(flags.expires) }),
+    };
+    const key = await api(conn, `/api/keys/${encodeURIComponent(arg)}`, { method: "PATCH", body: JSON.stringify(body) });
+    console.log(
+      `Updated ${printable(key.id)} ("${printable(key.name)}"): it expires ${keyExpiry(key)}. ` +
+        "Other isolates see the change within a minute."
     );
     return;
   }
@@ -1118,7 +1163,7 @@ async function keysCommand(rest) {
       api(conn, "/api/keys"),
       api({ ...conn, key: undefined, session: false }, "/api/auth/methods"),
     ]);
-    const live = keys.filter((k) => k.revocable !== false);
+    const live = keys.filter((k) => k.revocable !== false && k.role === "admin" && !k.expired);
     if (methods.cloudflareLogin === "closed" && live.length === 1 && live[0].id === arg && flags.yes !== true) {
       fail(
         `${arg} is the last admin key, and Cloudflare sign-in is closed for good. Revoking it leaves only the ` +
@@ -1131,12 +1176,26 @@ async function keysCommand(rest) {
     return;
   }
   if (sub !== "create" || arg === undefined) {
-    fail("usage: runmill keys create <name> | runmill keys list | runmill keys revoke <id>");
+    fail(
+      "usage: runmill keys create <name> [--role viewer|operator|admin] [--apps a,b|'*'] [--expires 90d]\n" +
+        "       runmill keys list | runmill keys update <id> [--expires <duration>|never] [--name <name>] | runmill keys revoke <id>"
+    );
+  }
+  if (flags.role === true || flags.expires === true) fail("--role and --expires each need a value");
+  const role = flags.role === undefined ? "admin" : String(flags.role);
+  if (!["viewer", "operator", "admin"].includes(role)) fail("--role must be viewer, operator or admin");
+  const apps = appsFlag(flags.apps);
+  if (apps !== undefined && role !== "operator") {
+    fail(
+      role === "admin"
+        ? "an admin key holds every app grant already; pass --role operator to give a key only some apps"
+        : "a key with app grants needs at least --role operator"
+    );
   }
   const stored = conn.session ? storedSession(conn.url) : undefined;
   // Said before the key exists, since creating it is what closes sign-in.
   const methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
-  if (methods.cloudflareLogin === "open") {
+  if (methods.cloudflareLogin === "open" && role === "admin") {
     console.log(
       "Cloudflare sign-in is open, so this first admin key closes it for good, and ends every session it began" +
         (stored?.principal?.login === "cloudflare" ? ", this CLI's included (it signs in again with the new key)." : ".")
@@ -1145,13 +1204,24 @@ async function keysCommand(rest) {
   // The new key comes back in the response body, which plain http to
   // another machine carries unencrypted.
   if (insecureRemote(conn.url)) {
-    console.error(`runmill: warning: ${conn.url} is plain http, so the new admin key travels back unencrypted.`);
+    console.error(`runmill: warning: ${conn.url} is plain http, so the new key travels back unencrypted.`);
   }
-  const created = await api(conn, "/api/keys", { method: "POST", body: JSON.stringify({ name: arg }) });
+  const request = {
+    name: arg,
+    role,
+    ...(apps === undefined ? {} : { apps }),
+    ...(flags.expires === undefined ? {} : { expiresIn: String(flags.expires) }),
+  };
+  const created = await api(conn, "/api/keys", { method: "POST", body: JSON.stringify(request) });
   if (typeof created.key !== "string" || !/^rmk_[0-9A-Za-z]{36}$/.test(created.key)) {
-    fail(`${conn.url} answered with something that is not an admin key; nothing is printed`);
+    fail(`${conn.url} answered with something that is not a key; nothing is printed`);
   }
-  console.log(`Created the admin key "${printable(created.name)}" (${printable(created.id)}). It is shown this once:\n`);
+  const grants = created.apps === undefined || created.role === "admin" ? "" : `, granted ${created.apps === "*" ? "every app" : created.apps.map(printable).join(", ")}`;
+  const until = created.expiresAt === undefined ? "" : `, expiring ${new Date(created.expiresAt).toISOString()}`;
+  console.log(
+    `Created the ${printable(created.role ?? role)} key "${printable(created.name)}" (${printable(created.id)}${grants}${until}). ` +
+      "It is shown this once:\n"
+  );
   console.log(`  ${created.key}\n`);
   console.log("Keep it in a password manager or a secret store; Runmill keeps only its hash.");
   if (created.closedCloudflareLogin) {
@@ -1159,7 +1229,7 @@ async function keysCommand(rest) {
   }
   // The CLI's own Cloudflare session ended with the bootstrap: replace it
   // with one from the new key, so the next command still works.
-  if (stored !== undefined && stored.principal?.login === "cloudflare") {
+  if (stored !== undefined && stored.principal?.login === "cloudflare" && created.role === "admin") {
     const res = await fetch(`${conn.url}/api/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${created.key}` },
@@ -1220,7 +1290,7 @@ async function whoamiCommand(rest) {
     p.source === "open"
       ? "open mode (no API key)"
       : p.source === "key"
-        ? `the admin key ${printable(p.id.replace(/^key:/, ""))}`
+        ? `the ${printable(p.role)} key ${printable(p.id.replace(/^key:/, ""))}${p.apps !== undefined && p.role !== "admin" ? ` (apps: ${p.apps === "*" ? "*" : p.apps.map(printable).join(", ")})` : ""}`
         : p.source === "cli-session"
           ? `a CLI session${p.login === "cloudflare" ? " from a Cloudflare login" : ""}${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
           : (conn.keySource ?? printable(p.source));
@@ -1269,11 +1339,17 @@ Usage:
   runmill logout [--all]                    end the CLI session; --all ends every session that
                                             began the same way, in every browser and CLI
   runmill whoami                            say who the CLI is signed in as
-  runmill keys create <name>                create an admin key, shown once; the first one closes
-                                            Cloudflare sign-in for good
-  runmill keys list                         list the admin keys
+  runmill keys create <name> [--role viewer|operator|admin] [--apps a,b|'*'] [--expires 90d]
+                                            create a key, shown once; the role defaults to admin,
+                                            --apps grants an operator key those apps (registering
+                                            them, their runners, their runs whole), and the first
+                                            admin key closes Cloudflare sign-in for good
+  runmill keys list                         list the keys, with role, apps, expiry and last use
+  runmill keys update <id> [--expires <duration>|never] [--name <name>]
+                                            rename a key, or set when it expires, from now: a
+                                            rotation expires the old key once the new one works
   runmill keys revoke <id> [--yes]          revoke a key and end its sessions, everywhere within
-                                            a minute; --yes for the last one once Cloudflare
+                                            a minute; --yes for the last admin key once Cloudflare
                                             sign-in is closed
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
