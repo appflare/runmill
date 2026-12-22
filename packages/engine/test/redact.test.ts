@@ -622,7 +622,8 @@ describe("the dataRole stamp", () => {
       const stub = runStub(e, runId);
       const snap = await stub.start({ env: e, runId, taskId, payload: superjson.stringify({ n: 1 }) });
       expect(snap.dataRole, taskId).toBe(role);
-      expect(await stub.runHeader(), taskId).toEqual({ taskId, dataRole: role });
+      // A Worker task's run: its own root, and no app ever served it.
+      expect(await stub.runHeader(), taskId).toEqual({ taskId, dataRole: role, rootRunId: runId });
     }
   });
 

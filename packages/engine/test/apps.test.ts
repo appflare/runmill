@@ -607,6 +607,21 @@ describe("a pass the app does not finish", () => {
     expect(dispatch[0]!.meta?.session).toBe("failed");
   });
 
+  it("never follows a redirect a pass is answered with: the pass fails, and the next one runs", async () => {
+    await registerApp();
+    appControl.redirects = [];
+    appControl.mode = "redirect-once";
+    const runId = await trigger("app-observant", { n: 3 });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual({ doubled: 6 });
+    // Every pass went out asking not to be redirected, the redirected one included.
+    expect(appControl.redirects.length).toBeGreaterThanOrEqual(2);
+    expect(appControl.redirects.every((r) => r === "manual")).toBe(true);
+    const dispatch = dispatchSpans(await run(runId).getTrace());
+    expect(dispatch.map((s) => s.status)).toEqual(["failed", "completed"]);
+    expect(dispatch[0]!.error?.message).toMatch(/redirect \(307\), which is not followed/);
+  });
+
   it("is dispatched again after the app goes silent", async () => {
     await registerApp();
     appControl.mode = "silent-once";

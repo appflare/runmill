@@ -56,6 +56,7 @@ import {
   SessionStoreUnavailable,
   setCookieHeader,
   type BootstrapState,
+  type KeyWriteCaller,
   type ResolvedSession,
   type SessionBasis,
   type SessionCookie,
@@ -88,7 +89,13 @@ export interface AuthRouteContext {
   envName: string;
   isProduction: boolean;
   openMode: boolean;
+  /** The env key, when it authenticates: undefined with `auth.envKey: false`. */
   apiKey: string | undefined;
+  /**
+   * Whether `RUNMILL_API_KEY` is set at all, even turned off: then named keys
+   * are how people sign in, and the sign-in screen offers them.
+   */
+  envKeyConfigured: boolean;
   /** Whether a signing secret exists, so public tokens can be minted. */
   signing: boolean;
   publicMountUrl: string;
@@ -147,10 +154,10 @@ export const offersCloudflareLogin = (ctx: Pick<AuthRouteContext, "isProduction"
  */
 export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   const methods: string[] = [];
-  // Admin keys exist only where someone signed in as an admin, which takes
-  // the env key, a Cloudflare login, or an admin the host app's `authorize`
-  // signed in.
-  if (ctx.apiKey !== undefined || ctx.loginKv !== undefined || ctx.authorize) methods.push("key");
+  // Keys exist only where someone signed in as an admin, which takes the
+  // env key (now, or before `auth.envKey: false` turned it off), a
+  // Cloudflare login, or an admin the host app's `authorize` signed in.
+  if (ctx.apiKey !== undefined || ctx.envKeyConfigured || ctx.loginKv !== undefined || ctx.authorize) methods.push("key");
   let cloudflareLogin: BootstrapState | "none" | "unavailable" = "none";
   if (offersCloudflareLogin(ctx)) {
     try {
@@ -679,6 +686,26 @@ export async function closeCloudflareLogin(ctx: AuthRouteContext, principal: Pri
   return json({ closed: result.closed, cloudflareLogin: "closed", ended: result.ended });
 }
 
+/**
+ * What the caller of a key write stands on, for the hub to check in the same
+ * write: a session (whose check covers the key or bootstrap it began with),
+ * or the key it presented.
+ */
+async function keyWriteCaller(ctx: AuthRouteContext, principal: Principal): Promise<KeyWriteCaller | undefined> {
+  const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
+  if (session !== undefined) return { session: session.hash };
+  if (principal.source !== "key") return undefined;
+  const bearer = readAuthorization(ctx.req.headers.get("Authorization"));
+  return {
+    group: keySessionGroup(principal.id.replace(/^key:/, "")),
+    ...(bearer !== undefined && bearer !== "malformed" ? { keyHash: await hashSecret(bearer.bearer) } : {}),
+  };
+}
+
+/** A key write refused because its caller ended a moment ago, though this isolate's cache still held it. */
+const callerEnded = (refused: "revoked" | "closed" | "ended"): Response =>
+  refused === "closed" ? cloudflareClosed() : json({ error: "unauthorized" }, 401);
+
 /** A key as `GET /api/keys` lists it. */
 function keyView(k: AuthKeyRecord, now = sessionNow()): Record<string, unknown> {
   let createdBy: Record<string, unknown> = {};
@@ -810,25 +837,13 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
   let created: Awaited<ReturnType<SessionStore["createKey"]>>;
   const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
   try {
-    const bearer = readAuthorization(ctx.req.headers.get("Authorization"));
     created = await ctx.sessions.createKey({
       name,
       role,
       ...(grants.apps === undefined ? {} : { apps: grants.apps }),
       ...(expiry.expiresAt === undefined ? {} : { expiresAt: expiry.expiresAt }),
       createdBy: actor(principal),
-      // What the caller stands on, which the hub checks in the same write: a
-      // session (whose check covers the key or bootstrap it began with), or
-      // the key it presented.
-      caller:
-        session !== undefined
-          ? { session: session.hash }
-          : principal.source === "key"
-            ? {
-                group: keySessionGroup(principal.id.replace(/^key:/, "")),
-                ...(bearer !== undefined && bearer !== "malformed" ? { keyHash: await hashSecret(bearer.bearer) } : {}),
-              }
-            : undefined,
+      caller: await keyWriteCaller(ctx, principal),
     });
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
@@ -869,7 +884,7 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
  * here. A key's role and grants don't change: a different role is a
  * different key. Its sessions end with it when it expires.
  */
-export async function updateKey(ctx: AuthRouteContext, id: string): Promise<Response> {
+export async function updateKey(ctx: AuthRouteContext, principal: Principal, id: string): Promise<Response> {
   if (id === "env-key") {
     return json({ error: "RUNMILL_API_KEY is the Worker's secret: rotate it there, or turn it off with auth.envKey: false" }, 400);
   }
@@ -905,14 +920,15 @@ export async function updateKey(ctx: AuthRouteContext, id: string): Promise<Resp
   if (patch.name === undefined && patch.expiresAt === undefined) {
     return json({ error: "send name, expiresIn, or both" }, 400);
   }
-  let key: AuthKeyRecord | undefined;
+  let key: Awaited<ReturnType<SessionStore["updateKey"]>>;
   try {
-    key = await ctx.sessions.updateKey(id, patch);
+    key = await ctx.sessions.updateKey(id, patch, (await keyWriteCaller(ctx, principal)) ?? {});
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
     throw err;
   }
   if (key === undefined) return json({ error: `unknown key "${id}"` }, 404);
+  if ("refused" in key) return callerEnded(key.refused);
   return json(keyView(key, now));
 }
 
@@ -924,13 +940,14 @@ export async function revokeKey(ctx: AuthRouteContext, principal: Principal, id:
       400
     );
   }
-  let result: { revoked: boolean; ended: number };
+  let result: Awaited<ReturnType<SessionStore["revokeKey"]>>;
   try {
-    result = await ctx.sessions.revokeKey(id, actor(principal));
+    result = await ctx.sessions.revokeKey(id, actor(principal), (await keyWriteCaller(ctx, principal)) ?? {});
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
     throw err;
   }
+  if ("refused" in result) return callerEnded(result.refused);
   if (!result.revoked) return json({ error: `unknown key "${id}"` }, 404);
   clearEndedCookie(ctx, (s) => s.group === keySessionGroup(id));
   return json({ revoked: true, ended: result.ended });

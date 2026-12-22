@@ -927,6 +927,16 @@ export interface RunHeader {
   taskId: string;
   /** The `dataRole` stamped on the run when it was created. Absent for a run created before stamps. */
   dataRole?: Role;
+  /**
+   * The app that served the run's latest pass, from the session row that pass
+   * wrote: who an app grant is judged by for this run, whatever app serves
+   * its task id now. `null` for a run of an app's task that no pass has
+   * reached yet (it is still stamped pending); absent for a run no app ever
+   * served, such as a Worker task's.
+   */
+  servedBy?: string | null;
+  /** The top of the run's parent chain, as its children are stamped with it. */
+  rootRunId?: RunId;
 }
 
 export interface LogLine {
@@ -1860,6 +1870,18 @@ function runnerOfKey(key: string): { app: string; instance: string } | undefined
     // A row from before runners were keyed by app.
   }
   return undefined;
+}
+
+/**
+ * A waiting pass's task as `pool_waiting.task_id` keeps it: with the app that
+ * serves it, so placement needs no other read.
+ */
+const waitingTaskKey = (app: string, taskId: string): string => JSON.stringify([app, taskId]);
+
+/** The app and task a waiting pass's `task_id` names, or undefined for a row from before passes waited by app. */
+function waitingTaskOf(value: string): { app: string; taskId: string } | undefined {
+  const pair = runnerOfKey(value);
+  return pair === undefined ? undefined : { app: pair.app, taskId: pair.instance };
 }
 
 /** What a runner's control socket keeps in its attachment. */
@@ -4951,7 +4973,14 @@ export function defineRunmill<Env = unknown>(
       const run = this.#loadRun();
       if (!run) return undefined;
       const stamp = run.info.data_role;
-      return isRole(stamp) ? { taskId: run.taskId, dataRole: stamp } : { taskId: run.taskId };
+      const servedBy = this.#sessionRow()?.app ?? (run.info.data_role_pending !== undefined ? null : undefined);
+      const rootRunId = this.#rootRunId(run.id);
+      return {
+        taskId: run.taskId,
+        ...(isRole(stamp) ? { dataRole: stamp } : {}),
+        ...(servedBy === undefined ? {} : { servedBy }),
+        ...(rootRunId === undefined ? {} : { rootRunId }),
+      };
     }
 
     /**
@@ -9141,7 +9170,15 @@ export function defineRunmill<Env = unknown>(
       if (route.bypass) headers[VERCEL_BYPASS_HEADER] = route.bypass;
       let outcomeSeen = false;
       try {
-        const res = await appFetch(route.url, { method: "POST", headers, body, signal: abort.signal });
+        // No redirect is followed: the pass, its signature, the bypass header
+        // and the ticket go to the registered URL only, which registration
+        // checked, never to wherever an answer points.
+        const res = await appFetch(route.url, { method: "POST", headers, body, signal: abort.signal, redirect: "manual" });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => {});
+          await this.#sessionFailed(pass, `the app answered a pass with a redirect (${res.status}), which is not followed`);
+          return;
+        }
         if (!res.ok || !res.body) {
           const text = res.body ? (await res.text().catch(() => "")).slice(0, 300) : "";
           await this.#sessionFailed(pass, `the app answered ${res.status}${text ? `: ${text}` : ""}`);
@@ -9670,15 +9707,21 @@ export function defineRunmill<Env = unknown>(
     #runnerExpired(ws: WebSocket, attachment: RunnerAttachment): boolean {
       if (attachment.until === undefined || attachment.until > Date.now()) return false;
       const key = attachment.instance;
+      // Detached first, so the close that follows finds nothing left to report.
+      if (key !== undefined) ws.serializeAttachment({ ...attachment, instance: undefined } satisfies RunnerAttachment);
       this.#closeSocket(ws, SOCKET_REAUTH_CODE, "authenticate again");
       if (key !== undefined) {
         const held = this.#sql
           .exec(`SELECT run_id, pass FROM pool_assignment WHERE instance = ?`, key)
           .toArray() as Array<{ run_id: string; pass: number }>;
+        // The passes it runs are no longer counted against the runner that
+        // reconnects: it may be offered up to its capacity again while they
+        // finish, once a grant's lifetime (a day). The runner takes what it
+        // is offered, so that is a brief overshoot of its capacity, never a
+        // pass lost or run twice; counting them would need the run objects'
+        // executor sockets, which the pool doesn't see.
         this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, key);
         this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, key);
-        // Detached, so the close that follows finds nothing left to report.
-        ws.serializeAttachment({ ...attachment, instance: undefined } satisfies RunnerAttachment);
         this.#tellRunsRunnerGone(key, held, { keepAttached: true });
       }
       return true;
@@ -9786,8 +9829,8 @@ export function defineRunmill<Env = unknown>(
           args.runId,
           args.pass,
           args.ticket,
-          // The task's app rides with its id (see `waitingTask`).
-          runnerKey(args.app, args.taskId),
+          // The task's app rides with its id (see `waitingTaskKey`).
+          waitingTaskKey(args.app, args.taskId),
           this.#now()
         );
       }
@@ -9824,7 +9867,7 @@ export function defineRunmill<Env = unknown>(
         // `task_id` holds the task's app and id (`runnerKey`). A row from
         // before passes waited by app names no app: it is dropped, and its
         // run's session watchdog asks again.
-        const task = runnerOfKey(String(w.task_id));
+        const task = waitingTaskOf(String(w.task_id));
         if (task === undefined) {
           this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, String(w.run_id));
           continue;
@@ -9833,7 +9876,7 @@ export function defineRunmill<Env = unknown>(
           String(w.run_id) as RunId,
           Number(w.pass),
           String(w.ticket),
-          task.instance,
+          task.taskId,
           task.app,
           instances
         );
@@ -10103,21 +10146,37 @@ export function defineRunmill<Env = unknown>(
       return { hashes: rows };
     }
 
-    /** Live sessions, newest first, without their hashes; sign-in links are not listed. */
+    /**
+     * Live sessions, newest first, without their hashes; sign-in links are not
+     * listed. A session whose key expired or was revoked is not live: it is
+     * deleted here, as a lookup deletes it, so lifting the key's expiry later
+     * doesn't bring it back.
+     */
     async authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]> {
       if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authList");
-      return this.#sql
+      const rows = this.#sql
         .exec(
           `SELECT * FROM auth_session WHERE kind != 'link' AND expires_at > ?
              AND (idle_until IS NULL OR idle_until > ?) ORDER BY created_at DESC, id`,
           args.now,
           args.now
         )
-        .toArray()
-        .map((r) => authRecordOf(r))
-        .filter((r) => args.principal === undefined || principalIdOf(r.principal) === args.principal);
+        .toArray();
+      const live: AuthRecord[] = [];
+      const holds = new Map<string, boolean>();
+      for (const raw of rows) {
+        const record = authRecordOf(raw);
+        let ok = holds.get(record.group);
+        if (ok === undefined) holds.set(record.group, (ok = this.#groupHolds(record.group, args.now)));
+        if (!ok) {
+          this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, String(raw.hash));
+          continue;
+        }
+        if (args.principal === undefined || principalIdOf(record.principal) === args.principal) live.push(record);
+      }
+      return live;
     }
 
     /**
@@ -10221,11 +10280,8 @@ export function defineRunmill<Env = unknown>(
         // may hold a revoked key or an ended session in its cache. Checked
         // before this key closes the bootstrap, so a live Cloudflare session
         // still creates the first key.
-        const caller = args.caller;
-        if (caller?.group !== undefined && !this.#groupHolds(caller.group, args.now)) {
-          return { refused: caller.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
-        }
-        if (caller?.session !== undefined && !this.#liveSession(caller.session, args.now)) return { refused: "ended" };
+        const refused = this.#callerRefused(args.caller, args.now);
+        if (refused !== undefined) return { refused };
         this.#need("auth_key");
         const id = `k_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
         this.#sql.exec(
@@ -10303,16 +10359,28 @@ export function defineRunmill<Env = unknown>(
      * cache can forget it. Undefined for a key that doesn't exist or is
      * revoked.
      */
-    async authKeyUpdate(args: { env: string; now: number; id: string; patch: AuthKeyPatch }): Promise<
-      { key: AuthKeyRecord; hash: string } | undefined
-    > {
+    async authKeyUpdate(args: {
+      env: string;
+      now: number;
+      id: string;
+      patch: AuthKeyPatch;
+      caller?: { group?: string; session?: string };
+    }): Promise<{ key: AuthKeyRecord; hash: string } | { refused: "revoked" | "closed" | "ended" } | undefined> {
       if (!this.#hasStorage()) return undefined;
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authKeyUpdate");
       return this.#tx(() => {
+        const refused = this.#callerRefused(args.caller, args.now);
+        if (refused !== undefined) return { refused };
         const row = this.#read("auth_key", `SELECT * FROM auth_key WHERE id = ?`, args.id)[0];
         if (row === undefined || row.revoked_at !== null) return undefined;
         const hash = String(row.hash);
+        // A key that has expired already ended its sessions: they are gone
+        // for good, so lifting or moving the expiry can't bring them back.
+        const expiredAt = this.#keyScope(hash)?.expires_at;
+        if (expiredAt !== null && expiredAt !== undefined && Number(expiredAt) <= args.now) {
+          this.#sql.exec(`DELETE FROM auth_session WHERE grp = ?`, keySessionGroup(String(row.id)));
+        }
         if (args.patch.name !== undefined) {
           this.#sql.exec(`UPDATE auth_key SET name = ? WHERE hash = ?`, args.patch.name, hash);
         }
@@ -10337,15 +10405,19 @@ export function defineRunmill<Env = unknown>(
      * revoked already (a retry of a call that committed) answers as the first
      * call did, with its hash, so the caller still forgets it.
      */
-    async authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
-      revoked: boolean;
-      hash?: string;
-      hashes: string[];
-    }> {
+    async authKeyRevoke(args: {
+      env: string;
+      now: number;
+      id: string;
+      by: string;
+      caller?: { group?: string; session?: string };
+    }): Promise<{ revoked: boolean; hash?: string; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }> {
       if (!this.#hasStorage()) return { revoked: false, hashes: [] };
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authKeyRevoke");
       return this.#tx(() => {
+        const refused = this.#callerRefused(args.caller, args.now);
+        if (refused !== undefined) return { refused };
         const row = this.#read("auth_key", `SELECT * FROM auth_key WHERE id = ?`, args.id)[0];
         if (row === undefined) return { revoked: false, hashes: [] };
         if (row.revoked_at === null) {
@@ -10359,6 +10431,19 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(`DELETE FROM auth_session WHERE grp = ?`, group);
         return { revoked: true, hash: String(row.hash), hashes };
       });
+    }
+
+    /**
+     * Why the caller of a key write no longer stands, checked inside its
+     * write: the handler may hold a revoked or expired key, or an ended
+     * session, in its cache for up to a minute. Undefined when it stands.
+     */
+    #callerRefused(caller: { group?: string; session?: string } | undefined, now: number): "revoked" | "closed" | "ended" | undefined {
+      if (caller?.group !== undefined && !this.#groupHolds(caller.group, now)) {
+        return caller.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked";
+      }
+      if (caller?.session !== undefined && !this.#liveSession(caller.session, now)) return "ended";
+      return undefined;
     }
 
     #bootstrapState(): AuthBootstrap {
@@ -10550,37 +10635,65 @@ export function defineRunmill<Env = unknown>(
           );
         }
       }
+      // `queues` is a plain object when present: anything else would be
+      // stored, then fail the steps owed after it and leave the app unsettled.
+      if (manifest.queues !== undefined && (manifest.queues === null || typeof manifest.queues !== "object" || Array.isArray(manifest.queues))) {
+        throw new EngineError(`app "${manifest.app}": the manifest's queues must be an object of queue settings`);
+      }
+      // Every queue the manifest declares settings for: its `queues`, and
+      // each task's own `queueConfig`, which reaches the queue's shards too.
+      const declared: Array<[string, QueueConfig]> = [
+        ...Object.entries(manifest.queues ?? {}),
+        ...manifest.tasks.filter((t) => t.queueConfig !== undefined).map((t): [string, QueueConfig] => [t.queue, t.queueConfig!]),
+      ];
       // Refused before anything is stored, so the queues are not configured
       // with a limit their shards would then refuse one by one.
-      for (const [queue, config] of Object.entries(manifest.queues ?? {})) checkQueueConfig(queue, config);
-      // A queue's settings are declared in one place: by the Worker, for the
-      // queues its configuration names, and otherwise by the first app whose
-      // manifest declared them. One app's registration can't change another
-      // app's limits, or the Worker's. A manifest may repeat the Worker's own
-      // settings exactly, which changes nothing (an app built beside the
-      // Worker declares the queue it shares). Removing an app frees its
-      // queues.
-      const others = this.#appRows().filter((row) => row.app !== manifest.app);
-      for (const [queue, config] of Object.entries(manifest.queues ?? {})) {
-        const worker = opts.queues?.[queue];
-        if (worker !== undefined) {
-          if (sameQueueSettings(worker, config)) continue;
+      for (const [queue, config] of declared) checkQueueConfig(queue, config);
+      // One read of every other app's manifest serves the checks below.
+      const others: Array<{ manifest: AppManifest; registeredAt: number }> = [];
+      let existing: { manifest: string; bypass: string | null; registeredAt: number } | undefined;
+      for (const raw of this.#sql.exec(`SELECT name, manifest, bypass, registered_at FROM app_registry`).toArray()) {
+        const r = raw as { name: string; manifest: string; bypass: string | null; registered_at: number };
+        if (r.name === manifest.app) existing = { manifest: r.manifest, bypass: r.bypass, registeredAt: Number(r.registered_at) };
+        else others.push({ manifest: JSON.parse(String(r.manifest)) as AppManifest, registeredAt: Number(r.registered_at) });
+      }
+      // A queue's settings are declared in one place: by the Worker, for every
+      // queue its configuration names or one of its tasks runs on (a task's
+      // default queue is its id), and otherwise by the first app whose tasks
+      // use the queue or whose manifest declares settings for it. One app's
+      // registration can't change another app's limits, or the Worker's. A
+      // manifest may repeat the Worker's own declared settings exactly, which
+      // changes nothing (an app built beside the Worker declares the queue it
+      // shares). Using another owner's queue without settings is fine.
+      // Removing an app frees its queues.
+      const workerQueues = new Set<string>(Object.keys(opts.queues ?? {}));
+      for (const [id, def] of Object.entries(registry)) workerQueues.add(def.queue ?? id);
+      for (const [queue, config] of declared) {
+        if (workerQueues.has(queue)) {
+          const worker = opts.queues?.[queue];
+          if (worker !== undefined && sameQueueSettings(worker, config)) continue;
           throw new EngineError(
-            `queue "${queue}" is configured by the Worker; app "${manifest.app}" can't declare other settings for it (queue owned)`
+            `queue "${queue}" belongs to the Worker; app "${manifest.app}" can't declare ${worker === undefined ? "settings" : "other settings"} for it (queue owned)`
           );
         }
-        const owner = others.find((row) => this.#appQueues(row.app).includes(queue));
+        // The first app to use or declare the queue owns it: an app that
+        // registered after this one doesn't take its queue by using it.
+        const owner = others.find(
+          ({ manifest: other, registeredAt }) =>
+            (existing === undefined || registeredAt < existing.registeredAt) &&
+            (Object.hasOwn(other.queues ?? {}, queue) || other.tasks.some((t) => t.queue === queue))
+        );
         if (owner !== undefined) {
           throw new EngineError(
-            `queue "${queue}" is declared by app "${owner.app}"; app "${manifest.app}" can't declare its settings too (queue owned)`
+            `queue "${queue}" belongs to app "${owner.manifest.app}"; app "${manifest.app}" can't declare its settings (queue owned)`
           );
         }
       }
-      for (const row of others) {
-        for (const task of row.tasks) {
+      for (const { manifest: other } of others) {
+        for (const task of other.tasks) {
           if (manifest.tasks.some((t) => t.id === task.id)) {
             throw new EngineError(
-              `task "${task.id}" is already served by app "${row.app}"; a task id belongs to one app`
+              `task "${task.id}" is already served by app "${other.app}"; a task id belongs to one app`
             );
           }
         }
@@ -10592,9 +10705,6 @@ export function defineRunmill<Env = unknown>(
         );
       }
       const stored = JSON.stringify(manifest);
-      const existing = this.#sql
-        .exec(`SELECT manifest, bypass FROM app_registry WHERE name = ?`, manifest.app)
-        .toArray()[0] as { manifest: string; bypass: string | null } | undefined;
       const changed = existing === undefined || existing.manifest !== stored;
       const now = this.#now();
       this.#sql.exec(
@@ -10702,13 +10812,6 @@ export function defineRunmill<Env = unknown>(
       this.#sql.exec(`DELETE FROM app_registry WHERE name = ?`, args.app);
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, `app_owed:${args.app}`);
       return Number(before?.n ?? 0) > 0;
-    }
-
-    /** The queues an app's stored manifest declares settings for. */
-    #appQueues(app: string): string[] {
-      const raw = this.#sql.exec(`SELECT manifest FROM app_registry WHERE name = ?`, app).toArray()[0];
-      if (raw === undefined) return [];
-      return Object.keys((JSON.parse(String(raw.manifest)) as AppManifest).queues ?? {});
     }
 
     #appRows(): AppRecord[] {

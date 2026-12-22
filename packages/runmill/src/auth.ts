@@ -53,6 +53,8 @@ export interface Principal {
    * {@link holdsApp}).
    */
   apps?: readonly string[] | "*";
+  /** For a key: when it expires, which caps how long a socket opened with it stays open. */
+  expiresAt?: number;
 }
 
 /**
@@ -250,7 +252,14 @@ async function keyOf(secret: string, input: AuthenticateInput): Promise<Authenti
     if (key === undefined) return REFUSED;
     const apps = keyApps(key.role, key.apps);
     return {
-      principal: { id: `key:${key.id}`, name: key.name, role: key.role, source: "key", ...(apps === undefined ? {} : { apps }) },
+      principal: {
+        id: `key:${key.id}`,
+        name: key.name,
+        role: key.role,
+        source: "key",
+        ...(apps === undefined ? {} : { apps }),
+        ...(key.expiresAt === undefined ? {} : { expiresAt: key.expiresAt }),
+      },
     };
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return { unavailable: true };

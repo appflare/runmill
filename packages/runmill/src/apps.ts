@@ -62,10 +62,19 @@ const hub = (ns: DurableObjectNamespace, envName: string): AppsHubStub =>
   ns.get(ns.idFromName(appsDOName(envName))) as unknown as AppsHubStub;
 
 /**
- * Deployments this isolate has already seen register, by app URL, so an
- * app-originated trigger costs no registry read while nothing changed.
+ * Deployments this isolate has already seen register, by environment, app
+ * and URL, so an app-originated trigger costs no registry read while nothing
+ * changed. Bounded: a stream of made-up app names or URLs can't grow it; a
+ * deployment it forgot costs one registry read.
  */
 const seenDeployments = new Map<string, string>();
+const SEEN_DEPLOYMENTS_MAX = 256;
+const seenKey = (envName: string, app: string, url: string) => `${envName}\0${app}\0${url}`;
+function markSeen(envName: string, app: string, url: string, deployment: string): void {
+  const key = seenKey(envName, app, url);
+  if (!seenDeployments.has(key) && seenDeployments.size >= SEEN_DEPLOYMENTS_MAX) seenDeployments.clear();
+  seenDeployments.set(key, deployment);
+}
 
 /** Make the app's queues known to trigger-time overrides and shard routing. */
 function adoptQueues(queues: Record<string, QueueConfig>): void {
@@ -91,33 +100,73 @@ export class AppRegistrationError extends Error {
 export const MANIFEST_FETCH_MS = 5_000;
 export const MANIFEST_MAX_BYTES = 1_000_000;
 
-/** Whether `host` (a URL's hostname) is an IP address in a private, loopback, link-local or unspecified range. */
+/** An IPv6 address as eight 16-bit groups, or undefined for anything that isn't one. */
+function ipv6Groups(text: string): number[] | undefined {
+  let h = text;
+  // A trailing dotted IPv4 part counts as the last two groups.
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (dotted !== null) {
+    const [a, b, c, d] = dotted.slice(2).map(Number) as [number, number, number, number];
+    if ([a, b, c, d].some((n) => n > 255)) return undefined;
+    h = `${dotted[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = h.split("::");
+  if (halves.length > 2) return undefined;
+  const parse = (part: string) => (part === "" ? [] : part.split(":"));
+  const head = parse(halves[0]!);
+  const tail = halves.length === 2 ? parse(halves[1]!) : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return undefined;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  return groups.map((g) => parseInt(g, 16));
+}
+
+/** Whether a dotted IPv4 address is private, loopback, link-local, shared, multicast, reserved or unspecified. */
+function privateIpv4(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    // Multicast (224/4), reserved (240/4) and the broadcast address.
+    a >= 224
+  );
+}
+
+/**
+ * Whether `host` (a URL's hostname) is an IP address the engine sends no
+ * pass to in production: private, loopback, link-local, shared, multicast,
+ * reserved or unspecified, in IPv4 or IPv6, and any IPv6 form that embeds or
+ * reaches an IPv4 address (IPv4-mapped, -compatible and -translated, NAT64,
+ * 6to4), plus IPv6 site-local and unique local addresses.
+ */
 export function isPrivateAddress(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4 !== null) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 100 && b >= 64 && b <= 127) ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    );
-  }
+  if (v4 !== null) return privateIpv4(Number(v4[1]), Number(v4[2]));
   if (!h.includes(":")) return false;
-  // An IPv4 address written as IPv6 is judged as the IPv4 address.
-  const mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(h);
-  if (mapped !== null) return isPrivateAddress(mapped[1]!);
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(h);
-  if (hex !== null) {
-    const hi = parseInt(hex[1]!, 16);
-    const lo = parseInt(hex[2]!, 16);
-    return isPrivateAddress(`${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`);
-  }
-  return h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+  const g = ipv6Groups(h);
+  // Something that looks like IPv6 and doesn't parse is no public address.
+  if (g === undefined) return true;
+  const zeroTo = (n: number) => g.slice(0, n).every((x) => x === 0);
+  // ::, ::1, IPv4-compatible ::a.b.c.d, IPv4-mapped ::ffff:a.b.c.d and
+  // IPv4-translated ::ffff:0:a.b.c.d all carry IPv4, or nothing.
+  if (zeroTo(5) && (g[5] === 0 || g[5] === 0xffff)) return true;
+  if (zeroTo(4) && g[4] === 0xffff && g[5] === 0) return true;
+  // NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48) and 6to4 (2002::/16) reach IPv4.
+  if (g[0] === 0x64 && g[1] === 0xff9b) return true;
+  if (g[0] === 0x2002) return true;
+  const first = g[0]!;
+  return (
+    (first & 0xfe00) === 0xfc00 || // unique local fc00::/7
+    (first & 0xffc0) === 0xfe80 || // link-local fe80::/10
+    (first & 0xffc0) === 0xfec0 || // site-local fec0::/10
+    (first & 0xff00) === 0xff00 // multicast ff00::/8
+  );
 }
 
 /**
@@ -127,9 +176,12 @@ export function isPrivateAddress(host: string): boolean {
  * - `connect:<app>`, exactly, for a manifest whose passes go to the app's
  *   connected runners, when `connect` allows it (a manifest's own `url`,
  *   never the URL header, which the engine fetches from).
- * - Otherwise `https:`, with no user name or password, and a host that is
- *   not an IP address in a private, loopback or link-local range. Outside
- *   production a loopback host may also be plain `http:`, as `next dev` is.
+ * - In production, `https:`, with no user name or password, and a host that
+ *   is neither loopback (`localhost`, `*.localhost`, with or without a
+ *   trailing dot) nor an IP address in a private or special-use range.
+ * - Outside production, `http:` or `https:` with no user name or password, to
+ *   any host: a Docker service name, a LAN address, a devcontainer or a
+ *   preview stack's private network are how apps are reached there.
  *
  * Throws an `AppRegistrationError` that says which rule the URL breaks.
  */
@@ -141,7 +193,7 @@ export function checkAppUrl(
     throw new AppRegistrationError(`${opts.what} ${JSON.stringify(value)} is refused: ${why}`);
   };
   if (value.startsWith(CONNECT_URL_PREFIX)) {
-    if (!opts.connect) refuse("the engine fetches a manifest from it, so it must be an https: URL");
+    if (!opts.connect) refuse("the engine fetches a manifest from it, so it must be an http(s) URL");
     if (value !== `${CONNECT_URL_PREFIX}${opts.app}`) refuse(`a connect: URL names its own app: "${CONNECT_URL_PREFIX}${opts.app}"`);
     return;
   }
@@ -152,16 +204,15 @@ export function checkAppUrl(
     return refuse("it is not a URL");
   }
   if (url.username !== "" || url.password !== "") refuse("it carries a user name or password");
-  const loopback = isLoopbackHost(url.hostname);
-  if (loopback) {
-    if (opts.isProduction) refuse("a production engine sends passes only to a public https: host");
+  if (!opts.isProduction) {
     if (url.protocol !== "https:" && url.protocol !== "http:") refuse("it must be an http(s) URL");
     return;
   }
-  if (url.protocol !== "https:") {
-    refuse(opts.isProduction ? "it must be https:" : "it must be https:, or http: on a loopback host outside production");
-  }
-  if (isPrivateAddress(url.hostname)) refuse("its host is a private, loopback or link-local address");
+  if (url.protocol !== "https:") refuse("a production engine sends passes over https: only");
+  // A trailing dot names the same host: `localhost.` is loopback too.
+  const host = url.hostname.replace(/\.+$/, "");
+  if (isLoopbackHost(host)) refuse("a production engine sends passes only to a public host, not a loopback one");
+  if (isPrivateAddress(host)) refuse("its host is a private or special-use address, which a production engine sends no pass to");
 }
 
 /** The engine's environment for `env`, or the ambient one. */
@@ -176,6 +227,10 @@ function envInfoOf(env: unknown): { isProduction: boolean } {
  */
 export function checkManifest(manifest: AppManifest, opts: { isProduction: boolean }): void {
   if (typeof manifest.app !== "string" || manifest.app === "") throw new AppRegistrationError("the manifest names no app");
+  const queues = manifest.queues as unknown;
+  if (queues !== undefined && (queues === null || typeof queues !== "object" || Array.isArray(queues))) {
+    throw new AppRegistrationError("the manifest's queues must be an object of queue settings");
+  }
   if (typeof manifest.url !== "string") throw new AppRegistrationError("the manifest has no url");
   checkAppUrl(manifest.url, { app: manifest.app, isProduction: opts.isProduction, connect: true, what: "the manifest's url" });
   for (const task of manifest.tasks) {
@@ -223,12 +278,12 @@ export async function registerApp(
   const result = await retryDOCall(() => hub(ns, envName).registerApp({ env: envName, manifest, bypass }));
   // This isolate reads the new `dataRole`s at once; others within a minute.
   forgetAppRoles(envName);
-  adoptQueues(manifest.queues);
+  adoptQueues(manifest.queues ?? {});
   if (!result.owed) {
-    if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+    if (manifest.deploymentId) markSeen(envName, manifest.app, manifest.url, manifest.deploymentId);
     return { changed: result.changed };
   }
-  for (const [name, config] of Object.entries(manifest.queues)) {
+  for (const [name, config] of Object.entries(manifest.queues ?? {})) {
     const shards = config.shards ?? 1;
     for (let shard = 0; shard < shards; shard++) {
       await retryDOCall(() => {
@@ -266,7 +321,7 @@ export async function registerApp(
   }
   const owed = result.owed;
   await retryDOCall(() => hub(ns, envName).settleApp({ env: envName, app: manifest.app, owed }));
-  if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+  if (manifest.deploymentId) markSeen(envName, manifest.app, manifest.url, manifest.deploymentId);
   await wakeServedTasks(ns, envName, manifest).catch((err) =>
     console.warn(
       `[runmill] app "${manifest.app}": waking its parked runs failed; ` +
@@ -468,19 +523,19 @@ export async function noticeApp(env: unknown, identity: AppIdentity): Promise<vo
   // The handler notices an app only for a caller granted it, which names it.
   if (!identity.appUrl || !identity.app) return;
   const deployment = identity.deploymentId ?? "";
-  if (seenDeployments.get(identity.appUrl) === deployment) return;
   const { envName, ns } = resolveTarget(env, "noticeApp");
+  if (seenDeployments.get(seenKey(envName, identity.app, identity.appUrl)) === deployment) return;
   const apps = await retryDOCall(() => hub(ns, envName).listApps({ env: envName }));
   const known = apps.find((a) => a.url === identity.appUrl && a.app === identity.app);
   // A registration still settling is redone below, so a step that failed on
   // the first try is not skipped because the deployment looks familiar.
   if (known && (known.deploymentId ?? "") === deployment && !known.settling) {
-    seenDeployments.set(identity.appUrl, deployment);
+    markSeen(envName, identity.app, identity.appUrl, deployment);
     adoptQueues(Object.fromEntries(known.tasks.filter((t) => t.queueConfig).map((t) => [t.queue, t.queueConfig!])));
     return;
   }
   const result = await refreshApp(env, identity.appUrl, identity.bypass, identity.app);
-  if (result) seenDeployments.set(identity.appUrl, deployment);
+  if (result) markSeen(envName, identity.app, identity.appUrl, deployment);
 }
 
 /**

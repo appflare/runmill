@@ -9,7 +9,8 @@
  */
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { SOCKET_REAUTH_MS, type RunId } from "@runmill/engine";
+import { MissingProtocolSecretError, newRunId, protocolSecret, SOCKET_REAUTH_MS, type RunId } from "@runmill/engine";
+import { signingSecret, signingSecretOrFallback } from "../src/public-tokens";
 import { RunSubscription, SubscriptionClosedError, REAUTH_CLOSE_CODE } from "../src/client/subscriptions";
 import { configureSdk, sdkConfig } from "../src/config";
 import { clearDataRoleCache } from "../src/data-roles";
@@ -349,28 +350,79 @@ describe("app grants", () => {
 describe("registration rules", () => {
   const url = (value: string, v: Record<string, unknown> = vars()) => register("u", { over: { url: value }, vars: v });
 
-  it("take https:, loopback http: outside production, and connect: for the manifest's own app", async () => {
-    expect((await url("https://u.example/api/runmill")).status).toBe(200);
-    expect((await url("http://localhost:3000/api/runmill")).status).toBe(200);
-    expect((await url("http://127.0.0.1:3000/api/runmill")).status).toBe(200);
-    expect((await url("connect:u")).status).toBe(200);
+  it("take any http(s) URL without credentials outside production, and connect: for the manifest's own app", async () => {
+    for (const value of [
+      "https://u.example/api/runmill",
+      "http://u.example/api/runmill",
+      "http://localhost:3000/api/runmill",
+      "http://127.0.0.1:3000/api/runmill",
+      // A Docker service name, a LAN address, a private IPv6 address.
+      "http://app:3000/api/runmill",
+      "http://192.168.1.5:3000/api/runmill",
+      "http://[fd00::1]:3000/api/runmill",
+      "connect:u",
+    ]) {
+      expect((await url(value)).status, value).toBe(200);
+    }
   });
 
-  it("refuse plain http:, credentials, private addresses, another app's connect:, and loopback in production", async () => {
-    const refusal = async (value: string, v?: Record<string, unknown>) => {
-      const res = await url(value, v);
+  it("refuse credentials and another app's connect: anywhere", async () => {
+    for (const [value, why] of [
+      ["https://me:pw@u.example/api/runmill", "user name or password"],
+      ["connect:someone-else", "connect:u"],
+      ["ftp://u.example/", "http(s)"],
+    ]) {
+      const res = await url(value!);
+      expect(res.status, value).toBe(400);
+      expect(String((await json(res)).error), value).toContain(why);
+    }
+  });
+
+  it("refuse in production plain http:, loopback hosts, and private or special-use addresses", async () => {
+    const prod = vars({ RUNMILL_ENV: "production" });
+    const refusal = async (value: string) => {
+      const res = await url(value, prod);
       expect(res.status, value).toBe(400);
       return String((await json(res)).error);
     };
     expect(await refusal("http://u.example/api/runmill")).toContain("https:");
-    expect(await refusal("https://me:pw@u.example/api/runmill")).toContain("user name or password");
-    for (const host of ["10.0.0.5", "192.168.1.5", "172.16.0.1", "169.254.169.254", "[fd00::1]", "[fe80::1]", "[::ffff:10.0.0.1]"]) {
-      expect(await refusal(`https://${host}/api/runmill`)).toContain("private");
+    for (const host of ["localhost", "localhost.", "foo.localhost", "foo.localhost.", "127.0.0.1", "127.0.0.1."]) {
+      expect(await refusal(`https://${host}/api/runmill`), host).toMatch(/loopback|private/);
     }
-    expect(await refusal("connect:someone-else")).toContain("connect:u");
-    const prod = vars({ RUNMILL_ENV: "production" });
-    expect(await refusal("http://localhost:3000/api/runmill", prod)).toContain("production");
-    expect(await refusal("https://localhost/api/runmill", prod)).toContain("production");
+    for (const host of [
+      "10.0.0.5",
+      "192.168.1.5",
+      "172.16.0.1",
+      "169.254.169.254",
+      "100.64.0.1",
+      "0.0.0.0",
+      "224.0.0.1",
+      "255.255.255.255",
+      "[::]",
+      "[::1]",
+      "[fd00::1]",
+      "[fe80::1]",
+      "[fec0::1]",
+      "[ff02::1]",
+      "[::ffff:10.0.0.1]",
+      "[::ffff:0:10.0.0.1]",
+      "[::10.0.0.1]",
+      "[64:ff9b::a00:1]",
+      "[2002:a00:1::]",
+    ]) {
+      expect(await refusal(`https://${host}/api/runmill`), host).toMatch(/private|special-use|loopback/);
+    }
+    // A public host, by name or address, is fine.
+    expect((await url("https://u.example/api/runmill", prod)).status).toBe(200);
+    expect((await url("https://93.184.216.34/api/runmill", prod)).status).toBe(200);
+    expect((await url("https://[2606:4700::1111]/api/runmill", prod)).status).toBe(200);
+  });
+
+  it("refuse queues that aren't an object", async () => {
+    for (const queues of [null, [], "q"]) {
+      const res = await register("qo", { over: { queues } });
+      expect(res.status, JSON.stringify(queues)).toBe(400);
+    }
   });
 
   it("refuse a task id with ::, and a dataRole that isn't a role", async () => {
@@ -387,7 +439,7 @@ describe("registration rules", () => {
     expect((await register("first", { over: shared })).status).toBe(200);
     const second = await register("second", { over: shared });
     expect(second.status).toBe(409);
-    expect(String((await json(second)).error)).toContain('declared by app "first"');
+    expect(String((await json(second)).error)).toContain('belongs to app "first"');
     expect((await call("/api/apps/first", { method: "DELETE", key: KEY })).status).toBe(200);
     expect((await register("second", { over: shared })).status).toBe(200);
   });
@@ -516,3 +568,132 @@ describe("runmill/client on a 4001", () => {
     }
   });
 });
+
+describe("review round 1", () => {
+  const startApp = async (taskId: string, marker: string) => {
+    const res = await call(`/api/tasks/${taskId}/trigger`, { key: KEY, body: { payload: { marker } } });
+    expect(res.status).toBe(200);
+    const { runId } = await json<{ runId: RunId }>(res);
+    // Served once: the pass writes the session row that names its app.
+    await until(async () => {
+      const got = await call(`/api/runs/${runId}`, { key: KEY });
+      if (got.status !== 200) return undefined;
+      const { run } = await json<{ run: { session?: { app?: string } } }>(got);
+      return run.session?.app !== undefined ? true : undefined;
+    }, "a served pass");
+    return runId;
+  };
+
+  it("judges an app grant by the app that served the run, not the one serving its task id now", async () => {
+    const task = (dataRole: string) => [{ id: "moved-task", kind: "task", queue: "moved-task", hasSchema: false, dataRole }];
+    expect((await register("old-owner", { over: { tasks: task("admin") } })).status).toBe(200);
+    const mark = `MARKMOVE${crypto.randomUUID().slice(0, 6)}`;
+    const oldRun = await startApp("moved-task", mark);
+    // The task id moves to another app.
+    expect((await call("/api/apps/old-owner", { method: "DELETE", key: KEY })).status).toBe(200);
+    expect((await register("new-owner", { over: { tasks: task("admin") } })).status).toBe(200);
+    const newOwner = await newKey({ role: "operator", apps: ["new-owner"] });
+    const oldOwner = await newKey({ role: "operator", apps: ["old-owner"] });
+    // The old run stays the old owner's: redacted, no token, no children for the new one.
+    expect(await (await call(`/api/runs/${oldRun}`, { key: newOwner.secret })).text()).not.toContain(mark);
+    expect(await (await call(`/api/runs/${oldRun}/trace`, { key: newOwner.secret })).text()).not.toContain(mark);
+    expect((await call("/api/tokens", { key: newOwner.secret, body: { scope: `run:${oldRun}` } })).status).toBe(403);
+    const child = await call("/api/tasks/rd-open/trigger", {
+      key: newOwner.secret,
+      body: { payload: { marker: "c" }, parentRunId: oldRun },
+    });
+    expect(child.status).toBe(403);
+    // The app that served it still reads it whole.
+    expect(await (await call(`/api/runs/${oldRun}`, { key: oldOwner.secret })).text()).toContain(mark);
+    // A run the new owner serves is its own.
+    const newRun = await startApp("moved-task", mark);
+    expect(await (await call(`/api/runs/${newRun}`, { key: newOwner.secret })).text()).toContain(mark);
+  });
+
+  it("takes a child's root from its parent below admin, whatever the body says", async () => {
+    expect((await register("rooted", { over: { tasks: [{ id: "rooted-task", kind: "task", queue: "rooted-task", hasSchema: false }] } })).status).toBe(200);
+    const parent = await startApp("rooted-task", "p");
+    const key = await newKey({ role: "operator", apps: ["rooted"] });
+    const res = await call("/api/tasks/rd-open/trigger", {
+      key: key.secret,
+      body: { payload: { marker: "child" }, parentRunId: parent, rootRunId: newRunIdLike() },
+    });
+    expect(res.status).toBe(200);
+    const { runId } = await json<{ runId: RunId }>(res);
+    const run = await until(async () => {
+      const got = await call(`/api/runs/${runId}`, { key: KEY });
+      return got.status === 200 ? (await json<{ run: { rootRunId?: string } }>(got)).run : undefined;
+    }, "the child");
+    expect(run.rootRunId).toBe(parent);
+  });
+
+  it("refuses a key update or revoke from a caller revoked a moment ago, though this isolate still holds it", async () => {
+    const caller = await newKey({ name: "caller" });
+    const target = await newKey({ name: "target", role: "viewer" });
+    // Cached in this isolate as a live admin key.
+    expect((await call("/api/keys", { key: caller.secret })).status).toBe(200);
+    // Revoked in the hub without telling this isolate's cache.
+    const hub = env.RUNMILL.get(env.RUNMILL.idFromName(`${envName}:auth:hub`)) as unknown as {
+      authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<unknown>;
+    };
+    await hub.authKeyRevoke({ env: envName, now: Date.now(), id: caller.id, by: "test" });
+    expect((await call(`/api/keys/${target.id}`, { method: "PATCH", key: caller.secret, body: { name: "x" } })).status).toBe(401);
+    // The refusal evicted the cached key: the next request asks the hub.
+    expect((await call("/api/keys", { key: caller.secret })).status).toBe(401);
+    expect((await call(`/api/keys/${target.id}`, { method: "DELETE", key: caller.secret })).status).toBe(401);
+    // The target is untouched.
+    const { keys } = await json<{ keys: Array<{ id: string; name: string }> }>(await call("/api/keys", { key: KEY }));
+    expect(keys.find((k) => k.id === target.id)?.name).toBe("target");
+  });
+
+  it("caps a key's socket deadline at its expiry", async () => {
+    const k = await newKey({ role: "operator", expiresIn: "2s" });
+    const res = await call("/api/tasks/expense/trigger", {
+      key: KEY,
+      body: { payload: { key: `p3dl-${crypto.randomUUID().slice(0, 8)}`, amount: 1 } },
+    });
+    const { runId } = await json<{ runId: RunId }>(res);
+    await until(async () => ((await call(`/api/runs/${runId}`, { key: KEY })).status === 200 ? true : undefined), "the run");
+    const up = await call(`/api/runs/${runId}/stream`, { key: k.secret, headers: { Upgrade: "websocket" } });
+    expect(up.status).toBe(101);
+    const ws = up.webSocket!;
+    ws.accept();
+    const closed = new Promise<number>((r) => ws.addEventListener("close", (evt) => r(evt.code)));
+    await new Promise((r) => setTimeout(r, 2_300));
+    ws.send("ping");
+    expect(await closed).toBe(REAUTH_CLOSE_CODE);
+  });
+
+  it("refuses to destroy production when the caller's environment isn't named", async () => {
+    await expect(destroyEnvironment("production", { confirm: "production", env: { RUNMILL: env.RUNMILL } })).rejects.toThrow(
+      /environment is not named/
+    );
+  });
+});
+
+describe("review round 1: envKey false", () => {
+  let saved: ReturnType<typeof sdkConfig>["auth"];
+  beforeEach(() => {
+    saved = sdkConfig().auth;
+    configureSdk({ auth: { ...saved, envKey: false } });
+  });
+  afterEach(() => configureSdk({ auth: saved }));
+
+  it("signs nothing with a RUNMILL_SIGNING_KEY equal to RUNMILL_API_KEY", async () => {
+    const same = { RUNMILL_API_KEY: KEY, RUNMILL_SIGNING_KEY: KEY };
+    expect(signingSecret(same)).toBeUndefined();
+    expect(() => signingSecretOrFallback(same)).toThrow(/different from RUNMILL_API_KEY/);
+    expect(() => protocolSecret(same, { open: false, envKey: false })).toThrow(MissingProtocolSecretError);
+    const own = { RUNMILL_API_KEY: KEY, RUNMILL_SIGNING_KEY: "its-own" };
+    expect(signingSecret(own)).toBe("its-own");
+    expect(protocolSecret(own, { open: false, envKey: false })).toBe("its-own");
+  });
+
+  it("still offers sign-in with a key", async () => {
+    const res = await call("/api/auth/methods", { vars: vars({ RUNMILL_SIGNING_KEY: "its-own" }) });
+    expect((await json<{ methods: string[] }>(res)).methods).toContain("key");
+  });
+});
+
+/** A well-formed run id that names no run. */
+const newRunIdLike = (): string => newRunId();

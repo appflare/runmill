@@ -101,7 +101,7 @@ import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
 import { SECURITY_HEADERS } from "./security-headers";
 import { isLoopbackHost, keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
-import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
+import { DESTROY_CALLER, destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
   envKeyOff,
@@ -775,6 +775,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       isProduction: envInfo.isProduction,
       openMode,
       apiKey,
+      envKeyConfigured: configuredKey !== undefined,
       signing: jwtSecret !== undefined || openMode,
       publicMountUrl: publicMountUrl ?? mountPublicUrl(vars, url, basePath),
       ownMountUrl: normalizeMountUrl(`${url.origin}${basePath}`),
@@ -801,7 +802,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (routeId === "POST /api/auth/cloudflare/close") return closeCloudflareLogin(authContext(), principal!);
     if (routeId === "GET /api/keys") return listKeys(authContext());
     if (routeId === "POST /api/keys") return createKey(authContext(), principal!);
-    if (routeId === "PATCH /api/keys/:id") return updateKey(authContext(), decodeURIComponent(m[1]!));
+    if (routeId === "PATCH /api/keys/:id") return updateKey(authContext(), principal!, decodeURIComponent(m[1]!));
     if (routeId === "DELETE /api/keys/:id") return revokeKey(authContext(), principal!, decodeURIComponent(m[1]!));
 
     /**
@@ -819,29 +820,57 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const reauth = sessionNow() + SOCKET_REAUTH_MS;
       if (auth.session !== undefined) return { [HEADERS.until]: String(Math.min(auth.session.expiresAt, reauth)) };
       // A key can be revoked, and the host app can drop someone, so their
-      // sockets ask again too.
+      // sockets ask again too; a key that expires sooner, at its expiry.
       if (auth.principal?.source === "key" || auth.principal?.source === "authorize") {
-        return { [HEADERS.until]: String(reauth) };
+        return { [HEADERS.until]: String(Math.min(reauth, auth.principal.expiresAt ?? Infinity)) };
       }
       return {};
     };
 
     // Whether this request may see run data of `taskId` stamped `stamp`: an
     // admin always, a grant for the resource it names (the route checked
-    // which), and a lower principal at the run's effective `dataRole`.
-    // A principal granted the app that serves the task reads its runs
-    // whole: an app reads its own runs' outputs.
+    // which), and a lower principal at the run's effective `dataRole`. This
+    // is the role alone, for rows of several runs; an app grant reaches only
+    // a run whose serving app it can name (`seesRunData`), or a task's own
+    // future runs (`seesTaskData`).
     const seesData = async (taskId: string | undefined, stamp?: Role): Promise<boolean> => {
       if (isAdmin) return true;
       if (principal === undefined) return grant !== undefined;
-      if (await roleSeesData(vars, envInfo.name, principal.role, taskId, stamp)) return true;
-      return taskId !== undefined && principal.apps !== undefined && (await grantedTask(taskId));
+      return roleSeesData(vars, envInfo.name, principal.role, taskId, stamp);
     };
-    // Whether the principal holds the grant of the app that serves `taskId`.
+    // Whether the principal holds the grant of the app that serves `taskId` now.
     const grantedTask = async (taskId: string): Promise<boolean> => {
       const app = await appOfTask(vars, envInfo.name, taskId);
       return app !== undefined && holdsApp(principal, app);
     };
+    // The app a run belongs to, for a grant: the one that served it (from
+    // its header), the one serving its task now for a run no pass has
+    // reached, and none for a run no app ever served.
+    const appOfRun = async (header: RunHeader): Promise<string | undefined> =>
+      typeof header.servedBy === "string"
+        ? header.servedBy
+        : header.servedBy === null
+          ? appOfTask(vars, envInfo.name, header.taskId)
+          : undefined;
+    const runHeaderOf = (runId: RunId): Promise<RunHeader | undefined> =>
+      (ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as RunStub).runHeader();
+    // Whether the principal holds the grant of the app the run belongs to:
+    // an app reads its own runs' outputs, and only those, whatever app
+    // serves the task id now.
+    const grantedRun = async (runId: RunId, header?: RunHeader): Promise<boolean> => {
+      if (principal?.apps === undefined) return false;
+      const h = header ?? (await runHeaderOf(runId));
+      if (h === undefined) return false;
+      const app = await appOfRun(h);
+      return app !== undefined && holdsApp(principal, app);
+    };
+    // A run's data: the role, or the grant of the app the run belongs to.
+    const seesRunData = async (runId: RunId, taskId: string, stamp?: Role, header?: RunHeader): Promise<boolean> =>
+      (await seesData(taskId, stamp)) || (await grantedRun(runId, header));
+    // What a task's next runs carry (a trigger's token, a dynamic
+    // schedule's payload): the role, or the grant of the app serving it now.
+    const seesTaskData = async (taskId: string): Promise<boolean> =>
+      (await seesData(taskId)) || (principal?.apps !== undefined && (await grantedTask(taskId)));
 
     // Below admin, shapes that carry no run data still go through their
     // allowlists, so a field added to one later stays out until it is named.
@@ -864,7 +893,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         const header = await stub.runHeader();
         if (header === undefined) return json({ error: "run not found" }, 404);
         const need = effectiveDataRole(header.dataRole, await currentDataRole(vars, envInfo.name, header.taskId));
-        if (roleMeets(who.role, need) || (await grantedTask(header.taskId))) return undefined;
+        if (roleMeets(who.role, need) || (await grantedRun(scope.run, header))) return undefined;
         return forbidden(who.role, need, "dataRole");
       }
       if ("trigger" in scope) {
@@ -1011,10 +1040,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // can't attach runs to another app's (design §5.4). A grant (a public
       // token) never passes parentage, as before.
       const parents = principal !== undefined && isRunId(body.parentRunId ?? "");
+      // Below admin, the root is the parent's own, never the caller's word.
+      let parentRoot: RunId | undefined;
       if (parents && !isAdmin) {
-        const stub = ns.get(ns.idFromName(runDOName(envInfo.name, body.parentRunId as RunId))) as unknown as RunStub;
-        const header = await stub.runHeader();
-        const parentApp = header === undefined ? undefined : await appOfTask(vars, envInfo.name, header.taskId);
+        const header = await runHeaderOf(body.parentRunId as RunId);
+        // Judged by the app the parent run belongs to, as its data is.
+        const parentApp = header === undefined ? undefined : await appOfRun(header);
+        parentRoot = header?.rootRunId ?? (body.parentRunId as RunId);
         if (parentApp === undefined || !holdsApp(principal, parentApp)) {
           return json(
             {
@@ -1039,7 +1071,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           ? body.childKey
           : undefined;
       try {
-        const rootRunId = parentRunId !== undefined && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined;
+        const rootRunId =
+          parentRunId === undefined
+            ? undefined
+            : !isAdmin
+              ? parentRoot
+              : isRunId(body.rootRunId ?? "")
+                ? body.rootRunId
+                : undefined;
         const child =
           parentRunId !== undefined && childKey !== undefined
             ? { parentRunId, rootRunId, key: childKey }
@@ -1082,7 +1121,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
               { run: run.runId },
               { secret: jwtSecret, env: envInfo.name, expiresAt: grant.exp }
             );
-          } else if (principal !== undefined && (await seesData(task.id))) {
+          } else if (principal !== undefined && (await seesTaskData(task.id))) {
             followToken = await mintPublicToken(
               { run: run.runId },
               { secret: jwtSecret, env: envInfo.name, expiresIn: body.publicTokenExpiresIn }
@@ -1291,7 +1330,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         let full = isAdmin || principal === undefined;
         if (!full) {
           const header = await stub.runHeader();
-          full = header !== undefined && (await seesData(header.taskId, header.dataRole));
+          full = header !== undefined && (await seesRunData(runId, header.taskId, header.dataRole, header));
         }
         return stub.fetch(
           forwardedUpgrade(req, {}, { ...socketDeadline(), [HEADERS.view]: full ? "full" : "redacted" })
@@ -1305,7 +1344,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         if (run === undefined) return json({ error: "run not found" }, 404);
         const wantsLogs = url.searchParams.get("logs") === "1";
         // The stamp rides on the read, so judging it costs no call of its own.
-        if (!(await seesData(run.taskId, run.dataRole))) {
+        if (!(await seesRunData(runId, run.taskId, run.dataRole))) {
           const redacted = redactRunSnapshot(run);
           if (!wantsLogs) return json({ run: redacted });
           const lines = await stub.logs();
@@ -1335,7 +1374,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         logs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
       });
       if (!trace) return json({ error: "run not found" }, 404);
-      if (!(await seesData(trace.run.taskId, trace.run.dataRole))) return json({ trace: redactTrace(trace) });
+      if (!(await seesRunData(runId, trace.run.taskId, trace.run.dataRole))) return json({ trace: redactTrace(trace) });
       return json({ trace });
     }
 
@@ -2112,7 +2151,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         since: body.since,
         full: body.full,
         env: vars,
-      });
+        // The environment this handler serves, which it checked above.
+        [DESTROY_CALLER]: envInfo.name,
+      } as Parameters<typeof destroyEnvironment>[1]);
       return json(handle, 202);
     }
 
@@ -2225,14 +2266,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const schedule =
         m[3] === "pause" ? await schedules.pause(taskId, ref) : await schedules.resume(taskId, ref);
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
-      return json({ schedule: dynamicScheduleDetail(schedule, !(await seesData(taskId))) });
+      return json({ schedule: dynamicScheduleDetail(schedule, !(await seesTaskData(taskId))) });
     }
     if (routeId === "GET /api/schedules/:task/:id") {
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const schedule = await schedules.get(taskId, { id, env: vars });
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
-      return json({ schedule: dynamicScheduleDetail(schedule, !(await seesData(taskId))) });
+      return json({ schedule: dynamicScheduleDetail(schedule, !(await seesTaskData(taskId))) });
     }
     if (routeId === "DELETE /api/schedules/:task/:id") {
       const taskId = decodeURIComponent(m[1]!);

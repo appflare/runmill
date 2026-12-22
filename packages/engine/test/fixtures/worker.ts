@@ -1676,7 +1676,9 @@ export const appControl: {
    * and then sends nothing until the engine gives up on it. Both fall back to
    * `normal` after one request.
    */
-  mode: "normal" | "reject-once" | "silent-once";
+  mode: "normal" | "reject-once" | "silent-once" | "redirect-once";
+  /** The `redirect` option of every pass request, in order. */
+  redirects?: Array<string | undefined>;
   /** Answer 503 to every request until cleared, as an app that is down does. */
   rejectAll?: boolean;
   /** Answer 503 to every pass of this task until cleared, and serve the rest. */
@@ -1933,8 +1935,13 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
   }
   const begin = JSON.parse(body) as PassBegin;
   appControl.calls.push(begin);
+  (appControl.redirects ??= []).push(init.redirect);
   const mode = appControl.mode;
   appControl.mode = "normal";
+  // A route that sends the pass on elsewhere, which the engine must not follow.
+  if (mode === "redirect-once") {
+    return new Response(null, { status: 307, headers: { Location: "http://elsewhere.example/steal" } });
+  }
   if (mode === "reject-once" || appControl.rejectAll || appControl.rejectTask === begin.taskId) {
     return new Response("busy", { status: 503 });
   }

@@ -530,14 +530,31 @@ interface AuthHubStub {
   }): Promise<{ key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }>;
   authKeyLookup(args: { env: string; hash: string; now: number }): Promise<AuthKeyRecord | undefined>;
   authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
-  authKeyUpdate(args: { env: string; now: number; id: string; patch: AuthKeyPatch }): Promise<
-    { key: AuthKeyRecord; hash: string } | undefined
-  >;
-  authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
-    revoked: boolean;
-    hash?: string;
-    hashes: string[];
-  }>;
+  authKeyUpdate(args: {
+    env: string;
+    now: number;
+    id: string;
+    patch: AuthKeyPatch;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ key: AuthKeyRecord; hash: string } | { refused: "revoked" | "closed" | "ended" } | undefined>;
+  authKeyRevoke(args: {
+    env: string;
+    now: number;
+    id: string;
+    by: string;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ revoked: boolean; hash?: string; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }>;
+}
+
+/**
+ * What the caller of a key write stands on, which the hub checks in the same
+ * write: its key's or session's group, and its session's hash. `keyHash` is
+ * the hash of the key it presented, evicted from this isolate on a refusal.
+ */
+export interface KeyWriteCaller {
+  group?: string;
+  session?: string;
+  keyHash?: string;
 }
 
 const knownKeys = new Lru<AuthKeyRecord>(CACHE_MAX);
@@ -806,9 +823,15 @@ export class SessionStore {
    * Rename a key or change its expiry. This isolate forgets the key at once,
    * so a shortened expiry applies here now; other isolates within a minute.
    */
-  async updateKey(id: string, patch: AuthKeyPatch): Promise<AuthKeyRecord | undefined> {
-    const result = await this.#call((hub) => hub.authKeyUpdate({ env: this.#env, now: clock(), id, patch }));
+  async updateKey(
+    id: string,
+    patch: AuthKeyPatch,
+    who: KeyWriteCaller = {}
+  ): Promise<AuthKeyRecord | { refused: "revoked" | "closed" | "ended" } | undefined> {
+    const { keyHash: _keyHash, ...caller } = who;
+    const result = await this.#call((hub) => hub.authKeyUpdate({ env: this.#env, now: clock(), id, patch, caller }));
     if (result === undefined) return undefined;
+    if ("refused" in result) return this.#refusedCaller(result, who);
     // Both ways: an expiry taken off must not stay refused here from the
     // negative cache, nor a shortened one stay accepted.
     knownKeys.delete(`${this.#env}\0${result.hash}`);
@@ -820,11 +843,25 @@ export class SessionStore {
    * Revoke a key and end its sessions. This isolate forgets both at once;
    * others stop accepting them within a minute.
    */
-  async revokeKey(id: string, by: string): Promise<{ revoked: boolean; ended: number }> {
-    const result = await this.#call((hub) => hub.authKeyRevoke({ env: this.#env, now: clock(), id, by }));
+  async revokeKey(
+    id: string,
+    by: string,
+    who: KeyWriteCaller = {}
+  ): Promise<{ revoked: boolean; ended: number } | { refused: "revoked" | "closed" | "ended" }> {
+    const { keyHash: _keyHash, ...caller } = who;
+    const result = await this.#call((hub) => hub.authKeyRevoke({ env: this.#env, now: clock(), id, by, caller }));
+    if ("refused" in result) return this.#refusedCaller(result, who);
     if (result.hash !== undefined) knownKeys.delete(`${this.#env}\0${result.hash}`);
     this.forget(result.hashes);
     return { revoked: result.revoked, ended: result.hashes.length };
+  }
+
+  /** A key write refused for its caller: this isolate forgets what it held of the caller, so the next request asks the hub. */
+  #refusedCaller<R extends { refused: "revoked" | "closed" | "ended" }>(result: R, who: KeyWriteCaller): R {
+    if (result.refused === "closed") this.#markClosed();
+    if (who.keyHash !== undefined) knownKeys.delete(`${this.#env}\0${who.keyHash}`);
+    if (who.session !== undefined) this.forget([who.session]);
+    return result;
   }
 
   // The Cloudflare-login bootstrap

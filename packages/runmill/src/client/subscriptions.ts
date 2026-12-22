@@ -246,7 +246,10 @@ abstract class Subscription<State> {
           // Ignore malformed frames and keep the subscription open.
         }
       });
-      ws.addEventListener("error", () => this.fail(new Error("websocket error")));
+      // A socket this subscription replaced, or closed, reports nothing.
+      ws.addEventListener("error", () => {
+        if (!this.#closed && this.#ws === ws) this.fail(new Error("websocket error"));
+      });
       // Only a deadline's close is acted on: the subscription opens a new
       // socket, which authenticates again, or reports it.
       ws.addEventListener("close", (evt) => {

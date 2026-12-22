@@ -46,10 +46,21 @@ interface AuthStub {
   }>;
   authKeyLookup(args: { env: string; hash: string; now?: number }): Promise<AuthKeyRecord | undefined>;
   authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
-  authKeyUpdate(args: { env: string; now: number; id: string; patch: AuthKeyPatch }): Promise<
-    { key: AuthKeyRecord; hash: string } | undefined
-  >;
-  authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{ revoked: boolean }>;
+  authKeyUpdate(args: {
+    env: string;
+    now: number;
+    id: string;
+    patch: AuthKeyPatch;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ key: AuthKeyRecord; hash: string } | { refused: string } | undefined>;
+  authKeyRevoke(args: {
+    env: string;
+    now: number;
+    id: string;
+    by: string;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ revoked: boolean; refused?: string }>;
+  authList(args: { env: string; now: number }): Promise<AuthRecord[]>;
   authBootstrap(args: { env: string }): Promise<{ closed: boolean }>;
 }
 
@@ -138,11 +149,58 @@ describe("keys below admin", () => {
     expect(await hub(e).authKeyLookup({ env: e, hash: "kp", now: T0 + 5 })).toBeUndefined();
     // Taking the expiry off brings it back; the grants were never touched.
     const back = await hub(e).authKeyUpdate({ env: e, now: T0 + 6, id: k.id, patch: { expiresAt: null } });
-    expect(back?.key.expiresAt).toBeUndefined();
+    expect(back !== undefined && "key" in back ? back.key.expiresAt : "refused").toBeUndefined();
     expect((await hub(e).authKeyLookup({ env: e, hash: "kp", now: T0 + 6 }))?.apps).toEqual(["a"]);
     await hub(e).authKeyRevoke({ env: e, now: T0 + 7, id: k.id, by: BY });
     expect(await hub(e).authKeyUpdate({ env: e, now: T0 + 8, id: k.id, patch: { name: "x" } })).toBeUndefined();
     expect(await hub(e).authKeyUpdate({ env: e, now: T0 + 8, id: "k_nope", patch: { name: "x" } })).toBeUndefined();
+  });
+
+  it("refuse an update or a revoke whose caller's key was revoked or expired a moment before", async () => {
+    const e = newEnv();
+    const target = (await hub(e).authKeyCreate({ env: e, now: T0, key: key("kt", { role: "viewer" }) })).key;
+    const revokedCaller = (await hub(e).authKeyCreate({ env: e, now: T0, key: key("kc1") })).key;
+    const expiringCaller = (await hub(e).authKeyCreate({ env: e, now: T0, key: key("kc2", { expiresAt: T0 + 10 }) })).key;
+    await hub(e).authKeyRevoke({ env: e, now: T0 + 1, id: revokedCaller.id, by: BY });
+    for (const caller of [revokedCaller, expiringCaller]) {
+      const group = keySessionGroup(caller.id);
+      expect(
+        await hub(e).authKeyUpdate({ env: e, now: T0 + 20, id: target.id, patch: { name: "x" }, caller: { group } })
+      ).toEqual({ refused: "revoked" });
+      expect(await hub(e).authKeyRevoke({ env: e, now: T0 + 20, id: target.id, by: BY, caller: { group } })).toEqual({
+        refused: "revoked",
+      });
+    }
+    // An ended session is refused too.
+    expect(
+      await hub(e).authKeyRevoke({ env: e, now: T0 + 20, id: target.id, by: BY, caller: { session: "no-such-session" } })
+    ).toEqual({ refused: "ended" });
+    // The target is untouched, and a caller that stands goes through.
+    expect((await hub(e).authKeyLookup({ env: e, hash: "kt", now: T0 + 20 }))?.name).toBe("k");
+    const admin = (await hub(e).authKeyCreate({ env: e, now: T0, key: key("ka") })).key;
+    expect(
+      await hub(e).authKeyRevoke({ env: e, now: T0 + 20, id: target.id, by: BY, caller: { group: keySessionGroup(admin.id) } })
+    ).toMatchObject({ revoked: true });
+  });
+
+  it("list no session of an expired key, and keep it gone when the expiry is lifted", async () => {
+    const e = newEnv();
+    const k = (await hub(e).authKeyCreate({ env: e, now: T0, key: key("kl2", { role: "operator", expiresAt: T0 + 100 }) })).key;
+    await hub(e).authCreate({ env: e, now: T0, rows: [session("sl1", keySessionGroup(k.id)), session("sl2", keySessionGroup(k.id))] });
+    expect(await hub(e).authList({ env: e, now: T0 + 50 })).toHaveLength(2);
+    expect(await hub(e).authList({ env: e, now: T0 + 100 })).toHaveLength(0);
+    await hub(e).authKeyUpdate({ env: e, now: T0 + 101, id: k.id, patch: { expiresAt: null } });
+    expect(await hub(e).authLookup({ env: e, now: T0 + 102, hash: "sl1" })).toBeUndefined();
+    expect(await hub(e).authList({ env: e, now: T0 + 102 })).toHaveLength(0);
+  });
+
+  it("end an expired key's sessions for good when its expiry is moved, though nothing listed them", async () => {
+    const e = newEnv();
+    const k = (await hub(e).authKeyCreate({ env: e, now: T0, key: key("kl3", { role: "operator", expiresAt: T0 + 100 }) })).key;
+    await hub(e).authCreate({ env: e, now: T0, rows: [session("sl3", keySessionGroup(k.id))] });
+    await hub(e).authKeyUpdate({ env: e, now: T0 + 200, id: k.id, patch: { expiresAt: T0 + 10_000 } });
+    expect(await hub(e).authLookup({ env: e, now: T0 + 201, hash: "sl3" })).toBeUndefined();
+    expect(await hub(e).authKeyLookup({ env: e, hash: "kl3", now: T0 + 201 })).toBeDefined();
   });
 
   it("move lastUsedAt at most once an hour", async () => {
@@ -179,14 +237,14 @@ describe("the app registry, between apps", () => {
     // The fixture Worker declares `app-q` with a concurrency of 2: an app
     // may repeat that, and nothing else.
     await expect(appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { "app-q": { concurrency: 1 } } }) })).rejects.toThrow(
-      /configured by the Worker/
+      /belongs to the Worker/
     );
     await appsHub(e).registerApp({ env: e, manifest: app("w", { queues: { "app-q": { concurrency: 2 } } }) });
     await appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { shared: { concurrency: 3 } } }) });
     // The owner may change its own settings.
     await appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { shared: { concurrency: 4 } } }) });
     await expect(appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { shared: { concurrency: 9 } } }) })).rejects.toThrow(
-      /declared by app "a"/
+      /belongs to app "a"/
     );
     // Using the queue without settings is fine.
     await appsHub(e).registerApp({
@@ -195,6 +253,61 @@ describe("the app registry, between apps", () => {
     });
     expect(await appsHub(e).removeApp({ env: e, app: "a" })).toBe(true);
     await appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { shared: { concurrency: 9 } } }) });
+  });
+
+  it("counts a task's own queueConfig as settings, against the Worker's queues and another app's", async () => {
+    const e = newEnv();
+    const task = (id: string, queue: string, queueConfig?: { concurrency?: number; shards?: number }) => ({
+      id,
+      kind: "task" as const,
+      queue,
+      hasSchema: false,
+      ...(queueConfig === undefined ? {} : { queueConfig }),
+    });
+    // The Worker's declared queue, through a task's queueConfig.
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("a", { tasks: [task("a1", "app-q", { concurrency: 50, shards: 4 })] }) })
+    ).rejects.toThrow(/belongs to the Worker/);
+    // The same settings as the Worker's are a repeat, and accepted.
+    await appsHub(e).registerApp({ env: e, manifest: app("a", { tasks: [task("a1", "app-q", { concurrency: 2 })] }) });
+    // Another app's queue, through a task's queueConfig.
+    await appsHub(e).registerApp({ env: e, manifest: app("b", { queues: { "b-q": { concurrency: 1 } }, tasks: [task("b1", "b-q")] }) });
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("c", { tasks: [task("c1", "b-q", { concurrency: 50 })] }) })
+    ).rejects.toThrow(/belongs to app "b"/);
+    // A queueConfig is checked as any queue setting is.
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("c", { tasks: [task("c1", "c-q", { concurrency: 0 })] }) })
+    ).rejects.toThrow(/concurrency must be a whole number/);
+  });
+
+  it("treats a queue with no settings as its user's: a Worker task's default queue, and an app's plain one", async () => {
+    const e = newEnv();
+    // `simple` is a Worker task of the fixture with no queue settings: its
+    // default queue is its id, and the Worker owns it.
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("a", { queues: { simple: { concurrency: 9 } } }) })).rejects.toThrow(
+      /belongs to the Worker; app "a" can't declare settings/
+    );
+    // An app's plain named queue is the app's, though it declares nothing.
+    await appsHub(e).registerApp({ env: e, manifest: app("first", { tasks: [{ id: "f1", kind: "task", queue: "plain", hasSchema: false }] }) });
+    await expect(appsHub(e).registerApp({ env: e, manifest: app("later", { queues: { plain: { concurrency: 3 } } }) })).rejects.toThrow(
+      /belongs to app "first"/
+    );
+    // An app that registered later and only uses the queue doesn't take it
+    // from the app that declared it first.
+    await appsHub(e).registerApp({ env: e, manifest: app("owner", { queues: { owned: { concurrency: 1 } } }) });
+    await appsHub(e).registerApp({ env: e, manifest: app("user", { tasks: [{ id: "u1", kind: "task", queue: "owned", hasSchema: false }] }) });
+    await appsHub(e).registerApp({ env: e, manifest: app("owner", { queues: { owned: { concurrency: 2 } } }) });
+  });
+
+  it("refuses queues that aren't an object", async () => {
+    const e = newEnv();
+    for (const queues of [null, [], "q"]) {
+      await expect(appsHub(e).registerApp({ env: e, manifest: app("a", { queues: queues as never }) })).rejects.toThrow(
+        /queues must be an object/
+      );
+    }
+    await appsHub(e).registerApp({ env: e, manifest: { ...app("a"), queues: undefined as never } });
   });
 
   it("refuses a task id with ::, a dataRole that isn't a role, and a connect: URL of another app", async () => {

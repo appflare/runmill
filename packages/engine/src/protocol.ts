@@ -281,9 +281,14 @@ export async function* readFrames(
  */
 export function protocolSecret(vars: Record<string, unknown>, opts: { open: boolean; envKey?: boolean }): string {
   const explicit = vars.RUNMILL_SIGNING_KEY;
-  if (typeof explicit === "string" && explicit.length > 0) return explicit;
   // `auth.envKey: false` takes the env key out of signing as well as out of
-  // signing in (design §3.5).
+  // signing in (design §3.5): a signing key equal to it is the env key.
+  if (opts.envKey === false && typeof explicit === "string" && explicit.length > 0 && explicit === vars.RUNMILL_API_KEY) {
+    throw new MissingProtocolSecretError(
+      "Set RUNMILL_SIGNING_KEY to a secret of its own: with auth.envKey false, it may not equal RUNMILL_API_KEY."
+    );
+  }
+  if (typeof explicit === "string" && explicit.length > 0) return explicit;
   if (opts.envKey === false) {
     throw new MissingProtocolSecretError(
       "Set RUNMILL_SIGNING_KEY: with auth.envKey false, RUNMILL_API_KEY no longer signs requests between the engine and an app."
