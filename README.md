@@ -1,4 +1,9 @@
-# Runmill
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+    <img alt="Runmill" src="docs/brand/logo-light.svg" height="56">
+  </picture>
+</h1>
 
 Runmill runs background jobs, schedules, and durable workflows inside your
 Cloudflare account. Your Worker contains the execution engine, HTTP API, and
