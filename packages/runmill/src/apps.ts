@@ -19,6 +19,7 @@ import {
   type RunnerInstance,
   type ScheduleState,
 } from "@runmill/engine";
+import { forgetAppRoles } from "./app-roles-cache";
 import { configureSdk, sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
@@ -102,6 +103,8 @@ export async function registerApp(
 ): Promise<{ changed: boolean }> {
   const { envName, ns } = resolveTarget(env, "registerApp");
   const result = await retryDOCall(() => hub(ns, envName).registerApp({ env: envName, manifest, bypass }));
+  // This isolate reads the new `dataRole`s at once; others within a minute.
+  forgetAppRoles(envName);
   adoptQueues(manifest.queues);
   if (!result.owed) {
     if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
@@ -224,7 +227,9 @@ export async function listApps(env: unknown): Promise<AppRecord[]> {
 
 export async function removeApp(env: unknown, app: string): Promise<boolean> {
   const { envName, ns } = resolveTarget(env, "removeApp");
-  return retryDOCall(() => hub(ns, envName).removeApp({ env: envName, app }));
+  const removed = await retryDOCall(() => hub(ns, envName).removeApp({ env: envName, app }));
+  forgetAppRoles(envName);
+  return removed;
 }
 
 /**
@@ -317,9 +322,6 @@ export async function appTaskHandle(
     id: taskId,
     queue,
     retry: route.task.retry,
-    // The manifest's, else the environment's default: what a new run of the
-    // task is stamped with.
-    dataRole: route.task.dataRole ?? sdkConfig().auth?.dataRole,
     run: () => {
       throw new Error(`task "${taskId}" is served by app "${route!.app}" and runs there`);
     },

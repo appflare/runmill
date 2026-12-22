@@ -885,12 +885,6 @@ export interface ReplaySource {
   queue?: string;
   /** The schedule tick the source run was for, which a replay keeps. */
   scheduleTick?: ScheduleTick;
-  /**
-   * The `dataRole` the source run was stamped with, which a replay keeps
-   * when it is stricter than the task's current setting. Absent for a run
-   * created before stamps.
-   */
-  dataRole?: Role;
 }
 
 /** What a reader needs to judge a run's data before reading it: see `runHeader()`. */
@@ -4650,10 +4644,18 @@ export function defineRunmill<Env = unknown>(
       if (startOpts.rootRunId) info.root_run_id = startOpts.rootRunId;
       if (startOpts.batchId) info.batch_id = startOpts.batchId;
       // Who may see the run's data, stamped on the write that creates it (see
-      // `TaskDefinition.dataRole`). An app's task is stamped once its app is
-      // found (see `#remotePass`).
-      const dataRole = stricterRole(replayStamp, this.#workerDataRole(startOpts.taskId));
-      if (dataRole !== undefined) info.data_role = dataRole;
+      // `TaskDefinition.dataRole`). A task this Worker doesn't register is an
+      // app's, whose `dataRole` is in a manifest this object hasn't read yet:
+      // it is stamped `admin` until its first pass reads it (see
+      // `#remotePass`), so a run canceled or parked before then shows its
+      // payload to admins only, whatever the app's setting becomes.
+      const workerRole = this.#workerDataRole(startOpts.taskId);
+      if (workerRole !== undefined) {
+        info.data_role = stricterRole(replayStamp, workerRole)!;
+      } else {
+        info.data_role = "admin";
+        info.data_role_pending = replayStamp ?? "-";
+      }
       // A cancel that arrived before dispatch left a record instead of a run.
       // The first start attempt turns it into a canceled run and executes
       // nothing, and keeps the record's expiry as the run's.
@@ -4859,14 +4861,12 @@ export function defineRunmill<Env = unknown>(
       this.#ensure();
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
-      const stamp = run.info.data_role;
       return {
         taskId: run.taskId,
         payload: run.payload,
         tags: run.tags,
         queue: this.#baseQueue(),
         scheduleTick: parseScheduleTick(this.#fact("schedule_tick")),
-        ...(isRole(stamp) ? { dataRole: stamp } : {}),
       };
     }
 
@@ -7874,10 +7874,11 @@ export function defineRunmill<Env = unknown>(
       // One write: the pass count, the lease it holds its slot under, the
       // dispatch it serves, the first start, the attempt, the code, the pass
       // log, and for an app's task its `dataRole` stamp.
-      const stamped =
-        dataRole !== undefined && current.info.data_role !== dataRole
-          ? { info: { ...current.info, data_role: dataRole } }
-          : {};
+      let stamped: Partial<RunRow> = {};
+      if (dataRole !== undefined && (current.info.data_role !== dataRole || current.info.data_role_pending !== undefined)) {
+        const { data_role_pending: _pending, ...info } = current.info;
+        stamped = { info: { ...info, data_role: dataRole } };
+      }
       this.#patchRun({ ...fields, ...stamped });
       this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
@@ -8904,13 +8905,16 @@ export function defineRunmill<Env = unknown>(
         }
       }
       const who = this.#who();
-      // An app's task is stamped here, on the write that opens its pass, with
-      // the manifest's `dataRole`: the stricter of it and any stamp the run
-      // already has (a replay's), so a stamp only ever rises.
-      const stamp = stricterRole(
-        isRole(run.info.data_role) ? run.info.data_role : undefined,
-        isRole(route.task.dataRole) ? route.task.dataRole : (opts.dataRole ?? DEFAULT_DATA_ROLE)
-      );
+      // An app's task is stamped here, on the write that opens its first
+      // pass, with the manifest's `dataRole`: the stricter of it and the floor
+      // the run was created with (a replay's source stamp). The `admin` it was
+      // created with stood in until now. Later passes only ever raise it.
+      const manifestRole = isRole(route.task.dataRole) ? route.task.dataRole : (opts.dataRole ?? DEFAULT_DATA_ROLE);
+      const pending = run.info.data_role_pending;
+      const stamp =
+        pending !== undefined
+          ? stricterRole(isRole(pending) ? pending : undefined, manifestRole)!
+          : stricterRole(isRole(run.info.data_role) ? run.info.data_role : undefined, manifestRole)!;
       const { pass, attempt } = this.#openPass(run, lease, undefined, stamp);
       const ticket = newTicket();
       const now = this.#now();
@@ -18744,6 +18748,8 @@ export function defineRunmill<Env = unknown>(
             ? { name: snapshot.error.name, message: snapshot.error.message }
             : undefined,
           canceled: snapshot.status === "canceled",
+          // The member's stamp, as its own report would have carried it.
+          ...(isRole(snapshot.dataRole) ? { dataRole: snapshot.dataRole } : {}),
         });
         reclaimed += 1;
       }

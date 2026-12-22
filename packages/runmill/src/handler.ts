@@ -42,6 +42,16 @@ import {
   redactBulkRecord,
   redactRunSnapshot,
   redactTrace,
+  redactBatchDetail,
+  redactBatchDirectoryRow,
+  redactBatchProgress,
+  redactBulkDirectoryRow,
+  redactIndexRow,
+  redactPreflightReport,
+  redactQueueInfo,
+  redactQueuesMetrics,
+  redactRunsMetrics,
+  redactWaitpointRow,
   type BatchOutcomeRow,
   type BulkMemberRow,
   type BulkRecord,
@@ -111,6 +121,7 @@ import {
 } from "./auth";
 import { currentDataRole, roleSeesData } from "./data-roles";
 import {
+  actor,
   authLogin,
   authLogout,
   authMe,
@@ -175,9 +186,11 @@ export interface HandlerOptions {
   /**
    * Sign-in settings for this mount, over `createRunmill`'s, field by field:
    * `authorize`, `loginUrl` and `logoutUrl`, sessions and cross-site origins.
-   * `dataRole` is read from `createRunmill` only.
+   * `dataRole` is not one of them: each run is stamped inside the engine,
+   * which reads `createRunmill`'s, so a handler's own would change nothing it
+   * stamps. Passing one throws.
    */
-  auth?: AuthOptions;
+  auth?: Omit<AuthOptions, "dataRole">;
 }
 
 /**
@@ -506,6 +519,12 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail, redacted = false
 }
 
 export function createRunmillHandler(opts: HandlerOptions = {}) {
+  if (opts.auth !== undefined && "dataRole" in opts.auth) {
+    throw new EngineError(
+      "createRunmillHandler({ auth: { dataRole } }) is not supported: runs are stamped with createRunmill({ auth: { dataRole } }), " +
+        "which the engine reads; set it there, or on each task"
+    );
+  }
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
   // Waitpoint URL builders use the registered mount path. A handler that
   // names none keeps the one another handler (or the default) registered.
@@ -658,18 +677,6 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const principal = auth === undefined || auth.refused ? undefined : auth.principal;
     const grant = auth === undefined || auth.refused ? undefined : auth.grant;
     const isAdmin = principal !== undefined && roleMeets(principal.role, "admin");
-    // The first admin the host app's `authorize` signs in closes the
-    // Cloudflare-login bootstrap, before the request is answered: the owner
-    // has a way in that isn't a KV write. Once closed, this isolate knows it
-    // for good and asks nothing more.
-    if (principal?.source === "authorize" && isAdmin && envInfo.isProduction && loginKv !== undefined) {
-      try {
-        if ((await sessions.bootstrap()) === "open") await sessions.closeBootstrap(principal.id, "authorize");
-      } catch (err) {
-        if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
-        throw err;
-      }
-    }
     // A request an ambient credential authenticates (the session cookie, or
     // an `authorize` answer from a cookie) is refused when a page on another
     // site sent it: every write, and every WebSocket upgrade.
@@ -678,6 +685,19 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       crossSiteCookieRequest(req, url, publicMountUrl ?? mountPublicUrl(vars, url, basePath), authOptions.allowedOrigins)
     ) {
       return crossSiteRefused(url, publicMountUrl ?? mountPublicUrl(vars, url, basePath));
+    }
+    // The first admin the host app's `authorize` signs in closes the
+    // Cloudflare-login bootstrap, before the request is answered: the owner
+    // has a way in that isn't a KV write. After the cross-site check, so a
+    // request refused there closes nothing. Once closed, this isolate knows
+    // it for good and asks nothing more.
+    if (principal?.source === "authorize" && isAdmin && envInfo.isProduction && loginKv !== undefined) {
+      try {
+        if ((await sessions.bootstrap()) === "open") await sessions.closeBootstrap(actor(principal), "authorize");
+      } catch (err) {
+        if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+        throw err;
+      }
     }
     if (isAdmin && notices) {
       try {
@@ -754,6 +774,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (principal === undefined) return grant !== undefined;
       return roleSeesData(vars, envInfo.name, principal.role, taskId, stamp);
     };
+
+    // Below admin, shapes that carry no run data still go through their
+    // allowlists, so a field added to one later stays out until it is named.
+    const shaped = <T>(value: T, project: (v: Record<string, unknown>) => Record<string, unknown>): unknown =>
+      isAdmin ? value : project(value as unknown as Record<string, unknown>);
+    const shapedRows = <T>(rows: T[], project: (v: Record<string, unknown>) => Record<string, unknown>): unknown[] =>
+      isAdmin ? rows : rows.map((row) => project(row as unknown as Record<string, unknown>));
 
     // Why a principal below admin may not mint `scope`, or nothing when it
     // may. `run:` and `trigger:` read run data whole, so they need the
@@ -1135,10 +1162,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         after,
       });
       const next = page.next;
+      const listed = shapedRows(page.runs, redactIndexRow);
       return json(
         next === undefined
-          ? { runs: page.runs }
-          : { runs: page.runs, next: next.runId === undefined ? `${next.listedAt}` : `${next.listedAt}:${next.runId}` }
+          ? { runs: listed }
+          : { runs: listed, next: next.runId === undefined ? `${next.listedAt}` : `${next.listedAt}:${next.runId}` }
       );
     }
 
@@ -1264,12 +1292,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // token and has no business enumerating the rest.
     if (routeId === "GET /api/waitpoints") {
       const limit = Number(url.searchParams.get("limit") ?? 100);
-      return json({
-        waitpoints: await waitpoints.list({
-          env: vars,
-          limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
-        }),
+      const rows = await waitpoints.list({
+        env: vars,
+        limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
       });
+      return json({ waitpoints: shapedRows(rows, redactWaitpointRow) });
     }
 
     // GET /api/waitpoints/:id reads one token's directory row. A 404 means the
@@ -1281,7 +1308,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!waitpoint) return json({ error: `unknown waitpoint "${key}"` }, 404);
       // The row's own state answers this, so the read stays one call and does
       // not wake the token object to ask it.
-      return json({ waitpoint, buffered: waitpoint.state === "buffered" });
+      return json({ waitpoint: shaped(waitpoint, redactWaitpointRow), buffered: waitpoint.state === "buffered" });
     }
 
     // POST /api/waitpoints/:id/complete uses the body as the result payload.
@@ -1328,7 +1355,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         env: vars,
         limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
       });
-      return json({ batches: rows });
+      return json({ batches: shapedRows(rows, redactBatchDirectoryRow) });
     }
 
     // GET /api/batches/:id/outcomes?cursor=&limit= pages one batch's member
@@ -1374,7 +1401,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const progress = await batches.kick(batchId, { env: vars });
       if (!progress) return json({ error: `unknown batch "${batchId}"` }, 404);
-      return json({ progress });
+      return json({ progress: shaped(progress, redactBatchProgress) });
     }
 
     // GET /api/batches/:id?limit=&since= returns one batch's headline, the
@@ -1406,7 +1433,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
       const detail = await batches.get(batchId, { env: vars, since: sinceRead.value, runs: limit });
       if (!detail) return json({ error: `unknown batch "${batchId}"` }, 404);
-      return json(detail);
+      return json(shaped(detail, redactBatchDetail));
     }
 
     // POST /api/bulk starts one bulk action over runs that already exist,
@@ -1480,7 +1507,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         env: vars,
         limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
       });
-      return json({ actions });
+      return json({ actions: shapedRows(actions, redactBulkDirectoryRow) });
     }
 
     // POST /api/bulk/:id/confirm lets a filter action act on what it resolved,
@@ -1855,7 +1882,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > PREFLIGHT_PAGE_MAX)) {
         return json({ error: `limit must be a whole number from 1 to ${PREFLIGHT_PAGE_MAX}` }, 400);
       }
-      return json({
+      const report = {
         ...(await preflight({
           env: vars,
           tasks: tasks.length > 0 ? tasks : undefined,
@@ -1865,12 +1892,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         // The deployed engine's storage format, which `runmill preflight`
         // prints, so a deploy can be compared against it before it ships.
         storageFormat: ENGINE_FORMAT_VERSION,
-      });
+      };
+      return json(shaped(report, redactPreflightReport));
     }
 
     // GET /api/queues lists every known queue with its depth and limits.
     if (routeId === "GET /api/queues") {
-      return json({ queues: await queues.list({ env: vars }) });
+      return json({ queues: shapedRows(await queues.list({ env: vars }), redactQueueInfo) });
     }
 
     // GET /api/metrics/runs?range=24h returns the runs-by-status series and
@@ -1880,7 +1908,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (routeId === "GET /api/metrics/runs") {
       const parsed = readRange(url);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
-      return json({ metrics: await metrics.runs({ range: parsed.range, env: vars }) });
+      return json({ metrics: shaped(await metrics.runs({ range: parsed.range, env: vars }), redactRunsMetrics) });
     }
 
     // GET /api/metrics/queues?range=24h returns each queue's depth series with
@@ -1888,7 +1916,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (routeId === "GET /api/metrics/queues") {
       const parsed = readRange(url);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
-      return json({ metrics: await metrics.queues({ range: parsed.range, env: vars }) });
+      return json({ metrics: shaped(await metrics.queues({ range: parsed.range, env: vars }), redactQueuesMetrics) });
     }
 
     // POST /api/queues/:name/pause and /resume return the queue's fresh stats.
@@ -1899,7 +1927,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           ? await queues.pause(name, { env: vars })
           : await queues.resume(name, { env: vars });
       if (!info) return json({ error: `unknown queue "${name}"` }, 404);
-      return json({ queue: info });
+      return json({ queue: shaped(info, redactQueueInfo) });
     }
 
     // POST /api/environments/:name/destroy wipes the state of the environment

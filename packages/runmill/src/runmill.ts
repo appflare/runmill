@@ -1,6 +1,7 @@
 import { defineRunmill, type RunmillClass } from "@runmill/engine/do";
 import {
   EngineError,
+  isRole,
   parseDuration,
   validateAlertRules,
   type DurationInput,
@@ -212,6 +213,11 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
     }
   }
 
+  if (config.auth?.dataRole !== undefined && !isRole(config.auth.dataRole)) {
+    throw new EngineError(
+      `auth.dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(config.auth.dataRole)})`
+    );
+  }
   configureSdk({
     binding,
     className,

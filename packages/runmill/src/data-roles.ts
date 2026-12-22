@@ -5,6 +5,7 @@
  * app serves (see `effectiveDataRole`).
  */
 import { DEFAULT_DATA_ROLE, effectiveDataRole, roleMeets, type Role } from "@runmill/engine";
+import { appRoles } from "./app-roles-cache";
 import { listApps } from "./apps";
 import { sdkConfig } from "./config";
 import { getRegisteredTask } from "./registry";
@@ -15,8 +16,6 @@ export const defaultDataRole = (): Role => sdkConfig().auth?.dataRole ?? DEFAULT
 /** How long an isolate keeps the apps' `dataRole`s before it asks the apps hub again. */
 export const APP_ROLES_MS = 60_000;
 
-/** Per environment: every app task's `dataRole`, and when it was read. A Worker serves an environment or two. */
-const appRoles = new Map<string, { at: number; roles: Map<string, Role> }>();
 const MAX_ENVS = 8;
 
 /** Forget the cached app `dataRole`s, for tests. */

@@ -26,7 +26,7 @@ import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./ap
 import { ambientContext, currentTaskContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { sdkConfig } from "./config";
-import type { Role } from "@runmill/engine";
+import { EngineError, isRole, type Role } from "@runmill/engine";
 import { mintPublicToken, publicToken, signingSecretOrFallback } from "./public-tokens";
 import { QueueHandle, queueNameOf, queueShardsOf, type QueueInput } from "./queue";
 import { runs } from "./runs";
@@ -439,7 +439,15 @@ export interface BoundInvocation<P, O> {
 }
 
 export class TaskHandle<P, O, Id extends string = string> {
-  constructor(readonly def: TaskDef<P, O, Id>) {}
+  constructor(readonly def: TaskDef<P, O, Id>) {
+    // Typed, but plain JavaScript can pass anything: a misspelled role would
+    // otherwise stamp nothing and read as admin-only.
+    if (def.dataRole !== undefined && !isRole(def.dataRole)) {
+      throw new EngineError(
+        `task "${def.id}": dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(def.dataRole)})`
+      );
+    }
+  }
 
   get id(): Id {
     return this.def.id;

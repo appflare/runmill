@@ -25,6 +25,16 @@ import {
   redactBatchOutcome,
   redactBulkMember,
   redactBulkRecord,
+  redactBatchDetail,
+  redactBatchDirectoryRow,
+  redactBatchProgress,
+  redactBulkDirectoryRow,
+  redactIndexRow,
+  redactPreflightReport,
+  redactQueueInfo,
+  redactQueuesMetrics,
+  redactRunsMetrics,
+  redactWaitpointRow,
   redactRunFrame,
   redactRunSnapshot,
   redactTrace,
@@ -33,6 +43,11 @@ import {
   tagRow,
   viewOf,
   type AlertGroupRow,
+  type BatchDirectoryRow,
+  type BatchProgress,
+  type BulkDirectoryRow,
+  type IndexRow,
+  type WaitpointRow,
   type BulkRecord,
   type RunId,
   type RunHeader,
@@ -384,6 +399,81 @@ describe("the other redacted shapes", () => {
   });
 });
 
+describe("the shapes with no run data", () => {
+  const indexRow = {
+    runId: "run_a", taskId: "t", status: "completed", queue: "q", errorName: "TypeError", createdAt: 1, listedAt: 2,
+    updatedAt: 3, startedAt: 4, finishedAt: 5, parentRunId: "run_p", concurrencyKey: "ck", scheduleKey: "s",
+    tags: ["x"], attempts: 1, batchKey: "batch_b", drifted: true, codeVersion: "v", codeTag: "t", pruneAt: 6,
+    // Every field the type has: one added to it later fails to typecheck here
+    // until the sample names it, and then the projection test until the
+    // allowlist does, or decides to leave it out.
+  } satisfies Required<IndexRow>;
+  const directory = {
+    batchId: "batch_b", parentRunId: "run_p", status: "settled", total: 2, created: 2, settled: 2, succeeded: 1,
+    failed: 1, canceled: 0, tasks: ["t"], moreTasks: false, createdAt: 1, updatedAt: 2, settledAt: 3,
+  } satisfies Required<BatchDirectoryRow>;
+  const progress = {
+    batchId: "batch_b", parentRunId: "run_p", sealed: true, appended: 2, total: 2, created: 2, settled: 2,
+    succeeded: 1, failed: 1, canceled: 0, done: true, notified: true, notifyAttempts: 1, canceling: false,
+    createdAt: 1, updatedAt: 2, settledAt: 3, tasks: ["t"], moreTasks: false,
+  } satisfies Required<BatchProgress>;
+  const shapes: Array<[string, (v: Record<string, unknown>) => Record<string, unknown>, Record<string, unknown>]> = [
+    ["index row", redactIndexRow, indexRow],
+    ["batch directory row", redactBatchDirectoryRow, directory],
+    ["batch progress", redactBatchProgress, progress],
+    ["batch detail", redactBatchDetail, { batch: directory, runs: [indexRow], progress, source: "object" }],
+    [
+      "bulk directory row",
+      redactBulkDirectoryRow,
+      { bulkId: "bulk_1", kind: "cancel", name: "n", displayName: "n", status: "completed", matched: 1, done: 1, skipped: 0, failed: 0, createdAt: 1, updatedAt: 2 } satisfies Required<BulkDirectoryRow>,
+    ],
+    ["waitpoint row", redactWaitpointRow, { tokenId: "tok", runId: "run_a", taskId: "t", state: "outstanding", createdAt: 1, timeoutAt: 2, updatedAt: 3 } satisfies Required<WaitpointRow>],
+    [
+      "queue",
+      redactQueueInfo,
+      { name: "q", pending: 1, executing: 1, parked: 0, lanes: 1, paused: false, concurrency: 2, rateLimit: { max: 1, per: 1 }, shards: 1 },
+    ],
+    [
+      "runs metrics",
+      redactRunsMetrics,
+      {
+        range: "24h", since: 1, until: 2, bucketMs: 3, sampleCap: 4, truncated: false,
+        series: [{ at: 1, total: 2, counts: { completed: 1, failed: 1 } }],
+        totals: { completed: 1, failed: 1 },
+        tasks: [{ taskId: "t", runs: 2, sampled: 1, p50: 3, p95: 4 }],
+      },
+    ],
+    [
+      "queues metrics",
+      redactQueuesMetrics,
+      { range: "24h", since: 1, until: 2, bucketMs: 3, queues: [{ name: "q", shards: 1, points: [{ at: 1, pending: 2, executing: 3 }] }] },
+    ],
+    [
+      "preflight report",
+      redactPreflightReport,
+      {
+        env: "e", checkedAt: 1, shards: 2, next: "c", storageFormat: 1, knownTasks: ["t"],
+        totals: { inFlight: 1, drifted: 0, notStarted: 0 },
+        tasks: [
+          {
+            taskId: "t", inFlight: 1, running: 1, waiting: 0, pendingVersion: 0, drifted: 0, lastResumeAt: 2,
+            openWaits: 0, oldestOpenWaitAt: 3, notStarted: 0, versions: [{ codeVersion: "v", codeTag: "t", runs: 1, drifted: 0 }],
+          },
+        ],
+      },
+    ],
+  ];
+
+  for (const [name, project, sample] of shapes) {
+    it(`keeps every field of a ${name} today, and none added later`, () => {
+      expect(project(sample), name).toEqual(sample);
+      const later = project(withNewFields(sample));
+      expect(JSON.stringify(later), name).not.toMatch(SECRET);
+      expect(new Set(paths(later)), name).toEqual(new Set(paths(sample)));
+    });
+  }
+});
+
 describe("roles", () => {
   it("takes the stricter of a stamp and the current setting, and admin when neither is known", () => {
     expect(stricterRole("viewer", "admin")).toBe("admin");
@@ -491,7 +581,6 @@ describe("the dataRole stamp", () => {
       const snap = await stub.start({ env: e, runId, taskId, payload: superjson.stringify({ n: 1 }) });
       expect(snap.dataRole, taskId).toBe(role);
       expect(await stub.runHeader(), taskId).toEqual({ taskId, dataRole: role });
-      expect((await stub.replaySource()).dataRole, taskId).toBe(role);
     }
   });
 

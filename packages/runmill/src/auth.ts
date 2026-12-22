@@ -12,7 +12,7 @@
  * login with a key or a Cloudflare proof creates, and the host app's
  * `authorize`. Every principal but one `authorize` returns is an admin.
  */
-import { roleMeets, type Role } from "@runmill/engine";
+import { isRole, roleMeets, type Role } from "@runmill/engine";
 import { isPublicTokenShaped, verifyPublicToken } from "./public-tokens";
 import { secretsEqual } from "./secret-compare";
 import {
@@ -177,7 +177,7 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
 /**
  * The principal the host app's `authorize` says the request is: nothing for
  * `null` (or no `authorize`), and `failed` for a throw or an answer that
- * isn't one, which is logged and lets nobody in.
+ * isn't one, `undefined` included, which is logged and lets nobody in.
  */
 async function authorizeOf(input: AuthenticateInput): Promise<Authentication> {
   if (input.authorize === undefined) return {};
@@ -191,8 +191,11 @@ async function authorizeOf(input: AuthenticateInput): Promise<Authentication> {
     console.error("[runmill] auth.authorize threw; the request is refused", err);
     return { failed: true };
   }
-  if (answer === null || answer === undefined) return {};
+  // Only `null` is "nobody the app knows"; `undefined` is a missing return,
+  // refused below with any other answer that isn't one.
+  if (answer === null) return {};
   if (
+    answer === undefined ||
     typeof answer !== "object" ||
     typeof answer.id !== "string" ||
     answer.id === "" ||
@@ -216,7 +219,6 @@ async function authorizeOf(input: AuthenticateInput): Promise<Authentication> {
   };
 }
 
-const isRole = (value: unknown): value is Role => value === "viewer" || value === "operator" || value === "admin";
 
 /** The principal an admin key is: unknown, revoked or mistyped keys are refused. */
 async function keyOf(secret: string, input: AuthenticateInput): Promise<Authentication> {

@@ -401,6 +401,58 @@ describe("a pass that runs in an app", () => {
   });
 });
 
+describe("an app task's dataRole stamp", () => {
+  const withRole = (dataRole: "viewer" | "operator" | "admin") =>
+    manifest({ tasks: manifest().tasks.map((t) => (t.id === "app-observant" ? { ...t, dataRole } : t)) });
+
+  it("is admin until the first pass reads the manifest, then the manifest's", async () => {
+    await hub().registerApp({ env: testEnv, manifest: withRole("viewer"), bypass: "byp" });
+    const runId = await trigger("app-observant", { n: 2 });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(done.dataRole).toBe("viewer");
+  });
+
+  it("takes the environment's default for a manifest that names none", async () => {
+    await registerApp();
+    const runId = await trigger("app-observant", { n: 3 });
+    expect((await waitFor(runId, (s) => s.status === "completed", "completed")).dataRole).toBe("operator");
+  });
+
+  it("stays admin for a run parked before any pass and canceled, whatever the app says later", async () => {
+    // Nothing serves the task yet, so the run parks without a pass.
+    const runId = await trigger("app-observant", { n: 4 });
+    const parked = await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    expect(parked.dataRole).toBe("admin");
+    await run(runId).cancel();
+    await hub().registerApp({ env: testEnv, manifest: withRole("viewer"), bypass: "byp" });
+    const canceled = await waitFor(runId, (s) => s.status === "canceled", "canceled");
+    expect(canceled.dataRole).toBe("admin");
+  });
+
+  it("keeps a replay's stricter floor through its first pass", async () => {
+    await hub().registerApp({ env: testEnv, manifest: withRole("viewer"), bypass: "byp" });
+    // A source stamped admin: a run of the same task that parked before any
+    // pass and was canceled.
+    const source = `run_rd-src-${crypto.randomUUID().slice(0, 8)}` as RunId;
+    const sourceStub = stub<{ start(a: object): Promise<RunSnapshot> }>(runDOName(testEnv, source));
+    await hub().removeApp({ env: testEnv, app: "bots" });
+    await sourceStub.start({ env: testEnv, runId: source, taskId: "app-observant", payload: superjson.stringify({ n: 5 }) });
+    await run(source).cancel();
+    expect((await run(source).getState()).dataRole).toBe("admin");
+    await hub().registerApp({ env: testEnv, manifest: withRole("viewer"), bypass: "byp" });
+    const queue = "app-q";
+    const { runId } = await stub<{ enqueue(i: object): Promise<{ runId: RunId }> }>(queueDOName(testEnv, queue)).enqueue({
+      env: testEnv,
+      queue,
+      taskId: "app-observant",
+      payload: superjson.stringify({ n: 6 }),
+      replayOf: source,
+    });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(done.dataRole).toBe("admin");
+  });
+});
+
 describe("an app's errors", () => {
   // An app on an SDK that does not cut its errors sends them whole; the
   // engine cuts them as it cuts its own, wherever the app reports one.

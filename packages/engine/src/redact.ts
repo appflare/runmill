@@ -18,6 +18,7 @@ import type { RunSnapshot } from "./do/runmill";
 import type { RunChildRef, RunTrace, TraceSpan } from "./do/trace";
 import type { RunSessionInfo } from "./protocol";
 import type { CodeVersion, RunCodeVersions, RunVersionChange } from "./version";
+import { RUN_STATUSES } from "./do/model";
 
 /** Who may do what, lowest first. */
 export type Role = "viewer" | "operator" | "admin";
@@ -353,6 +354,101 @@ const TAG_ROW_KEPT = [
  */
 export function tagRow(row: Record<string, unknown>): Record<string, unknown> {
   return pick(row, TAG_ROW_KEPT);
+}
+
+/** An index row, as a run listing, a batch's member runs and a tag stream return it. */
+export const redactIndexRow = tagRow;
+
+// ---------------------------------------------------------------------------
+// Shapes with no run data, through allowlists all the same
+//
+// Listings, batches, bulk directory rows, waitpoint rows, queues, metrics and
+// preflight carry identifiers and counts only. Below admin they still go
+// through these, so a field added to one later stays out until it is named.
+
+type Loose = Record<string, unknown>;
+const each = <T>(rows: unknown, f: (row: Loose) => T): T[] =>
+  Array.isArray(rows) ? rows.map((row) => f((row ?? {}) as Loose)) : [];
+const statusCounts = (counts: unknown): Loose => {
+  const out: Loose = {};
+  for (const status of RUN_STATUSES) {
+    const n = (counts as Loose | undefined)?.[status];
+    if (typeof n === "number") out[status] = n;
+  }
+  return out;
+};
+
+const BATCH_COUNTERS = ["created", "settled", "succeeded", "failed", "canceled"] as const;
+
+export function redactBatchDirectoryRow(row: Loose): Loose {
+  const out: Loose = pick(row, ["batchId", "parentRunId", "status", "total", ...BATCH_COUNTERS, "moreTasks", "createdAt", "updatedAt", "settledAt"] as const);
+  out.tasks = each(row.tasks, (t) => t).map(String);
+  return out;
+}
+
+export function redactBatchProgress(row: Loose): Loose {
+  const out: Loose = pick(row, [
+    "batchId", "parentRunId", "sealed", "appended", "total", ...BATCH_COUNTERS, "done", "notified",
+    "notifyAttempts", "canceling", "createdAt", "updatedAt", "settledAt", "moreTasks",
+  ] as const);
+  if (row.tasks !== undefined) out.tasks = each(row.tasks, (t) => t).map(String);
+  return out;
+}
+
+/** `GET /api/batches/:id`: the headline, member index rows and live progress. */
+export function redactBatchDetail(detail: Loose): Loose {
+  const out: Loose = {
+    batch: redactBatchDirectoryRow((detail.batch ?? {}) as Loose),
+    runs: each(detail.runs, redactIndexRow),
+    source: detail.source,
+  };
+  if (detail.progress !== undefined) out.progress = redactBatchProgress(detail.progress as Loose);
+  return out;
+}
+
+export function redactBulkDirectoryRow(row: Loose): Loose {
+  return pick(row, ["bulkId", "kind", "name", "displayName", "status", "matched", "done", "skipped", "failed", "createdAt", "updatedAt"] as const);
+}
+
+export function redactWaitpointRow(row: Loose): Loose {
+  return pick(row, ["tokenId", "runId", "taskId", "state", "createdAt", "timeoutAt", "updatedAt"] as const);
+}
+
+export function redactQueueInfo(row: Loose): Loose {
+  const out: Loose = pick(row, ["name", "pending", "executing", "parked", "lanes", "paused", "concurrency", "shards"] as const);
+  if (row.rateLimit !== undefined) out.rateLimit = pick(row.rateLimit as Loose, ["max", "per"] as const);
+  return out;
+}
+
+export function redactRunsMetrics(m: Loose): Loose {
+  const out: Loose = pick(m, ["range", "since", "until", "bucketMs", "sampleCap", "truncated"] as const);
+  out.series = each(m.series, (p) => ({ ...pick(p, ["at", "total"] as const), counts: statusCounts(p.counts) }));
+  out.totals = statusCounts(m.totals);
+  out.tasks = each(m.tasks, (t) => pick(t, ["taskId", "runs", "sampled", "p50", "p95"] as const));
+  return out;
+}
+
+export function redactQueuesMetrics(m: Loose): Loose {
+  const out: Loose = pick(m, ["range", "since", "until", "bucketMs"] as const);
+  out.queues = each(m.queues, (q) => ({
+    ...pick(q, ["name", "shards"] as const),
+    points: each(q.points, (p) => pick(p, ["at", "pending", "executing"] as const)),
+  }));
+  return out;
+}
+
+export function redactPreflightReport(r: Loose): Loose {
+  const out: Loose = pick(r, ["env", "checkedAt", "shards", "next", "storageFormat"] as const);
+  if (r.totals !== undefined) out.totals = pick(r.totals as Loose, ["inFlight", "drifted", "notStarted"] as const);
+  if (r.knownTasks !== undefined) out.knownTasks = each(r.knownTasks, (t) => t).map(String);
+  out.tasks = each(r.tasks, (t) => ({
+    ...pick(t, [
+      "taskId", "inFlight", "running", "waiting", "pendingVersion", "drifted", "lastResumeAt", "openWaits",
+      "oldestOpenWaitAt", "notStarted",
+    ] as const),
+    versions: each(t.versions, (v) => pick(v, ["codeVersion", "codeTag", "runs", "drifted"] as const)),
+  }));
+  return out;
 }
 
 // ---------------------------------------------------------------------------

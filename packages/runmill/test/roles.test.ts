@@ -15,7 +15,7 @@ import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
-import { newRunId, type Role, type RunId } from "@runmill/engine";
+import { authDOName, newRunId, type Role, type RunId } from "@runmill/engine";
 import { matchRoute, ROUTES, type RouteId } from "../src/auth";
 import { createRunmillHandler } from "../src/handler";
 import { mintPublicToken } from "../src/public-tokens";
@@ -43,6 +43,7 @@ const testAuthorize = (req: Request): AuthorizeResult | null => {
   authorizeCalls++;
   if (req.headers.get("x-throw") !== null) throw new Error("the app's session store is down: SECRET-app-error");
   if (req.headers.get("x-malformed") !== null) return { id: "", role: "root" } as unknown as AuthorizeResult;
+  if (req.headers.get("x-undefined") !== null) return undefined as unknown as AuthorizeResult;
   const role = req.headers.get("x-as");
   if (role === null) return null;
   return { id: `u-${role}`, name: `${role}@example.com`, role: role as Role, via: req.headers.get("x-via") === "cookie" ? "cookie" : "header" };
@@ -439,6 +440,8 @@ describe("authorize", () => {
     expect(threw.status).toBe(500);
     expect(await threw.text()).not.toContain("SECRET-app-error");
     expect((await call("/api/tasks", { headers: { "x-malformed": "1" } })).status).toBe(500);
+    // Only `null` is "nobody": a missing return is refused like any other non-answer.
+    expect((await call("/api/tasks", { headers: { "x-undefined": "1" } })).status).toBe(500);
   });
 
   it("counts beside an unknown Bearer only when it says it read a header", async () => {
@@ -481,6 +484,8 @@ describe("authorize", () => {
     });
     const methods = (await (await call("/api/auth/methods")).json()) as Record<string, unknown>;
     expect(methods.methods).toContain("authorize");
+    // An admin `authorize` signs in may create keys, so keys are a way in.
+    expect(methods.methods).toContain("key");
     expect(methods.loginUrl).toBe("https://app/login");
     expect(methods.logoutUrl).toBe("https://app/logout");
   });
@@ -516,8 +521,29 @@ describe("authorize", () => {
     expect(await state()).toBe("open");
     expect((await call("/api/tasks", { as: "operator", vars: prod })).status).toBe(200);
     expect(await state()).toBe("open");
+    // A cross-site request from a cookie admin is refused before it can close anything.
+    const foreign = await call("/api/runs/x/cancel", {
+      as: "admin",
+      via: "cookie",
+      method: "POST",
+      body: {},
+      headers: { Origin: "https://evil.example" },
+      vars: prod,
+    });
+    expect(foreign.status).toBe(403);
+    expect(await state()).toBe("open");
     expect((await call("/api/tasks", { as: "admin", vars: prod })).status).toBe(200);
     expect(await state()).toBe("closed");
+    // Recorded as every closure is: who, as the principal's id and name.
+    const bootstrap = await (
+      ns.get(ns.idFromName(authDOName("production"))) as unknown as { authBootstrap(a: { env: string }): Promise<{ closedBy?: string; reason?: string }> }
+    ).authBootstrap({ env: "production" });
+    expect(bootstrap.reason).toBe("authorize");
+    expect(JSON.parse(bootstrap.closedBy!)).toEqual({ id: "authorize:u-admin", name: "admin@example.com" });
+  });
+
+  it("refuses a handler's own dataRole, which would change nothing it stamps", () => {
+    expect(() => createRunmillHandler({ auth: { dataRole: "admin" } as never })).toThrow(/createRunmill/);
   });
 });
 

@@ -14,11 +14,12 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import superjson from "superjson";
-import { newRunId, runDOName, type Role, type RunId } from "@runmill/engine";
+import { appsDOName, newRunId, runDOName, type Role, type RunId } from "@runmill/engine";
 import { createRunmillHandler } from "../src/handler";
 import { clearSessionCache, type AuthorizeResult } from "../src/sessions";
 import { clearDataRoleCache } from "../src/data-roles";
 import { rdDefault, rdOpen } from "./fixtures/worker";
+import { matchRoute, ROUTES } from "../src/routes";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -197,7 +198,7 @@ describe("a run's data, by role and dataRole", () => {
     expect(bulkRun.dataRole).toBe("operator");
   });
 
-  it("treats a run of a task no longer deployed, and never stamped, as admin-only", async () => {
+  it("treats a run of a task nothing serves as admin-only: it is stamped admin until a pass reads a manifest", async () => {
     const m = marker("gone");
     const runId = newRunId();
     const stub = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(envName, runId))) as unknown as {
@@ -209,7 +210,7 @@ describe("a run's data, by role and dataRole", () => {
     expect(res.status).toBe(200);
     const text = await res.text();
     expect(text).not.toContain(m);
-    expect(JSON.parse(text).run.dataRole).toBeUndefined();
+    expect(JSON.parse(text).run.dataRole).toBe("admin");
     expect(await (await call(`/api/runs/${runId}`, { as: "admin" })).text()).toContain(m);
   });
 });
@@ -337,5 +338,189 @@ describe("rows of several tasks", () => {
       expect(await res.text(), action).not.toContain(m);
     }
     expect((await call("/api/schedules/rd-secret/s1", { method: "DELETE" })).status).toBe(200);
+  });
+});
+
+describe("every route in the table", () => {
+  /**
+   * Every route that needs a role, called as an operator against data only
+   * admins may see: runs of an admin-only task (completed, and failed with an
+   * error message), a batch of them, a bulk action over one, an alert group
+   * its failure opened, and a dynamic schedule. No response, writes
+   * included, may carry the marker the data holds. A route added to the
+   * table without a sample here fails the coverage check, so a new route
+   * that returns run data is judged before it ships.
+   */
+  it("returns an operator no admin-only run data, on any route", async () => {
+    const m = marker("table");
+    const completed = await settledRun("rd-secret", { marker: m });
+    const failed = await settledRun("rd-secret", { marker: m, fail: true });
+    const batchRes = await call("/api/tasks/rd-secret/batch-trigger", { body: { payloads: [{ marker: m }] } });
+    const { batchId } = (await batchRes.json()) as { batchId: string };
+    await until(async () => {
+      const page = (await (await call(`/api/batches/${batchId}/outcomes`)).json()) as { outcomes: unknown[] };
+      return page.outcomes.length === 1 ? true : undefined;
+    }, "the batch");
+    const bulkRes = await call("/api/bulk", { body: { kind: "cancel", runIds: [failed] } });
+    const { bulkId } = (await bulkRes.json()) as { bulkId: string };
+    expect((await call("/api/schedules/rd-secret/s-table", { method: "PUT", body: { every: "1h", payload: { marker: m } } })).status).toBe(200);
+    const groupKey = await until(async () => {
+      const list = (await (await call("/api/alerts/groups")).json()) as { groups: Array<{ key: string }> };
+      return list.groups.find((g) => g.key.endsWith("rd-secret:AbortRunError"))?.key;
+    }, "the alert group");
+    const group = encodeURIComponent(groupKey);
+
+    const samples: Record<string, { method: string; path: string; body?: unknown }> = {
+      "POST /api/tokens": { method: "POST", path: "/api/tokens", body: { scope: `run:${completed}` } },
+      "POST /api/tasks/:id/trigger": { method: "POST", path: "/api/tasks/rd-secret/trigger", body: { payload: { marker: "t" } } },
+      "POST /api/tasks/:id/batch-trigger": { method: "POST", path: "/api/tasks/rd-secret/batch-trigger", body: { payloads: [] } },
+      "GET /api/runs": { method: "GET", path: "/api/runs?task=rd-secret" },
+      "GET /api/tags/:tag/stream": { method: "GET", path: "/api/tags/none/stream" },
+      "GET /api/runs/:id": { method: "GET", path: `/api/runs/${completed}?logs=1` },
+      "GET /api/runs/:id/stream": { method: "GET", path: `/api/runs/${completed}/stream` },
+      "GET /api/runs/:id/trace": { method: "GET", path: `/api/runs/${failed}/trace` },
+      "POST /api/runs/:id/cancel": { method: "POST", path: `/api/runs/${completed}/cancel`, body: {} },
+      "POST /api/runs/:id/replay": { method: "POST", path: `/api/runs/${completed}/replay`, body: {} },
+      "GET /api/waitpoints": { method: "GET", path: "/api/waitpoints" },
+      "GET /api/waitpoints/:id": { method: "GET", path: "/api/waitpoints/none" },
+      "POST /api/waitpoints/:id/complete": { method: "POST", path: "/api/waitpoints/none/complete", body: {} },
+      "GET /api/batches": { method: "GET", path: "/api/batches" },
+      "GET /api/batches/:id/outcomes": { method: "GET", path: `/api/batches/${batchId}/outcomes` },
+      "POST /api/batches/:id/kick": { method: "POST", path: `/api/batches/${batchId}/kick`, body: {} },
+      "GET /api/batches/:id": { method: "GET", path: `/api/batches/${batchId}` },
+      "POST /api/bulk": { method: "POST", path: "/api/bulk", body: { kind: "cancel", runIds: [completed] } },
+      "GET /api/bulk": { method: "GET", path: "/api/bulk" },
+      "POST /api/bulk/:id/confirm": { method: "POST", path: `/api/bulk/${bulkId}/confirm`, body: {} },
+      "POST /api/bulk/:id/abort|kick": { method: "POST", path: `/api/bulk/${bulkId}/kick`, body: {} },
+      "GET /api/bulk/:id": { method: "GET", path: `/api/bulk/${bulkId}` },
+      "POST /api/alerts/test": { method: "POST", path: "/api/alerts/test", body: { channel: "ops" } },
+      "GET /api/alerts/activity": { method: "GET", path: "/api/alerts/activity" },
+      "GET /api/alerts/groups": { method: "GET", path: "/api/alerts/groups" },
+      "POST /api/alerts/groups/:key/ack|snooze": { method: "POST", path: `/api/alerts/groups/${group}/ack`, body: {} },
+      "GET /api/alerts/channels": { method: "GET", path: "/api/alerts/channels" },
+      "GET /api/tasks": { method: "GET", path: "/api/tasks" },
+      "PUT /api/apps": { method: "PUT", path: "/api/apps", body: {} },
+      "GET /api/apps": { method: "GET", path: "/api/apps" },
+      "DELETE /api/apps/:name": { method: "DELETE", path: "/api/apps/none" },
+      "GET /api/connect": { method: "GET", path: "/api/connect?app=none" },
+      "GET /api/runners": { method: "GET", path: "/api/runners" },
+      "GET /api/environment": { method: "GET", path: "/api/environment" },
+      "GET /api/preflight": { method: "GET", path: "/api/preflight" },
+      "GET /api/queues": { method: "GET", path: "/api/queues" },
+      "GET /api/metrics/runs": { method: "GET", path: "/api/metrics/runs" },
+      "GET /api/metrics/queues": { method: "GET", path: "/api/metrics/queues" },
+      "POST /api/queues/:name/pause|resume": { method: "POST", path: "/api/queues/rd-secret/resume", body: {} },
+      "POST /api/environments/:name/destroy": { method: "POST", path: `/api/environments/${envName}/destroy`, body: {} },
+      "GET /api/environments/:name/destroy": { method: "GET", path: `/api/environments/${envName}/destroy` },
+      "GET /api/schedules": { method: "GET", path: "/api/schedules?task=rd-secret" },
+      "POST /api/schedules/:task/:id/pause|resume": { method: "POST", path: "/api/schedules/rd-secret/s-table/resume", body: {} },
+      "GET /api/schedules/:task/:id": { method: "GET", path: "/api/schedules/rd-secret/s-table" },
+      "DELETE /api/schedules/:task/:id": { method: "DELETE", path: "/api/schedules/rd-secret/none" },
+      "PUT|PATCH /api/schedules/:task/:id": { method: "PATCH", path: "/api/schedules/rd-secret/s-table", body: {} },
+      "POST /api/schedules/:id/kick": { method: "POST", path: `/api/schedules/${encodeURIComponent("rd-secret::s-table")}/kick`, body: {} },
+      "POST /api/auth/logout": { method: "POST", path: "/api/auth/logout", body: {} },
+      "GET /api/sessions": { method: "GET", path: "/api/sessions" },
+      "DELETE /api/sessions/:id": { method: "DELETE", path: "/api/sessions/s_none" },
+      "POST /api/auth/cloudflare/close": { method: "POST", path: "/api/auth/cloudflare/close", body: {} },
+      "GET /api/keys": { method: "GET", path: "/api/keys" },
+      "POST /api/keys": { method: "POST", path: "/api/keys", body: {} },
+      "DELETE /api/keys/:id": { method: "DELETE", path: "/api/keys/k_none" },
+    };
+    // The marker is there to find: an admin reads it.
+    expect(await (await call(`/api/runs/${completed}`)).text()).toContain(m);
+    const gated = ROUTES.filter((r) => "role" in r.need).map((r) => r.id);
+    expect(Object.keys(samples).sort()).toEqual([...gated].sort());
+
+    for (const [id, sample] of Object.entries(samples)) {
+      expect(matchRoute(sample.method, sample.path.split("?")[0]!)?.route.id, id).toBe(id);
+      const ws = id.endsWith("/stream");
+      const res = await call(sample.path, {
+        as: "operator",
+        method: sample.method,
+        body: sample.body,
+        headers: ws ? { Upgrade: "websocket" } : undefined,
+      });
+      let text: string;
+      if (res.status === 101) {
+        const socket = res.webSocket!;
+        socket.accept();
+        const frames: string[] = [];
+        socket.addEventListener("message", (evt) => frames.push(String((evt as MessageEvent).data)));
+        await until(async () => (frames.length > 0 ? true : undefined), `${id}'s first frame`, 5_000);
+        socket.close();
+        text = frames.join("\n");
+      } else {
+        text = await res.text();
+      }
+      expect(text, `${id} (${res.status})`).not.toContain(m);
+    }
+  });
+});
+
+describe("an app task's dataRole", () => {
+  const register = (dataRole: Role) =>
+    call("/api/apps", {
+      method: "PUT",
+      body: {
+        manifest: {
+          version: 1,
+          app: "rd-app",
+          url: "https://rd-app.test/api/runmill",
+          tasks: [{ id: "rd-app-task", kind: "task", queue: "rd-app-task", hasSchema: false, dataRole }],
+          queues: {},
+        },
+      },
+    });
+  const mint = (as: Role, v = vars()) =>
+    handler(
+      new Request(`${BASE}/api/tokens`, {
+        method: "POST",
+        headers: { "x-as": as },
+        body: JSON.stringify({ scope: "trigger:rd-app-task" }),
+      }),
+      v
+    ).then((r) => r!.status);
+
+  it("is read from the manifest, and a raised one counts at once in the isolate that registered it", async () => {
+    expect((await register("viewer")).status).toBe(200);
+    expect(await mint("operator")).toBe(200);
+    // Raised: the registration drops this isolate's cached roles.
+    expect((await register("admin")).status).toBe(200);
+    expect(await mint("operator")).toBe(403);
+  });
+
+  it("stamps a run admin until its first pass reads the manifest", async () => {
+    expect((await register("viewer")).status).toBe(200);
+    const m = marker("app");
+    // Nothing serves the app's URL here, so the run never gets its first pass.
+    const res = await call("/api/tasks/rd-app-task/trigger", { body: { payload: { marker: m } } });
+    expect(res.status).toBe(200);
+    const { runId } = (await res.json()) as { runId: RunId };
+    const run = await until(async () => {
+      const got = await call(`/api/runs/${runId}`);
+      return got.status === 200 ? ((await got.json()) as { run: { dataRole?: Role } }).run : undefined;
+    }, "the app run");
+    expect(run.dataRole).toBe("admin");
+    expect(await (await call(`/api/runs/${runId}`, { as: "operator" })).text()).not.toContain(m);
+  });
+
+  it("counts as admin when the apps hub can't be read", async () => {
+    expect((await register("viewer")).status).toBe(200);
+    clearDataRoleCache();
+    const hubId = env.RUNMILL.idFromName(appsDOName(envName)).toString();
+    const broken = new Proxy(env.RUNMILL, {
+      get(target, prop) {
+        if (prop === "get") {
+          return (id: DurableObjectId) => {
+            const stub = target.get(id);
+            if (id.toString() !== hubId) return stub;
+            return new Proxy(stub, { get: () => () => Promise.reject(new Error("Network connection lost.")) });
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    expect(await mint("operator", { ...vars(), RUNMILL: broken })).toBe(403);
   });
 });

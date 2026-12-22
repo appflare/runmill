@@ -136,8 +136,9 @@ export const offersCloudflareLogin = (ctx: Pick<AuthRouteContext, "isProduction"
 export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   const methods: string[] = [];
   // Admin keys exist only where someone signed in as an admin, which takes
-  // the env key or a Cloudflare login.
-  if (ctx.apiKey !== undefined || ctx.loginKv !== undefined) methods.push("key");
+  // the env key, a Cloudflare login, or an admin the host app's `authorize`
+  // signed in.
+  if (ctx.apiKey !== undefined || ctx.loginKv !== undefined || ctx.authorize) methods.push("key");
   let cloudflareLogin: BootstrapState | "none" | "unavailable" = "none";
   if (offersCloudflareLogin(ctx)) {
     try {
@@ -636,7 +637,8 @@ export async function deleteSession(ctx: AuthRouteContext, principal: Principal,
 }
 
 /** Who did something, as the hub stores it: the principal's id and name. */
-const actor = (p: Principal): string => JSON.stringify({ id: p.id, ...(p.name === undefined ? {} : { name: p.name }) });
+/** Who did something, as the hub records it: the principal's id and name, as JSON. */
+export const actor = (p: Principal): string => JSON.stringify({ id: p.id, ...(p.name === undefined ? {} : { name: p.name }) });
 
 /** The session this request came with, when closing or revoking ended it: a browser's cookie is cleared. */
 function clearEndedCookie(ctx: AuthRouteContext, ended: (session: ResolvedSession) => boolean): void {
