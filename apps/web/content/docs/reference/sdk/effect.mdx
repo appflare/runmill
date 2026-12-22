@@ -65,6 +65,7 @@ runs as soon as it is defined; to run its body, pass it through
 | `queue` | `QueueInput` | the task id | As in the core [`TaskDef`](/docs/reference/sdk/runmill#taskdef). |
 | `retry` | `RetryOptions<E>` | engine default | Task-level retry settings. A typed failure of the body is retried under it unless `while` or `until` refuses it, after the delay `delay` gives or the backoff. |
 | `retention` | `Retention`: `{ completedRuns?: DurationLike; failedRuns?: DurationLike }` | `createRunmill`'s `retention` | How long the task's finished runs are kept, as in the core `TaskDef`. Each period is at least 10 minutes. See [Retention](/docs/guides/retention#per-task-retention). |
+| `dataRole` | `"viewer" \| "operator" \| "admin"` | `createRunmill`'s `auth.dataRole`, else `"operator"` | The lowest role that sees the task's run data, as in the core `TaskDef`. See [Roles and redaction](/docs/guides/roles). |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | As in the core `TaskDef`. A refused trigger fails with `TaskDisabled`. |
 | `run` | `(payload: P) => Effect.Effect<A, E, R>` | required | The body. It runs from the top on every pass. |
 
@@ -170,6 +171,7 @@ Defines a schedule whose body is an Effect. `EffectSchedule` is an
 | `queue` | `string` | the schedule id | Queue the ticks run on. |
 | `retry` | `RetryOptions<E>` | engine default | Retry settings for each tick's run, as on `TaskDef`. |
 | `retention` | `Retention` | `createRunmill`'s `retention` | How long each tick's run is kept, as on `TaskDef`. |
+| `dataRole` | `"viewer" \| "operator" \| "admin"` | `createRunmill`'s `auth.dataRole` | Who sees each tick's run data, as on `TaskDef`. |
 | `enabled` | `(env: EnvInfo) => boolean` | always enabled | Whether the schedule recurs in an environment. |
 | `success` | `Schema<A>` | none | Output schema. |
 | `run` | `(payload: SchedulePayload) => Effect.Effect<A, E, R>` | required | The body. It gets `{ scheduledAt: Date }`. |
@@ -685,6 +687,35 @@ handler gets the request as the web `Request` it came in as and the Worker's
 `env` from `Bindings`. Its `Response` goes back as the same object, so a
 WebSocket upgrade keeps its socket. See
 [Serve the dashboard and API from an Effect HTTP app](/docs/guides/effect#serve-the-dashboard-and-api-from-an-effect-http-app).
+
+An [`Authorizer`](#authorizer) in the context is read on every request and
+handed to the handler, so an app that provides one signs people in with it
+and is never in keyless open mode.
+
+### Authorizer
+
+```ts
+class Authorizer extends Context.Service<Authorizer, {
+  readonly authorize: (request: HttpServerRequest) => Effect.Effect<AuthorizeResult | null, AuthorizeError>;
+}>()("runmill/effect/Authorizer") {}
+
+function authorizer<E, R>(
+  f: (request: HttpServerRequest) => Effect.Effect<AuthorizeResult | null, E, R>
+): Layer.Layer<Authorizer, never, R>;
+
+interface AuthorizeResult {
+  id: string;
+  name?: string;
+  role: "viewer" | "operator" | "admin";
+  via?: "cookie" | "header"; // default "cookie"
+}
+```
+
+The host app's own sign-in, as `auth.authorize` is for a plain Worker. Build
+the layer with `authorizer`, which takes the services `f` needs from where the
+layer is built, and provide it to the app `mount` wraps. `f` gets a copy of
+the request with no body. A failure, typed (as an `AuthorizeError`) or not,
+answers `500`. See [Sign in with your app](/docs/guides/authorize#effect).
 
 ## Tracing
 

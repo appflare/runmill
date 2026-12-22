@@ -79,6 +79,32 @@ const { runs: rows, next } = await client.runs.list({
 `runs.get` returns the full run with SuperJSON-decoded output and metadata.
 `runs.list` returns a page of index rows and a `next` cursor.
 
+### A redacted run
+
+A caller whose role is below the run's `dataRole` gets the run without its
+data (see [Roles and redaction](/docs/guides/roles)). The types stay the same,
+and `redacted` names what was withheld, which is then absent: `output` is
+`undefined`, `metadata` is empty (`metadataKeys` lists its keys), and errors
+carry their `name` only.
+
+```ts
+const run = await client.runs.get(runId);
+if (run?.redacted !== undefined) {
+  // e.g. ["payload", "output", "error.message", "metadata", "streams", ...]
+  console.log(`${run.id}: ${run.status}, data hidden for this role`);
+}
+```
+
+The env key and admin keys are admins, so a client that uses one never gets a
+redacted run. A UI of your own can ask the route table what a role may call:
+
+```ts
+import { requiredRole, roleMayCall } from "runmill/client";
+
+requiredRole("POST", "/api/runs/run_x/cancel"); // "operator"
+roleMayCall("viewer", "POST", "/api/bulk");      // false
+```
+
 ## Complete waitpoints
 
 Resolve a `wait.forToken({ id })` by its stable id:

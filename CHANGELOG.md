@@ -3,6 +3,96 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Upgrading
+
+Nothing that works today stops working for an admin, which every existing
+credential is. What changes:
+
+- **A run object sends a live-tail socket that doesn't say otherwise the
+  redacted view.** Sockets the handler forwards carry the view it decided,
+  and `runmill/effect`'s in-Worker `watch` asks for the full one. Code that
+  opens a run object's WebSocket itself through the `RUNMILL` binding, which
+  no documented API does, must send `x-runmill-view: full` to keep getting
+  outputs, logs, streams and metadata.
+- **A trigger in a deployment with no signing secret returns no `token`.**
+  Outside open mode such a token was signed with the open-mode placeholder,
+  so no deployment would accept it. The run starts as before.
+- **`POST /api/keys` from a Cloudflare session whose bootstrap closed
+  elsewhere answers `403` with `"cloudflareLogin": "closed"`**, as a
+  Cloudflare login does, instead of `401` (#73).
+- **`force` on a trigger below admin says it needs an admin** in its `403`
+  message, which used to name the API key.
+
+### Roles
+
+- **Viewer, operator and admin** (#53): every route needs one, and a principal
+  below it gets `403` `{ "error": "forbidden", "role", "need" }`. An action
+  over a bulk filter, and its confirmation, needs an admin; over a selection,
+  an operator. See the new Roles and redaction guide.
+- **`authorize`**: `createRunmill({ auth: { authorize, loginUrl, logoutUrl } })`
+  (or a handler's own `auth`) signs people in with the host app's sessions,
+  with a role each. It is asked after Runmill's own credentials, and for an
+  unknown `Bearer` it counts only when it answers `via: "header"`. A throw
+  answers `500`. It ends keyless open mode and lifts the production lock, and
+  the first admin it signs in closes the Cloudflare-login bootstrap. An answer
+  read from a cookie (the default) is ambient: cross-site writes and upgrades
+  are refused, and it mints no public tokens. `runmill/effect` adds the
+  `Authorizer` service and `authorizer` layer constructor, which `mount` (and
+  `runmill/alchemy`'s) reads on every request. See Sign in with your app.
+- **`runmill/client` exports `requiredRole` and `roleMayCall`**, the route
+  table the handler enforces, for a UI that hides what a role can't do. The
+  dashboard uses it: a viewer sees no buttons that change anything, and an
+  operator none of the admin ones.
+
+### Redaction
+
+- **`dataRole`** on `task()`, `schedule()`, `runmill/effect`'s `task` and
+  `schedule`, an app's manifest, and `createRunmill({ auth: { dataRole } })`
+  (default `"operator"`): the lowest role that sees a run's payload, output,
+  step results, error messages, logs, metadata and streams. Each run is
+  stamped with it on the write that creates it (its `dataRole` in the run
+  snapshot), a replay keeps its source's stamp when that is stricter, and a
+  batch outcome row keeps its member's. Readers take the stricter of the
+  stamp and the task's current setting; a run with neither is admin-only.
+  The stamps ride on writes the engine already makes: no new rows.
+- **Every response that carries run data is projected below that role**,
+  writes included: the run and its logs, the trace, batch outcomes, bulk
+  members and records (and what `confirm`, `abort` and `kick` return),
+  dynamic schedules (and `pause` and `resume`), alert groups (and `ack` and
+  `snooze`) and alert activity. A redacted response lists what it withheld
+  in `redacted`; `runmill/client` keeps its types and passes `redacted`,
+  `dataRole` and `metadataKeys` through on a run. The projections are
+  allowlists in `@runmill/engine` (`redactRunSnapshot` and the rest), so a
+  field added later stays hidden. A live tail below the run's `dataRole`
+  gets the snapshot redacted, status frames without output or error message,
+  and no log, stream or metadata frame. The dashboard shows a withheld field
+  as "hidden for your role".
+
+### Public tokens
+
+- **Minting follows the role and the data** (#53, #73), on `POST /api/tokens`
+  and the trigger's `token` alike: below admin, `run:` and `trigger:` need
+  the run's or task's effective `dataRole` (`403`, or `404` for a run with no
+  object or a task nobody serves), `runner:` needs an admin, and a token
+  lasts at most 24 hours (a longer `expiresIn` or `publicTokenExpiresIn` is
+  `400`, before anything starts). A trigger returns a `token` below admin
+  only at the task's `dataRole`, never for a deduplicated run, and only when
+  a signing secret exists. Revoking a key doesn't void the public tokens it
+  minted; rotating the signing secret does, which the docs now say.
+
+### Sign-in
+
+- **A sign-in link that `runmill login` gets beside a new CLI session stands
+  on that session** (#73): `runmill logout`, or an admin ending the session,
+  voids the link within its two minutes too.
+- **`runmill keys create` warns over plain `http`** to another machine, where
+  the new key travels back unencrypted, and `runmill login`'s warning names
+  what it sends: the key, or the CLI's stored session (#73).
+- **Pass tickets are compared in time that doesn't depend on the guess**
+  (#60).
+
 ## 0.1.0-alpha.4
 
 A fifth preview under the `next` tag.

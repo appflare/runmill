@@ -477,6 +477,14 @@ plain view rather than to an error.
 
 ## Signing in
 
+The dashboard shows each person what their role allows: a viewer sees runs,
+schedules and the rest without the buttons that change them, an operator
+gets those buttons but not the admin ones (bulk actions over a filter,
+schedule edits, keys), and a field the server withheld below a task's
+`dataRole` reads "hidden for your role". The server enforces the same table
+regardless. Roles below admin come from the host app's
+[`authorize`](/docs/guides/authorize); see [Roles and redaction](/docs/guides/roles).
+
 The handler serves the dashboard HTML to anyone: the page holds no data. The
 API behind it asks for a credential, and the dashboard signs in with a
 session instead of keeping one.
