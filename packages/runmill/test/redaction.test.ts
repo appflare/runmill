@@ -14,7 +14,9 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import superjson from "superjson";
-import { appsDOName, newRunId, runDOName, type Role, type RunId } from "@runmill/engine";
+import { appsDOName, newRunId, redactBatchDetail, redactQueueInfo, runDOName, type Role, type RunId } from "@runmill/engine";
+import type { BatchDetail } from "../src/batches";
+import type { QueueInfo } from "../src/queues";
 import { createRunmillHandler } from "../src/handler";
 import { clearSessionCache, type AuthorizeResult } from "../src/sessions";
 import { clearDataRoleCache } from "../src/data-roles";
@@ -346,15 +348,41 @@ describe("every route in the table", () => {
    * Every route that needs a role, called as an operator against data only
    * admins may see: runs of an admin-only task (completed, and failed with an
    * error message), a batch of them, a bulk action over one, an alert group
-   * its failure opened, and a dynamic schedule. No response, writes
-   * included, may carry the marker the data holds. A route added to the
-   * table without a sample here fails the coverage check, so a new route
-   * that returns run data is judged before it ships.
+   * its failure opened, a dynamic schedule, a run waiting on a waitpoint, and
+   * a registered app. No response, writes included, may carry the marker the
+   * data holds, and each answers the status its sample is built for, so a
+   * sample that stops reaching its route's work (an empty list, a 404) is
+   * caught. A route added to the table without a sample here fails the
+   * coverage check, so a new route that returns run data is judged before it
+   * ships.
    */
   it("returns an operator no admin-only run data, on any route", async () => {
     const m = marker("table");
     const completed = await settledRun("rd-secret", { marker: m });
     const failed = await settledRun("rd-secret", { marker: m, fail: true });
+    // A run parked on a waitpoint, which the waitpoint routes read and complete.
+    // Identifiers are shown to every role, so the token's id holds no marker.
+    const tokenId = `wp-${crypto.randomUUID().slice(0, 8)}`;
+    const waitingRes = await call("/api/tasks/rd-secret/trigger", { body: { payload: { marker: m, token: tokenId } } });
+    expect(waitingRes.status).toBe(200);
+    await until(async () => {
+      const list = (await (await call("/api/waitpoints")).json()) as { waitpoints: Array<{ tokenId: string }> };
+      return list.waitpoints.some((w) => w.tokenId === tokenId) ? true : undefined;
+    }, "the waitpoint");
+    // A registered app, which the app routes list.
+    const appRes = await call("/api/apps", {
+      method: "PUT",
+      body: {
+        manifest: {
+          version: 1,
+          app: "rd-walk",
+          url: "https://rd-walk.test/api/runmill",
+          tasks: [{ id: "rd-walk-task", kind: "task", queue: "rd-walk-task", hasSchema: false, dataRole: "admin" }],
+          queues: {},
+        },
+      },
+    });
+    expect(appRes.status).toBe(200);
     const batchRes = await call("/api/tasks/rd-secret/batch-trigger", { body: { payloads: [{ marker: m }] } });
     const { batchId } = (await batchRes.json()) as { batchId: string };
     await until(async () => {
@@ -382,8 +410,8 @@ describe("every route in the table", () => {
       "POST /api/runs/:id/cancel": { method: "POST", path: `/api/runs/${completed}/cancel`, body: {} },
       "POST /api/runs/:id/replay": { method: "POST", path: `/api/runs/${completed}/replay`, body: {} },
       "GET /api/waitpoints": { method: "GET", path: "/api/waitpoints" },
-      "GET /api/waitpoints/:id": { method: "GET", path: "/api/waitpoints/none" },
-      "POST /api/waitpoints/:id/complete": { method: "POST", path: "/api/waitpoints/none/complete", body: {} },
+      "GET /api/waitpoints/:id": { method: "GET", path: `/api/waitpoints/${tokenId}` },
+      "POST /api/waitpoints/:id/complete": { method: "POST", path: `/api/waitpoints/${tokenId}/complete`, body: { payload: { ok: true } } },
       "GET /api/batches": { method: "GET", path: "/api/batches" },
       "GET /api/batches/:id/outcomes": { method: "GET", path: `/api/batches/${batchId}/outcomes` },
       "POST /api/batches/:id/kick": { method: "POST", path: `/api/batches/${batchId}/kick`, body: {} },
@@ -424,8 +452,81 @@ describe("every route in the table", () => {
       "POST /api/auth/cloudflare/close": { method: "POST", path: "/api/auth/cloudflare/close", body: {} },
       "GET /api/keys": { method: "GET", path: "/api/keys" },
       "POST /api/keys": { method: "POST", path: "/api/keys", body: {} },
+      "PATCH /api/keys/:id": { method: "PATCH", path: "/api/keys/k_none", body: {} },
       "DELETE /api/keys/:id": { method: "DELETE", path: "/api/keys/k_none" },
     };
+    // What each sample answers an operator: its work done, or the reason it
+    // is refused. A list a sample reads is not empty where it can be seeded.
+    const expected: Record<string, number> = {
+      "POST /api/tokens": 403,
+      "POST /api/tasks/:id/trigger": 200,
+      "POST /api/tasks/:id/batch-trigger": 200,
+      "GET /api/runs": 200,
+      "GET /api/tags/:tag/stream": 101,
+      "GET /api/runs/:id": 200,
+      "GET /api/runs/:id/stream": 101,
+      "GET /api/runs/:id/trace": 200,
+      "POST /api/runs/:id/cancel": 200,
+      "POST /api/runs/:id/replay": 200,
+      "GET /api/waitpoints": 200,
+      "GET /api/waitpoints/:id": 200,
+      "POST /api/waitpoints/:id/complete": 200,
+      "GET /api/batches": 200,
+      "GET /api/batches/:id/outcomes": 200,
+      "POST /api/batches/:id/kick": 200,
+      "GET /api/batches/:id": 200,
+      "POST /api/bulk": 200,
+      "GET /api/bulk": 200,
+      "POST /api/bulk/:id/confirm": 403,
+      "POST /api/bulk/:id/abort|kick": 200,
+      "GET /api/bulk/:id": 200,
+      "POST /api/alerts/test": 200,
+      "GET /api/alerts/activity": 200,
+      "GET /api/alerts/groups": 200,
+      "POST /api/alerts/groups/:key/ack|snooze": 200,
+      "GET /api/alerts/channels": 200,
+      "GET /api/tasks": 200,
+      "PUT /api/apps": 400,
+      "GET /api/apps": 200,
+      "DELETE /api/apps/:name": 403,
+      "GET /api/connect": 403,
+      "GET /api/runners": 200,
+      "GET /api/environment": 200,
+      "GET /api/preflight": 200,
+      "GET /api/queues": 200,
+      "GET /api/metrics/runs": 200,
+      "GET /api/metrics/queues": 200,
+      "POST /api/queues/:name/pause|resume": 200,
+      "POST /api/environments/:name/destroy": 403,
+      "GET /api/environments/:name/destroy": 404,
+      "GET /api/schedules": 200,
+      "POST /api/schedules/:task/:id/pause|resume": 200,
+      "GET /api/schedules/:task/:id": 200,
+      "DELETE /api/schedules/:task/:id": 403,
+      "PUT|PATCH /api/schedules/:task/:id": 403,
+      "POST /api/schedules/:id/kick": 200,
+      "POST /api/auth/logout": 400,
+      "GET /api/sessions": 200,
+      "DELETE /api/sessions/:id": 404,
+      "POST /api/auth/cloudflare/close": 403,
+      "GET /api/keys": 403,
+      "POST /api/keys": 403,
+      "PATCH /api/keys/:id": 403,
+      "DELETE /api/keys/:id": 403,
+    };
+    // Lists the samples read that the seeding above fills.
+    const nonEmpty: Record<string, (body: Record<string, unknown>) => unknown[]> = {
+      "GET /api/runs": (b) => b.runs as unknown[],
+      "GET /api/waitpoints": (b) => b.waitpoints as unknown[],
+      "GET /api/batches": (b) => b.batches as unknown[],
+      "GET /api/batches/:id/outcomes": (b) => b.outcomes as unknown[],
+      "GET /api/bulk": (b) => b.actions as unknown[],
+      "GET /api/alerts/groups": (b) => b.groups as unknown[],
+      "GET /api/apps": (b) => b.apps as unknown[],
+      "GET /api/schedules": (b) => b.schedules as unknown[],
+      "GET /api/tasks": (b) => b.tasks as unknown[],
+    };
+    const statuses: Record<string, number> = {};
     // The marker is there to find: an admin reads it.
     expect(await (await call(`/api/runs/${completed}`)).text()).toContain(m);
     const gated = ROUTES.filter((r) => "role" in r.need).map((r) => r.id);
@@ -452,8 +553,14 @@ describe("every route in the table", () => {
       } else {
         text = await res.text();
       }
+      statuses[id] = res.status;
       expect(text, `${id} (${res.status})`).not.toContain(m);
+      const list = nonEmpty[id];
+      if (list !== undefined && res.status === 200) {
+        expect(list(JSON.parse(text) as Record<string, unknown>)?.length ?? 0, `${id} lists what was seeded`).toBeGreaterThan(0);
+      }
     }
+    expect(statuses).toEqual(expected);
   });
 });
 
@@ -522,5 +629,51 @@ describe("an app task's dataRole", () => {
       },
     });
     expect(await mint("operator", { ...vars(), RUNMILL: broken })).toBe(403);
+  });
+});
+
+describe("the SDK's shapes with no run data", () => {
+  // Typed with every field, so a field added to `QueueInfo` or `BatchDetail`
+  // fails to typecheck here until the sample names it, and then this test
+  // until the allowlist keeps it or decides to leave it out.
+  const queue = {
+    name: "q", pending: 1, executing: 1, parked: 0, lanes: 1, paused: false, concurrency: 2,
+    rateLimit: { max: 1, per: 1 }, shards: 1,
+  } satisfies Required<QueueInfo>;
+  const batch = {
+    batch: {
+      batchId: "batch_b", parentRunId: "run_p", status: "settled", total: 1, created: 1, settled: 1, succeeded: 1,
+      failed: 0, canceled: 0, tasks: ["t"], moreTasks: false, createdAt: 1, updatedAt: 2, settledAt: 3,
+    },
+    runs: [],
+    progress: {
+      batchId: "batch_b", parentRunId: "run_p", sealed: true, appended: 1, total: 1, created: 1, settled: 1,
+      succeeded: 1, failed: 0, canceled: 0, done: true, notified: true, notifyAttempts: 1, canceling: false,
+      createdAt: 1, updatedAt: 2, settledAt: 3, tasks: ["t"], moreTasks: false,
+    },
+    source: "object",
+  } satisfies Required<BatchDetail>;
+  const fieldsOf = (v: unknown): string[] =>
+    v === null || typeof v !== "object" ? [] : Object.entries(v).flatMap(([k, x]) => [k, ...fieldsOf(x).map((f) => `${k}.${f}`)]);
+  const later = <T>(v: T): T =>
+    v === null || typeof v !== "object" || Array.isArray(v)
+      ? v
+      : (Object.fromEntries([["addedLater", "SECRET-new"], ...Object.entries(v).map(([k, x]) => [k, later(x)])]) as T);
+
+  it("keeps every field of a queue and a batch detail today, and none added later", () => {
+    for (const [name, project, sample] of [
+      ["queue", redactQueueInfo, queue],
+      ["batch detail", redactBatchDetail, batch],
+    ] as const) {
+      expect(project(sample as unknown as Record<string, unknown>), name).toEqual(sample);
+      const projected = project(later(sample) as unknown as Record<string, unknown>);
+      expect(JSON.stringify(projected), name).not.toContain("SECRET");
+      expect(fieldsOf(projected).sort(), name).toEqual(fieldsOf(sample).sort());
+    }
+  });
+
+  it("keeps a batch detail's source only when it is one it knows", () => {
+    expect(redactBatchDetail({ ...batch, source: "SECRET-elsewhere" }).source).toBeUndefined();
+    for (const source of ["object", "directory", "index"]) expect(redactBatchDetail({ ...batch, source }).source).toBe(source);
   });
 });

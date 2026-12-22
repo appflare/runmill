@@ -25,7 +25,10 @@ import {
   redactBatchOutcome,
   redactBulkMember,
   redactBulkRecord,
+  redactAppRecord,
   redactBatchDetail,
+  redactRunnerInstance,
+  RUN_STATUSES,
   redactBatchDirectoryRow,
   redactBatchProgress,
   redactBulkDirectoryRow,
@@ -43,10 +46,20 @@ import {
   tagRow,
   viewOf,
   type AlertGroupRow,
+  type AppRecord,
   type BatchDirectoryRow,
   type BatchProgress,
   type BulkDirectoryRow,
   type IndexRow,
+  type PreflightReport,
+  type PreflightTask,
+  type PreflightVersion,
+  type QueuesMetrics,
+  type RunnerInstance,
+  type RunsMetrics,
+  type RunsSeriesPoint,
+  type RunStatus,
+  type TaskDurationStats,
   type WaitpointRow,
   type BulkRecord,
   type RunId,
@@ -417,10 +430,24 @@ describe("the shapes with no run data", () => {
     succeeded: 1, failed: 1, canceled: 0, done: true, notified: true, notifyAttempts: 1, canceling: false,
     createdAt: 1, updatedAt: 2, settledAt: 3, tasks: ["t"], moreTasks: false,
   } satisfies Required<BatchProgress>;
+  // Every status, as a run listing's totals and buckets count them.
+  const counts = Object.fromEntries(RUN_STATUSES.map((status, i) => [status, i])) as Record<RunStatus, number>;
+  const preflightVersion = { codeVersion: "v", codeTag: "t", runs: 1, drifted: 0 } satisfies Required<PreflightVersion>;
+  const preflightTask = {
+    taskId: "t", inFlight: 1, running: 1, waiting: 0, pendingVersion: 0, drifted: 0, lastResumeAt: 2,
+    openWaits: 0, oldestOpenWaitAt: 3, notStarted: 0, versions: [preflightVersion],
+  } satisfies Required<PreflightTask>;
+  const appTask = {
+    id: "t", kind: "schedule", queue: "q", queueConfig: { concurrency: 2, shards: 1, rateLimit: { max: 1, per: 2 } },
+    retry: { maxAttempts: 3, backoff: "fixed", minDelay: "1s", maxDelay: "1m" }, hasSchema: true, dataRole: "admin",
+    schedule: { cron: "0 * * * *", everyMs: 60_000, timezone: "UTC", active: true },
+  } satisfies Omit<Required<AppRecord["tasks"][number]>, "retry"> & { retry: Record<string, unknown> };
   const shapes: Array<[string, (v: Record<string, unknown>) => Record<string, unknown>, Record<string, unknown>]> = [
     ["index row", redactIndexRow, indexRow],
     ["batch directory row", redactBatchDirectoryRow, directory],
     ["batch progress", redactBatchProgress, progress],
+    // `BatchDetail` and `QueueInfo` are the SDK's: their typed samples are in
+    // its redaction test.
     ["batch detail", redactBatchDetail, { batch: directory, runs: [indexRow], progress, source: "object" }],
     [
       "bulk directory row",
@@ -438,29 +465,44 @@ describe("the shapes with no run data", () => {
       redactRunsMetrics,
       {
         range: "24h", since: 1, until: 2, bucketMs: 3, sampleCap: 4, truncated: false,
-        series: [{ at: 1, total: 2, counts: { completed: 1, failed: 1 } }],
-        totals: { completed: 1, failed: 1 },
-        tasks: [{ taskId: "t", runs: 2, sampled: 1, p50: 3, p95: 4 }],
-      },
+        series: [{ at: 1, total: 2, counts } satisfies Required<RunsSeriesPoint>],
+        totals: counts,
+        tasks: [{ taskId: "t", runs: 2, sampled: 1, p50: 3, p95: 4 } satisfies Required<TaskDurationStats>],
+      } satisfies Required<RunsMetrics>,
     ],
     [
       "queues metrics",
       redactQueuesMetrics,
-      { range: "24h", since: 1, until: 2, bucketMs: 3, queues: [{ name: "q", shards: 1, points: [{ at: 1, pending: 2, executing: 3 }] }] },
+      {
+        range: "24h", since: 1, until: 2, bucketMs: 3,
+        queues: [{ name: "q", shards: 1, points: [{ at: 1, pending: 2, executing: 3 }] }],
+      } satisfies Required<QueuesMetrics>,
     ],
     [
       "preflight report",
       redactPreflightReport,
       {
-        env: "e", checkedAt: 1, shards: 2, next: "c", storageFormat: 1, knownTasks: ["t"],
-        totals: { inFlight: 1, drifted: 0, notStarted: 0 },
-        tasks: [
-          {
-            taskId: "t", inFlight: 1, running: 1, waiting: 0, pendingVersion: 0, drifted: 0, lastResumeAt: 2,
-            openWaits: 0, oldestOpenWaitAt: 3, notStarted: 0, versions: [{ codeVersion: "v", codeTag: "t", runs: 1, drifted: 0 }],
-          },
-        ],
+        // The SDK adds the storage format its engine migrates objects to.
+        storageFormat: 1,
+        ...({
+          env: "e", checkedAt: 1, shards: 2, next: "c", knownTasks: ["t"],
+          totals: { inFlight: 1, drifted: 0, notStarted: 0 },
+          tasks: [preflightTask],
+        } satisfies Required<PreflightReport>),
       },
+    ],
+    [
+      "app record",
+      redactAppRecord,
+      {
+        app: "a", url: "https://a.test/api/runmill", deploymentId: "d", branch: "main", sdk: "0.1.0", tasks: [appTask],
+        registeredAt: 1, updatedAt: 2, hasBypass: true, settling: true,
+      } satisfies Omit<Required<AppRecord>, "tasks"> & { tasks: unknown[] },
+    ],
+    [
+      "runner",
+      redactRunnerInstance,
+      { instance: "box-1", app: "a", capacity: 2, inFlight: 1, tasks: ["t"], sdk: "0.1.0", connectedAt: 1 } satisfies Required<RunnerInstance>,
     ],
   ];
 
