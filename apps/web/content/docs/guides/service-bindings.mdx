@@ -54,7 +54,7 @@ the role it wants in `props`:
 
 | Prop | Required | What it does |
 | --- | --- | --- |
-| `caller` | yes | Who is calling. The principal is `internal:<caller>`, and the dashboard and the audit trail show it as `billing (service binding)`. Printable ASCII with no spaces, at most 128 characters. Without it the call answers `403`. |
+| `caller` | yes | Who is calling. The principal is `internal:<caller>`, and the dashboard and the audit trail show it as `billing (service binding)`. Letters, digits, `.`, `_` and `-`, at most 64 characters. Without it, or with any other value, the call answers `403`. |
 | `role` | no | The role the caller asks for: `viewer`, `operator` or `admin`. It is capped at `auth.internal.role`. Without it the caller gets `auth.internal.role`. Any other value answers `403`. |
 
 The binding asks and the host caps. With `auth.internal: { role: "operator" }`,
@@ -84,7 +84,14 @@ export default {
 `RunmillInternal` serves the same routes as the Worker's handler, at the
 mount path the handler registered (`/admin/runmill` by default, or its
 `basePath`), so a raw `env.JOBS.fetch("https://internal/admin/runmill/api/runs")`
-works too. It does not serve the dashboard.
+works too. A Worker with several handlers registers the `basePath` of the one
+created last, and the entrypoint serves at that path only. It doesn't serve
+the dashboard or the sign-in routes (`POST /api/auth/login` and the Access
+login paths), which answer `404` there.
+
+A handler's own `auth` options don't apply to calls through the entrypoint.
+They use `createRunmill`'s settings: its `audit` retention, cap and `ip`, for
+example, not the handler's.
 
 ## Same-Worker calls
 
@@ -113,6 +120,12 @@ entrypoint ran, never by the request:
 - A call through `RunmillInternal` reads no credential from the request. An
   `Authorization` header or a cookie it carries can't raise or replace the
   binding's role.
+- A Worker that passes its own public requests on to the binding gives every
+  one of them the binding's role. The calling Worker must authenticate its
+  own callers before it calls Runmill for them.
+- The audit trail records no IP address or `cf-ray` for an internal call,
+  even with `audit.ip`. The calling Worker built those headers, and nothing
+  verified them.
 - No CSRF check applies, since no browser is involved, and the production
   lock doesn't apply either: a call through the entrypoint has its
   principal. `auth.internal` alone doesn't lift the lock for HTTP callers.

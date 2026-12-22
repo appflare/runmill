@@ -902,14 +902,17 @@ A calling Worker binds to it by name:
 
 #### As implemented in P6
 
-- **`props.caller` is required**: printable ASCII with no spaces, at most
-  128 characters. Without it, or with a `props.role` that isn't a role, the
+- **`props.caller` is required**: letters, digits, `.`, `_` and `-`, at
+  most 64 characters, read from the props' own fields only. Without it, or with a `props.role` that isn't a role, the
   call answers 403 naming the prop, rather than a principal with no name or
   a role silently dropped. The principal's `name` is the caller.
 - **Where it serves**: the same routes as the handler, at the mount path
   `createRunmillHandler` registered (`basePath`, default `/admin/runmill`),
-  without the dashboard, and with `createRunmill`'s `auth` alone. A path
-  outside the mount answers 404.
+  without the dashboard or the sign-in routes (`login: true`: they read a
+  key, a cookie or an Access assertion from the request), and with
+  `createRunmill`'s `auth` alone. A path outside the mount answers 404.
+- **No IP address or ray** is recorded for an internal actor: the calling
+  Worker set those headers, and varying them would defeat folding.
 - **What it skips**: open mode, the production lock and the loopback rule,
   which are about HTTP callers, and `authenticate()`: no credential, cookie
   or `?token=` in the request is read. So a call through the entrypoint

@@ -49,8 +49,8 @@ const client = createClient<typeof jobs>({
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `url` | `string` | required | Absolute handler mount, such as `"https://myapp.com/admin/runmill"`. The client strips trailing slashes. |
-| `apiKey` | `string` | required, unless `fetch` is given | Value sent as `Authorization: Bearer <apiKey>`. Use the `RUNMILL_API_KEY` secret or a named key. Leave it out over a service binding: no `Authorization` header is sent. |
-| `fetch` | `(input: string, init?: RequestInit) => Promise<Response>` | global `fetch` | Custom request function: a service binding's `fetch`, bound to it (`env.JOBS.fetch.bind(env.JOBS)`), or one for tests and runtimes without global `fetch`. |
+| `apiKey` | `string` | required, unless `fetch` is given | Value sent as `Authorization: Bearer <apiKey>`. Use the `RUNMILL_API_KEY` secret or a named key. Leave it out only over a service binding: no `Authorization` header is sent. With neither `apiKey` nor `fetch` (a key that is undefined at runtime, say), `createClient` throws a `TypeError`. |
+| `fetch` | `(input: string, init?: RequestInit) => Promise<Response>` | global `fetch` | Custom request function: a service binding's `fetch`, bound to it (`env.JOBS.fetch.bind(env.JOBS)`), or one for tests and runtimes without global `fetch`. A `fetch` without `apiKey` is for service bindings. One that wraps an HTTP call still needs `apiKey`. |
 
 ## client.trigger
 

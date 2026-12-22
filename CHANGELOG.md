@@ -363,13 +363,18 @@ setup that registered before (breaking). What changes:
   through the entrypoint then answers `403`, and so does one whose props name
   no `caller` or a role that isn't one. The default export reads nothing that
   makes a request internal, and a call through the entrypoint reads no
-  credential from the request. `auth.internal` is refused on
+  credential from the request: the sign-in routes answer `404` there, and
+  the audit trail records no IP address or ray for an internal call.
+  `props.caller` is letters, digits, `.`, `_` and `-`, at most 64
+  characters. `auth.internal` is refused on
   `createRunmillHandler`, and does not lift the production lock for HTTP
   callers.
 - **`runmill/client` works over a binding**: `apiKey` is optional when
   `fetch` is given, so
   `createClient({ url, fetch: env.JOBS.fetch.bind(env.JOBS) })` sends no
-  `Authorization` header.
+  `Authorization` header. With neither `apiKey` nor `fetch` (a key undefined
+  at runtime), `createClient` throws a `TypeError` rather than sending
+  requests with no credential.
 - **An internal caller's machine-rate actions fold**, as a key's do, one
   caller apart from another: its `token.mint` entries for one scope and its
   `run.replay` entries for one run, within an hour.

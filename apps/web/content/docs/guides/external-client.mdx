@@ -26,7 +26,8 @@ requests.
 
 From another Worker in the same account, call through a
 [service binding](/docs/guides/service-bindings) instead of a key: pass the
-binding's `fetch` and leave `apiKey` out.
+binding's `fetch` and leave `apiKey` out. A `fetch` that wraps an HTTP call
+still needs `apiKey`, and `createClient` throws when it has neither.
 
 ```ts
 const client = createClient<typeof jobs>({
