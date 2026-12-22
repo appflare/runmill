@@ -447,11 +447,12 @@ interface AuthHubStub {
     spentUntil: number;
     rows: AuthRowInput[];
   }): Promise<{ ids: string[] } | { refused: "closed" | "spent" }>;
-  authKeyCreate(args: { env: string; now: number; key: AuthKeyInput }): Promise<{
-    key: AuthKeyRecord;
-    closed: boolean;
-    hashes: string[];
-  }>;
+  authKeyCreate(args: {
+    env: string;
+    now: number;
+    key: AuthKeyInput;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }>;
   authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
   authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
   authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
@@ -671,17 +672,33 @@ export class SessionStore {
    * same write. Returns the key, once, with the record and how many
    * Cloudflare sessions closing the bootstrap ended.
    */
-  async createKey(args: { name: string; createdBy: string }): Promise<{
-    secret: string;
-    key: AuthKeyRecord;
-    closed: boolean;
-    ended: number;
-  }> {
+  async createKey(args: {
+    name: string;
+    createdBy: string;
+    /**
+     * What the caller stands on, which the hub checks in the same write:
+     * its key's or session's group, and its session's hash. `keyHash` is the
+     * hash of the key it presented, evicted from this isolate on a refusal.
+     */
+    caller?: { group?: string; session?: string; keyHash?: string };
+  }): Promise<{ secret: string; key: AuthKeyRecord; closed: boolean; ended: number } | { refused: "revoked" | "closed" | "ended" }> {
     const secret = newKeySecret();
     const hash = await hashSecret(secret);
+    const { keyHash, ...caller } = args.caller ?? {};
     const result = await this.#call((hub) =>
-      hub.authKeyCreate({ env: this.#env, now: clock(), key: { hash, name: args.name, role: "admin", createdBy: args.createdBy } })
+      hub.authKeyCreate({
+        env: this.#env,
+        now: clock(),
+        key: { hash, name: args.name, role: "admin", createdBy: args.createdBy },
+        caller,
+      })
     );
+    if ("refused" in result) {
+      if (result.refused === "closed") this.#markClosed();
+      if (keyHash !== undefined) knownKeys.delete(`${this.#env}\0${keyHash}`);
+      if (caller.session !== undefined) this.forget([caller.session]);
+      return result;
+    }
     this.#markClosed();
     this.forget(result.hashes);
     unknownKeys.delete(`${this.#env}\0${hash}`);

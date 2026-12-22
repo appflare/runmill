@@ -248,7 +248,7 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   auth: {
     tables: ["_rm_meta", "auth_session"],
     indexes: ["auth_session_grp", "auth_session_id"],
-    lazy: ["auth_bootstrap", "auth_key", "auth_spent"],
+    lazy: ["auth_bootstrap", "auth_key", "auth_link", "auth_spent"],
   },
 };
 

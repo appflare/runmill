@@ -713,11 +713,28 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
   }
   let created: Awaited<ReturnType<SessionStore["createKey"]>>;
   try {
-    created = await ctx.sessions.createKey({ name, createdBy: actor(principal) });
+    const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
+    const bearer = readAuthorization(ctx.req.headers.get("Authorization"));
+    created = await ctx.sessions.createKey({
+      name,
+      createdBy: actor(principal),
+      caller:
+        session !== undefined
+          ? { group: session.group, session: session.hash }
+          : principal.source === "key"
+            ? {
+                group: keySessionGroup(principal.id.replace(/^key:/, "")),
+                ...(bearer !== undefined && bearer !== "malformed" ? { keyHash: await hashSecret(bearer.bearer) } : {}),
+              }
+            : undefined,
+    });
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
     throw err;
   }
+  // The caller's key or session ended a moment ago, though this isolate's
+  // cache still held it: no key was made.
+  if ("refused" in created) return json({ error: "unauthorized" }, 401);
   clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
   return json(
     {

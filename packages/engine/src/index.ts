@@ -353,6 +353,7 @@ export {
   AUTH_PRUNE_MS,
   AUTH_TOUCH_MS,
   CLOUDFLARE_SESSION_GROUP,
+  KEY_SESSION_GROUP_PREFIX,
   keySessionGroup,
   SOCKET_REAUTH_MS,
   type AuthBootstrap,

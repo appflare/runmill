@@ -538,8 +538,10 @@ describe("a login on a credential that ended a moment ago, while this isolate st
     expect((await call("/api/tasks", vars(kv), { headers: bearer(cli) })).status).toBe(200);
     await hubStub().authCloseBootstrap({ env: "production", now, by: "{}" });
     now += 30_000;
+    // Refused as closed, which tells the dashboard Cloudflare sign-in is.
     const login = await call("/api/auth/login", vars(kv), { headers: bearer(cli), body: { want: ["link"] } });
-    expect(login.status).toBe(401);
+    expect(login.status).toBe(403);
+    expect(await login.json()).toMatchObject({ cloudflareLogin: "closed" });
     // The bootstrap is closed, so a direct proof is refused too.
     expect((await cloudflareLogin(vars(kv), await writeEntry(kv))).status).toBe(403);
     now += 10 * 60_000;
@@ -555,7 +557,7 @@ describe("a login on a credential that ended a moment ago, while this isolate st
     // the parent CLI session is gone with the closure, so the login ends.
     await hubStub().authCloseBootstrap({ env: "production", now, by: "{}" });
     const login = await call("/api/auth/login", vars(kv), { headers: bearer(cli), body: { want: ["link"] } });
-    expect([401, 403]).toContain(login.status);
+    expect(login.status).toBe(403);
   });
 });
 
@@ -592,5 +594,51 @@ describe("a live tail opened with an admin key", () => {
     await call(`/api/keys/${id}`, tail, { headers: bearer(ENV_KEY), method: "DELETE" });
     const again = await call(`/api/runs/${runId}/stream`, tail, { headers: { Upgrade: "websocket", ...bearer(key) } });
     expect(again.status).toBe(401);
+  });
+});
+
+describe("review round 2", () => {
+  it("creates no key for a caller whose key was revoked elsewhere, and nothing it made works later", async () => {
+    const { key, id } = await createKey("old");
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(key) })).status).toBe(200);
+    await hubStub().authKeyRevoke({ env: "production", now, id, by: "{}" });
+    now += 30_000;
+    const made = await call("/api/keys", vars(undefined), { headers: bearer(key), body: { name: "late" } });
+    expect(made.status).toBe(401);
+    // The stale entry is gone at once, and a fresh isolate lists no new key.
+    expect((await call("/api/tasks", vars(undefined), { headers: bearer(key) })).status).toBe(401);
+    now += 10 * 60_000;
+    clearSessionCache();
+    const keys = ((await (await call("/api/keys", vars(undefined), { headers: bearer(ENV_KEY) })).json()) as {
+      keys: Array<{ name: string }>;
+    }).keys;
+    expect(keys.map((k) => k.name)).toEqual(["RUNMILL_API_KEY"]);
+  });
+
+  it("creates no key for a Cloudflare session after the bootstrap closed elsewhere, and still lets a live one create the first", async () => {
+    const kv = fakeKv();
+    const stale = await signInWithCloudflare(kv);
+    expect((await call("/api/tasks", vars(kv), { headers: bearer(stale) })).status).toBe(200);
+    await hubStub().authCloseBootstrap({ env: "production", now, by: "{}" });
+    now += 30_000;
+    expect((await call("/api/keys", vars(kv), { headers: bearer(stale), body: { name: "late" } })).status).toBe(401);
+    now += 10 * 60_000;
+    clearSessionCache();
+    const keys = ((await (await call("/api/keys", vars(kv), { headers: bearer(ENV_KEY) })).json()) as { keys: unknown[] }).keys;
+    expect(keys).toHaveLength(1);
+  });
+
+  it("voids a sign-in link when the CLI session that minted it is ended on its own", async () => {
+    const { key } = await createKey("cli");
+    const cli = ((await (
+      await call("/api/auth/login", vars(undefined), { headers: bearer(key), body: { want: ["cli"] } })
+    ).json()) as LoginBody).cli;
+    const link = ((await (
+      await call("/api/auth/login", vars(undefined), { headers: bearer(cli.token), body: { want: ["link"] } })
+    ).json()) as LoginBody).link.split("#")[1];
+    const ended = await call(`/api/sessions/${cli.id}`, vars(undefined), { headers: bearer(ENV_KEY), method: "DELETE" });
+    expect(ended.status).toBe(200);
+    const exchanged = await call("/api/auth/login", vars(undefined), { headers: { Origin: ORIGIN }, body: { link } });
+    expect(exchanged.status).toBe(401);
   });
 });

@@ -108,4 +108,7 @@ export type AuthClosureReason = "admin-key" | "closed";
 export const CLOUDFLARE_SESSION_GROUP = "cloudflare";
 
 /** The session group of every session that began with the key `id`, which revoking it deletes. */
-export const keySessionGroup = (id: string): string => `key:${id}`;
+export const keySessionGroup = (id: string): string => `${KEY_SESSION_GROUP_PREFIX}${id}`;
+
+/** What every admin key's session group starts with, before the key's id. */
+export const KEY_SESSION_GROUP_PREFIX = "key:";

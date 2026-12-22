@@ -205,6 +205,7 @@ import {
   AUTH_PRUNE_MS,
   AUTH_TOUCH_MS,
   CLOUDFLARE_SESSION_GROUP,
+  KEY_SESSION_GROUP_PREFIX,
   keySessionGroup,
   type AuthBootstrap,
   type AuthClosureReason,
@@ -9621,14 +9622,26 @@ export function defineRunmill<Env = unknown>(
       const result = this.#tx((): { ids: string[] } | { refused: "revoked" | "closed" | "ended" } => {
         const done = args.rows.map((row) => this.#authRow(row.hash)?.id);
         if (args.rows.length > 0 && done.every((id) => id !== undefined)) return { ids: done as string[] };
-        if (args.parent !== undefined && !this.#liveCliSession(args.parent, args.now)) return { refused: "ended" };
+        // The group first, so a closed bootstrap answers as closed, though
+        // closing it ended the parent session too.
         for (const row of args.rows) {
           if (!this.#groupHolds(row.group)) {
             return { refused: row.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
           }
         }
+        if (args.parent !== undefined && !this.#liveSession(args.parent, args.now, "cli")) return { refused: "ended" };
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
-        return { ids: args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now)) };
+        const ids = args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
+        // A link the CLI session minted stands on that session, which may be
+        // revoked on its own before the link is spent.
+        const links = args.rows.filter((row) => row.kind === "link");
+        if (args.parent !== undefined && links.length > 0) {
+          this.#need("auth_link");
+          for (const link of links) {
+            this.#sql.exec(`INSERT OR REPLACE INTO auth_link (hash, parent) VALUES (?, ?)`, link.hash, args.parent);
+          }
+        }
+        return { ids };
       });
       if ("ids" in result) await this.#armAuthPrune();
       return result;
@@ -9666,8 +9679,14 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(`DELETE FROM auth_session WHERE hash = ? AND kind = 'link'`, args.link);
         if (link === undefined || link.kind !== "link" || link.expiresAt <= args.now) return undefined;
         if (!args.bases.includes(link.basis)) return undefined;
-        // A link of a key revoked, or of a bootstrap closed, since it was made.
+        // A link of a key revoked, or of a bootstrap closed, since it was
+        // made, or of a CLI session ended since.
         if (!this.#groupHolds(link.group)) return undefined;
+        const parent = this.#read("auth_link", `SELECT parent FROM auth_link WHERE hash = ?`, args.link)[0];
+        if (parent !== undefined) {
+          this.#sql.exec(`DELETE FROM auth_link WHERE hash = ?`, args.link);
+          if (!this.#liveSession(String(parent.parent), args.now, "cli")) return undefined;
+        }
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
         const expiresAt = Math.min(args.session.expiresAt, link.sessionUntil ?? Infinity);
         this.#insertAuthRow(
@@ -9844,13 +9863,23 @@ export function defineRunmill<Env = unknown>(
       env: string;
       now: number;
       key: AuthKeyInput;
-    }): Promise<{ key: AuthKeyRecord; closed: boolean; hashes: string[] }> {
+      caller?: { group?: string; session?: string };
+    }): Promise<{ key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authKeyCreate");
-      return this.#tx(() => {
+      return this.#tx((): { key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" } => {
         const existing = this.#keyRow(args.key.hash);
         if (existing !== undefined) return { key: authKeyOf(existing), closed: false, hashes: [] };
+        // Who is creating it must still stand, as for any login: the handler
+        // may hold a revoked key or an ended session in its cache. Checked
+        // before this key closes the bootstrap, so a live Cloudflare session
+        // still creates the first key.
+        const caller = args.caller;
+        if (caller?.group !== undefined && !this.#groupHolds(caller.group)) {
+          return { refused: caller.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
+        }
+        if (caller?.session !== undefined && !this.#liveSession(caller.session, args.now)) return { refused: "ended" };
         this.#need("auth_key");
         const id = `k_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
         this.#sql.exec(
@@ -9962,18 +9991,22 @@ export function defineRunmill<Env = unknown>(
      */
     #groupHolds(group: string): boolean {
       if (group === CLOUDFLARE_SESSION_GROUP) return !this.#bootstrapState().closed;
-      const keyGroup = keySessionGroup("");
-      if (!group.startsWith(keyGroup)) return true;
-      const key = this.#read("auth_key", `SELECT revoked_at FROM auth_key WHERE id = ?`, group.slice(keyGroup.length))[0];
+      if (!group.startsWith(KEY_SESSION_GROUP_PREFIX)) return true;
+      const id = group.slice(KEY_SESSION_GROUP_PREFIX.length);
+      const key = this.#read("auth_key", `SELECT revoked_at FROM auth_key WHERE id = ?`, id)[0];
       return key !== undefined && key.revoked_at === null;
     }
 
-    /** Whether `hash` is a CLI session that is live at `now`, and still stands on what it began with. */
-    #liveCliSession(hash: string, now: number): boolean {
+    /**
+     * Whether `hash` is a session (of `kind`, when given) that is live at
+     * `now`, and still stands on what it began with. A link is never one.
+     */
+    #liveSession(hash: string, now: number, kind?: "browser" | "cli"): boolean {
       const row = this.#authRow(hash);
       return (
         row !== undefined &&
-        row.kind === "cli" &&
+        row.kind !== "link" &&
+        (kind === undefined || row.kind === kind) &&
         row.expiresAt > now &&
         (row.idleUntil === undefined || row.idleUntil > now) &&
         this.#groupHolds(row.group)
@@ -10032,6 +10065,10 @@ export function defineRunmill<Env = unknown>(
         now
       );
       if (this.#has("auth_spent")) this.#sql.exec(`DELETE FROM auth_spent WHERE until <= ?`, now);
+      // A link's parent row outlives nothing: it goes with the link.
+      if (this.#has("auth_link")) {
+        this.#sql.exec(`DELETE FROM auth_link WHERE hash NOT IN (SELECT hash FROM auth_session)`);
+      }
       const left =
         Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM auth_session`).toArray()[0]?.n ?? 0) +
         Number(this.#read("auth_spent", `SELECT COUNT(*) AS n FROM auth_spent`)[0]?.n ?? 0);

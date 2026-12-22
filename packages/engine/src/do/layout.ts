@@ -728,6 +728,15 @@ export const TABLES = {
     )`,
   },
 
+  // The CLI session each sign-in link it minted stands on, so revoking that
+  // one session voids its links too.
+  auth_link: {
+    table: `CREATE TABLE IF NOT EXISTS auth_link (
+      hash TEXT PRIMARY KEY,
+      parent TEXT NOT NULL
+    ) WITHOUT ROWID`,
+  },
+
   // Cloudflare-login verifiers already spent, by the SHA-256 of the verifier,
   // until no entry for them could be accepted any more.
   auth_spent: {
@@ -837,7 +846,7 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   pool: { eager: ["pool_instance", "pool_assignment", "pool_waiting"], lazy: [] },
   // Keys, the bootstrap's closure and spent verifiers arrived after the hub
   // itself, so a hub created before them gains each on its first write.
-  auth: { eager: ["auth_session"], lazy: ["auth_key", "auth_bootstrap", "auth_spent"] },
+  auth: { eager: ["auth_session"], lazy: ["auth_key", "auth_bootstrap", "auth_spent", "auth_link"] },
 };
 
 /** Create one table in its current shape, with its indexes and triggers. */

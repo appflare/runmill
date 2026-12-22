@@ -65,10 +65,17 @@ interface AuthStub {
     spentUntil: number;
     rows: AuthRowInput[];
   }): Promise<{ ids: string[] } | { refused: "closed" | "spent" }>;
-  authKeyCreate(args: { env: string; now: number; key: AuthKeyInput }): Promise<{
+  // Loosely typed like `authCreate`: a refusal carries `refused` alone.
+  authKeyCreate(args: {
+    env: string;
+    now: number;
+    key: AuthKeyInput;
+    caller?: { group?: string; session?: string };
+  }): Promise<{
     key: AuthKeyRecord;
     closed: boolean;
     hashes: string[];
+    refused?: "revoked" | "closed" | "ended";
   }>;
   authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
   authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
@@ -410,8 +417,9 @@ describe("admin keys", () => {
     await hub(e).authKeyRevoke({ env: e, now: T0 + 1, id: k.id, by: "x" });
     // The handler may still hold the key or its session in its cache.
     expect(await hub(e).authCreate({ env: e, now: T0 + 2, rows: [keyRow("late")] })).toEqual({ refused: "revoked" });
+    // The group is checked first: its key is revoked, though the parent ended with it too.
     expect(await hub(e).authCreate({ env: e, now: T0 + 2, rows: [keyRow("late2")], parent: "parent" })).toEqual({
-      refused: "ended",
+      refused: "revoked",
     });
     expect(await hub(e).authCreate({ env: e, now: T0 + 2, rows: [row("x", { group: keySessionGroup("k_nope") })] })).toEqual({
       refused: "revoked",
@@ -459,6 +467,53 @@ describe("admin keys", () => {
       await hub(e).authExchange({ env: e, now: T0 + 1, link: "kl", bases: ["{}"], session: { hash: "nb", expiresAt: T0 + 60_000 } })
     ).toBeUndefined();
     expect(await hub(e).authList({ env: e, now: T0 + 1 })).toEqual([]);
+  });
+
+  it("creates no key for a caller whose key was revoked, whose session ended, or whose bootstrap closed", async () => {
+    const e = newEnv();
+    const k = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("k0") })).key;
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("sess", { kind: "cli", expiresAt: T0 + 600_000 })] });
+    // Live callers create keys.
+    const byKey = await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("k1"), caller: { group: keySessionGroup(k.id) } });
+    expect(byKey.refused).toBeUndefined();
+    expect((await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("k2"), caller: { session: "sess" } })).refused).toBeUndefined();
+    await hub(e).authKeyRevoke({ env: e, now: T0 + 1, id: k.id, by: "x" });
+    await hub(e).authRevoke({ env: e, hash: "sess" });
+    expect(await hub(e).authKeyCreate({ env: e, now: T0 + 2, key: adminKey("k3"), caller: { group: keySessionGroup(k.id) } })).toEqual({
+      refused: "revoked",
+    });
+    expect(await hub(e).authKeyCreate({ env: e, now: T0 + 2, key: adminKey("k4"), caller: { session: "sess" } })).toEqual({
+      refused: "ended",
+    });
+    expect(await hub(e).authKeyLookup({ env: e, hash: "k3" })).toBeUndefined();
+    expect(await hub(e).authKeyLookup({ env: e, hash: "k4" })).toBeUndefined();
+
+    // A live Cloudflare session creates the first key, which closes the
+    // bootstrap; once it is closed, a stale Cloudflare caller creates none.
+    const c = newEnv();
+    await hub(c).authCloudflareLogin({ env: c, now: T0, verifier: "v", spentUntil: T0 + 600_000, rows: [cfRow("cfc", { kind: "cli" })] });
+    const first = await hub(c).authKeyCreate({
+      env: c,
+      now: T0,
+      key: adminKey("c1"),
+      caller: { group: CLOUDFLARE_SESSION_GROUP, session: "cfc" },
+    });
+    expect(first).toMatchObject({ closed: true, hashes: ["cfc"] });
+    expect(
+      await hub(c).authKeyCreate({ env: c, now: T0, key: adminKey("c2"), caller: { group: CLOUDFLARE_SESSION_GROUP, session: "cfc" } })
+    ).toEqual({ refused: "closed" });
+  });
+
+  it("voids a sign-in link when the CLI session that minted it is revoked on its own", async () => {
+    const e = newEnv();
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("cli", { kind: "cli", expiresAt: T0 + 600_000 })] });
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("l1", { kind: "link" }), row("l2", { kind: "link" })], parent: "cli" });
+    const session = (hash: string) => ({ hash, expiresAt: T0 + 60_000 });
+    // While the CLI session lives, its link signs in.
+    expect(await hub(e).authExchange({ env: e, now: T0 + 1, link: "l1", bases: [BASIS], session: session("b1") })).toBeDefined();
+    await hub(e).authRevoke({ env: e, hash: "cli" });
+    expect(await hub(e).authExchange({ env: e, now: T0 + 2, link: "l2", bases: [BASIS], session: session("b2") })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "b2" })).toBeUndefined();
   });
 
   it("answers reads on a hub that has none without creating it", async () => {
