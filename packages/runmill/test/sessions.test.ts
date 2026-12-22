@@ -630,8 +630,10 @@ describe("a live tail opened with a session", () => {
     const cookie = await login({ using });
     const runId = await waitingRun();
     let socket: WebSocket | undefined;
+    // The dashboard reconnects on its own; a subscription told not to reports it.
     const sub = new RunSubscription(runId, {
       baseUrl: "/admin/runmill",
+      reconnect: false,
       connect: async (url) => {
         const res = await call(url.replace("/admin/runmill", ""), {
           using,

@@ -100,12 +100,17 @@ function wsUrl(base: string, path: string, token?: string): string {
 
 /**
  * The close code of a live tail whose deadline passed: a socket opened with a
- * session must authenticate again within 15 minutes. Reconnecting does that.
- * A socket opened with a public token has no deadline and never sees it.
+ * session or a key must authenticate again within 15 minutes. Reconnecting
+ * does that. A socket opened with a public token has no deadline and never
+ * sees it.
  */
 export const REAUTH_CLOSE_CODE = 4001;
 
-/** A subscription's socket was closed by the server with `code`. */
+/**
+ * A subscription's socket was closed by the server with `code`. On a `4001`
+ * a subscription reconnects by itself unless `reconnect` is `false`, so this
+ * reaches a caller only then, or when reconnecting couldn't authenticate.
+ */
 export class SubscriptionClosedError extends Error {
   override readonly name = "SubscriptionClosedError";
   constructor(readonly code: number) {
@@ -116,7 +121,21 @@ export class SubscriptionClosedError extends Error {
 export interface SubscriptionOptions {
   baseUrl: string;
   accessToken?: string;
+  /**
+   * Opens the socket. Called again on every reconnect, so one that adds a
+   * credential (a key in a header, say) authenticates again each time.
+   */
   connect?: ConnectFn;
+  /**
+   * Reconnect when the server asks the stream to authenticate again (a
+   * `4001` close, at the latest 15 minutes after a socket opened with a key
+   * or a session). Default `true`: the subscription opens a new socket the
+   * same way, which authenticates again and starts from a fresh snapshot.
+   * It gives up, and reports `SubscriptionClosedError`, when the new socket
+   * closes with `4001` before its snapshot arrives (the credential no longer
+   * works) or can't be opened. `false` reports every `4001` instead.
+   */
+  reconnect?: boolean;
 }
 
 interface WireEvent {
@@ -185,10 +204,12 @@ abstract class Subscription<State> {
   #listeners = new Set<() => void>();
   #ws: WebSocket | undefined;
   #closed = false;
+  #reconnect: boolean;
   protected state: State;
 
-  constructor(initial: State) {
+  constructor(initial: State, opts: { reconnect?: boolean } = {}) {
     this.state = initial;
+    this.#reconnect = opts.reconnect !== false;
   }
 
   /** Register a listener and return its unsubscribe function. */
@@ -212,18 +233,30 @@ abstract class Subscription<State> {
         return;
       }
       this.#ws = ws;
+      // Whether this socket's snapshot arrived: a socket closed for its
+      // deadline before then was refused at once, and reconnecting again
+      // would only loop.
+      let snapshot = false;
       ws.addEventListener("message", (evt) => {
         try {
-          this.apply(JSON.parse(String((evt as MessageEvent).data)) as WireEvent);
+          const event = JSON.parse(String((evt as MessageEvent).data)) as WireEvent;
+          if (event.type === "snapshot") snapshot = true;
+          this.apply(event);
         } catch {
           // Ignore malformed frames and keep the subscription open.
         }
       });
       ws.addEventListener("error", () => this.fail(new Error("websocket error")));
-      // Only a deadline's close is reported: a client reconnects on it.
+      // Only a deadline's close is acted on: the subscription opens a new
+      // socket, which authenticates again, or reports it.
       ws.addEventListener("close", (evt) => {
         const code = (evt as CloseEvent).code;
-        if (!this.#closed && code === REAUTH_CLOSE_CODE) this.fail(new SubscriptionClosedError(code));
+        if (this.#closed || code !== REAUTH_CLOSE_CODE || this.#ws !== ws) return;
+        if (this.#reconnect && snapshot) {
+          void this.open(url, connect);
+          return;
+        }
+        this.fail(new SubscriptionClosedError(code));
       });
     } catch (err) {
       this.fail(err instanceof Error ? err : new Error(String(err)));
@@ -242,7 +275,7 @@ abstract class Subscription<State> {
 
 export class RunSubscription<O = unknown> extends Subscription<RunSubscriptionState<O>> {
   constructor(runId: RunId, opts: SubscriptionOptions) {
-    super({ streams: {} });
+    super({ streams: {} }, opts);
     void this.open(
       wsUrl(opts.baseUrl, `/api/runs/${encodeURIComponent(runId)}/stream`, opts.accessToken),
       opts.connect ?? browserConnect
@@ -324,7 +357,7 @@ export class RunSubscription<O = unknown> extends Subscription<RunSubscriptionSt
 
 export class TagSubscription extends Subscription<TagSubscriptionState> {
   constructor(tag: string, opts: SubscriptionOptions) {
-    super({ runs: [] });
+    super({ runs: [] }, opts);
     void this.open(
       wsUrl(opts.baseUrl, `/api/tags/${encodeURIComponent(tag)}/stream`, opts.accessToken),
       opts.connect ?? browserConnect
