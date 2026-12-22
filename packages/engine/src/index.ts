@@ -349,7 +349,20 @@ export {
   type DORole,
   type ParsedDOName,
 } from "./do/naming";
-export { AUTH_PRUNE_MS, AUTH_TOUCH_MS, SOCKET_REAUTH_MS, type AuthRecord, type AuthRowInput, type AuthRowKind } from "./auth";
+export {
+  AUTH_PRUNE_MS,
+  AUTH_TOUCH_MS,
+  CLOUDFLARE_SESSION_GROUP,
+  keySessionGroup,
+  SOCKET_REAUTH_MS,
+  type AuthBootstrap,
+  type AuthClosureReason,
+  type AuthKeyInput,
+  type AuthKeyRecord,
+  type AuthRecord,
+  type AuthRowInput,
+  type AuthRowKind,
+} from "./auth";
 export {
   DESTROY_DEFAULT_WINDOW,
   DESTROY_FAIL_ATTEMPTS,

@@ -18,6 +18,11 @@ import {
   runDOName,
   SOCKET_REAUTH_CODE,
   tagDOName,
+  CLOUDFLARE_SESSION_GROUP,
+  keySessionGroup,
+  type AuthBootstrap,
+  type AuthKeyInput,
+  type AuthKeyRecord,
   type AuthRecord,
   type AuthRowInput,
   type RunId,
@@ -45,6 +50,27 @@ interface AuthStub {
     hashes: string[];
   }>;
   authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]>;
+  authBootstrap(args: { env: string }): Promise<AuthBootstrap>;
+  authCloseBootstrap(args: { env: string; now: number; by: string }): Promise<{ closed: boolean; hashes: string[] }>;
+  authCloudflareLogin(args: {
+    env: string;
+    now: number;
+    verifier: string;
+    spentUntil: number;
+    rows: AuthRowInput[];
+  }): Promise<{ ids: string[] } | { refused: "closed" | "spent" }>;
+  authKeyCreate(args: { env: string; now: number; key: AuthKeyInput }): Promise<{
+    key: AuthKeyRecord;
+    closed: boolean;
+    hashes: string[];
+  }>;
+  authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
+  authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
+  authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
+    revoked: boolean;
+    hash?: string;
+    hashes: string[];
+  }>;
 }
 
 let n = 0;
@@ -257,6 +283,117 @@ async function tail(stub: { fetch(input: string, init?: RequestInit): Promise<Re
     },
   };
 }
+
+const cfRow = (hash: string, over: Partial<AuthRowInput> = {}): AuthRowInput =>
+  row(hash, {
+    principal: JSON.stringify({ id: "cloudflare", name: "me@box", role: "admin", login: "cloudflare" }),
+    group: CLOUDFLARE_SESSION_GROUP,
+    basis: JSON.stringify({ kind: "cloudflare" }),
+    ...over,
+  });
+
+const adminKey = (hash: string, name = "mine"): AuthKeyInput => ({
+  hash,
+  name,
+  role: "admin",
+  createdBy: JSON.stringify({ id: "cloudflare", name: "me@box" }),
+});
+
+describe("the Cloudflare-login bootstrap", () => {
+  it("is open until closed, and a Cloudflare login spends its verifier once", async () => {
+    const e = newEnv();
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: false });
+    const login = (verifier: string, rows: AuthRowInput[]) =>
+      hub(e).authCloudflareLogin({ env: e, now: T0, verifier, spentUntil: T0 + 600_000, rows });
+    const first = await login("v1", [cfRow("l1", { kind: "link" }), cfRow("c1", { kind: "cli" })]);
+    expect("ids" in first && first.ids).toHaveLength(2);
+    // A retry of the same call answers with what it made.
+    expect(await login("v1", [cfRow("l1", { kind: "link" }), cfRow("c1", { kind: "cli" })])).toEqual(first);
+    // The same verifier with new rows (a replay) is refused, and writes nothing.
+    expect(await login("v1", [cfRow("c2", { kind: "cli" })])).toEqual({ refused: "spent" });
+    expect(await hub(e).authLookup({ env: e, now: T0, hash: "c2" })).toBeUndefined();
+    expect((await hub(e).authLookup({ env: e, now: T0, hash: "c1" }))?.group).toBe(CLOUDFLARE_SESSION_GROUP);
+  });
+
+  it("closes by hand once, deleting every Cloudflare session and link and nothing else, and stays closed", async () => {
+    const e = newEnv();
+    await hub(e).authCloudflareLogin({
+      env: e,
+      now: T0,
+      verifier: "v",
+      spentUntil: T0 + 600_000,
+      rows: [cfRow("cb"), cfRow("cl", { kind: "link" })],
+    });
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("envkey")] });
+    const closed = await hub(e).authCloseBootstrap({ env: e, now: T0 + 1, by: "{\"id\":\"cloudflare\"}" });
+    expect(closed.closed).toBe(true);
+    expect(closed.hashes.sort()).toEqual(["cb", "cl"]);
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "cb" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "envkey" })).toBeDefined();
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({
+      closed: true,
+      closedAt: T0 + 1,
+      closedBy: "{\"id\":\"cloudflare\"}",
+      reason: "closed",
+    });
+    // Closing again changes nothing, and a Cloudflare login is refused.
+    expect(await hub(e).authCloseBootstrap({ env: e, now: T0 + 3, by: "x" })).toEqual({ closed: false, hashes: [] });
+    expect((await hub(e).authBootstrap({ env: e })) as { closedAt: number }).toMatchObject({ closedAt: T0 + 1 });
+    expect(
+      await hub(e).authCloudflareLogin({ env: e, now: T0, verifier: "v2", spentUntil: T0 + 600_000, rows: [cfRow("c9")] })
+    ).toEqual({ refused: "closed" });
+  });
+
+  it("closes at the first admin key, in the same write that creates it", async () => {
+    const e = newEnv();
+    await hub(e).authCloudflareLogin({ env: e, now: T0, verifier: "v", spentUntil: T0 + 600_000, rows: [cfRow("cb")] });
+    const first = await hub(e).authKeyCreate({ env: e, now: T0 + 5, key: adminKey("k1") });
+    expect(first.key).toMatchObject({ id: expect.stringMatching(/^k_[0-9a-f]{20}$/), name: "mine", role: "admin", createdAt: T0 + 5 });
+    expect(first.key).not.toHaveProperty("hash");
+    expect(first).toMatchObject({ closed: true, hashes: ["cb"] });
+    expect(await hub(e).authBootstrap({ env: e })).toMatchObject({ closed: true, reason: "admin-key" });
+    // A retry returns the same key; a second key closes nothing new.
+    expect(await hub(e).authKeyCreate({ env: e, now: T0 + 6, key: adminKey("k1") })).toEqual({
+      key: first.key,
+      closed: false,
+      hashes: [],
+    });
+    expect((await hub(e).authKeyCreate({ env: e, now: T0 + 7, key: adminKey("k2", "mine") })).closed).toBe(false);
+  });
+});
+
+describe("admin keys", () => {
+  it("are found by hash, listed newest first without hashes, and revoked with their sessions", async () => {
+    const e = newEnv();
+    const a = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("ka", "ci") })).key;
+    const b = (await hub(e).authKeyCreate({ env: e, now: T0 + 1, key: adminKey("kb", "laptop") })).key;
+    expect(await hub(e).authKeyLookup({ env: e, hash: "ka" })).toEqual(a);
+    expect(await hub(e).authKeyLookup({ env: e, hash: "nothing" })).toBeUndefined();
+    expect((await hub(e).authKeyList({ env: e })).map((k) => k.name)).toEqual(["laptop", "ci"]);
+
+    await hub(e).authCreate({
+      env: e,
+      now: T0,
+      rows: [row("sa", { group: keySessionGroup(a.id) }), row("sb", { group: keySessionGroup(b.id) })],
+    });
+    const revoked = await hub(e).authKeyRevoke({ env: e, now: T0 + 2, id: a.id, by: "x" });
+    expect(revoked).toEqual({ revoked: true, hash: "ka", hashes: ["sa"] });
+    expect(await hub(e).authKeyLookup({ env: e, hash: "ka" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 3, hash: "sa" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 3, hash: "sb" })).toBeDefined();
+    expect((await hub(e).authKeyList({ env: e })).map((k) => k.id)).toEqual([b.id]);
+    // Revoking again, or an unknown id, changes nothing.
+    expect(await hub(e).authKeyRevoke({ env: e, now: T0 + 4, id: a.id, by: "x" })).toEqual({ revoked: false, hashes: [] });
+    expect(await hub(e).authKeyRevoke({ env: e, now: T0 + 4, id: "k_nope", by: "x" })).toEqual({ revoked: false, hashes: [] });
+  });
+
+  it("answers reads on a hub that has none without creating it", async () => {
+    const e = newEnv();
+    expect(await hub(e).authKeyList({ env: e })).toEqual([]);
+    expect(await hub(e).authKeyLookup({ env: e, hash: "x" })).toBeUndefined();
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: false });
+  });
+});
 
 describe("a live tail's deadline", () => {
   it("closes a run socket with 4001 at its first frame past the deadline, sending it nothing", async () => {
