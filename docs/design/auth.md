@@ -1408,10 +1408,15 @@ word (§1.3); from P3 none does:
   names without these checks.
 - **Queues and schedules.** The apps hub decides who owns each queue: the
   Worker, for every queue its configuration declares or one of its tasks
-  runs on (a task's default queue is its id); otherwise the app that declares
-  settings for it, in its `queues` or a task's `queueConfig`, whenever it
-  registered; and, for a queue no app declares, the earliest-registered app
-  whose tasks use it, then by name. A manifest that declares settings for a
+  runs on (a task's default queue is its id); otherwise the app the hub's
+  owner record (`app_queue_owner`) names: the first app whose registration
+  used (`task.queue`) or declared (`queues`, a task's `queueConfig`) the
+  queue while nobody owned it, claimed in the same write as that
+  registration. The owner keeps the queue while its registrations use or
+  declare it; dropping it, or removing the app, releases it to the next app
+  that registers with it. A hub from before the record fills it on its next
+  registration: declarers first, then users, each by first registration and
+  name. A manifest that declares settings for a
   queue the Worker or another app owns is refused with 409, except an exact
   repeat of the Worker's own declared settings, which changes nothing; one
   app's registration can't change another's limits, or the Worker's. (As

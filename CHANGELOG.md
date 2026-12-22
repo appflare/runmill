@@ -32,9 +32,13 @@ setup that registered before (breaking). What changes:
   settings exactly is still accepted. Settings count wherever a manifest
   gives them: in its `queues`, and in a task's own `queueConfig`. A queue is
   owned by the Worker when its configuration names it or one of its tasks
-  runs on it (a task's default queue is its id), otherwise by the app that
-  declares settings for it, whenever that app registered, and for a queue no
-  app declares, by the earliest-registered app whose tasks use it. Fix: declare the
+  runs on it (a task's default queue is its id). Otherwise the apps hub
+  records an owner per queue: the first app whose registration used or
+  declared the queue while nobody owned it. The owner keeps it while its
+  registrations use or declare it, and releases it when it drops the queue
+  or is removed; the next app to register with it then takes it. A hub from
+  before the record fills it on its next registration, declaring apps first,
+  then using ones, each by first registration and name. Fix: declare the
   queue's settings in one place, and have the other side use the queue
   without settings. `DELETE /api/apps/:name` frees an app's queues. Where an
   app repeats the Worker's settings, changing them is a matter of deploy

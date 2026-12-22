@@ -235,11 +235,15 @@ Whatever key it uses, registration follows these rules:
   `connect:<app>` for connected runners;
 - a manifest fetched from the URL an app sends must name the app it sends
   beside it;
-- a queue's settings are declared once, by the Worker (for the queues its
-  configuration names or its tasks run on) or by the first app that uses or
-  declares the queue; another app declaring them, or an app declaring other
-  settings than the Worker's, is refused with `409`. Changing settings an
-  app repeats from the Worker depends on deploy order: the Worker first;
+- a queue's settings are declared once: by the Worker, for the queues its
+  configuration names or its tasks run on, or by the app that owns the queue,
+  which is the first app whose registration used or declared it while
+  nobody owned it. Another app declaring them, or an app declaring other
+  settings than the Worker's, is refused with `409`; using the queue is
+  fine. An app keeps a queue while its registrations use or declare it, and
+  releases it when it drops it or is removed, after which the next app to
+  register with it takes it. Changing settings an app repeats from the
+  Worker depends on deploy order: the Worker first;
 - task ids hold no `::`.
 
 A registration refused through the identity headers the app sends on its
