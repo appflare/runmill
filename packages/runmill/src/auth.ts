@@ -10,11 +10,13 @@
  * Today's credentials are the env key (`RUNMILL_API_KEY`, unless
  * `auth.envKey` is `false`), keys (`rmk_`) with a role, app grants and an
  * optional expiry, public tokens, keyless open mode, the browser and CLI
- * sessions a login with a key or a Cloudflare proof creates, and the host
- * app's `authorize`.
+ * sessions a login with a key, a Cloudflare proof or Cloudflare Access
+ * creates, the host app's `authorize`, and tokens from an identity provider
+ * (`jwt`).
  */
 import { isRole, roleMeets, type Role } from "@runmill/engine";
 import { isPublicTokenShaped, verifyPublicToken } from "./public-tokens";
+import { tokenFrom, unverifiedIssuer, verifyJwt, type CompiledJwt } from "./jwt";
 import { secretsEqual } from "./secret-compare";
 import {
   BROWSER_PREFIX,
@@ -34,17 +36,23 @@ export { roleMeets, type Role };
 export interface Principal {
   /**
    * Stable, and namespaced by what produced it: `"env-key"`, `"key:<id>"`,
-   * `"cloudflare"`, `"authorize:<id>"` or `"open"`.
+   * `"cloudflare"`, `"access:<sub>"`, `"authorize:<id>"`, `"jwt:<iss>#<sub>"`
+   * or `"open"`.
    */
   id: string;
-  /** What a person would be shown for this principal: a key's name, or the name a Cloudflare login declared. */
+  /** What a person would be shown for this principal: a key's name, an email, or the name a Cloudflare login declared. */
   name?: string;
   role: Role;
   /** What authenticated this request. */
-  source: "env-key" | "key" | "open" | "session" | "cli-session" | "authorize";
+  source: "env-key" | "key" | "open" | "session" | "cli-session" | "authorize" | "jwt";
   /** For a session or a CLI session: how it began. */
   login?: LoginKind;
-  /** For `authorize`: whether the app read a cookie (the default) or a header the caller set. */
+  /**
+   * For `authorize`: whether the app read a cookie (the default) or a header
+   * the caller set. For `jwt`: `"cookie"` when the browser's cookie is what
+   * carried the token (a cookie, or a header a proxy fills from one), and
+   * `"header"` for a token the caller sent itself.
+   */
   via?: "cookie" | "header";
   /**
    * The apps this principal may register, take passes for and read whole,
@@ -53,7 +61,7 @@ export interface Principal {
    * {@link holdsApp}).
    */
   apps?: readonly string[] | "*";
-  /** For a key: when it expires, which caps how long a socket opened with it stays open. */
+  /** For a key, or a `jwt` token: when it expires, which caps how long a socket opened with it stays open. */
   expiresAt?: number;
 }
 
@@ -73,11 +81,12 @@ export function holdsApp(p: Principal | undefined, app: string): boolean {
 /**
  * Whether a principal came from a credential the browser attaches by itself,
  * so a page on another site could make a request with it: the session
- * cookie, or an `authorize` answer that didn't say it read a header. Open
- * mode is ambient too, and keeps its own cross-site check.
+ * cookie, an `authorize` answer that didn't say it read a header, or a `jwt`
+ * token from a cookie or a header a proxy fills from one. Open mode is
+ * ambient too, and keeps its own cross-site check.
  */
 export const isAmbientPrincipal = (p: Principal | undefined): boolean =>
-  p?.source === "session" || (p?.source === "authorize" && p.via !== "header");
+  p?.source === "session" || ((p?.source === "authorize" || p?.source === "jwt") && p.via !== "header");
 
 /** A public token: a capability for one resource, not an identity. */
 export interface Grant {
@@ -99,8 +108,14 @@ export type Authentication =
       refused?: false;
       /** A session that couldn't be checked: the sign-in hub can't be reached (503). */
       unavailable?: boolean;
-      /** The host app's `authorize` threw or answered something that isn't an answer (500). */
+      /** The host app's `authorize`, or a `jwt` method's `role()`, threw or answered something that isn't an answer (500). */
       failed?: boolean;
+      /** What failed, when it was a `jwt` method's `role()`. */
+      failedBy?: "jwt";
+      /** A `jwt` token that couldn't be checked: its issuer's keys couldn't be fetched (503). */
+      keysUnavailable?: boolean;
+      /** A valid `jwt` token whose identity has no Runmill role (403): who it is. */
+      noRole?: string;
       principal?: Principal;
       grant?: Grant;
       /** The session or CLI session the principal came from. */
@@ -130,6 +145,8 @@ export interface AuthenticateInput {
   cookie?: readonly string[];
   /** The host app's `authorize`, bound to this request's env, when one is configured. */
   authorize?: (req: Request) => AuthorizeResult | null | Promise<AuthorizeResult | null>;
+  /** The `jwt` methods, checked when they were loaded. */
+  jwt?: readonly CompiledJwt[];
 }
 
 /**
@@ -148,6 +165,9 @@ export interface AuthenticateInput {
  *    is the principal it signed in as. A browser
  *    session (`rms_`) or a sign-in link (`rml_`) is refused: a session is
  *    accepted only as its cookie, and a link only by `POST /api/auth/login`.
+ *    A JWT whose unverified `iss` is the issuer of a `jwt` method that
+ *    reads `Authorization` is verified by that method: invalid is refused,
+ *    and no keys to verify it with is `keysUnavailable` (503).
  *    A value no Runmill method recognizes goes to `authorize`, and counts
  *    only when the app answers `via: "header"`, saying it read that header.
  * 3. `?token=`, with no `Bearer`: a grant only, never the env key.
@@ -155,10 +175,14 @@ export interface AuthenticateInput {
  *    and nothing is looked up; one that resolves to nothing is ignored, and
  *    the response clears it.
  * 5. `authorize`, the host app's own answer.
- * 6. Nothing.
+ * 6. A `jwt` method that reads a cookie or another header, when the request
+ *    carries a token there. One whose issuer no method reading that place
+ *    names, or that doesn't verify, is refused.
+ * 7. Nothing.
  *
  * A session that can't be checked because the sign-in hub can't be reached
- * is `unavailable` (503), never a fall-through to the next step. An
+ * is `unavailable` (503), never a fall-through to the next step; so is a
+ * token whose issuer's keys can't be fetched (`keysUnavailable`). An
  * `authorize` that throws is `failed` (500): it lets nobody in.
  */
 export async function authenticate(input: AuthenticateInput): Promise<Authentication> {
@@ -177,6 +201,12 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
     if (header.bearer.startsWith(CLI_PREFIX)) return sessionOf(header.bearer, "cli", input);
     if (header.bearer.startsWith(BROWSER_PREFIX) || header.bearer.startsWith(LINK_PREFIX)) return REFUSED;
     if (isPublicTokenShaped(header.bearer)) return grantOf(header.bearer, input);
+    // A token from an identity provider that reads Authorization: its
+    // issuer picks the method, whose keys alone verify it.
+    const iss = unverifiedIssuer(header.bearer);
+    const method =
+      iss === undefined ? undefined : input.jwt?.find((j) => j.source.kind === "authorization" && j.issuer === iss);
+    if (method !== undefined) return jwtOf(header.bearer, method);
     // Nothing of Runmill's: the host app may know it, if it says it read it.
     const app = await authorizeOf(input);
     if (app.refused) return app;
@@ -195,7 +225,56 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
   }
   const app = await authorizeOf(input);
   if (app.refused) return app;
-  return clearCookie ? { ...app, clearCookie: true } : app;
+  const found = app.principal !== undefined || app.failed ? app : await ambientJwtOf(input);
+  return clearCookie ? { ...found, clearCookie: true } : found;
+}
+
+/**
+ * The principal a `jwt` method that reads a cookie or another header finds
+ * there, the first place that holds a token. A token whose unverified issuer
+ * no method reading that place names is refused: a value there is meant for
+ * one of them.
+ */
+async function ambientJwtOf(input: AuthenticateInput): Promise<Authentication> {
+  const methods = input.jwt?.filter((j) => j.source.kind !== "authorization") ?? [];
+  const tried = new Set<string>();
+  for (const method of methods) {
+    const place = method.source.kind === "cookie" ? `c:${method.source.name}` : `h:${(method.source as { name: string }).name}`;
+    if (tried.has(place)) continue;
+    tried.add(place);
+    const token = tokenFrom(input.req, method.source);
+    if (token === undefined) continue;
+    const iss = token === "" ? undefined : unverifiedIssuer(token);
+    const chosen = methods.find(
+      (j) =>
+        j.issuer === iss &&
+        j.source.kind === method.source.kind &&
+        (j.source as { name: string }).name === (method.source as { name: string }).name
+    );
+    if (chosen === undefined) return REFUSED;
+    return jwtOf(token, chosen);
+  }
+  return {};
+}
+
+/** The principal a `jwt` token is, by the method that verifies it. */
+async function jwtOf(token: string, method: CompiledJwt): Promise<Authentication> {
+  const verdict = await verifyJwt(token, method);
+  if ("unavailable" in verdict) return { keysUnavailable: true };
+  if ("failed" in verdict) return { failed: true, failedBy: "jwt" };
+  if ("noRole" in verdict) return { noRole: verdict.name };
+  if ("refused" in verdict) return REFUSED;
+  const ambient = method.source.kind === "cookie" || method.source.ambient;
+  return {
+    principal: {
+      id: `jwt:${method.issuer}#${verdict.id}`,
+      ...(verdict.name === undefined ? {} : { name: verdict.name }),
+      role: verdict.role,
+      source: "jwt",
+      via: ambient ? "cookie" : "header",
+      expiresAt: verdict.exp,
+    },
+  };
 }
 
 /**
@@ -357,7 +436,9 @@ export function authorizeRoute(
   const scope = "role" in need ? need.grant?.(m, url) : undefined;
   if (auth.refused) return unauthorized();
   if (auth.unavailable) return sessionsUnavailable();
-  if (auth.failed) return authorizeFailed();
+  if (auth.keysUnavailable) return jwtKeysUnavailable();
+  if (auth.failed) return auth.failedBy === "jwt" ? jwtRoleFailed() : authorizeFailed();
+  if (auth.noRole !== undefined) return noRunmillRole(auth.noRole);
   if ("any" in need) return auth.principal !== undefined || auth.grant !== undefined ? undefined : unauthorized();
   if (auth.principal !== undefined) {
     if (roleMeets(auth.principal.role, need.role)) return undefined;
@@ -372,6 +453,21 @@ const unauthorized = () => Response.json({ error: "unauthorized" }, { status: 40
 /** The answer when the host app's `authorize` failed: nobody is let in, and the app's error stays in its logs. */
 export const authorizeFailed = () =>
   Response.json({ error: "the host app's authorize failed; see the Worker's logs" }, { status: 500 });
+
+/** The answer when a `jwt` method's `role()` failed: nobody is let in. */
+export const jwtRoleFailed = () =>
+  Response.json({ error: "auth.jwt role() failed; see the Worker's logs" }, { status: 500 });
+
+/** The answer while an issuer's keys can't be fetched: an outage, not a wrong credential, and never another method's answer. */
+export const jwtKeysUnavailable = () =>
+  Response.json(
+    { error: "could not fetch the keys to verify this token; try again shortly" },
+    { status: 503 }
+  );
+
+/** The answer for an identity that signed in and has no role here. */
+export const noRunmillRole = (who: string) =>
+  Response.json({ error: "forbidden", why: "no-role", hint: `signed in as ${who}, who has no Runmill role` }, { status: 403 });
 
 /** The answer while the sign-in hub can't be reached: never a cached or a lesser principal. */
 export const sessionsUnavailable = () =>

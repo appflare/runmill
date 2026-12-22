@@ -353,6 +353,7 @@ export function cloudflareApi({ token, base = DEFAULT_API_BASE, fetch: doFetch =
   return {
     get: (path, opts) => request("GET", path, opts),
     put: (path, body, contentType) => request("PUT", path, { body, contentType }),
+    post: (path, json) => request("POST", path, { body: JSON.stringify(json), contentType: "application/json" }),
   };
 }
 

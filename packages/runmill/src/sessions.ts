@@ -33,6 +33,7 @@ import {
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
 import { isLoopbackHost } from "./env";
+import { compileJwt, type AccessConfig, type CompiledJwt, type JwtConfig } from "./jwt";
 
 /** A role, lowest first: `viewer` < `operator` < `admin`. */
 export type { Role };
@@ -98,6 +99,21 @@ export interface AuthOptions {
    * writes and open WebSockets, for a mount reached under further hostnames.
    */
   allowedOrigins?: string[];
+  /**
+   * Sign people in with a token from an identity provider or an
+   * identity-aware proxy (Auth0, Clerk, WorkOS, Google, Okta, oauth2-proxy,
+   * Pomerium): verified on every request, with the issuer's published keys,
+   * and mapped to a role. Configuring it ends keyless open mode.
+   */
+  jwt?: JwtConfig | JwtConfig[];
+  /**
+   * Sign people in with Cloudflare Access, through an Access application
+   * that covers only `{mount}/auth/access`. Each field falls back to the
+   * variable the deploy integrations set (`RUNMILL_ACCESS_TEAM_DOMAIN`,
+   * `RUNMILL_ACCESS_AUD`, `RUNMILL_ACCESS_ROLES`); `false` turns Access off
+   * even where they are set.
+   */
+  cloudflareAccess?: AccessConfig | false;
   sessions?: {
     /** How long a browser session lasts. Default `"24h"`; there is no idle timeout. */
     absolute?: DurationInput;
@@ -140,6 +156,8 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
   authorize?: Authorize<any>;
   loginUrl?: string;
   logoutUrl?: string;
+  jwt: CompiledJwt[];
+  cloudflareAccess?: AccessConfig | false;
 } {
   const base = sdkConfig().auth ?? {};
   const sessions = { ...base.sessions, ...own?.sessions };
@@ -148,7 +166,10 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
   const authorize = own?.authorize ?? base.authorize;
   const loginUrl = own?.loginUrl ?? base.loginUrl;
   const logoutUrl = own?.logoutUrl ?? base.logoutUrl;
+  const cloudflareAccess = own?.cloudflareAccess ?? base.cloudflareAccess;
   return {
+    jwt: compileJwt(own?.jwt ?? base.jwt),
+    ...(cloudflareAccess !== undefined ? { cloudflareAccess } : {}),
     ...(authorize !== undefined ? { authorize } : {}),
     ...(loginUrl !== undefined ? { loginUrl } : {}),
     ...(logoutUrl !== undefined ? { logoutUrl } : {}),
@@ -388,13 +409,22 @@ export function setCookieHeader(cookie: SessionCookie, value: string | undefined
  * key deletes, so the basis names only the kind, and a sign-in link of any
  * key can be accepted by kind.
  */
-export type SessionBasis = { kind: "env-key"; keyHash: string } | { kind: "key" } | { kind: "cloudflare" };
+export type SessionBasis =
+  | { kind: "env-key"; keyHash: string }
+  | { kind: "key" }
+  | { kind: "cloudflare" }
+  /** A Cloudflare Access login: its principal's email is mapped through the current role settings at every recheck. */
+  | { kind: "access" };
 
 export const KEY_BASIS = JSON.stringify({ kind: "key" } satisfies SessionBasis);
 export const CLOUDFLARE_BASIS = JSON.stringify({ kind: "cloudflare" } satisfies SessionBasis);
+export const ACCESS_BASIS = JSON.stringify({ kind: "access" } satisfies SessionBasis);
 
 /** How a session began, as a principal names it. */
-export type LoginKind = "env-key" | "key" | "cloudflare";
+export type LoginKind = "env-key" | "key" | "cloudflare" | "access";
+
+/** The session group of every session an Access identity began, which signing out everywhere ends. */
+export const accessSessionGroup = (sub: string): string => `access:${sub}`;
 
 /** The principal a session row stores: everything but how this request presented it. */
 export interface StoredPrincipal {
@@ -402,6 +432,8 @@ export interface StoredPrincipal {
   name?: string;
   role: Role;
   login: LoginKind;
+  /** For an Access login: the email it signed in with, which each recheck maps to a role. */
+  email?: string;
   /** The apps the principal holds grants for, as the key it began with did. A key's grants never change. */
   apps?: readonly string[] | "*";
 }
@@ -492,9 +524,14 @@ export function clearSessionCache(): void {
 
 /** The hub the environment's sessions live in, as the handler calls it. */
 interface AuthHubStub {
-  authCreate(args: { env: string; now: number; rows: AuthRowInput[]; end?: string; parent?: string }): Promise<
-    { ids: string[] } | { refused: "revoked" | "closed" | "ended" }
-  >;
+  authCreate(args: {
+    env: string;
+    now: number;
+    rows: AuthRowInput[];
+    end?: string;
+    parent?: string;
+    close?: { by: string; reason: "jwt" | "access" };
+  }): Promise<{ ids: string[]; hashes?: string[] } | { refused: "revoked" | "closed" | "ended" }>;
   authExchange(args: {
     env: string;
     now: number;
@@ -513,7 +550,7 @@ interface AuthHubStub {
     env: string;
     now: number;
     by: string;
-    reason?: "closed" | "authorize";
+    reason?: "closed" | "authorize" | "jwt";
   }): Promise<{ closed: boolean; hashes: string[] }>;
   authCloudflareLogin(args: {
     env: string;
@@ -579,19 +616,27 @@ export class SessionStoreUnavailable extends Error {
  * key the deployment has now, which an env-key session is rechecked against;
  * `cloudflareLogin` is whether this deployment offers Cloudflare login at all
  * (production, with `RUNMILL_LOGIN_KV` bound), which a Cloudflare session
- * needs.
+ * needs; `accessRole` maps an Access session's email to the role it has now,
+ * undefined while Access isn't configured, which ends every Access session.
  */
 export class SessionStore {
   readonly #ns: DurableObjectNamespace;
   readonly #env: string;
   readonly #apiKey: string | undefined;
   readonly #cloudflareLogin: boolean;
+  readonly #accessRole: ((email: string) => Role | undefined) | undefined;
 
-  constructor(ns: DurableObjectNamespace, env: string, apiKey: string | undefined, opts: { cloudflareLogin?: boolean } = {}) {
+  constructor(
+    ns: DurableObjectNamespace,
+    env: string,
+    apiKey: string | undefined,
+    opts: { cloudflareLogin?: boolean; accessRole?: (email: string) => Role | undefined } = {}
+  ) {
     this.#ns = ns;
     this.#env = env;
     this.#apiKey = apiKey;
     this.#cloudflareLogin = opts.cloudflareLogin === true;
+    this.#accessRole = opts.accessRole;
   }
 
   #hub(): AuthHubStub {
@@ -620,11 +665,12 @@ export class SessionStore {
     const key = `${this.#env}\0${hash}`;
     const hit = known.get(key, now);
     if (hit !== undefined) {
-      if (!(await this.#basisHolds(hit.basis))) {
+      const current = await this.#current(hit);
+      if (current === undefined) {
         known.delete(key);
         return undefined;
       }
-      return hit.kind === kind && hit.expiresAt > now ? hit : undefined;
+      return current.kind === kind && current.expiresAt > now ? current : undefined;
     }
     if (unknown.get(key, now) !== undefined) return undefined;
     const record = await this.#call((hub) => hub.authLookup({ env: this.#env, now, hash }));
@@ -645,8 +691,22 @@ export class SessionStore {
     } catch {
       return undefined;
     }
-    if (!(await this.#basisHolds(basis))) return undefined;
-    return { id: record.id, kind: record.kind, hash, principal, basis, group: record.group, expiresAt: record.expiresAt };
+    return this.#current({ id: record.id, kind: record.kind, hash, principal, basis, group: record.group, expiresAt: record.expiresAt });
+  }
+
+  /**
+   * A session as it stands now: undefined when its basis no longer holds,
+   * and an Access session with the role its email maps to now, so a role
+   * change applies at the next recheck, and an email that no longer maps to
+   * any role ends the session.
+   */
+  async #current(session: ResolvedSession): Promise<ResolvedSession | undefined> {
+    if (!(await this.#basisHolds(session.basis))) return undefined;
+    if (session.basis.kind !== "access") return session;
+    const email = session.principal.email;
+    const role = email === undefined ? undefined : this.#accessRole?.(email);
+    if (role === undefined) return undefined;
+    return role === session.principal.role ? session : { ...session, principal: { ...session.principal, role } };
   }
 
   /**
@@ -671,6 +731,8 @@ export class SessionStore {
         return true;
       case "cloudflare":
         return this.#cloudflareLogin && bootstraps.get(this.#env)?.closed !== true;
+      case "access":
+        return this.#accessRole !== undefined;
       default:
         return false;
     }
@@ -685,6 +747,7 @@ export class SessionStore {
     const bases = this.#apiKey === undefined ? [] : [await envKeyBasis(this.#apiKey)];
     bases.push(KEY_BASIS);
     if (await this.#basisHolds({ kind: "cloudflare" })) bases.push(CLOUDFLARE_BASIS);
+    if (this.#accessRole !== undefined) bases.push(ACCESS_BASIS);
     return bases;
   }
 
@@ -698,10 +761,12 @@ export class SessionStore {
    */
   async create(
     rows: AuthRowInput[],
-    opts: { end?: string; parent?: string; keyHash?: string } = {}
+    opts: { end?: string; parent?: string; keyHash?: string; close?: { by: string; reason: "jwt" | "access" } } = {}
   ): Promise<{ ids: string[] } | { refused: "revoked" | "closed" | "ended" }> {
-    const { end, parent } = opts;
-    const result = await this.#call((hub) => hub.authCreate({ env: this.#env, now: clock(), rows, end, parent }));
+    const { end, parent, close } = opts;
+    const result = await this.#call((hub) =>
+      hub.authCreate({ env: this.#env, now: clock(), rows, end, parent, ...(close === undefined ? {} : { close }) })
+    );
     if ("refused" in result) {
       if (result.refused === "closed") this.#markClosed();
       if (opts.keyHash !== undefined) knownKeys.delete(`${this.#env}\0${opts.keyHash}`);
@@ -709,7 +774,12 @@ export class SessionStore {
       return result;
     }
     if (end !== undefined) this.forget([end]);
-    return result;
+    // Closing the bootstrap in the same write ended every Cloudflare session.
+    if (close !== undefined) {
+      this.#markClosed();
+      this.forget(result.hashes ?? []);
+    }
+    return { ids: result.ids };
   }
 
   /**
@@ -887,7 +957,7 @@ export class SessionStore {
    * Close the bootstrap, ending every Cloudflare session: by hand, or because
    * the host app's `authorize` signed an admin in.
    */
-  async closeBootstrap(by: string, reason: "closed" | "authorize" = "closed"): Promise<{ closed: boolean; ended: number }> {
+  async closeBootstrap(by: string, reason: "closed" | "authorize" | "jwt" = "closed"): Promise<{ closed: boolean; ended: number }> {
     const result = await this.#call((hub) => hub.authCloseBootstrap({ env: this.#env, now: clock(), by, reason }));
     this.#markClosed();
     this.forget(result.hashes);

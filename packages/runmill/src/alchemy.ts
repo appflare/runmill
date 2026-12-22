@@ -123,6 +123,45 @@ export interface EnvOptions {
    * {@link engine}) to use it.
    */
   bucket?: Cloudflare.R2.Bucket;
+  /**
+   * Sign people in with Cloudflare Access. On a deploy, creates an Access
+   * self-hosted application that covers only `{host}{basePath}/auth/access`
+   * on each of `hostnames`, with an allow policy for everyone listed in a
+   * role, and binds `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and
+   * `RUNMILL_ACCESS_ROLES`. The first admin who signs in through it closes
+   * the Cloudflare-login bootstrap. Under `alchemy dev` it does nothing: the
+   * local API is open on loopback.
+   *
+   * Needs a Zero Trust organization on the account, and a deploy token
+   * allowed to edit Access applications. Don't use Alchemy's own Worker
+   * `access` prop for this Worker: it puts the whole Worker behind Access,
+   * which refuses WebSockets and every machine caller (apps, runners,
+   * webhooks).
+   */
+  access?: AccessOptions;
+}
+
+/** Cloudflare Access for {@link EnvOptions.access}. */
+export interface AccessOptions {
+  /** The Zero Trust team: `"acme"` or `"acme.cloudflareaccess.com"`. */
+  teamDomain: string;
+  /**
+   * Every hostname the Worker answers on that people sign in at: custom
+   * domains, and its `workers.dev` host (`<script>.<subdomain>.workers.dev`).
+   * They are outputs of the Worker whose `env` this is, so they are named
+   * here rather than read from it.
+   */
+  hostnames: string[];
+  /** Emails, or `"*@domain"`, who are admins. */
+  admins?: string[];
+  /** Emails, or `"*@domain"`, who are operators. */
+  operators?: string[];
+  /** Emails, or `"*@domain"`, who are viewers. */
+  viewers?: string[];
+  /** How long an Access session lasts, which also caps Runmill's session. Default `"24h"`. */
+  sessionDuration?: string;
+  /** Where the handler mounts Runmill. Default: the engine's `basePath`, else `/admin/runmill`. */
+  basePath?: string;
 }
 
 /** What Runmill reads from a Worker's `env`, apart from its Durable Object binding. */
@@ -136,6 +175,10 @@ export interface RunmillVariables {
   RUNMILL_BUCKET?: Cloudflare.R2.Bucket;
   /** The namespace `runmill login` signs in through, bound when a deploy generates the key. */
   RUNMILL_LOGIN_KV?: Cloudflare.KV.Namespace;
+  /** Cloudflare Access, with `access`: the team, the application's audience tag, and the roles as JSON. */
+  RUNMILL_ACCESS_TEAM_DOMAIN?: string;
+  RUNMILL_ACCESS_AUD?: string | Alchemy.Output<string>;
+  RUNMILL_ACCESS_ROLES?: string;
 }
 
 /** The Durable Object binding of an async Worker: the class its module exports as `Runmill`. */
@@ -210,7 +253,75 @@ const variablesAt = (mount: string | undefined, options: EnvOptions = {}) =>
         options.signingKey === true ? yield* Alchemy.makeRandom("RunmillSigningKey") : options.signingKey;
     }
     if (options.bucket !== undefined) vars.RUNMILL_BUCKET = options.bucket;
+    if (options.access !== undefined && !dev) {
+      const access = yield* accessApplication(options.access, mount);
+      vars.RUNMILL_ACCESS_TEAM_DOMAIN = access.team;
+      vars.RUNMILL_ACCESS_AUD = access.aud;
+      vars.RUNMILL_ACCESS_ROLES = access.roles;
+    }
     return vars;
+  });
+
+/** An Access role entry: an email, or `*@domain`. */
+const ACCESS_ENTRY = /^(?:\*|[^@\s*]+)@[^@\s*]+$/;
+
+/**
+ * The Access application of {@link EnvOptions.access}: self-hosted, one
+ * public destination per hostname at the mount's login path, and an allow
+ * policy for everyone listed in a role. Checked before anything is created.
+ */
+const accessApplication = (options: AccessOptions, mount: string | undefined) =>
+  Effect.gen(function* () {
+    const die = (message: string) => Effect.die(new Error(`runmill/alchemy: access.${message}`));
+    const team = String(options.teamDomain ?? "")
+      .trim()
+      .toLowerCase()
+      .replace(/^https:\/\//, "")
+      .replace(/\/+$/, "")
+      .replace(/\.cloudflareaccess\.com$/, "");
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(team)) {
+      return yield* die(`teamDomain must be the Zero Trust team, such as "acme" or "acme.cloudflareaccess.com"`);
+    }
+    const hostnames = options.hostnames ?? [];
+    if (!Array.isArray(hostnames) || hostnames.length === 0) {
+      return yield* die("hostnames must list every host people sign in at, such as [\"jobs.example.com\"]");
+    }
+    for (const host of hostnames) {
+      if (typeof host !== "string" || !/^[a-z0-9.-]+$/i.test(host)) {
+        return yield* die(`hostnames: ${JSON.stringify(host)} is not a hostname (no scheme, path or port)`);
+      }
+    }
+    const roles: Record<string, string[]> = {};
+    for (const [field, role] of [
+      ["admins", "admin"],
+      ["operators", "operator"],
+      ["viewers", "viewer"],
+    ] as const) {
+      const entries = (options[field] ?? []).map((e) => String(e).trim().toLowerCase());
+      for (const e of entries) {
+        if (!ACCESS_ENTRY.test(e)) return yield* die(`${field}: ${JSON.stringify(e)} is not an email or "*@domain"`);
+      }
+      if (entries.length > 0) roles[role] = entries;
+    }
+    const everyone = [...new Set(Object.values(roles).flat())];
+    if (everyone.length === 0) return yield* die("gives nobody a role: list someone in admins, operators or viewers");
+    const base = (options.basePath ?? mount ?? "/admin/runmill").replace(/\/+$/, "");
+    const uris = hostnames.map((h) => `${h.toLowerCase()}${base}/auth/access`);
+    const app = yield* Cloudflare.Access.Application("RunmillAccess", {
+      type: "self_hosted",
+      domain: uris[0]!,
+      destinations: uris.map((uri) => ({ type: "public" as const, uri })),
+      sessionDuration: options.sessionDuration ?? "24h",
+      appLauncherVisible: false,
+      policies: [
+        {
+          name: "Runmill roles",
+          decision: "allow",
+          include: everyone.map((e) => (e.startsWith("*@") ? { emailDomain: e.slice(2) } : { email: e })),
+        },
+      ],
+    });
+    return { team, aud: app.aud, roles: JSON.stringify(roles) };
   });
 
 /**

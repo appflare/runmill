@@ -245,3 +245,13 @@ export function linkInLocation(location: { pathname: string; hash: string }, mou
   if (path !== `${mountPath}/login`) return undefined;
   return location.hash.startsWith("#rml_") ? location.hash.slice(1) : undefined;
 }
+
+/**
+ * The Cloudflare Access login path (`{mount}/auth/access`), asked to come
+ * back to `here` once it has signed the browser in. The server accepts only a
+ * path under the mount, so this sends the page's path and query, never its
+ * origin.
+ */
+export function accessLoginHref(login: string, here: { pathname: string; search: string }): string {
+  return `${login}?return=${encodeURIComponent(`${here.pathname}${here.search}`)}`;
+}

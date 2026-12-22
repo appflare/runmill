@@ -36,6 +36,7 @@ import {
   type Principal,
 } from "./auth";
 import { isPublicTokenShaped } from "./public-tokens";
+import type { AccessResolution } from "./jwt";
 import { secretsEqual } from "./secret-compare";
 import {
   CLI_PREFIX,
@@ -115,6 +116,10 @@ export interface AuthRouteContext {
   setCookies: string[];
   /** Whether the host app's `authorize` signs people in. */
   authorize: boolean;
+  /** Whether a `jwt` method signs people in. */
+  jwt: boolean;
+  /** Cloudflare Access, as this deployment configures it. */
+  access: AccessResolution;
   /** Where the dashboard sends someone to sign in to, and out of, the host app. */
   loginUrl?: string;
   logoutUrl?: string;
@@ -157,7 +162,10 @@ export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   // Keys exist only where someone signed in as an admin, which takes the
   // env key (now, or before `auth.envKey: false` turned it off), a
   // Cloudflare login, or an admin the host app's `authorize` signed in.
-  if (ctx.apiKey !== undefined || ctx.envKeyConfigured || ctx.loginKv !== undefined || ctx.authorize) methods.push("key");
+  const accessOn = !("off" in ctx.access);
+  if (ctx.apiKey !== undefined || ctx.envKeyConfigured || ctx.loginKv !== undefined || ctx.authorize || ctx.jwt || accessOn) {
+    methods.push("key");
+  }
   let cloudflareLogin: BootstrapState | "none" | "unavailable" = "none";
   if (offersCloudflareLogin(ctx)) {
     try {
@@ -170,7 +178,21 @@ export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   if (cloudflareLogin === "open") methods.push("cloudflare");
   // The host app's own sign-in, which the dashboard links to.
   if (ctx.authorize) methods.push("authorize");
+  // A token an identity provider or a proxy puts on each request: nothing to
+  // sign in to here, beyond the host's own loginUrl.
+  if (ctx.jwt) methods.push("jwt");
+  if (accessOn) methods.push("access");
   return json({
+    ...(accessOn
+      ? {
+          access: {
+            login: `${ctx.publicMountUrl}/auth/access`,
+            cli: `${ctx.publicMountUrl}/auth/access/cli`,
+            logout: accessLogoutUrl(ctx.publicMountUrl),
+            ...("error" in ctx.access ? { error: ctx.access.error } : "access" in ctx.access ? { team: ctx.access.access.team } : {}),
+          },
+        }
+      : {}),
     ...(ctx.loginUrl === undefined ? {} : { loginUrl: ctx.loginUrl }),
     ...(ctx.logoutUrl === undefined ? {} : { logoutUrl: ctx.logoutUrl }),
     environment: ctx.envName,
@@ -601,8 +623,16 @@ export async function authLogout(ctx: AuthRouteContext): Promise<Response> {
     throw err;
   }
   if (session.kind === "browser" && ctx.cookie !== undefined) ctx.setCookies.push(setCookieHeader(ctx.cookie, undefined));
-  return json({ ended });
+  // A session Access began ends the Access session too, when the browser
+  // goes to the team's logout on the mount's host.
+  return json({
+    ended,
+    ...(session.principal.login === "access" ? { accessLogout: accessLogoutUrl(ctx.publicMountUrl) } : {}),
+  });
 }
+
+/** The team's logout, on the mount's host, which ends the Access session. */
+const accessLogoutUrl = (publicMountUrl: string): string => `${new URL(publicMountUrl).origin}/cdn-cgi/access/logout`;
 
 /** A session row as the session list shows it. */
 function sessionView(r: AuthRecord, current: string | undefined): Record<string, unknown> {

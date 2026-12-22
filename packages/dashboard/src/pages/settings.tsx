@@ -122,8 +122,11 @@ export function SettingsPage() {
               </Button>
             </div>
           )}
-          {session === undefined && me.data?.principal?.source === "authorize" && methods.data?.logoutUrl !== undefined && (
-            // Signed in by the host app's own session, which only the app ends.
+          {session === undefined &&
+            (me.data?.principal?.source === "authorize" || me.data?.principal?.source === "jwt") &&
+            methods.data?.logoutUrl !== undefined && (
+            // Signed in by the host app's own session, or a token an identity
+            // provider issued, which only they end.
             <div className="flex flex-wrap gap-2">
               <Button variant="outline" size="sm" asChild>
                 <a href={methods.data.logoutUrl}>
@@ -610,9 +613,13 @@ function describePrincipal(p: { id?: string; name?: string; login?: string; sour
       ? "the env key"
       : p.login === "cloudflare" || p.id === "cloudflare"
         ? "a Cloudflare login"
-        : p.login === "key" || p.source === "key" || p.id?.startsWith("key:")
-          ? `the key ${p.id?.replace(/^key:/, "") ?? ""}`.trim()
-          : (p.id ?? "unknown");
+        : p.login === "access"
+          ? "Cloudflare Access"
+          : p.source === "jwt"
+            ? `a token from ${p.id?.replace(/^jwt:/, "").replace(/#.*$/, "") ?? "an identity provider"}`
+            : p.login === "key" || p.source === "key" || p.id?.startsWith("key:")
+              ? `the key ${p.id?.replace(/^key:/, "") ?? ""}`.trim()
+              : (p.id ?? "unknown");
   // A Cloudflare login's name is whatever the CLI declared.
   const name = p.name !== undefined && (p.login === "cloudflare" || p.id === "cloudflare") ? `${p.name} (self-declared)` : p.name;
   return name === undefined ? how : `${name}, with ${how}`;

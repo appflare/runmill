@@ -168,6 +168,8 @@ describe("the route table", () => {
       "POST /api/keys": "admin",
       "PATCH /api/keys/:id": "admin",
       "DELETE /api/keys/:id": "admin",
+      "GET {mount}/auth/access": "login",
+      "POST {mount}/auth/access/cli": "login",
       "GET {mount}/login": "public",
       "GET {mount}/*": "public",
     });

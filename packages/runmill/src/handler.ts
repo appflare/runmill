@@ -126,6 +126,8 @@ import {
   type RouteId,
 } from "./auth";
 import { appOfTask, currentDataRole, roleSeesData } from "./data-roles";
+import { accessCli, accessLogin } from "./access";
+import { compileJwt, resolveAccess } from "./jwt";
 import {
   actor,
   authLogin,
@@ -192,7 +194,9 @@ export interface HandlerOptions {
   dashboard?: boolean;
   /**
    * Sign-in settings for this mount, over `createRunmill`'s, field by field:
-   * `authorize`, `loginUrl` and `logoutUrl`, sessions and cross-site origins.
+   * `authorize`, `loginUrl` and `logoutUrl`, `jwt`, `cloudflareAccess`,
+   * sessions and cross-site origins. A `jwt` configuration that breaks a rule
+   * throws here.
    * `dataRole` is not one of them: each run is stamped inside the engine,
    * which reads `createRunmill`'s, so a handler's own would change nothing it
    * stamps. Nor is `envKey`, since the engine signs passes too. Passing
@@ -552,6 +556,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         "with createRunmill({ auth: { envKey } })"
     );
   }
+  // A jwt configuration that breaks a rule is refused now, with a message
+  // that names it, rather than on the first request.
+  compileJwt(opts.auth?.jwt);
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
   // Waitpoint URL builders use the registered mount path. A handler that
   // names none keeps the one another handler (or the default) registered.
@@ -590,11 +597,18 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // a way to sign in, so it lifts the production lock and ends open mode,
     // as a key does.
     const loginKv = loginKvOf(vars);
+    // Tokens from an identity provider, and Cloudflare Access (configured in
+    // code or by the variables the deploy integrations set): ways to sign in
+    // too, so either ends open mode and lifts the production lock. A
+    // half-configured Access counts as configured, which only ever locks.
+    const access = resolveAccess(authOptions.cloudflareAccess, vars);
+    const accessOn = !("off" in access);
+    const jwtOn = authOptions.jwt.length > 0;
     // Keyless non-production environments use open mode, on a loopback host
     // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
     const keyless =
-      configuredKey === undefined && !keyOff && loginKv === undefined && authorizeFn === undefined
+      configuredKey === undefined && !keyOff && loginKv === undefined && authorizeFn === undefined && !accessOn && !jwtOn
         ? keylessAccess(vars, envInfo, url)
         : "locked";
     const openMode = keyless === "open";
@@ -626,6 +640,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       configuredKey === undefined &&
       loginKv === undefined &&
       authorizeFn === undefined &&
+      !accessOn &&
+      !jwtOn &&
       envInfo.isProduction &&
       jwtSecret === undefined &&
       rest.startsWith("/api")
@@ -641,7 +657,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             "A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config " +
             "no mode: start it with `cf dev --mode development`. " +
             "Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the " +
-            "Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy.",
+            "Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy. " +
+            "Or sign people in with Cloudflare Access: `npx runmill access setup --url <mount> --admins you@example.com` " +
+            "creates the Access application and prints the variables to set.",
         },
         403
       );
@@ -697,9 +715,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // cookie, so a request with a key or a token pays nothing for sessions.
     const sessions = new SessionStore(ns, envInfo.name, apiKey, {
       cloudflareLogin: envInfo.isProduction && loginKv !== undefined,
+      // An Access session's email is mapped through the current roles at
+      // every recheck; with Access gone, or misconfigured, they end.
+      ...("access" in access ? { accessRole: access.access.roleOf } : {}),
     });
     const needsAuth = matched !== undefined && ("role" in matched.route.need || "any" in matched.route.need);
-    const isLogin = matched?.route.id === "POST /api/auth/login";
+    const isLogin = matched?.route.id === "POST /api/auth/login" || matched?.route.id === "GET {mount}/auth/access";
     const wantsCookie = isLogin || ((needsAuth || notices) && req.headers.has("Cookie"));
     const publicMountUrl = wantsCookie ? mountPublicUrl(vars, url, basePath) : undefined;
     const cookie = publicMountUrl !== undefined ? await sessionCookie(url, publicMountUrl) : undefined;
@@ -716,6 +737,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             sessions,
             cookie: cookieHeld,
             ...(authorizeFn === undefined ? {} : { authorize: (copy: Request) => authorizeFn(copy, env) }),
+            jwt: authOptions.jwt,
           })
         : undefined;
     // A cookie that named no session is cleared, whatever the route answers.
@@ -736,14 +758,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     ) {
       return crossSiteRefused(url, publicMountUrl ?? mountPublicUrl(vars, url, basePath));
     }
-    // The first admin the host app's `authorize` signs in closes the
-    // Cloudflare-login bootstrap, before the request is answered: the owner
-    // has a way in that isn't a KV write. After the cross-site check, so a
-    // request refused there closes nothing. Once closed, this isolate knows
-    // it for good and asks nothing more.
-    if (principal?.source === "authorize" && isAdmin && envInfo.isProduction && loginKv !== undefined) {
+    // The first admin the host app's `authorize`, or a `jwt` issuer, signs
+    // in closes the Cloudflare-login bootstrap, before the request is
+    // answered: the owner has a way in that isn't a KV write. After the
+    // cross-site check, so a request refused there closes nothing. Once
+    // closed, this isolate knows it for good and asks nothing more. (An
+    // Access login closes it in the write that creates its session.)
+    if (
+      (principal?.source === "authorize" || principal?.source === "jwt") &&
+      isAdmin &&
+      envInfo.isProduction &&
+      loginKv !== undefined
+    ) {
       try {
-        if ((await sessions.bootstrap()) === "open") await sessions.closeBootstrap(actor(principal), "authorize");
+        if ((await sessions.bootstrap()) === "open") await sessions.closeBootstrap(actor(principal), principal.source);
       } catch (err) {
         if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
         throw err;
@@ -788,9 +816,27 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       auth,
       setCookies,
       authorize: authorizeFn !== undefined,
+      jwt: jwtOn,
+      access,
       ...(authOptions!.loginUrl === undefined ? {} : { loginUrl: authOptions!.loginUrl }),
       ...(authOptions!.logoutUrl === undefined ? {} : { logoutUrl: authOptions!.logoutUrl }),
     });
+    if (routeId === "GET {mount}/auth/access" || routeId === "POST {mount}/auth/access/cli") {
+      const mountUrl = publicMountUrl ?? mountPublicUrl(vars, url, basePath);
+      const accessContext = {
+        req,
+        url,
+        access,
+        publicMountUrl: mountUrl,
+        lifetimes: authOptions.lifetimes,
+        sessions,
+        cookie: cookie ?? (await sessionCookie(url, mountUrl)),
+        cookieValues: cookieHeld,
+        setCookies,
+        closesBootstrap: envInfo.isProduction && loginKv !== undefined,
+      };
+      return routeId === "GET {mount}/auth/access" ? accessLogin(accessContext) : accessCli(accessContext);
+    }
     if (routeId === "GET /api/auth/methods") return authMethods(authContext());
     if (routeId === "GET /api/auth/me") return authMe(authContext());
     if (routeId === "POST /api/auth/login") return authLogin(authContext());
@@ -821,7 +867,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (auth.session !== undefined) return { [HEADERS.until]: String(Math.min(auth.session.expiresAt, reauth)) };
       // A key can be revoked, and the host app can drop someone, so their
       // sockets ask again too; a key that expires sooner, at its expiry.
-      if (auth.principal?.source === "key" || auth.principal?.source === "authorize") {
+      if (auth.principal?.source === "key" || auth.principal?.source === "authorize" || auth.principal?.source === "jwt") {
         return { [HEADERS.until]: String(Math.min(reauth, auth.principal.expiresAt ?? Infinity)) };
       }
       return {};

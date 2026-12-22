@@ -11,6 +11,7 @@ import {
   type RunmillOptions,
   type TaskRegistry,
 } from "@runmill/engine";
+import { compileJwt } from "./jwt";
 import {
   configureSdk,
   DEFAULT_SCHEDULE_MIN_INTERVAL_MS,
@@ -221,6 +222,9 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
   if (config.auth?.envKey !== undefined && typeof config.auth.envKey !== "boolean") {
     throw new EngineError(`auth.envKey must be true or false (got ${JSON.stringify(config.auth.envKey)})`);
   }
+  // A jwt configuration that breaks a rule is refused here, when the Worker
+  // loads, with a message that names the rule.
+  compileJwt(config.auth?.jwt);
   configureSdk({
     binding,
     className,
