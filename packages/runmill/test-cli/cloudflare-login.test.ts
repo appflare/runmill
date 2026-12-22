@@ -510,10 +510,19 @@ describe("runmill login with Cloudflare credentials", () => {
 });
 
 describe("review round 1: the CLI", () => {
-  it("refuses to sign in over plain http to another machine, before anything is sent", async () => {
+  it("refuses Cloudflare sign-in over plain http to another machine, before Cloudflare is called", async () => {
     const out = await cli(["login", "--url", "http://jobs.example.test/admin/runmill", "--no-open"]);
     expect(out.code).toBe(1);
-    expect(out.stderr).toContain("needs https");
+    expect(out.stderr).toContain("Cloudflare sign-in is refused there");
+    expect(cloudflare.seen).toHaveLength(0);
+  });
+
+  it("signs in with a key over plain http to another machine, with a warning", async () => {
+    // 0.0.0.0 reaches this machine's server on Linux, but isn't a loopback name.
+    const plain = mount.replace("127.0.0.1", "0.0.0.0");
+    const out = await cli(["login", "--url", plain, "--key", FAKE_KEY, "--no-open"]);
+    expect(out.stderr).toContain("travel unencrypted");
+    expect(mountSeen.find((r) => r.path.endsWith("/api/auth/login"))?.authorization).toBe(`Bearer ${FAKE_KEY}`);
     expect(cloudflare.seen).toHaveLength(0);
   });
 

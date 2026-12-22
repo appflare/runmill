@@ -904,6 +904,9 @@ async function endSession(url, token, body = {}) {
   }
 }
 
+/** Whether `url` is plain http to another machine. */
+const insecureRemote = (url) => new URL(url).protocol === "http:" && !isLoopbackUrl(url);
+
 /** Who this is, for a login's display name: `--name`, else `user@host`. */
 function loginName(flags) {
   if (typeof flags.name === "string") return flags.name;
@@ -918,8 +921,13 @@ function loginName(flags) {
  * The Cloudflare proof (see cloudflare-login.mjs): for a mount with no key
  * at hand, while its Cloudflare sign-in is open. Returns the login's body.
  */
-async function cloudflareLogin(conn, flags, name) {
-  const methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
+async function cloudflareLogin(conn, flags, name, known) {
+  // Cloudflare sign-in is for production, which is https: a verifier and a
+  // session in the clear to another machine would be readable on the way.
+  if (insecureRemote(conn.url)) {
+    fail(`${conn.url} is plain http on another machine, so Cloudflare sign-in is refused there; use the mount's https URL`);
+  }
+  const methods = known ?? (await api({ ...conn, key: undefined, session: false }, "/api/auth/methods"));
   const noKey = `no key for ${conn.url}. Pass it with --key, or set RUNMILL_API_KEY with RUNMILL_URL=${conn.url}.`;
   if (methods.cloudflareLogin === "closed") {
     fail(
@@ -1020,21 +1028,23 @@ async function loginCommand(rest) {
   // A key configured for another URL is never sent here; it only means the
   // CLI tries Cloudflare sign-in instead, when the mount offers it.
   const conn = connection(flags, { refusedKey: "keep" });
-  // A login sends a key or a verifier and gets a session back: not in the
-  // clear, except to this machine.
-  if (new URL(conn.url).protocol === "http:" && !isLoopbackUrl(conn.url)) {
-    fail(`${conn.url} is plain http on another machine; runmill login sends a credential and receives a session, so it needs https there`);
-  }
+  let methods;
   if (conn.refused !== undefined) {
-    const methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
+    methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
     if (methods.cloudflareLogin !== "open") fail(conn.refused);
+  }
+  // A key login over plain http to another machine works, as every other
+  // command's request does there (a LAN or container dev server), but the
+  // key and the session it returns travel unencrypted.
+  if (conn.key !== undefined && insecureRemote(conn.url)) {
+    console.error(`runmill: warning: ${conn.url} is plain http, so the key and the session it returns travel unencrypted.`);
   }
   const name = loginName(flags);
   const want = conn.session ? ["link"] : ["link", "cli"];
   const previous = conn.session ? undefined : storedSession(conn.url);
   const body =
     conn.key === undefined
-      ? await cloudflareLogin(conn, flags, name)
+      ? await cloudflareLogin(conn, flags, name, methods)
       : await api(conn, "/api/auth/login", { method: "POST", body: JSON.stringify({ want, name }) });
   // Checked before anything is stored, printed or opened.
   const link = checkSignInLink(body.link, conn.url);
@@ -1132,10 +1142,10 @@ async function keysCommand(rest) {
     );
   }
   const created = await api(conn, "/api/keys", { method: "POST", body: JSON.stringify({ name: arg }) });
-  console.log(`Created the admin key "${printable(created.name)}" (${printable(created.id)}). It is shown this once:\n`);
   if (typeof created.key !== "string" || !/^rmk_[0-9A-Za-z]{36}$/.test(created.key)) {
     fail(`${conn.url} answered with something that is not an admin key; nothing is printed`);
   }
+  console.log(`Created the admin key "${printable(created.name)}" (${printable(created.id)}). It is shown this once:\n`);
   console.log(`  ${created.key}\n`);
   console.log("Keep it in a password manager or a secret store; Runmill keeps only its hash.");
   if (created.closedCloudflareLogin) {

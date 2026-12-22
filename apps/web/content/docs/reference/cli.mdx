@@ -539,8 +539,12 @@ Workers KV can take a moment to reach the Worker's location. When the entry
 hasn't arrived, the Worker says so and the CLI starts over with a new
 verifier, after 2, 5, 15 and 45 seconds, then gives up.
 
-`runmill login` refuses a plain `http` URL on another machine, since it
-sends a credential and receives a session; `http` to this machine is fine.
+Cloudflare sign-in refuses a plain `http` URL on another machine: production
+is `https`, and the verifier and the session must not travel in the clear.
+`http` to this machine is fine. A login with a key over plain `http` to
+another machine (a LAN or container dev server) still works, as every other
+command does there, with a warning that the key and the session travel
+unencrypted.
 `--account` and `--namespace-id` take Cloudflare's 32-digit hexadecimal ids,
 and `--worker` is ignored beside `--namespace-id`. A key configured for
 another URL is not sent: when no key is configured for this one, the CLI

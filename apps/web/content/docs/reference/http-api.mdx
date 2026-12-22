@@ -388,9 +388,10 @@ that answers, and everywhere within a minute. Answers
 already, so a retry is safe; `404` for an unknown id, and `400` for
 `env-key`, which is rotated in the Worker's secrets instead.
 
-A login, a sign-in link or a session that stands on a key revoked, or on a
-Cloudflare sign-in closed, a moment before is refused by the sign-in store
-itself, however long an isolate's cache still held the credential: nothing
+A login, a new admin key, a sign-in link or a session that stands on a key
+revoked, a session ended (a link stands on the CLI session that minted it),
+or a Cloudflare sign-in closed, a moment before is refused by the sign-in
+store itself, however long an isolate's cache still held the credential: nothing
 created from it outlives the revocation. A live tail opened with an admin
 key must authenticate again within 15 minutes, as one opened with a session
 does: it closes with `4001`, and opening it again with a revoked key is a
