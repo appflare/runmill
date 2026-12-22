@@ -496,8 +496,12 @@ export async function appTaskHandle(
   const { envName, ns } = resolveTarget(env, "appTaskHandle");
   let route = await retryDOCall(() => hub(ns, envName).resolveAppTask({ env: envName, taskId }));
   if (!route && identity.appUrl && identity.app) {
-    // The app that asked may be newer than what the registry holds.
-    await refreshApp(env, identity.appUrl, identity.bypass, identity.app);
+    // The app that asked may be newer than what the registry holds. A
+    // registration refused (its URL, its queues) leaves the task unknown,
+    // which the trigger answers as such, and is logged.
+    await refreshApp(env, identity.appUrl, identity.bypass, identity.app).catch((err) =>
+      console.warn(`[runmill] app "${identity.app}": registering it from its trigger failed`, err)
+    );
     route = await retryDOCall(() => hub(ns, envName).resolveAppTask({ env: envName, taskId }));
   }
   if (!route) return undefined;
