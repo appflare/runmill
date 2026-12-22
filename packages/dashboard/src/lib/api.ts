@@ -768,6 +768,15 @@ export async function request(path: string, init?: RequestInit): Promise<Respons
   });
 }
 
+/**
+ * Tell everything that reads the sign-in state to read it again: the banners
+ * after Cloudflare sign-in closes or the first admin key is created.
+ */
+export function authChanged(): void {
+  authState = { ...authState, version: authState.version + 1 };
+  emitAuth();
+}
+
 /** What `admin-keys.ts` needs of this page. */
 export const keyDeps = (): KeyDeps => ({ request, signIn: signInWithKey });
 

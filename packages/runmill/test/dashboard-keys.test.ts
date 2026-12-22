@@ -12,6 +12,7 @@ import {
   closeCloudflareSignIn,
   closingWarning,
   createAdminKey,
+  lastKeyWarning,
   revokeAdminKey,
   showCloudflareBanner,
   type KeyDeps,
@@ -185,5 +186,40 @@ describe("Settings → Sign-in", () => {
     const other = page();
     await other.deps.signIn(ENV_KEY);
     expect(await (await other.send("/api/auth/methods")).json()).toMatchObject({ cloudflareLogin: "closed" });
+  });
+});
+
+describe("review round 1: Settings", () => {
+  it("warns before revoking the last admin key once Cloudflare sign-in is closed, and only then", () => {
+    const envKey = { id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false };
+    const a = { id: "k_a", name: "a", role: "admin", revocable: true };
+    const b = { id: "k_b", name: "b", role: "admin", revocable: true };
+    const closed = { cloudflareLogin: "closed" as const };
+    expect(lastKeyWarning([envKey, a], "k_a", closed)).toContain("last admin key");
+    expect(lastKeyWarning([envKey, a, b], "k_a", closed)).toBeUndefined();
+    expect(lastKeyWarning([envKey, a], "k_a", { cloudflareLogin: "open" })).toBeUndefined();
+    expect(lastKeyWarning([envKey, a], "k_other", closed)).toBeUndefined();
+  });
+
+  it("signs a Cloudflare page in again even when the create answers as a retry would", async () => {
+    const p = await cloudflarePage();
+    const me = await p.me();
+    let signIns = 0;
+    const retried: KeyDeps = {
+      request: async (path, init) => {
+        const res = await p.deps.request(path, init);
+        if (path !== "/api/keys" || init?.method !== "POST") return res;
+        // A retried call that committed reports it closed nothing.
+        return Response.json({ ...((await res.json()) as object), closedCloudflareLogin: false }, { status: res.status });
+      },
+      signIn: (key) => {
+        signIns++;
+        return p.deps.signIn(key);
+      },
+    };
+    const result = await createAdminKey(retried, "laptop", me);
+    expect(result).toMatchObject({ ok: true, signedIn: true });
+    expect(signIns).toBe(1);
+    expect((await p.me()).principal).toMatchObject({ login: "key" });
   });
 });

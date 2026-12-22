@@ -74,9 +74,27 @@ export function closingWarning(me: Signed | undefined, action: "create" | "close
 }
 
 /**
- * Create an admin key named `name`. When creating it ended this page's own
- * Cloudflare session, sign the page in again with it. `signedIn` is whether
- * that happened; the key is returned either way, to be shown once.
+ * A warning before revoking `id`, when it is the last admin key and
+ * Cloudflare sign-in is closed: then only the Worker's `RUNMILL_API_KEY` is
+ * left, which an owner of a generated key can't read. Undefined otherwise.
+ * It is a warning, not a refusal.
+ */
+export function lastKeyWarning(keys: readonly KeyRow[] | undefined, id: string, methods: MethodsState | undefined): string | undefined {
+  const live = (keys ?? []).filter((k) => k.revocable);
+  if (methods?.cloudflareLogin !== "closed" || live.length !== 1 || live[0]!.id !== id) return undefined;
+  return (
+    "This is the last admin key, and Cloudflare sign-in is closed for good. Revoking it leaves only the " +
+    "Worker's RUNMILL_API_KEY, which you may not be able to read; recovering then means setting a key of your " +
+    "own and deploying. Create another key first."
+  );
+}
+
+/**
+ * Create an admin key named `name`. When this page signed in with
+ * Cloudflare, creating it ended this page's session (the first key closes
+ * Cloudflare sign-in, and a session from it can't outlive that), so sign the
+ * page in again with it. `signedIn` is whether that happened; the key is
+ * returned either way, to be shown once.
  */
 export async function createAdminKey(
   deps: KeyDeps,
@@ -93,7 +111,9 @@ export async function createAdminKey(
   }
   if (!res.ok) return { ok: false, error: await errorOf(res) };
   const key = (await res.json()) as CreatedKey;
-  if (!(key.closedCloudflareLogin && signedInWithCloudflare(me))) return { ok: true, key, signedIn: false };
+  // Decided by how this page signed in alone: a retried create reports
+  // `closedCloudflareLogin: false` though it was the call that closed it.
+  if (!signedInWithCloudflare(me)) return { ok: true, key, signedIn: false };
   const again = await deps.signIn(key.key);
   return again.ok ? { ok: true, key, signedIn: true } : { ok: true, key, signedIn: false, signInError: again.error };
 }

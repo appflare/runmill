@@ -27,12 +27,14 @@ import {
   closeCloudflareSignIn,
   closingWarning,
   createAdminKey,
+  lastKeyWarning,
   revokeAdminKey,
   type CreatedKey,
   type KeyRow,
 } from "@/lib/admin-keys";
 import {
   api,
+  authChanged,
   fallbackKeySource,
   insecureOrigin,
   keyDeps,
@@ -130,6 +132,7 @@ export function SettingsPage() {
         {admin && (
           <ApiKeys
             me={me.data}
+            methods={methods.data}
             cloudflareOpen={methods.data?.cloudflareLogin === "open"}
             onChange={() => {
               methods.refresh();
@@ -225,6 +228,7 @@ function CloudflareSignIn({ methods, me, onChange }: { methods: AuthMethods; me:
     setBusy(false);
     setConfirming(false);
     if (!result.ok) setError(result.error);
+    authChanged();
     onChange();
   };
 
@@ -273,7 +277,17 @@ function CloudflareSignIn({ methods, me, onChange }: { methods: AuthMethods; me:
 }
 
 /** Settings → API keys: create an admin key (shown once), list, revoke. */
-function ApiKeys({ me, cloudflareOpen, onChange }: { me: AuthMe | undefined; cloudflareOpen: boolean; onChange: () => void }) {
+function ApiKeys({
+  me,
+  methods,
+  cloudflareOpen,
+  onChange,
+}: {
+  me: AuthMe | undefined;
+  methods: AuthMethods | undefined;
+  cloudflareOpen: boolean;
+  onChange: () => void;
+}) {
   const keys = usePoll(() => api.keys.list(), [], POLL_MS);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -302,6 +316,7 @@ function ApiKeys({ me, cloudflareOpen, onChange }: { me: AuthMe | undefined; clo
             : undefined,
     });
     keys.refresh();
+    authChanged();
     onChange();
   };
 
@@ -392,7 +407,12 @@ function ApiKeys({ me, cloudflareOpen, onChange }: { me: AuthMe | undefined; clo
                     {!row.revocable ? (
                       <span className="text-xs text-muted-foreground">rotate in the Worker's secrets</span>
                     ) : revoking === row.id ? (
-                      <span className="inline-flex gap-1">
+                      <span className="inline-flex flex-wrap items-center justify-end gap-1">
+                        {lastKeyWarning(keys.data, row.id, methods) !== undefined && (
+                          <span className="max-w-xs text-left text-xs text-status-warning">
+                            {lastKeyWarning(keys.data, row.id, methods)}
+                          </span>
+                        )}
                         <Button variant="outline" size="sm" className="h-7" onClick={() => void revoke(row)}>
                           Revoke for good
                         </Button>
