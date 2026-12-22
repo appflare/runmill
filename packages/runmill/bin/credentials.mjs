@@ -22,10 +22,23 @@
  * 0700 and the file 0600; on Windows, where modes mean little, the file
  * relies on the ACLs of the user's `%APPDATA%`. A write goes to a new file
  * created exclusively at 0600 and is renamed over the old one, so a crash
- * mid-write or a concurrent login can't leave a truncated file.
+ * mid-write or a concurrent login can't leave a truncated file. The new file
+ * is flushed to disk before the rename, and the directory after it, so a
+ * power loss can't leave an empty file in place of the old one either.
  */
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import process from "node:process";
@@ -76,13 +89,37 @@ function writeCredentials(all, path, platform = process.platform) {
   if (platform !== "win32") chmodSync(dir, 0o700);
   const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    writeFileSync(temp, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+    const fd = openSync(temp, "wx", 0o600);
+    try {
+      writeSync(fd, `${JSON.stringify(all, null, 2)}\n`);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temp, path);
   } catch (err) {
     rmSync(temp, { force: true });
     throw err;
   }
+  syncDirectory(dir, platform);
 }
+
+/** Flush a rename in `dir` to disk. Windows can't open a directory for this, and NTFS journals the rename. */
+function syncDirectory(dir, platform) {
+  if (platform === "win32") return;
+  let fd;
+  try {
+    fd = openSync(dir, "r");
+    fsyncSync(fd);
+  } catch {
+    // Some file systems refuse to sync a directory; the file itself is on disk.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Credentials files already reported unreadable, so a command says so once. */
+const reported = new Set();
 
 /** Store the CLI session for a mount, replacing any it had. */
 export function storeSession(mount, entry, path = credentialsPath()) {
@@ -103,19 +140,24 @@ export function forgetSession(mount, path = credentialsPath()) {
 
 /**
  * The stored CLI session for a mount, unless it has expired. A credentials
- * file that can't be read is reported and treated as holding none, so a
- * command with a key still runs; writing to it stays an error.
+ * file that can't be read is reported, once per command, and treated as
+ * holding none, so a command with a key still runs; writing to it stays an
+ * error. An entry that isn't an object with a token is treated as missing.
  */
 export function storedSession(mount, now = Date.now(), path = credentialsPath()) {
   let all;
   try {
     all = readCredentials(path);
   } catch (err) {
-    console.error(`runmill: ignoring the stored CLI sessions: ${err.message}`);
+    if (!reported.has(path)) {
+      reported.add(path);
+      console.error(`runmill: ignoring the stored CLI sessions: ${err.message}`);
+    }
     return undefined;
   }
   const entry = all[normalizeMount(mount)];
-  if (entry === undefined || typeof entry.token !== "string") return undefined;
+  // `null`, or anything else that isn't an entry, holds no session.
+  if (entry === null || typeof entry !== "object" || typeof entry.token !== "string") return undefined;
   if (typeof entry.expiresAt === "number" && entry.expiresAt <= now) return undefined;
   return entry;
 }

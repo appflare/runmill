@@ -328,18 +328,37 @@ describe("the sign-in link", () => {
   });
 
   it("reports an opener that could not start, so the link is printed instead", async () => {
-    const fake = (event: "spawn" | "error") => () => {
+    const fake = (...events: Array<["spawn"] | ["error", Error] | ["exit", number | null]>) => () => {
       const child = Object.assign(new EventEmitter(), { unref() {} });
-      setTimeout(() => child.emit(event, event === "error" ? Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }) : undefined));
+      setTimeout(() => {
+        for (const [event, arg] of events) child.emit(event, arg);
+      });
       return child;
     };
-    expect(await openInBrowser(good, "linux", fake("error"))).toBe(false);
-    expect(await openInBrowser(good, "linux", fake("spawn"))).toBe(true);
+    const enoent = Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" });
+    expect(await openInBrowser(good, "linux", fake(["error", enoent]))).toBe(false);
+    expect(await openInBrowser(good, "linux", fake(["spawn"], ["exit", 0]))).toBe(true);
+    // Started, then failed: xdg-open with no browser to hand the link to exits 3.
+    expect(await openInBrowser(good, "linux", fake(["spawn"], ["exit", 3]))).toBe(false);
+    expect(await openInBrowser(good, "linux", fake(["spawn"], ["exit", null]))).toBe(false);
+    // Still running: the opener is the browser itself, so the link is open.
+    expect(await openInBrowser(good, "linux", fake(["spawn"]), 20)).toBe(true);
     expect(
       await openInBrowser(good, "linux", () => {
         throw new Error("EACCES");
       })
     ).toBe(false);
+  });
+
+  it("is printed when the opener fails", async () => {
+    // An `xdg-open` on PATH that exits 3, as it does when it finds no browser.
+    const bin = mkdtempSync(join(tmpdir(), "runmill-opener-"));
+    writeFileSync(join(bin, "xdg-open"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+    const out = await cli(["login", "--url", base, "--key", "the-key"], { PATH: `${bin}:${process.env.PATH ?? ""}` });
+    expect(out.code).toBe(0);
+    expect(out.stdout).toContain(`Open this link within two minutes`);
+    expect(out.stdout).toContain(`${base}/login#${LINK}`);
+    expect(out.stdout).not.toContain("in your browser");
   });
 
   it("is checked before the CLI session is stored, and a refused one ends the session it came with", async () => {
@@ -386,6 +405,28 @@ describe("review round 1: the CLI", () => {
     const me = await cli(["whoami", "--url", base]);
     expect(me.stdout).toContain(": me@box (admin)");
     expect(me.stdout).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u202e]/);
+  });
+
+  it("treats a null or malformed entry as no session", () => {
+    const dir = mkdtempSync(join(tmpdir(), "runmill-creds-"));
+    const path = credentialsPath({ XDG_CONFIG_HOME: dir }, "linux");
+    mkdirSync(join(dir, "runmill"));
+    writeFileSync(path, JSON.stringify({ "https://a.example": null, "https://b.example": "rmc_x", "https://c.example": [] }));
+    for (const mount of ["https://a.example", "https://b.example", "https://c.example"]) {
+      expect(storedSession(mount, Date.now(), path), mount).toBeUndefined();
+    }
+    // Storing over a null entry works, and keeps the others.
+    storeSession("https://a.example", { token: "rmc_a" }, path);
+    expect(storedSession("https://a.example", Date.now(), path).token).toBe("rmc_a");
+    expect(readCredentials(path)["https://b.example"]).toBe("rmc_x");
+  });
+
+  it("says once per command that it is ignoring a credentials file it can't read", async () => {
+    mkdirSync(join(config, "runmill"), { recursive: true });
+    writeFileSync(join(config, "runmill", "credentials.json"), "{ not json");
+    // `login` reads the stored session twice: to choose the credential, and to find the one it replaces.
+    const out = await cli(["login", "--url", base, "--key", "the-key", "--no-open"]);
+    expect(out.stderr.match(/ignoring the stored CLI sessions/g)).toHaveLength(1);
   });
 
   it("refuses to overwrite a credentials file it can't read, and tightens the directory", () => {

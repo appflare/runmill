@@ -58,11 +58,20 @@ export function browserCommand(href, platform = process.platform) {
 }
 
 /**
- * Open `href` in the default browser. Resolves true once the opener has
- * started, and false when it could not be (no `xdg-open`, say), so the
- * caller prints the link instead.
+ * How long to wait for the opener to exit. `open`, `xdg-open` and `rundll32`
+ * hand the URL to the browser and exit at once; one still running after this
+ * is the browser itself (`xdg-open` runs one that wasn't open in its place),
+ * so it has opened the link.
  */
-export function openInBrowser(href, platform = process.platform, run = spawn) {
+export const OPENER_WAIT_MS = 5_000;
+
+/**
+ * Open `href` in the default browser. Resolves true when the opener exits
+ * with status 0, or is still running after `waitMs`; false when it could not
+ * start (no `xdg-open`, say) or exited with any other status or a signal
+ * (`xdg-open` with no browser configured), so the caller prints the link.
+ */
+export function openInBrowser(href, platform = process.platform, run = spawn, waitMs = OPENER_WAIT_MS) {
   const [cmd, args] = browserCommand(href, platform);
   return new Promise((resolve) => {
     let child;
@@ -72,10 +81,15 @@ export function openInBrowser(href, platform = process.platform, run = spawn) {
       resolve(false);
       return;
     }
-    child.once("spawn", () => {
-      child.unref();
-      resolve(true);
-    });
-    child.once("error", () => resolve(false));
+    let timer;
+    const settle = (opened) => {
+      clearTimeout(timer);
+      // The CLI exits without waiting for a browser it started.
+      child.unref?.();
+      resolve(opened);
+    };
+    timer = setTimeout(() => settle(true), waitMs);
+    child.once("error", () => settle(false));
+    child.once("exit", (code) => settle(code === 0));
   });
 }
