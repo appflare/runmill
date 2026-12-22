@@ -8,8 +8,10 @@ import { api, authStore, insecureOrigin, signInWithKey, type AuthMethods } from 
 /**
  * The sign-in screen, shown after Runmill answers 401. It is built from
  * `GET /api/auth/methods`: the `runmill login` command for this mount, which
- * opens the dashboard signed in, and **Paste an API key**, which exchanges the
- * key for a session cookie and keeps nothing in the browser.
+ * opens the dashboard signed in (with a key, or with the user's Cloudflare
+ * login while a fresh deployment's Cloudflare sign-in is open), and **Paste
+ * an API key**, which exchanges the key for a session cookie and keeps
+ * nothing in the browser.
  */
 export function SignInScreen() {
   const auth = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
@@ -62,8 +64,18 @@ export function SignInScreen() {
               From a terminal
             </div>
             <p className="text-sm text-muted-foreground">
-              Run this with the API key in <code className="font-mono">RUNMILL_API_KEY</code>, which keeps it out of
-              your shell history. It opens this dashboard signed in.
+              {methods.cloudflareLogin === "open" ? (
+                <>
+                  Run this in a terminal signed in to Cloudflare (<code className="font-mono">npx wrangler login</code>,
+                  or <code className="font-mono">CLOUDFLARE_API_TOKEN</code>). It proves you can reach this Worker's
+                  account and opens this dashboard signed in, until the first admin key is created.
+                </>
+              ) : (
+                <>
+                  Run this with the API key in <code className="font-mono">RUNMILL_API_KEY</code>, which keeps it out of
+                  your shell history. It opens this dashboard signed in.
+                </>
+              )}
             </p>
             <div className="group/id flex items-center gap-2 border border-border bg-muted px-2 py-1.5">
               <code className="min-w-0 flex-1 truncate font-mono text-xs">{methods.login}</code>
