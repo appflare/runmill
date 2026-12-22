@@ -122,9 +122,16 @@ function ipv6Groups(text: string): number[] | undefined {
   return groups.map((g) => parseInt(g, 16));
 }
 
-/** Whether a dotted IPv4 address is private, loopback, link-local, shared, multicast, reserved or unspecified. */
-function privateIpv4(a: number, b: number): boolean {
+/**
+ * Whether a dotted IPv4 address is private, loopback, link-local, shared,
+ * documentation, benchmarking, multicast, reserved or unspecified.
+ */
+function privateIpv4(a: number, b: number, c: number): boolean {
   return (
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    (a === 198 && (b === 18 || b === 19)) ||
     a === 0 ||
     a === 10 ||
     a === 127 ||
@@ -139,15 +146,16 @@ function privateIpv4(a: number, b: number): boolean {
 
 /**
  * Whether `host` (a URL's hostname) is an IP address the engine sends no
- * pass to in production: private, loopback, link-local, shared, multicast,
- * reserved or unspecified, in IPv4 or IPv6, and any IPv6 form that embeds or
+ * pass to in production: private, loopback, link-local, shared,
+ * documentation, benchmarking, multicast, reserved or unspecified, in IPv4
+ * or IPv6, and any IPv6 form that embeds or
  * reaches an IPv4 address (IPv4-mapped, -compatible and -translated, NAT64,
  * 6to4), plus IPv6 site-local and unique local addresses.
  */
 export function isPrivateAddress(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4 !== null) return privateIpv4(Number(v4[1]), Number(v4[2]));
+  if (v4 !== null) return privateIpv4(Number(v4[1]), Number(v4[2]), Number(v4[3]));
   if (!h.includes(":")) return false;
   const g = ipv6Groups(h);
   // Something that looks like IPv6 and doesn't parse is no public address.
@@ -160,6 +168,8 @@ export function isPrivateAddress(host: string): boolean {
   // NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48) and 6to4 (2002::/16) reach IPv4.
   if (g[0] === 0x64 && g[1] === 0xff9b) return true;
   if (g[0] === 0x2002) return true;
+  // Documentation (2001:db8::/32).
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
   const first = g[0]!;
   return (
     (first & 0xfe00) === 0xfc00 || // unique local fc00::/7

@@ -300,6 +300,43 @@ describe("the app registry, between apps", () => {
     await appsHub(e).registerApp({ env: e, manifest: app("owner", { queues: { owned: { concurrency: 2 } } }) });
   });
 
+  it("lets a declaration win over an earlier registration that only used nothing, whenever it came", async () => {
+    const e = newEnv();
+    const t = (id: string, queue: string) => ({ id, kind: "task" as const, queue, hasSchema: false });
+    // `old` registers first, with no stake in `yq`.
+    await appsHub(e).registerApp({ env: e, manifest: app("old") });
+    // `young` declares `yq` and runs a task on it.
+    await appsHub(e).registerApp({ env: e, manifest: app("young", { queues: { yq: { concurrency: 5 } }, tasks: [t("y1", "yq")] }) });
+    // `old`, registered earlier, can't take the queue by declaring it now.
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("old", { queues: { yq: { concurrency: 1 } } }) })
+    ).rejects.toThrow(/belongs to app "young"/);
+    // Nor through a task's queueConfig.
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("old", { tasks: [{ ...t("o1", "yq"), queueConfig: { concurrency: 1 } }] }) })
+    ).rejects.toThrow(/belongs to app "young"/);
+    // `young` keeps its own queue.
+    await appsHub(e).registerApp({ env: e, manifest: app("young", { queues: { yq: { concurrency: 6 } }, tasks: [t("y1", "yq")] }) });
+    // `old` may use it without settings.
+    await appsHub(e).registerApp({ env: e, manifest: app("old", { tasks: [t("o1", "yq")] }) });
+  });
+
+  it("gives a queue only used, never declared, to its earliest-registered user, then by name", async () => {
+    const e = newEnv();
+    const t = (id: string, queue: string) => ({ id, kind: "task" as const, queue, hasSchema: false });
+    await appsHub(e).registerApp({ env: e, manifest: app("first", { tasks: [t("f1", "used")] }) });
+    await appsHub(e).registerApp({ env: e, manifest: app("second", { tasks: [t("s1", "used")] }) });
+    // Both only use it; the later one may not declare it.
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("second", { queues: { used: { concurrency: 2 } }, tasks: [t("s1", "used")] }) })
+    ).rejects.toThrow(/belongs to app "first"/);
+    // The earlier one may, and then its declaration wins.
+    await appsHub(e).registerApp({ env: e, manifest: app("first", { queues: { used: { concurrency: 2 } }, tasks: [t("f1", "used")] }) });
+    await expect(
+      appsHub(e).registerApp({ env: e, manifest: app("second", { queues: { used: { concurrency: 3 } }, tasks: [t("s1", "used")] }) })
+    ).rejects.toThrow(/belongs to app "first"/);
+  });
+
   it("refuses queues that aren't an object", async () => {
     const e = newEnv();
     for (const queues of [null, [], "q"]) {

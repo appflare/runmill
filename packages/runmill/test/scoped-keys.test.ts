@@ -409,6 +409,13 @@ describe("registration rules", () => {
       "[::10.0.0.1]",
       "[64:ff9b::a00:1]",
       "[2002:a00:1::]",
+      // Documentation and benchmarking ranges.
+      "192.0.2.1",
+      "198.51.100.7",
+      "203.0.113.9",
+      "198.18.0.1",
+      "198.19.255.1",
+      "[2001:db8::1]",
     ]) {
       expect(await refusal(`https://${host}/api/runmill`), host).toMatch(/private|special-use|loopback/);
     }
@@ -608,6 +615,33 @@ describe("review round 1", () => {
     // A run the new owner serves is its own.
     const newRun = await startApp("moved-task", mark);
     expect(await (await call(`/api/runs/${newRun}`, { key: newOwner.secret })).text()).toContain(mark);
+  });
+
+  it("gives no grant to a run that ended before any pass, whoever serves its task id later", async () => {
+    const task = [{ id: "unserved-task", kind: "task", queue: "unserved-task", hasSchema: false, dataRole: "admin" }];
+    expect((await register("unserved-old", { over: { tasks: task } })).status).toBe(200);
+    const mark = `MARKUNSERVED${crypto.randomUUID().slice(0, 6)}`;
+    const res = await call("/api/tasks/unserved-task/trigger", { key: KEY, body: { payload: { marker: mark }, delay: "1s" } });
+    expect(res.status).toBe(200);
+    const { runId } = await json<{ runId: RunId }>(res);
+    // The app goes away before the run is dispatched: it parks with no pass.
+    expect((await call("/api/apps/unserved-old", { method: "DELETE", key: KEY })).status).toBe(200);
+    const statusOf = async () => {
+      const got = await call(`/api/runs/${runId}`, { key: KEY });
+      return got.status === 200 ? (await json<{ run: { status: string; session?: unknown } }>(got)).run : undefined;
+    };
+    await until(async () => ((await statusOf())?.status === "pending-version" ? true : undefined), "the parked run");
+    expect((await call(`/api/runs/${runId}/cancel`, { key: KEY, body: {} })).status).toBe(200);
+    const ended = await until(async () => {
+      const run = await statusOf();
+      return run?.status === "canceled" ? run : undefined;
+    }, "the canceled run");
+    expect(ended.session).toBeUndefined();
+    // The task id moves to another app, whose key must not read the run.
+    expect((await register("unserved-new", { over: { tasks: task } })).status).toBe(200);
+    const later = await newKey({ role: "operator", apps: ["unserved-new"] });
+    expect(await (await call(`/api/runs/${runId}`, { key: later.secret })).text()).not.toContain(mark);
+    expect((await call("/api/tokens", { key: later.secret, body: { scope: `run:${runId}` } })).status).toBe(403);
   });
 
   it("takes a child's root from its parent below admin, whatever the body says", async () => {

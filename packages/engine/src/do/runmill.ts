@@ -931,8 +931,9 @@ export interface RunHeader {
    * The app that served the run's latest pass, from the session row that pass
    * wrote: who an app grant is judged by for this run, whatever app serves
    * its task id now. `null` for a run of an app's task that no pass has
-   * reached yet (it is still stamped pending); absent for a run no app ever
-   * served, such as a Worker task's.
+   * reached yet and that hasn't ended (it is still stamped pending); absent
+   * for a run no app ever served, such as a Worker task's or an app task's
+   * run that ended before any pass.
    */
   servedBy?: string | null;
   /** The top of the run's parent chain, as its children are stamped with it. */
@@ -4973,7 +4974,11 @@ export function defineRunmill<Env = unknown>(
       const run = this.#loadRun();
       if (!run) return undefined;
       const stamp = run.info.data_role;
-      const servedBy = this.#sessionRow()?.app ?? (run.info.data_role_pending !== undefined ? null : undefined);
+      // `null` only while a pass may still come: a run that ended before any
+      // pass has no app it belongs to, and no grant reaches it.
+      const servedBy =
+        this.#sessionRow()?.app ??
+        (run.info.data_role_pending !== undefined && !isTerminalStatus(run.status) ? null : undefined);
       const rootRunId = this.#rootRunId(run.id);
       return {
         taskId: run.taskId,
@@ -10650,20 +10655,28 @@ export function defineRunmill<Env = unknown>(
       // with a limit their shards would then refuse one by one.
       for (const [queue, config] of declared) checkQueueConfig(queue, config);
       // One read of every other app's manifest serves the checks below.
-      const others: Array<{ manifest: AppManifest; registeredAt: number }> = [];
+      const others: Array<{ manifest: AppManifest; registeredAt: number; name: string }> = [];
       let existing: { manifest: string; bypass: string | null; registeredAt: number } | undefined;
       for (const raw of this.#sql.exec(`SELECT name, manifest, bypass, registered_at FROM app_registry`).toArray()) {
         const r = raw as { name: string; manifest: string; bypass: string | null; registered_at: number };
         if (r.name === manifest.app) existing = { manifest: r.manifest, bypass: r.bypass, registeredAt: Number(r.registered_at) };
-        else others.push({ manifest: JSON.parse(String(r.manifest)) as AppManifest, registeredAt: Number(r.registered_at) });
+        else {
+          others.push({
+            manifest: JSON.parse(String(r.manifest)) as AppManifest,
+            registeredAt: Number(r.registered_at),
+            name: String(r.name),
+          });
+        }
       }
       // A queue's settings are declared in one place: by the Worker, for every
       // queue its configuration names or one of its tasks runs on (a task's
-      // default queue is its id), and otherwise by the first app whose tasks
-      // use the queue or whose manifest declares settings for it. One app's
-      // registration can't change another app's limits, or the Worker's. A
-      // manifest may repeat the Worker's own declared settings exactly, which
-      // changes nothing (an app built beside the Worker declares the queue it
+      // default queue is its id); otherwise by the app that declares settings
+      // for it (in `queues` or a task's `queueConfig`), whenever it did so;
+      // and, for a queue nobody declares, by the app that uses it, the
+      // earliest registered first, then by name. One app's registration
+      // can't change another app's limits, or the Worker's. A manifest may
+      // repeat the Worker's own declared settings exactly, which changes
+      // nothing (an app built beside the Worker declares the queue it
       // shares). Using another owner's queue without settings is fine.
       // Removing an app frees its queues.
       const workerQueues = new Set<string>(Object.keys(opts.queues ?? {}));
@@ -10676,13 +10689,22 @@ export function defineRunmill<Env = unknown>(
             `queue "${queue}" belongs to the Worker; app "${manifest.app}" can't declare ${worker === undefined ? "settings" : "other settings"} for it (queue owned)`
           );
         }
-        // The first app to use or declare the queue owns it: an app that
-        // registered after this one doesn't take its queue by using it.
-        const owner = others.find(
-          ({ manifest: other, registeredAt }) =>
-            (existing === undefined || registeredAt < existing.registeredAt) &&
-            (Object.hasOwn(other.queues ?? {}, queue) || other.tasks.some((t) => t.queue === queue))
+        // An app that declares the queue's settings owns it, whenever it
+        // registered: a declaration always wins over use.
+        const declarer = others.find(
+          ({ manifest: other }) =>
+            Object.hasOwn(other.queues ?? {}, queue) ||
+            other.tasks.some((t) => t.queue === queue && t.queueConfig !== undefined)
         );
+        // Nobody declares it: the earliest-registered app that uses it owns
+        // it, then the first by name, and this app only if it comes first.
+        const before = (a: { registeredAt: number; name: string }, b: { registeredAt: number; name: string }) =>
+          a.registeredAt < b.registeredAt || (a.registeredAt === b.registeredAt && a.name < b.name);
+        const self = existing === undefined ? undefined : { registeredAt: existing.registeredAt, name: manifest.app };
+        const user = others
+          .filter(({ manifest: other }) => other.tasks.some((t) => t.queue === queue))
+          .sort((a, b) => (before(a, b) ? -1 : before(b, a) ? 1 : 0))[0];
+        const owner = declarer ?? (user !== undefined && (self === undefined || before(user, self)) ? user : undefined);
         if (owner !== undefined) {
           throw new EngineError(
             `queue "${queue}" belongs to app "${owner.manifest.app}"; app "${manifest.app}" can't declare its settings (queue owned)`
