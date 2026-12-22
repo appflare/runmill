@@ -57,6 +57,16 @@ export function SignInScreen() {
         {auth.notice && <p className="text-sm text-muted-foreground">{auth.notice}</p>}
         {methodsError && <p className="text-sm text-status-error">{methodsError}</p>}
 
+        {methods?.loginUrl !== undefined && (
+          // The host app signs people in itself (`authorize`): its own sign-in
+          // page, then back here, where its session is what Runmill asks about.
+          <section className="space-y-2">
+            <Button asChild className="w-full">
+              <a href={methods.loginUrl}>Sign in to the app</a>
+            </Button>
+          </section>
+        )}
+
         {methods && (
           <section className="space-y-2">
             <div className="flex items-center gap-2 text-sm font-medium">

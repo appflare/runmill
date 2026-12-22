@@ -290,6 +290,31 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /**
+   * Run data of every kind behind a token, for the redacted views: a log
+   * line, metadata, a stream and an output, each holding a marker, once
+   * `tok-data` completes. Only admins see its data.
+   */
+  "secret-data": {
+    id: "secret-data",
+    dataRole: "admin",
+    run: async (_p: unknown, { wait, logger, metadata, stream, step }: TaskContext) => {
+      await step.do("first", () => "SECRET-step");
+      await wait.forToken({ id: "tok-data" });
+      logger.info("SECRET-log");
+      metadata.set("SECRET-key", "SECRET-meta");
+      await stream("SECRET-stream", ["SECRET-chunk"]);
+      return "SECRET-output";
+    },
+  },
+
+  /** A task every signed-in role sees. */
+  "open-data": {
+    id: "open-data",
+    dataRole: "viewer",
+    run: async (payload: unknown) => payload,
+  },
+
   approval: {
     id: "approval",
     run: async (_p: null, { wait }: TaskContext) => {

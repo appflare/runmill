@@ -145,6 +145,8 @@ export const RUN_INFO_KEYS = [
   "parent_run_id",
   "root_run_id",
   "batch_id",
+  // The run's `dataRole` when it was created (see `TaskDefinition.dataRole`).
+  "data_role",
 ] as const;
 export type RunInfoKey = (typeof RUN_INFO_KEYS)[number];
 /** The run row's `info`: its start facts. */

@@ -388,7 +388,7 @@ export function engine(config: EngineConfig): RunmillEngine {
   // A request outside the mount goes to the app without waiting for the
   // engine. One inside it answers 503 while the engine cannot load; the
   // error itself is in the log, not in a response anyone can read.
-  const handler: RunmillHttpHandler = async (request, workerEnv) => {
+  const handler: RunmillHttpHandler = async (request, workerEnv, ctx) => {
     if (!isMounted(new URL(request.url).pathname)) return undefined;
     let loaded: Loaded;
     try {
@@ -400,7 +400,7 @@ export function engine(config: EngineConfig): RunmillEngine {
         { status: 503, headers: SECURITY_HEADERS }
       );
     }
-    return loaded.handler(request, workerEnv);
+    return loaded.handler(request, workerEnv, ctx);
   };
 
   // Code-defined schedules, armed once per isolate from the first request

@@ -80,6 +80,7 @@ import {
   taskFilterParser,
 } from "@/lib/url-state";
 import { formatAbsoluteTime, formatDuration, formatRelativeTime } from "@/lib/utils";
+import { may, useRole } from "@/lib/role";
 
 const POLL_MS = 15_000;
 
@@ -370,9 +371,17 @@ function RowActions({
   const cls = size === "card" ? "tap h-9 px-3 text-xs" : "h-7 px-2 text-xs";
   const iconCls = size === "card" ? "tap h-9 w-9 p-0" : "h-7 w-7 p-0";
   const dynamic = schedule.kind === "dynamic";
+  // Pausing, resuming and kicking are an operator's; deleting a schedule
+  // changes its definition, an admin's.
+  const role = useRole();
+  const task = encodeURIComponent(schedule.taskId ?? "x");
+  const id = encodeURIComponent(schedule.id);
+  const canToggle = may(role, "POST", `/api/schedules/${task}/${id}/pause`);
+  const canKick = may(role, "POST", `/api/schedules/${encodeURIComponent(schedule.key)}/kick`);
+  const canDelete = may(role, "DELETE", `/api/schedules/${task}/${id}`);
   return (
     <>
-      {dynamic && (
+      {dynamic && canToggle && (
         <Button
           variant="outline"
           size="sm"
@@ -385,12 +394,14 @@ function RowActions({
           {busy === "pause" ? "Pausing..." : busy === "resume" ? "Resuming..." : schedule.active ? "Pause" : "Resume"}
         </Button>
       )}
-      <KickButton
-        busy={busy !== undefined}
-        onKick={() => onAct("kick")}
-        label={`Kick schedule ${schedule.id}`}
-        className={cls}
-      />
+      {canKick && (
+        <KickButton
+          busy={busy !== undefined}
+          onKick={() => onAct("kick")}
+          label={`Kick schedule ${schedule.id}`}
+          className={cls}
+        />
+      )}
       {dynamic && (
         <>
           {size === "card" && (
@@ -398,17 +409,19 @@ function RowActions({
               Details
             </Button>
           )}
-          <Button
-            variant="ghost"
-            size="sm"
-            className={`${iconCls} text-muted-foreground hover:text-destructive`}
-            disabled={busy !== undefined}
-            onClick={onDelete}
-            aria-label={`Delete schedule ${schedule.id}`}
-            title="Delete schedule"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
+          {canDelete && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className={`${iconCls} text-muted-foreground hover:text-destructive`}
+              disabled={busy !== undefined}
+              onClick={onDelete}
+              aria-label={`Delete schedule ${schedule.id}`}
+              title="Delete schedule"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          )}
         </>
       )}
     </>
@@ -830,6 +843,12 @@ function ScheduleSheet({
     () => (fetched === undefined ? undefined : decodeSuperjson(fetched.detail.payloadSuperjson)),
     [fetched]
   );
+  const payloadHidden = (fetched?.detail as { redacted?: string[] } | undefined)?.redacted?.includes("payload") === true;
+  const role = useRole();
+  const sheetPath = `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}`;
+  const canToggle = may(role, "POST", `${sheetPath}/pause`);
+  const canKick = may(role, "POST", `/api/schedules/${encodeURIComponent(key)}/kick`);
+  const canDelete = may(role, "DELETE", sheetPath);
 
   return (
     <SideSheet
@@ -853,22 +872,27 @@ function ScheduleSheet({
                 {error}
               </span>
             )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-8 text-xs text-muted-foreground hover:text-destructive"
-              disabled={busy !== undefined}
-              onClick={() => onDelete(detail)}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Delete
-            </Button>
-            <KickButton
-              busy={busy !== undefined}
-              onKick={() => void act("kick")}
-              label="Kick this schedule"
-              className="h-8 px-3 text-xs"
-            />
+            {canDelete && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-8 text-xs text-muted-foreground hover:text-destructive"
+                disabled={busy !== undefined}
+                onClick={() => onDelete(detail)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </Button>
+            )}
+            {canKick && (
+              <KickButton
+                busy={busy !== undefined}
+                onKick={() => void act("kick")}
+                label="Kick this schedule"
+                className="h-8 px-3 text-xs"
+              />
+            )}
+            {canToggle && (
             <Button
               size="sm"
               className="h-8 text-xs"
@@ -884,6 +908,7 @@ function ScheduleSheet({
                     ? "Pause"
                     : "Resume"}
             </Button>
+            )}
           </>
         )
       }
@@ -980,7 +1005,7 @@ function ScheduleSheet({
             </div>
           </dl>
 
-          <JsonPanel title="Payload" data={payload} className="shrink-0" />
+          <JsonPanel title="Payload" data={payload} hidden={payloadHidden} className="shrink-0" />
 
           <section className="shrink-0" aria-label="Recent runs">
             <div className="mb-1.5 flex items-center justify-between">

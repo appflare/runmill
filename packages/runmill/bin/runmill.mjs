@@ -1034,10 +1034,11 @@ async function loginCommand(rest) {
     if (methods.cloudflareLogin !== "open") fail(conn.refused);
   }
   // A key login over plain http to another machine works, as every other
-  // command's request does there (a LAN or container dev server), but the
-  // key and the session it returns travel unencrypted.
+  // command's request does there (a LAN or container dev server), but what
+  // it sends and what comes back travel unencrypted.
   if (conn.key !== undefined && insecureRemote(conn.url)) {
-    console.error(`runmill: warning: ${conn.url} is plain http, so the key and the session it returns travel unencrypted.`);
+    const sent = conn.session ? "the CLI's stored session" : "the key";
+    console.error(`runmill: warning: ${conn.url} is plain http, so ${sent} and the sign-in it returns travel unencrypted.`);
   }
   const name = loginName(flags);
   const want = conn.session ? ["link"] : ["link", "cli"];
@@ -1140,6 +1141,11 @@ async function keysCommand(rest) {
       "Cloudflare sign-in is open, so this first admin key closes it for good, and ends every session it began" +
         (stored?.principal?.login === "cloudflare" ? ", this CLI's included (it signs in again with the new key)." : ".")
     );
+  }
+  // The new key comes back in the response body, which plain http to
+  // another machine carries unencrypted.
+  if (insecureRemote(conn.url)) {
+    console.error(`runmill: warning: ${conn.url} is plain http, so the new admin key travels back unencrypted.`);
   }
   const created = await api(conn, "/api/keys", { method: "POST", body: JSON.stringify({ name: arg }) });
   if (typeof created.key !== "string" || !/^rmk_[0-9A-Za-z]{36}$/.test(created.key)) {

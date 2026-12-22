@@ -420,6 +420,26 @@ export const approvals = task({
   },
 });
 
+/**
+ * Run data of every kind, each holding the payload's marker, for the role
+ * and redaction tests: a log line, metadata, an output or an error message.
+ * `token` parks the run on a token first, for a live tail to watch.
+ */
+const markedBody = async (payload: { marker: string; fail?: boolean; token?: string }) => {
+  logger.info(`${payload.marker}-log`);
+  metadata.set("k", `${payload.marker}-meta`);
+  if (payload.token !== undefined) await wait.forToken({ id: payload.token });
+  if (payload.fail === true) throw new AbortRunError(`${payload.marker}-error`);
+  return { out: `${payload.marker}-output` };
+};
+
+/** Only admins see its data. */
+export const rdSecret = task({ id: "rd-secret", dataRole: "admin", run: markedBody });
+/** Its data is seen at the environment's default, `operator`. */
+export const rdDefault = task({ id: "rd-default", run: markedBody });
+/** Every role sees its data. */
+export const rdOpen = task({ id: "rd-open", dataRole: "viewer", run: markedBody });
+
 /** Wait on a token that was created outside the run and sent in the payload. */
 export const awaitToken = task({
   id: "await-token",
@@ -1183,6 +1203,9 @@ export const Runmill = createRunmill({
     stubbornStep,
     approvals,
     awaitToken,
+    rdSecret,
+    rdDefault,
+    rdOpen,
     driftShape,
     trigLeaf,
     trigThenWait,

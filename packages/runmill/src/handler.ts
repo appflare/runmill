@@ -33,6 +33,20 @@ import {
   DEFAULT_BATCH_LIST_LIMIT,
   METRICS_RANGES,
   RUN_STATUSES,
+  alertEventTask,
+  effectiveDataRole,
+  redactAlertActivity,
+  redactAlertGroup,
+  redactBatchOutcome,
+  redactBulkMember,
+  redactBulkRecord,
+  redactRunSnapshot,
+  redactTrace,
+  type BatchOutcomeRow,
+  type BulkMemberRow,
+  type BulkRecord,
+  type Role,
+  type RunHeader,
   type AlertActivityRow,
   type AlertGroupRow,
   type BulkFilter,
@@ -75,18 +89,27 @@ import { SECURITY_HEADERS } from "./security-headers";
 import { isLoopbackHost, keylessAccess, missingNamespaceMessage, resolveEnvInfo, runmillNamespace } from "./env";
 import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
-import { mintPublicToken, parseScopeString, signingSecret, signingSecretOrFallback } from "./public-tokens";
+import {
+  mintPublicToken,
+  parseScopeString,
+  signingSecret,
+  signingSecretOrFallback,
+  type PublicScope,
+} from "./public-tokens";
 import {
   authenticate,
   authorizeRoute,
-  isCookiePrincipal,
+  isAmbientPrincipal,
   matchRoute,
   mountPublicUrl,
   normalizeMountUrl,
   roleMeets,
+  sessionsUnavailable,
   type Authentication,
+  type Principal,
   type RouteId,
 } from "./auth";
+import { currentDataRole, roleSeesData } from "./data-roles";
 import {
   authLogin,
   authLogout,
@@ -109,8 +132,10 @@ import {
   sessionCookie,
   sessionNow,
   SessionStore,
+  SessionStoreUnavailable,
   setCookieHeader,
   type AuthOptions,
+  type Authorize,
 } from "./sessions";
 import { batches, batchOutcomesRaw, startBatch } from "./batches";
 import { bulk, startBulk } from "./bulk";
@@ -147,13 +172,32 @@ export interface HandlerOptions {
    * credential, which the dashboard signs in with.
    */
   dashboard?: boolean;
-  /** Session and cross-site settings for this mount, over `createRunmill`'s. */
+  /**
+   * Sign-in settings for this mount, over `createRunmill`'s, field by field:
+   * `authorize`, `loginUrl` and `logoutUrl`, sessions and cross-site origins.
+   * `dataRole` is read from `createRunmill` only.
+   */
   auth?: AuthOptions;
 }
+
+/**
+ * What the handler's optional third argument carries: the Worker's
+ * `ExecutionContext` will do, and a mount that has a per-request `authorize`
+ * (the Effect mount, from its `Authorizer`) passes that here, on every
+ * request. One given here wins over the configured one.
+ */
+export interface RunmillRequestContext {
+  waitUntil?(promise: Promise<unknown>): void;
+  authorize?: Authorize<any>;
+}
+
+/** Below admin, a public token lasts at most this long, from either route. */
+export const PUBLIC_TOKEN_MAX_BELOW_ADMIN_MS = 24 * 3_600_000;
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
   peekState(): Promise<RunSnapshot | undefined>;
+  runHeader(): Promise<RunHeader | undefined>;
   logs(opts?: { limit?: number }): Promise<LogLine[]>;
   fetch(req: Request): Promise<Response>;
 }
@@ -183,6 +227,32 @@ const MAX_CHILD_KEY_LENGTH = 256;
 
 const json = (body: unknown, status = 200): Response =>
   Response.json(body, { status });
+
+/**
+ * The 403 for a principal below what an action needs: the role it has and
+ * the one it needs, as the route table's refusal says it. `why` names a
+ * `dataRole` when that is what it falls short of.
+ */
+const forbidden = (role: Role, need: Role, why?: "dataRole"): Response =>
+  json({ error: "forbidden", role, need, ...(why === undefined ? {} : { why }) }, 403);
+
+/**
+ * A 400 for a public token lifetime past the cap below admin, or one that
+ * isn't a duration; undefined when it is fine. Admins choose any lifetime.
+ */
+function checkTokenLifetime(field: string, value: string | undefined, isAdmin: boolean): Response | undefined {
+  if (value === undefined) return undefined;
+  let ms: number;
+  try {
+    ms = parseDuration(value);
+  } catch (err) {
+    return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+  if (!isAdmin && ms > PUBLIC_TOKEN_MAX_BELOW_ADMIN_MS) {
+    return json({ error: `${field} is at most 24h below admin (got ${JSON.stringify(value)})` }, 400);
+  }
+  return undefined;
+}
 
 /**
  * Read the `range` parameter shared by the metrics routes. It is a small enum
@@ -407,8 +477,23 @@ function dynamicScheduleRow(row: DynamicSchedule): Record<string, unknown> {
   };
 }
 
-/** One dynamic schedule with its payload, in both the JSON and SuperJSON forms. */
-function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, unknown> {
+/**
+ * One dynamic schedule with its payload, in both the JSON and SuperJSON
+ * forms; `redacted`, without it, for a principal below its task's
+ * `dataRole`. Both are built from named fields, so a field added to a
+ * schedule later is shown only once it is named here.
+ */
+function dynamicScheduleDetail(schedule: DynamicScheduleDetail, redacted = false): Record<string, unknown> {
+  if (redacted) {
+    return {
+      ...dynamicScheduleRow(schedule),
+      tags: schedule.tags,
+      concurrencyKey: schedule.concurrencyKey,
+      lastScheduledAt: schedule.lastScheduledAt?.getTime(),
+      ...(schedule.payloadMissing ? { payloadMissing: true } : {}),
+      redacted: ["payload", "payloadSuperjson"],
+    };
+  }
   return {
     ...dynamicScheduleRow(schedule),
     payload: superjson.serialize(schedule.payload).json,
@@ -428,7 +513,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
   // Read on the first request, after `createRunmill` has registered its own.
   let authOptions: ReturnType<typeof resolveAuthOptions> | undefined;
 
-  const route = async (req: Request, env: unknown, setCookies: string[]): Promise<Response | undefined> => {
+  const route = async (
+    req: Request,
+    env: unknown,
+    setCookies: string[],
+    reqCtx: RunmillRequestContext | undefined
+  ): Promise<Response | undefined> => {
     const url = new URL(req.url);
     if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
       return undefined; // Let the caller handle routes outside this mount.
@@ -440,6 +530,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     const rawKey = vars.RUNMILL_API_KEY;
     const apiKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : undefined;
+    authOptions ??= resolveAuthOptions(opts.auth);
+    // The host app's own sign-in: one the mount passes for this request (the
+    // Effect mount's `Authorizer`), else the configured one. Either is a way
+    // to sign in, so it ends open mode and lifts the production lock.
+    const authorizeFn = reqCtx?.authorize ?? authOptions.authorize;
     // `runmill login`'s Cloudflare proof reads this namespace. Binding it is
     // a way to sign in, so it lifts the production lock and ends open mode,
     // as a key does.
@@ -447,7 +542,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Keyless non-production environments use open mode, on a loopback host
     // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
-    const keyless = apiKey === undefined && loginKv === undefined ? keylessAccess(vars, envInfo, url) : "locked";
+    const keyless =
+      apiKey === undefined && loginKv === undefined && authorizeFn === undefined
+        ? keylessAccess(vars, envInfo, url)
+        : "locked";
     const openMode = keyless === "open";
     const jwtSecret = signingSecret(vars);
 
@@ -459,6 +557,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (
       apiKey === undefined &&
       loginKv === undefined &&
+      authorizeFn === undefined &&
       envInfo.isProduction &&
       jwtSecret === undefined &&
       rest.startsWith("/api")
@@ -547,6 +646,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             signingSecret: jwtSecret,
             sessions,
             cookie: cookieHeld,
+            ...(authorizeFn === undefined ? {} : { authorize: (copy: Request) => authorizeFn(copy, env) }),
           })
         : undefined;
     // A cookie that named no session is cleared, whatever the route answers.
@@ -558,11 +658,23 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const principal = auth === undefined || auth.refused ? undefined : auth.principal;
     const grant = auth === undefined || auth.refused ? undefined : auth.grant;
     const isAdmin = principal !== undefined && roleMeets(principal.role, "admin");
-    authOptions ??= resolveAuthOptions(opts.auth);
-    // A request the session cookie authenticates is refused when a page on
-    // another site sent it: every write, and every WebSocket upgrade.
+    // The first admin the host app's `authorize` signs in closes the
+    // Cloudflare-login bootstrap, before the request is answered: the owner
+    // has a way in that isn't a KV write. Once closed, this isolate knows it
+    // for good and asks nothing more.
+    if (principal?.source === "authorize" && isAdmin && envInfo.isProduction && loginKv !== undefined) {
+      try {
+        if ((await sessions.bootstrap()) === "open") await sessions.closeBootstrap(principal.id, "authorize");
+      } catch (err) {
+        if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+        throw err;
+      }
+    }
+    // A request an ambient credential authenticates (the session cookie, or
+    // an `authorize` answer from a cookie) is refused when a page on another
+    // site sent it: every write, and every WebSocket upgrade.
     if (
-      isCookiePrincipal(principal) &&
+      isAmbientPrincipal(principal) &&
       crossSiteCookieRequest(req, url, publicMountUrl ?? mountPublicUrl(vars, url, basePath), authOptions.allowedOrigins)
     ) {
       return crossSiteRefused(url, publicMountUrl ?? mountPublicUrl(vars, url, basePath));
@@ -597,6 +709,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       cookieValues: cookieHeld,
       auth,
       setCookies,
+      authorize: authorizeFn !== undefined,
+      ...(authOptions!.loginUrl === undefined ? {} : { loginUrl: authOptions!.loginUrl }),
+      ...(authOptions!.logoutUrl === undefined ? {} : { logoutUrl: authOptions!.logoutUrl }),
     });
     if (routeId === "GET /api/auth/methods") return authMethods(authContext());
     if (routeId === "GET /api/auth/me") return authMe(authContext());
@@ -623,17 +738,61 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (auth === undefined || auth.refused) return {};
       const reauth = sessionNow() + SOCKET_REAUTH_MS;
       if (auth.session !== undefined) return { [HEADERS.until]: String(Math.min(auth.session.expiresAt, reauth)) };
-      if (auth.principal?.source === "key") return { [HEADERS.until]: String(reauth) };
+      // A key can be revoked, and the host app can drop someone, so their
+      // sockets ask again too.
+      if (auth.principal?.source === "key" || auth.principal?.source === "authorize") {
+        return { [HEADERS.until]: String(reauth) };
+      }
       return {};
     };
+
+    // Whether this request may see run data of `taskId` stamped `stamp`: an
+    // admin always, a grant for the resource it names (the route checked
+    // which), and a lower principal at the run's effective `dataRole`.
+    const seesData = async (taskId: string | undefined, stamp?: Role): Promise<boolean> => {
+      if (isAdmin) return true;
+      if (principal === undefined) return grant !== undefined;
+      return roleSeesData(vars, envInfo.name, principal.role, taskId, stamp);
+    };
+
+    // Why a principal below admin may not mint `scope`, or nothing when it
+    // may. `run:` and `trigger:` read run data whole, so they need the
+    // effective `dataRole`; a run with no object yet, or a task nobody
+    // serves, is a 404. `runner:<app>` needs that app's grant, which only an
+    // admin holds so far. `tag:` and `waitpoint:` need only the route's
+    // `operator`.
+    const mintRefusal = async (scope: PublicScope, who: Principal): Promise<Response | undefined> => {
+      if ("runner" in scope) return forbidden(who.role, "admin");
+      if ("run" in scope) {
+        if (!isRunId(scope.run)) return json({ error: "run not found" }, 404);
+        const stub = ns.get(ns.idFromName(runDOName(envInfo.name, scope.run))) as unknown as RunStub;
+        const header = await stub.runHeader();
+        if (header === undefined) return json({ error: "run not found" }, 404);
+        const need = effectiveDataRole(header.dataRole, await currentDataRole(vars, envInfo.name, header.taskId));
+        return roleMeets(who.role, need) ? undefined : forbidden(who.role, need, "dataRole");
+      }
+      if ("trigger" in scope) {
+        const need = await currentDataRole(vars, envInfo.name, scope.trigger);
+        if (need === undefined) return json({ error: `unknown task "${scope.trigger}"` }, 404);
+        return roleMeets(who.role, need) ? undefined : forbidden(who.role, need, "dataRole");
+      }
+      return undefined;
+    };
+
+    // An alert group as this request may see it: whole, or without the
+    // error message of its last event, judged by that event's task (an event
+    // with no task is redacted below admin).
+    const alertGroupView = async (group: AlertGroupRow): Promise<AlertGroupRow> =>
+      isAdmin || (await seesData(alertEventTask(group.lastEvent))) ? group : redactAlertGroup(group);
 
     // POST /api/tokens mints a scoped JWT for a browser. WebSocket clients
     // need a credential in the query string, and only a scoped token belongs
     // there.
     if (routeId === "POST /api/tokens") {
-      // A token outlives the tab that asked for it, so a cookie, which a
-      // script on the host's origin can ride, may not mint one.
-      if (isCookiePrincipal(principal)) {
+      // A token outlives the tab that asked for it, so an ambient credential
+      // (the session cookie, or a host app's cookie through `authorize`),
+      // which a script on the host's origin can ride, may not mint one.
+      if (isAmbientPrincipal(principal)) {
         return json(
           { error: "a browser session cannot mint public tokens; call this route with an API key" },
           403
@@ -656,20 +815,19 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         );
       }
       const expiresIn = body.expiresIn;
-      if (expiresIn !== undefined) {
-        if (typeof expiresIn !== "string") {
-          return json({ error: "expiresIn must be a duration string" }, 400);
-        }
-        try {
-          parseDuration(expiresIn);
-        } catch (err) {
-          return json({ error: err instanceof Error ? err.message : String(err) }, 400);
-        }
+      if (expiresIn !== undefined && typeof expiresIn !== "string") {
+        return json({ error: "expiresIn must be a duration string" }, 400);
+      }
+      const capped = checkTokenLifetime("expiresIn", expiresIn, isAdmin);
+      if (capped !== undefined) return capped;
+      // Below admin, a token may read only what its minter may: a run or a
+      // task the environment knows, at its effective `dataRole`.
+      if (!isAdmin) {
+        const refusal = await mintRefusal(scope, principal!);
+        if (refusal !== undefined) return refusal;
       }
       // Only open mode signs with the shared placeholder secret. Anywhere
-      // else a token signed with it would be no secret at all. Outside open
-      // mode an admin caller implies a key, so this guard is not reached
-      // today; it keeps a later change from signing without a secret.
+      // else a token signed with it would be no secret at all.
       const secret = openMode ? signingSecretOrFallback(vars) : jwtSecret;
       if (secret === undefined) {
         return json(
@@ -726,8 +884,17 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json({ error: "`force` must be true or false" }, 400);
       }
       if (body.force === true && !isAdmin) {
-        return json({ error: "force requires the API key; a trigger token cannot override `enabled`" }, 403);
+        return json(
+          { error: "force requires an admin; a trigger token or a lower role cannot override `enabled`" },
+          403
+        );
       }
+      if (body.publicTokenExpiresIn !== undefined && typeof body.publicTokenExpiresIn !== "string") {
+        return json({ error: "publicTokenExpiresIn must be a duration string" }, 400);
+      }
+      // Checked before anything starts, so a refused lifetime starts no run.
+      const capped = checkTokenLifetime("publicTokenExpiresIn", body.publicTokenExpiresIn, isAdmin);
+      if (capped !== undefined) return capped;
       // A tag, concurrency key or idempotency key the engine would refuse is
       // the caller's to fix: say so with the engine's own words, before the
       // queue object refuses it with an error this side cannot tell apart.
@@ -753,34 +920,51 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           parentRunId !== undefined && childKey !== undefined
             ? { parentRunId, rootRunId, key: childKey }
             : undefined;
-        const run = await task[routeStart](payload, {
-          env: vars,
-          idempotencyKey: body.idempotencyKey,
-          delay: body.delay,
-          tags: body.tags,
-          concurrencyKey: body.concurrencyKey,
-          queue: body.queue,
-          publicTokenExpiresIn: body.publicTokenExpiresIn,
-          force: isAdmin && body.force === true,
-          parentRunId,
-          rootRunId,
-        }, child);
-        // Exchange a trigger token for a run token with the same expiry so
-        // the browser can subscribe to the run it started. A deduplicated
-        // trigger started nothing: the run it names may be another caller's,
-        // so a scoped caller gets no token for it. Admin and open-mode
-        // callers receive the token minted by `trigger`, except over a
-        // session cookie, which may not mint tokens (see POST /api/tokens).
-        const followToken = isCookiePrincipal(principal)
-          ? undefined
-          : isAdmin
-          ? run.publicAccessToken
-          : grant !== undefined && jwtSecret !== undefined && !run.deduplicated
-            ? await mintPublicToken(
-                { run: run.runId },
-                { secret: jwtSecret, env: envInfo.name, expiresAt: grant.exp }
-              )
-            : undefined;
+        // The trigger's `token` reads the new run whole, so it goes only to
+        // a caller who may read it, and is minted only when it will be
+        // returned and there is a secret to sign it with: a trigger never
+        // fails for the lack of one. An ambient credential gets none (see
+        // POST /api/tokens). An admin's is minted as the run starts.
+        const signs = jwtSecret !== undefined || openMode;
+        const ambient = isAmbientPrincipal(principal);
+        const run = await task[routeStart](
+          payload,
+          {
+            env: vars,
+            idempotencyKey: body.idempotencyKey,
+            delay: body.delay,
+            tags: body.tags,
+            concurrencyKey: body.concurrencyKey,
+            queue: body.queue,
+            publicTokenExpiresIn: body.publicTokenExpiresIn,
+            force: isAdmin && body.force === true,
+            parentRunId,
+            rootRunId,
+          },
+          child,
+          { mint: isAdmin && !ambient && signs }
+        );
+        let followToken: string | undefined;
+        if (isAdmin) {
+          followToken = ambient || !signs ? undefined : run.publicAccessToken;
+        } else if (!ambient && !run.deduplicated && jwtSecret !== undefined) {
+          // A deduplicated trigger started nothing: the run it names may be
+          // another caller's, whose idempotency key this one matched, so
+          // nobody below admin gets a token for it. A trigger token is
+          // exchanged for a run token with its own expiry; a lower role gets
+          // one only at the task's `dataRole`.
+          if (principal === undefined && grant !== undefined) {
+            followToken = await mintPublicToken(
+              { run: run.runId },
+              { secret: jwtSecret, env: envInfo.name, expiresAt: grant.exp }
+            );
+          } else if (principal !== undefined && (await seesData(task.id))) {
+            followToken = await mintPublicToken(
+              { run: run.runId },
+              { secret: jwtSecret, env: envInfo.name, expiresIn: body.publicTokenExpiresIn }
+            );
+          }
+        }
         return json({ runId: run.runId, deduplicated: run.deduplicated, token: followToken });
       } catch (err) {
         if (err instanceof TaskDisabledError) return json({ error: err.message }, 403);
@@ -974,15 +1158,35 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const stub = ns.get(
         ns.idFromName(runDOName(envInfo.name, runId))
       ) as unknown as RunStub;
-      if (m[2]) return stub.fetch(forwardedUpgrade(req, {}, socketDeadline())); // Forward the WebSocket upgrade.
+      if (m[2]) {
+        // Forward the WebSocket upgrade, with the view the run object sends
+        // it: whole for an admin or the run's token, which need no call, and
+        // otherwise as the run's effective `dataRole` allows, read with a
+        // light call. A run with no object yet refuses the upgrade anyway.
+        let full = isAdmin || principal === undefined;
+        if (!full) {
+          const header = await stub.runHeader();
+          full = header !== undefined && (await seesData(header.taskId, header.dataRole));
+        }
+        return stub.fetch(
+          forwardedUpgrade(req, {}, { ...socketDeadline(), [HEADERS.view]: full ? "full" : "redacted" })
+        );
+      }
       try {
         // peekState, not getState: a run polled before it starts (delayed or
         // queued) has no object yet, and getState's throw would be logged as
         // an unhandled rejection in the engine Worker on every poll.
         const run = await stub.peekState();
         if (run === undefined) return json({ error: "run not found" }, 404);
-        const logs =
-          url.searchParams.get("logs") === "1" ? await stub.logs() : undefined;
+        const wantsLogs = url.searchParams.get("logs") === "1";
+        // The stamp rides on the read, so judging it costs no call of its own.
+        if (!(await seesData(run.taskId, run.dataRole))) {
+          const redacted = redactRunSnapshot(run);
+          if (!wantsLogs) return json({ run: redacted });
+          const lines = await stub.logs();
+          return json({ run: { ...redacted, redacted: [...redacted.redacted, "logs"] }, logCount: lines.length });
+        }
+        const logs = wantsLogs ? await stub.logs() : undefined;
         return json({ run, logs });
       } catch (err) {
         // A run object that refuses its own storage is not a missing run. It is
@@ -1006,6 +1210,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         logs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
       });
       if (!trace) return json({ error: "run not found" }, 404);
+      if (!(await seesData(trace.run.taskId, trace.run.dataRole))) return json({ trace: redactTrace(trace) });
       return json({ trace });
     }
 
@@ -1147,7 +1352,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         cursor,
         limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
       });
-      return json(page);
+      // Each member by its own stamp, written with its outcome; a row written
+      // before stamps goes by its task's current setting.
+      const outcomes = await Promise.all(
+        page.outcomes.map(async (row: BatchOutcomeRow) =>
+          (await seesData(row.taskId, row.dataRole)) ? row : redactBatchOutcome(row)
+        )
+      );
+      return json({ ...page, outcomes });
     }
 
     // POST /api/batches/:id/kick runs the batch's tick now and re-arms its
@@ -1251,6 +1463,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         const started = await startBulk(kind, body.runIds as RunId[], { env: vars, name });
         return json(started);
       }
+      // Nothing bounds how many runs a filter resolves to, so an action over
+      // one is an admin's: it can act on an environment's whole history.
+      if (!isAdmin) return forbidden(principal?.role ?? "viewer", "admin");
       const parsed = readBulkFilter(body.filter);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
       const started = await startBulk(kind, { filter: parsed.filter }, { env: vars, name });
@@ -1288,7 +1503,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             ? await bulk.abort(bulkId, { env: vars })
             : await bulk.kick(bulkId, { env: vars });
       if (!record) return json({ error: `unknown bulk action "${bulkId}"` }, 404);
-      return json({ bulk: record });
+      return json({ bulk: isAdmin ? record : redactBulkRecord(record) });
     }
 
     // GET /api/bulk/:id?cursor=&limit= returns one action's live record and a
@@ -1311,7 +1526,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
       });
       if (!detail) return json({ error: `unknown bulk action "${bulkId}"` }, 404);
-      return json(detail);
+      if (isAdmin) return json(detail);
+      // Each member by its task's `dataRole`; one with no task yet is redacted.
+      const members = await Promise.all(
+        detail.members.map(async (row: BulkMemberRow) => ((await seesData(row.taskId)) ? row : redactBulkMember(row)))
+      );
+      return json({ ...detail, bulk: redactBulkRecord(detail.bulk as BulkRecord), members });
     }
 
     // POST /api/alerts/test sends a test alert from the dashboard.
@@ -1333,13 +1553,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         env: envInfo.name,
         limit: Number(url.searchParams.get("limit") ?? 100),
       });
-      return json({ activity });
+      // A channel's answer can quote the alert, so below admin it goes.
+      return json({ activity: isAdmin ? activity : activity.map(redactAlertActivity) });
     }
 
     // GET /api/alerts/groups lists open throttle, ack, and snooze groups.
     if (routeId === "GET /api/alerts/groups") {
       const groups = await alertHub(ns, envInfo.name).listAlertGroups({ env: envInfo.name });
-      return json({ groups });
+      return json({ groups: await Promise.all(groups.map(alertGroupView)) });
     }
 
     // POST /api/alerts/groups/:key/ack and /snooze control one group. Group
@@ -1350,7 +1571,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (m[2] === "ack") {
         const acked = await hub.ackAlert({ env: envInfo.name, key });
         if (!acked.ok) return json({ error: `unknown alert group "${key}"` }, 404);
-        return json({ group: acked.group });
+        return json({ group: acked.group === undefined ? undefined : await alertGroupView(acked.group) });
       }
       let body: { until?: unknown; for?: unknown };
       try {
@@ -1376,7 +1597,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
       const snoozed = await hub.snoozeAlert({ env: envInfo.name, key, until });
       if (!snoozed.ok) return json({ error: `unknown alert group "${key}"` }, 404);
-      return json({ group: snoozed.group });
+      return json({ group: snoozed.group === undefined ? undefined : await alertGroupView(snoozed.group) });
     }
 
     // GET /api/alerts/channels lists channel names and types without secrets.
@@ -1443,7 +1664,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // A runner is a process with a key or a runner token, never a browser
       // tab: a script on the host's page must not register one and receive
       // the passes it would be handed.
-      if (isCookiePrincipal(principal)) {
+      if (isAmbientPrincipal(principal)) {
         return json({ error: "a runner connects with an API key or a runner token, not a browser session" }, 403);
       }
       if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -1854,14 +2075,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const schedule =
         m[3] === "pause" ? await schedules.pause(taskId, ref) : await schedules.resume(taskId, ref);
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
-      return json({ schedule: dynamicScheduleDetail(schedule) });
+      return json({ schedule: dynamicScheduleDetail(schedule, !(await seesData(taskId))) });
     }
     if (routeId === "GET /api/schedules/:task/:id") {
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const schedule = await schedules.get(taskId, { id, env: vars });
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
-      return json({ schedule: dynamicScheduleDetail(schedule) });
+      return json({ schedule: dynamicScheduleDetail(schedule, !(await seesData(taskId))) });
     }
     if (routeId === "DELETE /api/schedules/:task/:id") {
       const taskId = decodeURIComponent(m[1]!);
@@ -2008,9 +2229,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
    * Everything else is a 500 with its message, which is the convention the
    * routes above already follow for the failures they catch by hand.
    */
-  const answer = async (req: Request, env: unknown, setCookies: string[]): Promise<Response | undefined> => {
+  const answer = async (
+    req: Request,
+    env: unknown,
+    setCookies: string[],
+    reqCtx: RunmillRequestContext | undefined
+  ): Promise<Response | undefined> => {
     try {
-      return await route(req, env, setCookies);
+      return await route(req, env, setCookies, reqCtx);
     } catch (err) {
       if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
       // A runs listing or metrics read over a window wider than one read of
@@ -2032,9 +2258,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
   };
 
-  return async (req: Request, env: unknown): Promise<Response | undefined> => {
+  return async (req: Request, env: unknown, ctx?: RunmillRequestContext): Promise<Response | undefined> => {
     const setCookies: string[] = [];
-    const res = await answer(req, env, setCookies);
+    const res = await answer(req, env, setCookies, ctx);
     return res && withSecurityHeaders(res, setCookies);
   };
 }

@@ -14,6 +14,7 @@ import type {
   RunDriftRecord,
   RunInterruptedPass,
   RunPendingVersionInfo,
+  Role,
   RunStatus,
   SerializedError,
 } from "@runmill/engine";
@@ -48,6 +49,19 @@ export interface PublicRun<O = unknown> {
    * none.
    */
   interrupted?: RunInterruptedPass[];
+  /** The lowest role that sees this run's data, as it was stamped when the run was created. */
+  dataRole?: Role;
+  /**
+   * Present when the caller's role is below the run's `dataRole`: the
+   * fields withheld, such as `"payload"`, `"output"`, `"error.message"`,
+   * `"steps.result"`, `"metadata"` and `"streams"`. Those fields are
+   * absent (`output` undefined, `metadata` empty, errors carry their name
+   * only), whatever their types say. A token, or an admin, is never sent a
+   * redacted run.
+   */
+  redacted?: readonly string[];
+  /** For a redacted run: the metadata keys, without their values. */
+  metadataKeys?: string[];
 }
 
 export interface RunSubscriptionState<O = unknown> {
@@ -140,6 +154,9 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     drift?: RunDriftRecord[];
     pendingVersion?: RunPendingVersionInfo;
     interrupted?: RunInterruptedPass[];
+    dataRole?: Role;
+    redacted?: readonly string[];
+    metadataKeys?: string[];
   };
   const metadata: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(snap.metadata ?? {})) metadata[k] = tryParse(v);
@@ -158,6 +175,9 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     ...(snap.drift === undefined ? {} : { drift: snap.drift }),
     ...(snap.pendingVersion === undefined ? {} : { pendingVersion: snap.pendingVersion }),
     ...(snap.interrupted === undefined ? {} : { interrupted: snap.interrupted }),
+    ...(snap.dataRole === undefined ? {} : { dataRole: snap.dataRole }),
+    ...(snap.redacted === undefined ? {} : { redacted: snap.redacted }),
+    ...(snap.metadataKeys === undefined ? {} : { metadataKeys: snap.metadataKeys }),
   };
 }
 

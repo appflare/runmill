@@ -112,6 +112,7 @@ import {
 } from "@/lib/trace";
 import { useKeyboardShortcut } from "@/lib/use-keyboard-shortcut";
 import { usePoll } from "@/lib/use-poll";
+import { HIDDEN_FOR_ROLE, isRedacted, may, useRole } from "@/lib/role";
 import { LOG_MODES, runDetailParsers, type InspectorTab } from "@/lib/url-state";
 import { cn, formatAbsoluteTime, formatClockTime, formatDuration } from "@/lib/utils";
 
@@ -477,7 +478,8 @@ export function RunPage() {
         setData({
           detail: snapshot.value.run,
           logs: snapshot.value.logs ?? [],
-          trace: trace.status === "fulfilled" ? trace.value : undefined,
+          // A redacted trace carries a count of its log lines, not the lines.
+          trace: trace.status === "fulfilled" ? { ...trace.value, logs: trace.value.logs ?? [] } : undefined,
         });
         setNotFound(false);
         setLoadError(undefined);
@@ -571,6 +573,9 @@ export function RunPage() {
 
   /* --------------------------------------------------------- run actions */
 
+  const role = useRole();
+  const canCancel = runId !== undefined && may(role, "POST", `/api/runs/${runId}/cancel`);
+  const canReplay = runId !== undefined && may(role, "POST", `/api/runs/${runId}/replay`);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | undefined>(undefined);
@@ -775,7 +780,7 @@ export function RunPage() {
           >
             <ChevronRight className="h-4 w-4" />
           </Button>
-          {!terminal && (
+          {!terminal && canCancel && (
             <Button
               variant="outline"
               size="sm"
@@ -789,17 +794,19 @@ export function RunPage() {
               Cancel
             </Button>
           )}
-          <Button
-            size="sm"
-            className="h-7 px-2 text-xs"
-            onClick={() => {
-              setActionError(undefined);
-              void setView({ replay: true });
-            }}
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Replay
-          </Button>
+          {canReplay && (
+            <Button
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => {
+                setActionError(undefined);
+                void setView({ replay: true });
+              }}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Replay
+            </Button>
+          )}
         </div>
       </PageHeader>
 
@@ -1002,7 +1009,7 @@ export function RunPage() {
       </div>
 
       <ReplaySheet
-        open={view.replay}
+        open={view.replay && canReplay}
         onOpenChange={(open) => {
           void setView({ replay: open });
           if (!open) {
@@ -1013,6 +1020,7 @@ export function RunPage() {
         trace={trace}
         queue={detail?.queueName ?? listRow?.queue}
         payloadJson={detail?.payloadJson}
+        payloadHidden={isRedacted(detail?.redacted, "payload")}
         busy={actionBusy}
         error={actionError}
         issues={replayIssues}
@@ -1446,7 +1454,7 @@ function RunOverview({
               <span className="font-mono text-[10px] text-muted-foreground">#{record.attempt}</span>
               <span className="font-mono text-[11px] text-status-error">{record.error?.name}</span>
               <span className="truncate text-[11px] text-muted-foreground">
-                {record.error?.message}
+                {record.error?.message ?? (isRedacted(detail?.redacted, "attempts.error.message") ? HIDDEN_FOR_ROLE : undefined)}
               </span>
               <span className="ml-auto shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground">
                 {formatDuration(Math.max(0, (record.endedAt ?? record.startedAt) - trace.run.createdAt))}
@@ -1461,6 +1469,7 @@ function RunOverview({
       <JsonPanel
         title="Payload"
         data={detail === undefined ? undefined : decodeSuperjson(detail.payloadJson)}
+        hidden={isRedacted(detail?.redacted, "payload")}
         grow
         className="min-h-32"
       />
@@ -1468,6 +1477,7 @@ function RunOverview({
       <JsonPanel
         title="Output"
         data={status === "completed" ? output : undefined}
+        hidden={isRedacted(detail?.redacted, "output")}
         grow
         className="min-h-40"
       />
@@ -1519,6 +1529,8 @@ function SpanInspector({
 
   const tokenId = typeof span.meta?.tokenId === "string" ? span.meta.tokenId : undefined;
   const completable = open && span.kind === "wait" && tokenId !== undefined && isUserToken(tokenId);
+  const role = useRole();
+  const canComplete = tokenId !== undefined && may(role, "POST", `/api/waitpoints/${encodeURIComponent(tokenId)}/complete`);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-3">
@@ -1590,7 +1602,7 @@ function SpanInspector({
         )}
       </div>
 
-      {completable && tokenId !== undefined && (
+      {completable && tokenId !== undefined && canComplete && (
         <WaitpointAction tokenId={tokenId} onCompleted={onRefresh} />
       )}
 
@@ -2081,6 +2093,8 @@ function runContext(trace: RunTrace, detail: RunDetail | undefined): unknown {
   for (const [key, value] of Object.entries(detail?.metadata ?? {})) {
     metadata[key] = decodeSuperjson(value);
   }
+  // A redacted run names its metadata keys, never their values.
+  for (const key of detail?.metadataKeys ?? []) metadata[key] = HIDDEN_FOR_ROLE;
   return {
     run: {
       id: trace.run.id,
@@ -2111,10 +2125,11 @@ function runContext(trace: RunTrace, detail: RunDetail | undefined): unknown {
       status: step.status,
       attempts: step.attempts,
     })),
-    streams: Object.keys(detail?.streams ?? {}),
+    streams: [...Object.keys(detail?.streams ?? {}), ...Object.keys(detail?.streamChunks ?? {})],
+    ...(detail?.redacted === undefined ? {} : { redacted: detail.redacted }),
     trace: {
       spans: trace.spans.length,
-      logs: trace.logs.length,
+      logs: trace.logCount ?? trace.logs.length,
       children: trace.children,
     },
   };
@@ -2140,6 +2155,7 @@ function ReplaySheet({
   trace,
   queue,
   payloadJson,
+  payloadHidden,
   busy,
   error,
   issues,
@@ -2151,6 +2167,11 @@ function ReplaySheet({
   queue: string | undefined;
   /** SuperJSON payload from the snapshot. Undefined while the run loads. */
   payloadJson: string | undefined;
+  /**
+   * The payload is withheld from this role: the run replays with the stored
+   * one, and there is nothing to edit.
+   */
+  payloadHidden: boolean;
   busy: boolean;
   error: string | undefined;
   issues: PayloadIssue[] | undefined;
@@ -2252,6 +2273,12 @@ function ReplaySheet({
         )}
       </label>
 
+      {payloadHidden ? (
+        <p className="text-[11px] text-muted-foreground">
+          The payload is {HIDDEN_FOR_ROLE}. The new run reuses the stored payload, and its data stays as
+          hidden as this run's.
+        </p>
+      ) : (
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="mb-1 flex items-center gap-2">
           <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -2274,6 +2301,7 @@ function ReplaySheet({
             : "Left as recorded, the new run reuses the stored payload without revalidating it."}
         </p>
       </div>
+      )}
 
       {parseError !== undefined && (
         <p className="shrink-0 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">

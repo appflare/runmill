@@ -445,7 +445,7 @@ describe("a reset at a run store write", () => {
   describe("on the live-tail counter", () => {
     /** Open a run's live tail and collect what it sends. */
     async function tail(stub: RunStub) {
-      const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket" } });
+      const res = await stub.fetch("https://runmill/stream", { headers: { Upgrade: "websocket", "x-runmill-view": "full" } });
       expect(res.status).toBe(101);
       const ws = res.webSocket!;
       ws.accept();

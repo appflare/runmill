@@ -13,6 +13,7 @@ import {
 } from "@runmill/engine";
 import { engineError, engineFetch, type AppConfig } from "../app";
 import { resolveEnvInfo, type EnvInfo } from "../env";
+import { sdkConfig } from "../config";
 import { queueNameOf, queueSettingsOf, resolveQueueSettings, sameRateLimit } from "../queue";
 import { ScheduleHandle } from "../schedule";
 import { TaskHandle } from "../task";
@@ -119,6 +120,10 @@ export function buildManifest(
       retry: retryBudget(handle.def.retry),
       hasSchema: handle.def.schema !== undefined,
     };
+    // The task's own, or the app's `createRunmill` default; absent leaves the
+    // engine's default to apply.
+    const dataRole = handle.def.dataRole ?? sdkConfig().auth?.dataRole;
+    if (dataRole !== undefined) task.dataRole = dataRole;
     if (handle instanceof ScheduleHandle) {
       const def = handle.scheduleDef;
       task.schedule = {

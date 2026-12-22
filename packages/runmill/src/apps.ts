@@ -317,6 +317,9 @@ export async function appTaskHandle(
     id: taskId,
     queue,
     retry: route.task.retry,
+    // The manifest's, else the environment's default: what a new run of the
+    // task is stamped with.
+    dataRole: route.task.dataRole ?? sdkConfig().auth?.dataRole,
     run: () => {
       throw new Error(`task "${taskId}" is served by app "${route!.app}" and runs there`);
     },

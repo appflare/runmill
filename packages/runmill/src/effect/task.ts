@@ -22,6 +22,7 @@ import {
 import { batch as coreBatch } from "../ambient";
 import { withRunmill, withTaskContext } from "../context";
 import type { EnvInfo } from "../env";
+import type { Role } from "@runmill/engine";
 import type { QueueInput } from "../queue";
 import type { PublicRun } from "../client/subscriptions";
 import { ScheduleHandle, type SchedulePayload } from "../schedule";
@@ -105,6 +106,11 @@ export interface TaskDef<Id extends string, P, A, E, R, PI = P, AI = A> {
    * `task`). Each period is at least 10 minutes.
    */
   readonly retention?: Retention | undefined;
+  /**
+   * The lowest role that sees this task's run data (see the core `task`).
+   * Defaults to `createRunmill({ auth: { dataRole } })`, else `"operator"`.
+   */
+  readonly dataRole?: Role | undefined;
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   /**
    * The body. It runs from the top on every pass; `Runmill.step` results
@@ -149,6 +155,8 @@ export interface ScheduleDef<Id extends string, A, E, R> {
   readonly retry?: RetryOptions<E> | undefined;
   /** How long the schedule's runs are kept, as on `task`. */
   readonly retention?: Retention | undefined;
+  /** Who sees the schedule's run data, as on `task`. */
+  readonly dataRole?: Role | undefined;
   /** Schedules recur in every environment unless this says otherwise. */
   readonly enabled?: ((env: EnvInfo) => boolean) | undefined;
   readonly success?: Schema<A> | undefined;
@@ -331,6 +339,7 @@ export function task<const Id extends string, P = void, A = unknown, E = unknown
     queue: def.queue,
     retry: bodyRetry(def.retry),
     retention: retentionMillis(def.id, def.retention),
+    dataRole: def.dataRole,
     enabled: def.enabled,
     schema: def.payload === undefined ? undefined : payloadStandardSchema(def.payload),
     run: unprovided(def.id),
@@ -351,6 +360,7 @@ export function schedule<const Id extends string, A = unknown, E = unknown, R = 
     queue: def.queue,
     retry: bodyRetry(def.retry),
     retention: retentionMillis(def.id, def.retention),
+    dataRole: def.dataRole,
     enabled: def.enabled,
     run: unprovided(def.id),
   });

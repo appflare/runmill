@@ -11,6 +11,7 @@
  * Nothing here depends on a runtime: it is used by the Durable Object, by the
  * Node.js and edge adapters, and by tests that run both halves in one isolate.
  */
+import type { Role } from "./redact";
 import type { LogLevel, MemoEntry, ReplayOutcome, RetryOptions, SpanEvent } from "./replay/types";
 import type { SerializedError } from "./serialize";
 import type { QueueConfig } from "./do/runmill";
@@ -38,6 +39,12 @@ export const HEADERS = {
    * through from a client.
    */
   until: "x-runmill-until",
+  /**
+   * On a run stream upgrade the handler forwards: `full` or `redacted`, what
+   * the socket may be sent (see `viewOf`). Set by the handler only; a missing
+   * or unknown value is `redacted`.
+   */
+  view: "x-runmill-view",
 } as const;
 
 /**
@@ -62,6 +69,11 @@ export interface AppTaskManifest {
   queueConfig?: QueueConfig;
   retry?: RetryOptions;
   hasSchema: boolean;
+  /**
+   * The lowest role that sees this task's run data. Absent from an older
+   * SDK's manifest, which gets the environment's default.
+   */
+  dataRole?: Role;
   schedule?: {
     cron?: string;
     everyMs?: number;
@@ -325,6 +337,15 @@ export async function verifySignature(
   const now = opts.now ?? Date.now();
   if (Math.abs(now - ts) > (opts.toleranceMs ?? SIGNATURE_TOLERANCE_MS)) return false;
   const expected = await hmac(secret, `${ts}.${body}`);
+  return fixedTimeEqual(expected, given);
+}
+
+/**
+ * Whether two strings are equal, in time that depends on their length only,
+ * so how long a comparison takes says nothing about how much of a secret a
+ * guess got right. For signatures and pass tickets.
+ */
+export function fixedTimeEqual(expected: string, given: string): boolean {
   if (expected.length !== given.length) return false;
   let diff = 0;
   for (let i = 0; i < expected.length; i++) {

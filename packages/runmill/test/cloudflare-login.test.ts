@@ -615,17 +615,40 @@ describe("review round 2", () => {
     expect(keys.map((k) => k.name)).toEqual(["RUNMILL_API_KEY"]);
   });
 
-  it("creates no key for a Cloudflare session after the bootstrap closed elsewhere, and still lets a live one create the first", async () => {
+  it("creates no key for a Cloudflare session after the bootstrap closed elsewhere, answering 403 as a login does", async () => {
     const kv = fakeKv();
     const stale = await signInWithCloudflare(kv);
     expect((await call("/api/tasks", vars(kv), { headers: bearer(stale) })).status).toBe(200);
     await hubStub().authCloseBootstrap({ env: "production", now, by: "{}" });
     now += 30_000;
-    expect((await call("/api/keys", vars(kv), { headers: bearer(stale), body: { name: "late" } })).status).toBe(401);
+    const late = await call("/api/keys", vars(kv), { headers: bearer(stale), body: { name: "late" } });
+    expect(late.status).toBe(403);
+    expect(await late.json()).toMatchObject({ cloudflareLogin: "closed" });
     now += 10 * 60_000;
     clearSessionCache();
     const keys = ((await (await call("/api/keys", vars(kv), { headers: bearer(ENV_KEY) })).json()) as { keys: unknown[] }).keys;
     expect(keys).toHaveLength(1);
+  });
+
+  it("lets a live Cloudflare session create the first key, which closes the bootstrap", async () => {
+    const kv = fakeKv();
+    const live = await signInWithCloudflare(kv);
+    const made = await call("/api/keys", vars(kv), { headers: bearer(live), body: { name: "first" } });
+    expect(made.status).toBe(201);
+    expect(((await made.json()) as { closedCloudflareLogin: boolean }).closedCloudflareLogin).toBe(true);
+  });
+
+  it("voids a sign-in link when the CLI session the same login created beside it ends", async () => {
+    const { key } = await createKey("pair");
+    const both = (await (
+      await call("/api/auth/login", vars(undefined), { headers: bearer(key), body: { want: ["link", "cli"] } })
+    ).json()) as LoginBody;
+    const link = both.link.split("#")[1];
+    // `runmill logout`: the CLI session ends itself.
+    const out = await call("/api/auth/logout", vars(undefined), { headers: bearer(both.cli.token), body: {} });
+    expect(out.status).toBe(200);
+    const exchanged = await call("/api/auth/login", vars(undefined), { headers: { Origin: ORIGIN }, body: { link } });
+    expect(exchanged.status).toBe(401);
   });
 
   it("voids a sign-in link when the CLI session that minted it is ended on its own", async () => {

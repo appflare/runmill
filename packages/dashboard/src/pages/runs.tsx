@@ -74,6 +74,7 @@ import {
   type RunStatus,
 } from "@/lib/api";
 import { rangeLabel, resolveCreated } from "@/lib/created";
+import { may, roleMeets, useRole } from "@/lib/role";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { usePoll } from "@/lib/use-poll";
 import { rowPatch } from "@/lib/runs-window";
@@ -371,6 +372,11 @@ export function RunsPage() {
   // Bulk selection is transient and per person, so it stays out of the URL.
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [bulk, setBulk] = useState<BulkIntent | undefined>(undefined);
+  // Cancel and replay of a selection are an operator's; over a filter, which
+  // nothing bounds, an admin's (the route checks the filter itself).
+  const role = useRole();
+  const canBulkSelection = may(role, "POST", "/api/bulk");
+  const canBulkFilter = role !== undefined && roleMeets(role, "admin");
 
   const tasksState = usePoll(() => api.tasks.list(), [], 60_000);
   const queuesState = usePoll(() => api.queues.list(), [], 60_000);
@@ -783,9 +789,9 @@ export function RunsPage() {
       {/* On a phone this is the last child of the page column, which parks it on
           the bottom edge over the home indicator, where a thumb already is. On a
           wide screen it goes back to sitting under the filters it describes. */}
-      {(selectedIds.length > 0 || plan.active) && (
+      {((selectedIds.length > 0 && canBulkSelection) || (plan.active && canBulkFilter)) && (
         <div className="safe-bottom order-last flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-secondary px-3 py-1.5 [--safe-pad:0.375rem] md:order-none md:border-b md:border-t-0 md:px-6">
-          {selectedIds.length > 0 && (
+          {selectedIds.length > 0 && canBulkSelection && (
             <>
               <span className="text-xs font-medium tabular-nums">
                 {selectedIds.length} selected
@@ -818,7 +824,7 @@ export function RunsPage() {
             </>
           )}
 
-          {plan.active && (
+          {plan.active && canBulkFilter && (
             <div className="ml-auto flex items-center gap-2">
               <span className="text-[11px] text-muted-foreground">
                 Or apply to every run matching this filter
