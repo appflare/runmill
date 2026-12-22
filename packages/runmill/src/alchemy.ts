@@ -149,7 +149,29 @@ export interface RunmillEnv extends RunmillVariables {
  * engine's `env()` returns, for a Worker that reads its props before any
  * engine exists (one that builds its engine in its construction effect).
  */
-export const variables = (options: EnvOptions = {}) =>
+export const variables = (options: EnvOptions = {}) => variablesAt(undefined, options);
+
+/**
+ * What the deploy prints for a generated key: how to sign in, at `mount`
+ * when the engine knows it. The Worker's URL is not known while its props
+ * are planned, so the command says where to find it. Whether the bootstrap
+ * is still open is the hub's to know, not the deploy's.
+ */
+const signInHint = (mount: string | undefined) => {
+  const url = `https://<the Worker's host>${mount ?? "/admin/runmill"}`;
+  return [
+    "Runmill: this deploy generates the API key, so sign in with your Cloudflare login:",
+    `  npx runmill login --url ${url}`,
+    ...(mount === undefined ? ["  (or the basePath your handler mounts Runmill at)"] : []),
+    "The Worker's URL isn't known until it deploys. Once it is, this returns the exact command:",
+    `  GET ${url}/api/auth/methods`,
+    "Cloudflare sign-in is open, to any token in the account that can write Workers KV, until the first",
+    "admin key is created. Create one right after you sign in:",
+    "  npx runmill keys create <name>",
+  ].join("\n");
+};
+
+const variablesAt = (mount: string | undefined, options: EnvOptions = {}) =>
   Effect.gen(function* () {
     // Local when Alchemy will run the Worker locally: `alchemy dev`, and no
     // `remote()` around the stack or the scope this is called in. Not the
@@ -172,12 +194,10 @@ export const variables = (options: EnvOptions = {}) =>
       const production = environment === undefined || environment === "production";
       if (generated && production && options.login !== false) {
         vars.RUNMILL_LOGIN_KV = yield* Cloudflare.KV.Namespace("RunmillLoginKv");
-        yield* Effect.logInfo(
-          "Runmill: the API key is generated, so sign in to the dashboard with your Cloudflare login: " +
-            "npx runmill login --url <the Worker's URL>/admin/runmill. Cloudflare sign-in stays open, to any " +
-            "token in the account that can write Workers KV, until the first admin key is created: run " +
-            "npx runmill keys create <name> right after, which closes it for good."
-        );
+        // Props are built again in the Worker, by every isolate; the hint is
+        // for whoever plans or deploys. Alchemy's bundler folds the flag to
+        // `true` in the Worker.
+        if (!globalThis.__ALCHEMY_RUNTIME__) yield* Effect.logInfo(signInHint(mount));
       }
     } else {
       // A keyless Worker answers localhost only: if it runs live after all
@@ -486,7 +506,7 @@ export function engine(config: EngineConfig): RunmillEngine {
 
   return {
     durableObject,
-    env: variables,
+    env: (options) => variablesAt(mountPath, options),
     bindings,
     mount: (app) => Effect.provide(Effect.andThen(armSchedules, mountHandler(handler)(app)), bindings),
   };

@@ -17,6 +17,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import * as RunmillAlchemy from "../src/alchemy";
 import { rpcMethods, shapeOf } from "../src/alchemy-bridge";
@@ -26,7 +27,14 @@ import { rpcMethods, shapeOf } from "../src/alchemy-bridge";
  * (`AlchemyContext.dev`); `ALCHEMY_DEV` is the variable, which a shell or an
  * env file can set on a deploy too.
  */
-async function plan<A>(program: Effect.Effect<A, any, any>, opts: { dev: boolean; ALCHEMY_DEV?: string }) {
+async function plan<A>(
+  program: Effect.Effect<A, any, any>,
+  opts: { dev: boolean; ALCHEMY_DEV?: string; logs?: string[] }
+) {
+  const logs = opts.logs;
+  const capture = Logger.make(({ message }) => {
+    logs?.push((Array.isArray(message) ? message : [message]).map(String).join(" "));
+  });
   const stack = make({ name: "Test", providers: Alchemy.RandomProvider(), state: Alchemy.inMemoryState() } as any)(
     program
   );
@@ -37,7 +45,8 @@ async function plan<A>(program: Effect.Effect<A, any, any>, opts: { dev: boolean
       Effect.provide(
         ConfigProvider.layer(ConfigProvider.fromUnknown({ ALCHEMY_DEV: opts.ALCHEMY_DEV ?? String(opts.dev) }))
       ),
-      Effect.scoped
+      Effect.scoped,
+      Effect.provide(Logger.layer([capture]))
     ) as Effect.Effect<any>
   );
   return { env: compiled.output as Record<string, unknown>, resources: Object.keys(compiled.resources ?? {}) };
@@ -235,5 +244,58 @@ describe("variables()", () => {
   it("gives the variables env() gives, without the RUNMILL binding and without an engine", async () => {
     const { env } = await plan(RunmillAlchemy.variables(), { dev: false });
     expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL_API_KEY", "RUNMILL_LOGIN_KV"]);
+  });
+});
+
+describe("the sign-in hint", () => {
+  const hints = (logs: string[]) => logs.filter((line) => line.includes("runmill login"));
+
+  it("is logged when a deploy generates the key, conditionally, with the default mount", async () => {
+    const logs: string[] = [];
+    await plan(RunmillAlchemy.env(), { dev: false, logs });
+    const [hint, ...rest] = hints(logs);
+    expect(rest).toEqual([]);
+    const lines = hint!.split("\n");
+    expect(lines).toContain("  npx runmill login --url https://<the Worker's host>/admin/runmill");
+    expect(lines).toContain("  GET https://<the Worker's host>/admin/runmill/api/auth/methods");
+    expect(lines).toContain("  npx runmill keys create <name>");
+    expect(hint).toContain("isn't known until it deploys");
+    expect(hint).toContain("open, to any token in the account that can write Workers KV, until the first");
+  });
+
+  it("names the engine's own basePath", async () => {
+    const logs: string[] = [];
+    await plan(RunmillAlchemy.engine({ tasks: [], basePath: "/api/runmill/" }).env(), { dev: false, logs });
+    const [hint] = hints(logs);
+    const lines = hint!.split("\n");
+    expect(lines).toContain("  npx runmill login --url https://<the Worker's host>/api/runmill");
+    expect(lines).toContain("  GET https://<the Worker's host>/api/runmill/api/auth/methods");
+    expect(hint).not.toContain("/admin/runmill");
+    expect(hint).not.toContain("basePath your handler");
+  });
+
+  it("is not logged with a key given, with login: false, or under alchemy dev", async () => {
+    for (const [options, dev] of [
+      [{ apiKey: Redacted.make("mine") }, false],
+      [{ login: false }, false],
+      [{}, true],
+    ] as const) {
+      const logs: string[] = [];
+      await plan(RunmillAlchemy.env(options), { dev, logs });
+      expect(hints(logs)).toEqual([]);
+    }
+  });
+
+  it("is not logged when the deployed Worker builds its props", async () => {
+    const flag = globalThis as { __ALCHEMY_RUNTIME__?: boolean };
+    flag.__ALCHEMY_RUNTIME__ = true;
+    try {
+      const logs: string[] = [];
+      const { env } = await plan(RunmillAlchemy.engine({ tasks: [] }).env(), { dev: false, logs });
+      expect(Object.keys(env)).toContain("RUNMILL_LOGIN_KV");
+      expect(hints(logs)).toEqual([]);
+    } finally {
+      delete flag.__ALCHEMY_RUNTIME__;
+    }
   });
 });
