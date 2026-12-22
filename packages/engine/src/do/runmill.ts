@@ -9990,6 +9990,11 @@ export function defineRunmill<Env = unknown>(
      * nothing is written: `revoked` for a key, `closed` for the bootstrap,
      * `ended` for the parent.
      *
+     * `close`, when given, closes the Cloudflare-login bootstrap in the same
+     * write, as the first admin an identity provider (`jwt` or Cloudflare
+     * Access) signs in does, and deletes every Cloudflare session with it.
+     * `hashes` lists what that deleted, so the caller's cache can forget them.
+     *
      * A retry of a call that already committed changes nothing: a row whose
      * hash exists keeps its id, which is returned again. Each hash is of a
      * secret the handler just generated, so a hash that exists is this call's.
@@ -10000,11 +10005,12 @@ export function defineRunmill<Env = unknown>(
       rows: AuthRowInput[];
       end?: string;
       parent?: string;
-    }): Promise<{ ids: string[] } | { refused: "revoked" | "closed" | "ended" }> {
+      close?: { by: string; reason: "jwt" | "access" };
+    }): Promise<{ ids: string[]; hashes?: string[] } | { refused: "revoked" | "closed" | "ended" }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authCreate");
-      const result = this.#tx((): { ids: string[] } | { refused: "revoked" | "closed" | "ended" } => {
+      const result = this.#tx((): { ids: string[]; hashes?: string[] } | { refused: "revoked" | "closed" | "ended" } => {
         const done = args.rows.map((row) => this.#authRow(row.hash)?.id);
         if (args.rows.length > 0 && done.every((id) => id !== undefined)) return { ids: done as string[] };
         // The group first, so a closed bootstrap answers as closed, though
@@ -10016,9 +10022,13 @@ export function defineRunmill<Env = unknown>(
         }
         if (args.parent !== undefined && !this.#liveSession(args.parent, args.now, "cli")) return { refused: "ended" };
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
+        const closed =
+          args.close === undefined
+            ? undefined
+            : this.#closeBootstrap(args.now, args.close.by, args.close.reason === "access" ? "access" : "jwt");
         const ids = args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
         this.#tieLinks(args.rows, args.parent);
-        return { ids };
+        return closed === undefined ? { ids } : { ids, hashes: closed.hashes };
       });
       if ("ids" in result) await this.#armAuthPrune();
       return result;
@@ -10206,13 +10216,17 @@ export function defineRunmill<Env = unknown>(
       env: string;
       now: number;
       by: string;
-      /** `authorize` when the first admin the host app's `authorize` signed in closes it; by hand otherwise. */
-      reason?: "closed" | "authorize";
+      /**
+       * `authorize` or `jwt` when the first admin the host app's `authorize`,
+       * or a `jwt` issuer, signed in closes it; by hand otherwise.
+       */
+      reason?: "closed" | "authorize" | "jwt";
     }): Promise<{ closed: boolean; hashes: string[] }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authCloseBootstrap");
-      return this.#tx(() => this.#closeBootstrap(args.now, args.by, args.reason === "authorize" ? "authorize" : "closed"));
+      const reason: AuthClosureReason = args.reason === "authorize" || args.reason === "jwt" ? args.reason : "closed";
+      return this.#tx(() => this.#closeBootstrap(args.now, args.by, reason));
     }
 
     /**
