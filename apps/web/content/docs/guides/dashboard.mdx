@@ -499,6 +499,13 @@ sign-in screen. It offers two ways in:
 - **Paste an API key**: the env key or an admin key. It is exchanged for a
   session and not kept.
 
+With [Cloudflare Access](/docs/guides/cloudflare-access) configured, it also
+shows **Sign in with Cloudflare Access**, a page load of the mount's login
+path that comes back to the same page signed in. With
+[an identity provider's tokens](/docs/guides/jwt) or
+[`authorize`](/docs/guides/authorize), the host app's `loginUrl`, when set,
+is the way in.
+
 ### A fresh deploy whose key nobody can read
 
 A [`runmill/alchemy`](/docs/guides/alchemy#deploy) deploy generates the
@@ -563,7 +570,11 @@ session on the server, and only then shows the sign-in screen; a page that
 was using a key from memory asks the server too, in case the browser holds a
 session cookie as well. **Sign out everywhere** ends every session that began
 the same way: for the env key or a Cloudflare login, every browser and CLI
-session anyone opened that way; for a named key, every session of that key.
+session anyone opened that way; for a named key, every session of that key;
+for an Access identity, every session of that identity. A session Cloudflare
+Access began then goes to `/cdn-cgi/access/logout`, which ends the Access
+session too. A page signed in by a `jwt` token or `authorize` has no Runmill
+session: **Sign out** goes to `logoutUrl`.
 **Settings** lists the environment's sessions (who, how, when they
 were created and last seen, the client) and ends any of them. Ending a session
 reaches every isolate of the Worker within a minute.
