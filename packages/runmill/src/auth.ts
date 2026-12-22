@@ -36,15 +36,15 @@ export { roleMeets, type Role };
 export interface Principal {
   /**
    * Stable, and namespaced by what produced it: `"env-key"`, `"key:<id>"`,
-   * `"cloudflare"`, `"access:<sub>"`, `"authorize:<id>"`, `"jwt:<iss>#<sub>"`
-   * or `"open"`.
+   * `"cloudflare"`, `"access:<sub>"`, `"authorize:<id>"`, `"jwt:<iss>#<sub>"`,
+   * `"internal:<caller>"` or `"open"`.
    */
   id: string;
   /** What a person would be shown for this principal: a key's name, an email, or the name a Cloudflare login declared. */
   name?: string;
   role: Role;
   /** What authenticated this request. */
-  source: "env-key" | "key" | "open" | "session" | "cli-session" | "authorize" | "jwt";
+  source: "internal" | "env-key" | "key" | "open" | "session" | "cli-session" | "authorize" | "jwt";
   /** For a session or a CLI session: how it began. */
   login?: LoginKind;
   /**

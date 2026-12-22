@@ -3,5 +3,5 @@
   "compilerOptions": {
     "types": ["@cloudflare/workers-types", "@cloudflare/vitest-pool-workers"]
   },
-  "include": ["src", "test", "chaos", "vitest.config.ts", "vitest.chaos.config.ts"]
+  "include": ["src", "test", "test-internal", "chaos", "vitest.config.ts", "vitest.chaos.config.ts", "vitest.internal.config.ts"]
 }

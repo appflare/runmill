@@ -216,7 +216,7 @@ export interface HandlerOptions {
    * stamps. Nor is `envKey`, since the engine signs passes too. Passing
    * either throws.
    */
-  auth?: Omit<AuthOptions, "dataRole" | "envKey">;
+  auth?: Omit<AuthOptions, "dataRole" | "envKey" | "internal">;
 }
 
 /**
@@ -573,6 +573,41 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         "with createRunmill({ auth: { envKey } })"
     );
   }
+  if (opts.auth !== undefined && "internal" in opts.auth) {
+    throw new EngineError(
+      "createRunmillHandler({ auth: { internal } }) is not supported: calls through RunmillInternal reach no handler, " +
+        "so set it with createRunmill({ auth: { internal: { role } } })"
+    );
+  }
+  return serveRunmill(opts);
+}
+
+/**
+ * The handler for calls through `RunmillInternal` (`runmill/worker`): the
+ * same routes, at the mount path `createRunmillHandler` registered, with
+ * `principal` as the caller. Not exported from the package: what makes a
+ * call internal is which entrypoint ran, never anything in the request.
+ */
+export function createInternalHandler(
+  basePath: string
+): (req: Request, env: unknown, ctx: RunmillRequestContext | undefined, principal: Principal) => Promise<Response | undefined> {
+  const serve = buildHandler({ basePath, dashboard: false });
+  return (req, env, ctx, principal) => serve(req, env, ctx, principal);
+}
+
+function serveRunmill(opts: HandlerOptions) {
+  const serve = buildHandler(opts);
+  return (req: Request, env: unknown, ctx?: RunmillRequestContext): Promise<Response | undefined> =>
+    serve(req, env, ctx, undefined);
+}
+
+/**
+ * The routes, for a public mount (`internal` undefined: the request's
+ * credentials decide who it is) or for `RunmillInternal` (`internal` is the
+ * caller the entrypoint resolved, and the request's credentials are not
+ * read).
+ */
+function buildHandler(opts: HandlerOptions) {
   // A jwt configuration that breaks a rule is refused now, with a message
   // that names it, rather than on the first request.
   compileJwt(opts.auth?.jwt);
@@ -591,7 +626,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     env: unknown,
     setCookies: string[],
     reqCtx: RunmillRequestContext | undefined,
-    audit: AuditTrail
+    audit: AuditTrail,
+    internal: Principal | undefined
   ): Promise<Response | undefined> => {
     const url = new URL(req.url);
     if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
@@ -632,7 +668,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       configuredKey === undefined && !keyOff && loginKv === undefined && authorizeFn === undefined && !accessOn && !jwtOn
         ? keylessAccess(vars, envInfo, url)
         : "locked";
-    const openMode = keyless === "open";
+    // A call through RunmillInternal has its principal already: open mode,
+    // the production lock and the loopback rule are about HTTP callers.
+    const openMode = internal === undefined && keyless === "open";
     const jwtSecret = signingSecret(vars);
 
     const rest = url.pathname.slice(basePath.length);
@@ -658,6 +696,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // signing key exists, scoped JWT routes still work and admin routes return
     // 401 below.
     if (
+      internal === undefined &&
       configuredKey === undefined &&
       loginKv === undefined &&
       authorizeFn === undefined &&
@@ -686,7 +725,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       );
     }
 
-    if (keyless === "loopback-only" && jwtSecret === undefined && rest.startsWith("/api")) {
+    if (internal === undefined && keyless === "loopback-only" && jwtSecret === undefined && rest.startsWith("/api")) {
       return json(
         {
           error:
@@ -746,8 +785,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const publicMountUrl = wantsCookie ? mountPublicUrl(vars, url, basePath) : undefined;
     const cookie = publicMountUrl !== undefined ? await sessionCookie(url, publicMountUrl) : undefined;
     const cookieHeld = cookie === undefined ? [] : cookieValues(req, cookie.name);
+    // Internal first (design §3.3): decided by the entrypoint that ran, so
+    // nothing the request carries is read for it.
     const auth: Authentication | undefined =
-      needsAuth || notices
+      internal !== undefined
+        ? { principal: internal }
+        : needsAuth || notices
         ? await authenticate({
             req,
             url,
@@ -2688,11 +2731,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     req: Request,
     env: unknown,
     setCookies: string[],
-    reqCtx: RunmillRequestContext | undefined
+    reqCtx: RunmillRequestContext | undefined,
+    internal: Principal | undefined
   ): Promise<Response | undefined> => {
     const audit = new AuditTrail();
     try {
-      const res = await route(req, env, setCookies, reqCtx, audit);
+      const res = await route(req, env, setCookies, reqCtx, audit, internal);
       // The action happened: what it noted is written now, and awaited, so
       // an isolate that ends early loses no entry (never `waitUntil`). A
       // write that fails goes to the Worker's log and the answer stands.
@@ -2719,9 +2763,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
   };
 
-  return async (req: Request, env: unknown, ctx?: RunmillRequestContext): Promise<Response | undefined> => {
+  return async (
+    req: Request,
+    env: unknown,
+    ctx: RunmillRequestContext | undefined,
+    internal: Principal | undefined
+  ): Promise<Response | undefined> => {
     const setCookies: string[] = [];
-    const res = await answer(req, env, setCookies, ctx);
+    const res = await answer(req, env, setCookies, ctx, internal);
     return res && withSecurityHeaders(res, setCookies);
   };
 }

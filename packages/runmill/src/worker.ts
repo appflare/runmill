@@ -11,4 +11,5 @@ export { createRunmill, type RunmillClass, type RunmillConfig } from "./runmill"
 export { createRunmillHandler, type HandlerOptions } from "./handler";
 export type { AuthOptions } from "./sessions";
 export { JwtConfigError, type AccessConfig, type JwsAlgorithm, type JwtConfig, type JwtSource } from "./jwt";
+export { RunmillInternal, type RunmillInternalProps } from "./internal";
 export { registerApp, listApps, removeApp, refreshApp, listRunners } from "./apps";

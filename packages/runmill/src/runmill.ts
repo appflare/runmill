@@ -72,7 +72,8 @@ export interface RunmillConfig {
   /**
    * Sign-in settings for every mount: how long sessions last, and origins
    * besides the mount's own whose pages may send cookie-authenticated writes.
-   * A handler's own `auth` wins field by field.
+   * A handler's own `auth` wins field by field. `auth.internal` is read from
+   * here only: calls through `RunmillInternal` reach no handler.
    */
   auth?: AuthOptions;
   /** Time before Runmill resumes a run with a stale execution lease. Defaults to 60 seconds. */
@@ -170,6 +171,17 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
   validateAlertRules(config.alerts?.rules ?? []);
   validateIndexConfig(config.index);
   const scheduleMinIntervalMs = resolveScheduleMinInterval(config.schedules?.minInterval);
+  const internal = config.auth?.internal;
+  if (
+    internal !== undefined &&
+    internal !== false &&
+    (typeof internal !== "object" || internal === null || !isRole((internal as { role?: unknown }).role))
+  ) {
+    throw new EngineError(
+      `auth.internal must be { role: "viewer" | "operator" | "admin" } or false (got ${JSON.stringify(internal)}); ` +
+        "there is no default role"
+    );
+  }
   registerTasks(config.tasks);
   registerSchedules(config.tasks.filter((t): t is ScheduleHandle<any> => t instanceof ScheduleHandle));
 
