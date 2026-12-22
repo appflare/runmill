@@ -650,6 +650,17 @@ export async function signOut(opts: { everywhere?: boolean } = {}): Promise<{ ok
   } catch {
     return { ok: false, error: "Could not reach the server to sign out. This page is still signed in." };
   }
+  // A session Cloudflare Access began: end the Access session too, on this
+  // host, so the next visit asks the identity provider again. The path is
+  // fixed here rather than taken from the answer.
+  if (res.ok) {
+    const body = (await res.clone().json().catch(() => ({}))) as { accessLogout?: unknown };
+    if (typeof body.accessLogout === "string") {
+      signedOut();
+      window.location.assign("/cdn-cgi/access/logout");
+      return { ok: true };
+    }
+  }
   // Runmill's own 401: the session had ended already.
   if (res.ok || (await runmillUnauthorized(res))) return signedOut();
   const body = (await res.json().catch(() => ({}))) as { error?: string };
@@ -715,6 +726,12 @@ export interface AuthMethods {
   loginUrl?: string;
   /** Where **Sign out** sends someone, to end the host app's session. */
   logoutUrl?: string;
+  /**
+   * Cloudflare Access, when this mount signs people in with it: the login
+   * path to navigate to, and the team's logout. `error` says what is wrong
+   * with its configuration.
+   */
+  access?: { login: string; cli: string; logout: string; team?: string; error?: string };
 }
 
 /** Who this page is signed in as, from `GET /api/auth/me`. */

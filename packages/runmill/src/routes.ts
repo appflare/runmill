@@ -18,7 +18,8 @@ const RANK: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 };
  * - `ticket`: a pass ticket, which the run object checks. The handler does
  *   not authenticate these requests.
  * - `login`: the route checks the credential it is given itself
- *   (`POST /api/auth/login`), so it is not authenticated beforehand.
+ *   (`POST /api/auth/login`, and Cloudflare Access's login paths), so it is
+ *   not authenticated beforehand.
  * - `any`: any principal or grant.
  * - a role, the lowest a principal needs, and optionally the grant scope that
  *   passes instead, built from the route's match and the request's URL.
@@ -240,6 +241,12 @@ export const ROUTES = [
   { id: "POST /api/keys", methods: ["POST"], path: "/api/keys", need: { role: "admin" } },
   { id: "PATCH /api/keys/:id", methods: ["PATCH"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
   { id: "DELETE /api/keys/:id", methods: ["DELETE"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
+  // Cloudflare Access's login paths, which an Access application covers:
+  // each checks the assertion Access attaches itself, so neither is
+  // authenticated beforehand. The page load signs a browser in; the CLI
+  // route refuses anything a browser sends.
+  { id: "GET {mount}/auth/access", methods: ["GET"], path: "/auth/access", need: { login: true } },
+  { id: "POST {mount}/auth/access/cli", methods: ["POST"], path: "/auth/access/cli", need: { login: true } },
   // The page a sign-in link opens: the dashboard reads the link from the
   // fragment, which never reaches the server.
   { id: "GET {mount}/login", methods: ["GET"], path: "/login", need: { public: true } },

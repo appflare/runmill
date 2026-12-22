@@ -33,10 +33,31 @@ Worker's `env`.
 | `apiKey` | `RUNMILL_API_KEY`, a `Redacted` or an Alchemy `Output` of one. By default a key Alchemy generates once and keeps in the stack's state, bound on a deploy only. An empty key is refused |
 | `signingKey` | `RUNMILL_SIGNING_KEY`, for public tokens and callback signatures. `true` generates one and keeps it in state. Without it they are signed with the API key |
 | `bucket` | an R2 bucket bound as `RUNMILL_BUCKET`. Pass `payloads: { spillTo: "RUNMILL_BUCKET" }` to `createRunmill` or `engine` to use it |
+| `login` | whether a deploy that generates the key binds a `RUNMILL_LOGIN_KV` namespace for Cloudflare sign-in. Default `true` |
+| `access` | [`AccessOptions`](#accessoptions): on a deploy, a Cloudflare Access application for the login path, and `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and `RUNMILL_ACCESS_ROLES`. Nothing under `alchemy dev` |
 
 When no key is bound, the entries also set `RUNMILL_OPEN=loopback`, so the
 keyless API answers only requests to `localhost`. See
 [Local and deployed](/docs/guides/alchemy#local-and-deployed).
+
+### AccessOptions
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `teamDomain` | required | The Zero Trust team, `"acme"` or `"acme.cloudflareaccess.com"` |
+| `hostnames` | required | Every host people sign in at: custom domains, and the `workers.dev` host (`<script>.<subdomain>.workers.dev`). The Worker's hostnames are its outputs, so they are named here |
+| `admins`, `operators`, `viewers` | none | Emails, or `"*@domain"`, per role. Someone must be listed |
+| `sessionDuration` | `"24h"` | How long an Access session lasts, which also caps Runmill's |
+| `basePath` | the engine's, else `/admin/runmill` | Where the handler mounts Runmill |
+
+It creates `Cloudflare.Access.Application` `RunmillAccess`: type
+`self_hosted`, one public destination per hostname at
+`{host}{basePath}/auth/access`, and an allow policy that includes everyone
+listed. `RUNMILL_ACCESS_AUD` is the application's `aud` output. The deploy
+token must be allowed to edit Access applications, and the account needs a
+Zero Trust organization. A team, hostname or role entry it can't use fails
+the plan before anything is created. See
+[Sign in with Cloudflare Access](/docs/guides/cloudflare-access).
 
 ## variables
 

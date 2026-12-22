@@ -4,6 +4,8 @@
     "dashboard",
     "roles",
     "authorize",
+    "cloudflare-access",
+    "jwt",
     "apps",
     "effect",
     "realtime",

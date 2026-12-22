@@ -239,8 +239,59 @@ setup that registered before (breaking). What changes:
   signs the profile in again. Profiles `cf` encrypts with the system keyring,
   which it does by default on macOS, can't be read, and the CLI says so.
 
+### Cloudflare Access and identity providers
+
+- **Sign in with Cloudflare Access** (#53). An Access self-hosted application
+  covers only `{mount}/auth/access`, and a verified `Cf-Access-Jwt-Assertion`
+  there becomes a Runmill session: RS256, the team's issuer, a configured
+  audience tag, the team's published keys. Roles come from emails (an email
+  or `*@domain` per role, compared in lower case, the highest match winning),
+  rechecked every minute. The session ends at the earlier of 24 hours and the
+  assertion's `exp`. Only a top-level navigation signs in, and `return`
+  redirects only to a path under the mount. Configure it with
+  `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and
+  `RUNMILL_ACCESS_ROLES`, or `auth.cloudflareAccess`; a half-done
+  configuration fails only Access. See the new Sign in with Cloudflare Access
+  guide.
+- **`POST {mount}/auth/access/cli`** returns a CLI session for the Access
+  identity, ending at the assertion's `exp`, and refuses with `403` anything
+  a browser sends (`Origin`, `Referer`, `Sec-Fetch-*`, the `CF_Authorization`
+  cookie). `runmill login --access` uses it through `cloudflared`, and
+  `runmill login` picks it by itself when the mount offers Access and there
+  is no key and no open Cloudflare sign-in.
+- **`runmill access setup --url <mount> --admins …`** creates the Access
+  application with your Cloudflare credential and prints the three
+  variables, for Wrangler and for `runmill/cf`, whose `runmill()` takes a
+  matching `access` option.
+- **`auth.jwt`** signs people in with a token from an identity provider or
+  an identity-aware proxy, verified on every request with `jose` (a new
+  dependency of the SDK, `jose@6.2.19`) and the issuer's key set: asymmetric
+  algorithms only, keys only from an `https:` `jwksUrl`, `exp` required, and
+  `iss`, `aud`, `nbf` and `iat` checked within a 60-second tolerance. Claims
+  map to roles through `roleClaim` and `roles`, `role(claims)` or
+  `defaultRole`. A token from a cookie or a proxy header, or from
+  `Authorization` marked `from.ambient`, gets the cross-site checks and
+  mints no public tokens. A configuration that breaks a rule throws
+  `JwtConfigError` when it loads. When an issuer's keys can't be fetched the
+  answer is `503`. See the new Sign in with an identity provider guide.
+- **The first admin through Access or `jwt` closes Cloudflare sign-in** for
+  good, as an admin key does; the closure records `access` or `jwt` as why.
+- **Sign out of both**: ending a session Access began answers
+  `accessLogout`, and the dashboard then goes to `/cdn-cgi/access/logout`.
+  The sign-in screen shows **Sign in with Cloudflare Access**.
+- **A valid token or Access identity with no role gets `403`** naming who
+  signed in (`"why": "no-role"`), not `401`.
+- **`GET /api/auth/methods`** lists `"jwt"` and `"access"`, with Access's
+  login, CLI and logout URLs. The production lock's message names
+  `runmill access setup`.
+
 ### Alchemy
 
+- **`env({ access })`** creates a Cloudflare Access application for the
+  mount's login path on each of `hostnames`, with an allow policy for
+  everyone given a role, and binds the three `RUNMILL_ACCESS_*` variables,
+  the audience from the application's output (#53). It creates nothing
+  under `alchemy dev`.
 - **The Cloudflare sign-in hint is printed only by the plan or the deploy.**
   Since alpha.4, `env()` and `variables()` also logged it from the deployed
   Worker, each time an isolate built its props, which on a quiet app was most

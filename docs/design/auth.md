@@ -814,13 +814,12 @@ refuses, with 403, a request that carries any of:
 Browsers send `Origin` on every `POST` [20], and modern browsers send the
 `Sec-Fetch-*` headers on every request [18]; a script can't remove either.
 The cookie check backs them up, though Access doesn't promise to pass the
-cookie on [1]. The route also requires the
-`cf-access-token` header, which is how a command-line client presents the
-token from `cloudflared access token -app=<mount>/auth/access` [29]. The CLI
-session it returns expires with the assertion, at its `exp`, however long CLI
-sessions otherwise last (§7.4). P4 confirms that Access passes
-`cf-access-token` through to the Worker; if it doesn't, the refusals above
-stand alone (§15.3).
+cookie on [1]. The CLI presents the token from
+`cloudflared access token -app=<mount>/auth/access` as the `cf-access-token`
+header [29], which is how Access reads a command-line client's token; the
+route doesn't require that header (§15.3). The CLI session it returns
+expires with the assertion, at its `exp`, however long CLI sessions
+otherwise last (§7.4).
 
 **Roles.** `roles: { admin: [...], operator: [...], viewer: [...] }`, each
 entry an email or `*@domain`, compared in lower case on both sides, since
@@ -2035,11 +2034,14 @@ env: { ...(yield* RunmillAlchemy.env({
 - Binds `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` (the application's
   audience output) and `RUNMILL_ACCESS_ROLES`. The first admin who signs in
   through it closes the Cloudflare-login bootstrap (§4.6).
-- **Hostnames.** The Worker's `workers.dev` hostname and custom domains are
-  outputs of the Worker, whose `env` this is, so taking them from there would
-  be a cycle. P4 derives the `workers.dev` hostname from the Worker's script
-  name and the account's subdomain, and takes custom domains from an explicit
-  `hostnames` option.
+- **Hostnames and team.** The Worker's `workers.dev` hostname and custom
+  domains are outputs of the Worker, whose `env` this is, so taking them from
+  there would be a cycle. P4 takes every hostname, the `workers.dev` one
+  included, from an explicit `hostnames` option, and the team from
+  `teamDomain`: deriving the `workers.dev` host needs the account's subdomain,
+  which Alchemy exposes only as a resource that claims or renames it, and
+  `env()` doesn't know the Worker's script name; there is no lookup of the
+  Zero Trust organization either. (As implemented in P4.)
 - **Account members.** Cloudflare's Worker-level Access can admit "Cloudflare
   account membership" [4]. If the Access policy API exposes that rule to
   self-hosted applications, `admins: "account-members"` becomes the shortest
@@ -2632,7 +2634,7 @@ now stands.
 | --- | --- | --- | --- |
 | 1 | `runmill login` could be relayed | The CLI finds the Worker and its namespace through the Cloudflare API; the entry names the mount, and its hash is spent once | 4.6 |
 | 2 | Any KV-write token became production admin | Bootstrap-only, only with a generated key, closed for good by the first admin key; a dedicated namespace; shorter sessions | 4.6, 9.1 |
-| 3 | The Access CLI route turned an ambient cookie into a bearer | Refuses browser requests; needs `cf-access-token`; ends at the assertion's `exp` | 4.3 |
+| 3 | The Access CLI route turned an ambient cookie into a bearer | Refuses browser requests; ends at the assertion's `exp` (P4 dropped the `cf-access-token` requirement, §15.3) | 4.3 |
 | 4 | `dataRole` could be bypassed through tokens and the schedule routes | Mints need the effective `dataRole`; every response, writes included, projected and tested | 5.2, 5.3, 6 |
 | 5 | An `Authorization` header fell through to cookies or Access | A `Bearer` decides alone; `authorize` takes one only `via: "header"`; 503 without keys | 3.3 |
 | 6 | Cookie tossing and session fixation | `__Host-` with `Path=/`; two values refused without a lookup | 7.3 |
@@ -2692,9 +2694,12 @@ maintainer's direction to do it right. Each item, and its resolution:
 ### 15.3 Open items
 
 - **Access and `cf-access-token`.** Cloudflare documents the header as how a
-  CLI presents its token [29], not whether Access forwards it to the origin.
-  P4 checks; if Access strips it, the CLI route relies on its refusals of
-  browser requests alone.
+  CLI presents its token [29], and documents forwarding
+  `Cf-Access-Jwt-Assertion` to the origin [1], not this header. Requiring it
+  would add nothing (any client can set a header) and would break CLI sign-in
+  if Access strips it, so the route doesn't (decided in P4's review). The CLI
+  still sends it, and the route relies on its refusals of browser requests
+  and on the assertion Access attached.
 - **The bindings API.** The script settings endpoint that lists bindings is
   marked deprecated [30]. P1c uses whichever current endpoint returns the
   active deployment's versions with their bindings.

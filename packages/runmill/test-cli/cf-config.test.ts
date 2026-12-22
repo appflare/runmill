@@ -38,6 +38,18 @@ describe("runmill/cf", () => {
     expect(Object.keys(runmill({ environment: undefined }).env)).not.toContain("RUNMILL_ENV");
   });
 
+  it("declares the three Access variables as text with access, as runmill access setup prints them", () => {
+    const aud = "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2";
+    const jobs = runmill({ access: { teamDomain: "acme", aud, roles: { admin: ["owner@example.com"] } } });
+    expect(jobs.env).toMatchObject({
+      RUNMILL_ACCESS_TEAM_DOMAIN: { type: "text", value: "acme" },
+      RUNMILL_ACCESS_AUD: { type: "text", value: aud },
+      RUNMILL_ACCESS_ROLES: { type: "text", value: '{"admin":["owner@example.com"]}' },
+    });
+    expect(runmill().env).not.toHaveProperty("RUNMILL_ACCESS_AUD");
+    expect(() => runmill({ access: { teamDomain: "acme", aud: "", roles: {} } })).toThrow("aud");
+  });
+
   it("loads in plain Node.js", () => {
     const source = join(import.meta.dir, "../src/cf.ts");
     const out = execFileSync(

@@ -1,0 +1,117 @@
+---
+title: Sign in with an identity provider
+description: Accept tokens from Auth0, Clerk, WorkOS, Google, Okta or an identity-aware proxy, verified with the issuer's published keys and mapped to roles.
+---
+
+`auth.jwt` lets a token that something else obtained sign people in: an
+identity provider your app already uses, or an identity-aware proxy in front
+of the Worker (oauth2-proxy, Pomerium). Runmill doesn't run a login flow; it
+verifies the token on every request with the issuer's published keys and
+maps its claims to a role.
+
+```ts
+createRunmill({
+  tasks,
+  auth: {
+    jwt: {
+      issuer: "https://example.us.auth0.com/",
+      audience: "https://jobs.example.com",
+      jwksUrl: "https://example.us.auth0.com/.well-known/jwks.json",
+      roleClaim: "https://example.com/roles",
+      roles: { admin: ["jobs-admin"], operator: ["jobs-oncall"], viewer: ["staff"] },
+    },
+    loginUrl: "/login", // where the dashboard sends someone to sign in
+  },
+});
+```
+
+Configuring it ends keyless open mode and lifts the production lock. A
+handler's own `auth.jwt` replaces `createRunmill`'s.
+
+## Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `issuer` | required | The token's `iss`, exactly. |
+| `audience` | required | What the token's `aud` must contain: a string or a list. `null` only together with non-empty `requiredClaims`, for issuers whose tokens carry `azp` instead (Clerk session tokens). |
+| `jwksUrl` | required | The issuer's JSON Web Key Set. `https:` only. |
+| `from` | `Authorization: Bearer` | Where the token is: `{ header, scheme?, ambient? }` or `{ cookie }`. |
+| `algorithms` | every asymmetric one | A subset of RS256/384/512, PS256/384/512, ES256/384/512, EdDSA and Ed25519. |
+| `clockTolerance` | `"60s"` | How far `exp`, `nbf` and `iat` may be off; at most `"5m"`. |
+| `requiredClaims` | none | Claims the token must carry exactly: a string is the one value allowed, a list the values allowed. |
+| `roleClaim` | none | The claim with the token's roles, or a dot path into one (`"realm_access.roles"`). A string, a list, or space-separated values. |
+| `roles` | none | The claim values that give each role. The highest match wins. |
+| `defaultRole` | none | The role of a valid token that matched nothing. Without it that is a `403` naming who signed in. |
+| `role` | none | `(claims) => role \| null`, instead of `roleClaim` and `roles`. `null` is no role (then `defaultRole`); a throw, or any other answer (`undefined` included), answers `500` and lets nobody in. |
+| `idClaim` | `"sub"` | The claim that identifies the person. The principal is `jwt:<iss>#<id>`. |
+| `nameClaim` | `"email"`, then `"name"` | What the dashboard shows. |
+
+Several issuers are an array of configs: the token's (unverified) `iss`
+picks one, and that config's keys and rules verify it. A configuration that
+breaks a rule is refused when it loads, with a message that names the rule:
+`audience: null` without `requiredClaims`, `none` or an `HS*` algorithm, an
+`http:` key set, a mapping that gives nobody a role, an empty string in
+`requiredClaims`, and two configs that read one header with different
+schemes.
+
+## What is verified
+
+- **Algorithms**: asymmetric only. `none` and `HS*` are never accepted: with
+  a key set, an HMAC algorithm would let the public key act as a shared
+  secret. The key's type and curve must fit the token's `alg`, and a key that
+  names an `alg` must name the same one.
+- **Keys** come only from `jwksUrl`. A token's `jku`, `x5u` and `jwk` headers
+  are ignored: a token never chooses the key it is checked with.
+- **Claims**: `exp` is required; `iss` must equal `issuer`; `aud` must
+  contain `audience`; neither `nbf` nor `iat` may be in the future; each
+  within `clockTolerance`.
+- **Role claims** read a claim of the whole name first, so namespaced claims
+  with dots (`https://example.com/roles`) work, then each step of a dot path,
+  as own properties only: `__proto__`, `constructor` and the like never match.
+
+Verification uses [`jose`](https://github.com/panva/jose). Each isolate keeps
+one key set per `jwksUrl` for 10 minutes. A token with a `kid` it doesn't
+have refetches the set at most once per 30 seconds, a fetch gives up after 5
+seconds, and it follows no redirects. When the keys can't be fetched and none
+are held, the request is answered with `503` ("could not fetch the keys to
+verify this token"), never `401`, and never with another method's answer.
+
+## Where it sits in the order
+
+- **A `Bearer` token** (the default `from`) is read after Runmill's own
+  credentials: a bearer whose `iss` is a configured issuer is verified, and
+  decides the request alone. An invalid one is `401`, even beside a valid
+  session cookie.
+- **A cookie, or another header**, is read after the session cookie and
+  `authorize`. A value there whose issuer no config reading that place names,
+  or that doesn't verify, is `401`, and so is a request with two values under
+  the cookie's name, as for Runmill's own session cookie.
+
+## Ambient tokens and cross-site requests
+
+A token the browser's own cookie put on the request is as exposed to another
+site as the cookie is, so Runmill treats it as ambient: writes and WebSocket
+upgrades must come from the mount's own origin (see
+[the HTTP API](/docs/reference/http-api#authentication)), and it can't mint
+public tokens.
+
+- `from: { cookie }` is always ambient.
+- Another header (`from: { header: "X-Forwarded-Access-Token" }`) is ambient
+  by default, since a proxy fills it from a cookie.
+- `Authorization` is explicit by default. A proxy that fills it from the
+  browser's cookie (oauth2-proxy's `--pass-authorization-header`) needs
+  `from: { header: "Authorization", ambient: true }`.
+
+No Runmill session is created for a `jwt` token: it is checked on every
+request, so the identity provider's own sign-out, or a removed account,
+takes effect on the next request. The dashboard's **Sign out** goes to
+`logoutUrl` when you set one.
+
+## The first admin
+
+On a fresh Alchemy deploy, [Cloudflare sign-in](/docs/guides/alchemy#signing-in-to-a-fresh-deploy)
+stays open until the owner has another way in. The first request a `jwt`
+token signs in as an admin closes it for good, before it is answered.
+
+For Cloudflare Access, use [its own preset](/docs/guides/cloudflare-access),
+which covers the login path and email roles.

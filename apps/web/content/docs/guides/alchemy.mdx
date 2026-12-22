@@ -412,6 +412,14 @@ host needs `--key`. The dashboard's sign-in screen shows the same
 a 24-hour session and doesn't keep. See [Signing
 in](/docs/guides/dashboard#signing-in).
 
+Or sign in with **Cloudflare Access**: `env({ access: { teamDomain, hostnames, admins } })`
+creates an Access application that covers only the mount's login path and
+binds what the Worker reads, and the first admin who signs in through it
+closes Cloudflare sign-in for good. See
+[Sign in with Cloudflare Access](/docs/guides/cloudflare-access). Don't use
+Alchemy's own Worker `access` prop for this Worker: it puts the whole Worker
+behind Access, which refuses WebSockets and every machine caller.
+
 To use a key of your own, pass it as `apiKey`, for example from an Alchemy
 secret, and give the CLI the same key. A key passed this way is bound under
 `alchemy dev` as well. You know that key, so the deploy binds no

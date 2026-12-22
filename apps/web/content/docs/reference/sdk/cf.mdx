@@ -52,6 +52,7 @@ function runmill(options?: RunmillCfOptions): RunmillCf
 | --- | --- | --- | --- |
 | `environment` | `string` | none | Sets `RUNMILL_ENV`, the name Runmill keeps this deployment's state under. `undefined` leaves the variable out, and the name resolves as [Environments](/docs/guides/environments) describes, to `"production"` when nothing else names it. The usual value is `mode === "development" ? "development" : undefined`, which names local development and leaves production unnamed. |
 | `signingKey` | `boolean` | `false` | Also declares the `RUNMILL_SIGNING_KEY` secret. Without it, Runmill signs public tokens and callbacks with `RUNMILL_API_KEY`. |
+| `access` | `{ teamDomain: string; aud: string \| string[]; roles: { admin?, operator?, viewer? } }` | none | Declares `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and `RUNMILL_ACCESS_ROLES` as text, for [Cloudflare Access](/docs/guides/cloudflare-access). `cf` can't create Access applications: `npx runmill access setup --url <mount> --admins you@example.com` creates one and prints this block. |
 
 ### RunmillCf
 

@@ -17,6 +17,7 @@
  *   npx runmill logout     ends the CLI's session
  *   npx runmill whoami     says who the CLI is signed in as
  *   npx runmill keys       creates, lists, expires and revokes keys
+ *   npx runmill access setup  creates the Cloudflare Access application for a mount
  *
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
@@ -55,6 +56,14 @@ import {
   loginNamespace,
   proveWithCloudflare,
 } from "./cloudflare-login.mjs";
+import {
+  accessBlock,
+  accessRoles,
+  cloudflaredToken,
+  parseEmails,
+  postAccessCli,
+  setupAccess,
+} from "./access.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
@@ -1034,10 +1043,26 @@ async function loginCommand(rest) {
   // A key configured for another URL is never sent here; it only means the
   // CLI tries Cloudflare sign-in instead, when the mount offers it.
   const conn = connection(flags, { refusedKey: "keep" });
+  if (flags.access === true) {
+    await accessLogin(conn, flags);
+    return;
+  }
+  // Without a key, the proofs left are Cloudflare's and Access's, which
+  // never go over plain http to another machine: refused before anything is
+  // sent.
+  if (conn.key === undefined && insecureRemote(conn.url)) {
+    fail(`${conn.url} is plain http on another machine, so Cloudflare sign-in is refused there, and so is Access; use the mount's https URL`);
+  }
   let methods;
-  if (conn.refused !== undefined) {
+  if (conn.refused !== undefined || conn.key === undefined) {
     methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
-    if (methods.cloudflareLogin !== "open") fail(conn.refused);
+    // Proofs in order: a key, Cloudflare credentials while that sign-in is
+    // open, then Cloudflare Access through cloudflared.
+    if (methods.cloudflareLogin !== "open" && Array.isArray(methods.methods) && methods.methods.includes("access")) {
+      await accessLogin(conn, flags, methods);
+      return;
+    }
+    if (conn.refused !== undefined && methods.cloudflareLogin !== "open") fail(conn.refused);
   }
   // A key login over plain http to another machine works, as every other
   // command's request does there (a LAN or container dev server), but what
@@ -1095,6 +1120,138 @@ async function loginCommand(rest) {
         `  runmill keys create <name> --url ${conn.url}\n` +
         "which closes it for good and ends every Cloudflare session."
     );
+  }
+}
+
+/**
+ * `runmill login` through Cloudflare Access: the application's token from
+ * `cloudflared`, posted to `{mount}/auth/access/cli` for a CLI session that
+ * ends with the Access session, then a sign-in link from that session to open
+ * the dashboard.
+ */
+async function accessLogin(conn, flags, known) {
+  if (insecureRemote(conn.url)) fail(`${conn.url} is plain http on another machine; sign in with Access over the mount's https URL`);
+  // The mount says whether it offers Access, and what is wrong with it if
+  // its configuration is broken, before cloudflared opens a browser.
+  const methods = known ?? (await api({ ...conn, key: undefined, session: false }, "/api/auth/methods"));
+  if (typeof methods.access?.error === "string") fail(`Cloudflare Access is misconfigured on ${conn.url}: ${printable(methods.access.error)}`);
+  if (!Array.isArray(methods.methods) || !methods.methods.includes("access")) {
+    fail(`${conn.url} doesn't sign people in with Cloudflare Access; sign in with a key instead`);
+  }
+  const appUrl = `${conn.url}/auth/access`;
+  console.log(`Signing in with Cloudflare Access through cloudflared (${appUrl}).`);
+  const got = await cloudflaredToken(appUrl);
+  if (got.error !== undefined) fail(got.error);
+  const res = await postAccessCli(`${conn.url}/auth/access/cli`, got.token, {});
+  if (res.error !== undefined) fail(`could not reach ${conn.url}/auth/access/cli: ${res.error.message}`);
+  if (!res.ok || typeof res.body?.cli?.token !== "string") {
+    fail(`${res.status} from ${conn.url}/auth/access/cli: ${printable(res.body?.error ?? res.body?.hint ?? "not a Runmill answer")}`);
+  }
+  // A link from the new session, checked before anything is stored or the
+  // session it replaces is ended.
+  const minted = await api({ ...conn, key: res.body.cli.token, session: true }, "/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ want: ["link"] }),
+  });
+  const link = checkSignInLink(minted.link, conn.url);
+  if (link.error !== undefined) {
+    await endSession(conn.url, res.body.cli.token);
+    fail(link.error);
+  }
+  const previous = storedSession(conn.url);
+  try {
+    storeSession(conn.url, {
+      token: res.body.cli.token,
+      id: res.body.cli.id,
+      expiresAt: res.body.cli.expiresAt,
+      principal: res.body.principal,
+    });
+  } catch (err) {
+    await endSession(conn.url, res.body.cli.token);
+    fail(`could not store the CLI session: ${err.message}`);
+  }
+  if (previous !== undefined && previous.token !== res.body.cli.token) await endSession(conn.url, previous.token);
+  if (flags["no-open"] !== true && (await openInBrowser(link.href))) {
+    console.log(`Opening ${conn.url} signed in, in your browser.`);
+  } else {
+    console.log(`Open this link within two minutes to sign the dashboard in (it works once):\n  ${link.href}`);
+  }
+  console.log(
+    `The CLI is signed in to ${conn.url} as ${printable(res.body.principal?.name ?? "your Access identity")} ` +
+      `(${printable(res.body.principal?.role ?? "")}) until ${new Date(res.body.cli.expiresAt).toISOString()}, when the Access session ends ` +
+      `(stored in ${credentialsPath()}).`
+  );
+}
+
+/**
+ * `runmill access setup --url <mount> --admins a@x.com [--operators ...] [--viewers ...]`:
+ * create the Cloudflare Access application that covers only the mount's
+ * login path, with the user's Cloudflare credential, and print the variables
+ * the Worker reads.
+ */
+async function accessCommand(rest) {
+  const [sub, ...more] = rest;
+  if (sub !== "setup") fail("usage: runmill access setup --url <mount> --admins you@example.com [--operators ...] [--viewers ...]");
+  const { flags } = parseFlags(more);
+  if (typeof flags.url !== "string") fail("access setup needs --url, the mount's public URL, such as https://jobs.example.com/admin/runmill");
+  const url = String(flags.url).replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    fail(`${url} is not a URL`);
+  }
+  if (parsed.protocol !== "https:") fail("Cloudflare Access protects https URLs: give the mount's https URL");
+  let roles;
+  try {
+    roles = accessRoles({
+      admins: parseEmails(flags.admins, "--admins"),
+      operators: parseEmails(flags.operators, "--operators"),
+      viewers: parseEmails(flags.viewers, "--viewers"),
+    });
+  } catch (err) {
+    fail(err.message);
+  }
+  if (Object.keys(roles).length === 0) fail("give at least one person a role: --admins you@example.com");
+  for (const flag of ["account", "cf-profile", "name", "session-duration"]) {
+    if (flags[flag] === true || flags[flag] === "") fail(`--${flag} needs a value`);
+  }
+  if (flags.account !== undefined && !CLOUDFLARE_ID.test(String(flags.account))) fail("--account must be a Cloudflare id: 32 hexadecimal digits");
+  const credential = cloudflareCredential({ cfProfile: flags["cf-profile"] });
+  if (credential.error !== undefined) fail(credential.error);
+  const cf = cloudflareApi({ token: credential.token, base: process.env.CLOUDFLARE_API_BASE_URL || DEFAULT_API_BASE });
+  try {
+    const accounts = await accountsOf(cf, { accountId: flags.account ?? credential.accountId });
+    if (accounts.length === 0) fail(`your Cloudflare credentials (${credential.source}) reach no account`);
+    if (accounts.length > 1) fail("your Cloudflare credentials reach several accounts: pass --account <id>");
+    const result = await setupAccess({
+      api: cf,
+      accountId: accounts[0],
+      mountUrl: url,
+      roles,
+      name: flags.name,
+      sessionDuration: flags["session-duration"],
+    });
+    console.log(
+      result.created
+        ? `Created the Access application for ${result.domain}, letting in everyone given a role below.`
+        : `An Access application already covers ${result.domain}; it is left as it is (its policy decides who Access lets in).`
+    );
+    console.log("");
+    console.log(accessBlock({ team: result.team, aud: result.aud, roles }));
+    console.log("");
+    console.log(`Then sign in at ${url}/auth/access, or with: npx runmill login --url ${url} --access`);
+  } catch (err) {
+    if (err instanceof CloudflareApiError) {
+      fail(
+        `${err.message}.` +
+          (err.status === 401 || err.status === 403
+            ? "\nThe credential needs Access: Apps and Policies Edit on the account (a Wrangler login does not include it; " +
+              "use an API token with CLOUDFLARE_API_TOKEN)."
+            : "")
+      );
+    }
+    fail(err.message);
   }
 }
 
@@ -1298,7 +1455,7 @@ async function whoamiCommand(rest) {
       : p.source === "key"
         ? `the ${printable(p.role)} key ${printable(p.id.replace(/^key:/, ""))}${p.apps !== undefined && p.role !== "admin" ? ` (apps: ${p.apps === "*" ? "*" : p.apps.map(printable).join(", ")})` : ""}`
         : p.source === "cli-session"
-          ? `a CLI session${p.login === "cloudflare" ? " from a Cloudflare login" : ""}${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
+          ? `a CLI session${p.login === "cloudflare" ? " from a Cloudflare login" : p.login === "access" ? " from Cloudflare Access" : ""}${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
           : (conn.keySource ?? printable(p.source));
   console.log(`${conn.url}: ${printable(p.name ?? p.id)} (${printable(p.role)}), with ${how}`);
 }
@@ -1342,6 +1499,17 @@ Usage:
                                             can read, prove access with your Cloudflare login
                                             (CLOUDFLARE_API_TOKEN, a cf CLI profile, or wrangler
                                             login) until the first admin key exists
+  runmill login --access [--url <mount>]    sign in with Cloudflare Access, through cloudflared
+                                            (cloudflared access token, and access login when it
+                                            has none); the CLI session ends with the Access
+                                            session. Chosen by itself when the mount offers Access
+                                            and there is no key and no open Cloudflare sign-in
+  runmill access setup --url <mount> --admins a@example.com[,b@example.com]
+                       [--operators ...] [--viewers '*@example.com'] [--account <id>]
+                       [--name <name>] [--session-duration 24h] [--cf-profile <name>]
+                                            create the Cloudflare Access application that covers
+                                            only <mount>/auth/access, with your Cloudflare
+                                            credential, and print the RUNMILL_ACCESS_* variables
   runmill logout [--all]                    end the CLI session; --all ends every session that
                                             began the same way, in every browser and CLI
   runmill whoami                            say who the CLI is signed in as
@@ -1416,6 +1584,9 @@ switch (command) {
     break;
   case "keys":
     await keysCommand(args.slice(1));
+    break;
+  case "access":
+    await accessCommand(args.slice(1));
     break;
   case undefined:
   case "help":

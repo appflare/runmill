@@ -34,9 +34,11 @@ status `401` with this body:
 
 Runmill accepts the env key (`RUNMILL_API_KEY`), an [admin key](#admin-keys)
 (`rmk_…`), a scoped public token, a CLI session from `runmill login`, the
-dashboard's session cookie, and whatever the host app's
-[`authorize`](/docs/guides/authorize) recognizes. The handler checks these
-locations in order:
+dashboard's session cookie, whatever the host app's
+[`authorize`](/docs/guides/authorize) recognizes, and tokens from an
+[identity provider](/docs/guides/jwt) (`auth.jwt`). [Cloudflare
+Access](#cloudflare-access) signs people in on its own login path, into a
+session. The handler checks these locations in order:
 
 1. `Authorization: Bearer <credential>` header, which carries the env key, an
    admin key, a CLI session (`rmc_…`) or a scoped public token. The scheme matches in
@@ -45,9 +47,12 @@ locations in order:
    holds a valid token or the request carries a session cookie. A browser
    session (`rms_…`) or a sign-in link (`rml_…`) as a bearer returns `401`: a
    session is accepted only as its cookie, and a link only by
-   [`POST /api/auth/login`](#post-apiauthlogin). A bearer none of these
-   recognizes goes to `authorize`, when one is configured, and counts only
-   when it answers `via: "header"`; otherwise it is `401`.
+   [`POST /api/auth/login`](#post-apiauthlogin). A JWT whose `iss` is the
+   issuer of an `auth.jwt` config that reads `Authorization` is verified by
+   that config: invalid is `401`, and keys that can't be fetched are `503`.
+   A bearer none of these recognizes goes to `authorize`, when one is
+   configured, and counts only when it answers `via: "header"`; otherwise it
+   is `401`.
 2. The `?token=<jwt>` query parameter, read as a scoped public token only.
    Browser WebSocket constructors cannot set upgrade headers, so subscriptions
    use this form. The admin API key presented here returns `401`: query strings
@@ -63,9 +68,28 @@ locations in order:
    ```json
    { "error": "the host app's authorize failed; see the Worker's logs" }
    ```
+5. An `auth.jwt` config that reads a cookie or another header, when the
+   request carries a token there. A token whose issuer no config reading that
+   place names, or that doesn't verify, is `401`.
 
-A request the session cookie, or an `authorize` answer read from a cookie
-(the default `via`), authenticates is refused with `403` when it
+A valid `jwt` token whose identity maps to no role, and an Access identity
+whose email matches no role, get `403`:
+
+```json
+{ "error": "forbidden", "why": "no-role", "hint": "signed in as ada@example.com, who has no Runmill role" }
+```
+
+While an issuer's keys can't be fetched and none are held, a request with its
+token gets `503`, never `401` and never another method's answer:
+
+```json
+{ "error": "could not fetch the keys to verify this token; try again shortly" }
+```
+
+A request the session cookie, an `authorize` answer read from a cookie (the
+default `via`), or an ambient `jwt` token (from a cookie, from a header other
+than `Authorization`, or from `Authorization` marked `ambient: true`)
+authenticates is refused with `403` when it
 could change something (any method but `GET`, `HEAD` and `OPTIONS`, and every
 WebSocket upgrade) and a page on another site sent it: its `Origin` is not the
 mount's public origin (`RUNMILL_PUBLIC_URL`), the request's own origin, or an
@@ -213,6 +237,20 @@ it is open, any credential that can write Workers KV in the account can sign
 in as an admin. The handler reads the namespace and deletes from it, and never
 writes it; nothing else should bind or write it.
 
+### Cloudflare Access
+
+With `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` set (or
+`auth.cloudflareAccess`), an Access application covers
+[`GET /auth/access`](#get-authaccess) and
+[`POST /auth/access/cli`](#post-authaccesscli) under the mount, and those two
+routes read the `Cf-Access-Jwt-Assertion` header Access attaches: RS256,
+issued by `https://<team>.cloudflareaccess.com`, with a configured audience
+tag, checked against the team's published keys. An assertion on any other
+route is ignored. Access configuration ends open mode and lifts the
+production lock. A half-done configuration fails those two routes with `500`
+and a message, and nothing else. See
+[Sign in with Cloudflare Access](/docs/guides/cloudflare-access).
+
 ### Scoped public tokens
 
 Scoped public tokens are short-lived HS256 JWTs. Mint them with
@@ -291,8 +329,22 @@ it has closed.
 }
 ```
 
-`methods` lists `"key"` when the Worker has a `RUNMILL_API_KEY` or binds
-`RUNMILL_LOGIN_KV`, and `"cloudflare"` while Cloudflare sign-in is open.
+`methods` lists `"key"` when the Worker has a `RUNMILL_API_KEY`, binds
+`RUNMILL_LOGIN_KV`, or signs people in another way that can make an admin
+who creates keys; `"cloudflare"` while Cloudflare sign-in is open;
+`"authorize"`, `"jwt"` and `"access"` when those are configured. With
+Access, `access` gives its paths:
+
+```json
+"access": {
+  "login": "https://example.com/admin/runmill/auth/access",
+  "cli": "https://example.com/admin/runmill/auth/access/cli",
+  "logout": "https://example.com/cdn-cgi/access/logout",
+  "team": "acme"
+}
+```
+
+and `error` in place of `team` when its configuration is wrong.
 `cloudflareLogin` is `"open"`, `"closed"`, `"none"` (not production, or no
 `RUNMILL_LOGIN_KV`), or `"unavailable"` while the sign-in store can't be
 reached. `open` is true in open mode. `signing` says whether public tokens
@@ -381,8 +433,61 @@ Ends the session or CLI session that authenticated the request, and clears
 the cookie. `{ "all": true }` ends every session that began the same way: for
 the env key or a Cloudflare login, every browser and CLI session anyone opened
 that way; for an admin key, every session of that key. Answers
-`{ "ended": <count> }`. A request with no session (the API key, a token, open
-mode) returns `400`, as does a body that is not a JSON object.
+`{ "ended": <count> }`. A session Cloudflare Access began also answers
+`"accessLogout": "<origin>/cdn-cgi/access/logout"`, where the dashboard then
+sends the browser to end the Access session too. A request with no session
+(the API key, a token, a `jwt` token, open mode) returns `400`, as does a
+body that is not a JSON object.
+
+### GET /auth/access
+
+Under the mount, not `/api`. Signs a browser in with Cloudflare Access and
+redirects it. Only a top-level navigation does: a request whose
+`Sec-Fetch-Mode` is present and not `navigate`, or whose `Sec-Fetch-Dest` is
+present and not `document`, gets `403` and no session.
+
+With a valid assertion and a role for its email, it answers `302` with
+`Set-Cookie` for a new browser session (replacing, and ending, the one the
+browser held), which lasts until the earlier of 24 hours and the assertion's
+`exp`. `Location` is the `return` query parameter when it is a path at or
+under the mount: it must start with exactly one `/`, hold no `\` or control
+character, and still be under the mount once `..` is resolved against the
+mount's public URL; the redirect is built from the parsed path and query.
+Anything else redirects to the mount.
+
+| Status | When |
+| --- | --- |
+| `302` | signed in |
+| `401` | no assertion, or one that is not valid for this application |
+| `403` | not a top-level navigation, or an email with no role (`"why": "no-role"`) |
+| `404` | Access isn't configured |
+| `500` | Access is configured wrongly; the body says how |
+| `503` | the team's keys can't be fetched, or the sign-in store can't be reached |
+
+The first admin it signs in on a production deploy with
+[Cloudflare sign-in](#cloudflare-sign-in) open closes it, in the same write
+that creates the session.
+
+### POST /auth/access/cli
+
+Under the mount. Returns a CLI session for the Access identity, for
+`runmill login` through `cloudflared`. It refuses with `403` a request that
+carries an `Origin` or `Referer` header, any `Sec-Fetch-*` header, or a
+`CF_Authorization` cookie, and with `401` one without a valid assertion. The
+CLI also sends the token as `cf-access-token`, which the route doesn't
+require: any client can set a header. The body is ignored.
+
+```json
+{
+  "principal": { "id": "access:<sub>", "name": "owner@example.com", "role": "admin", "source": "cli-session", "login": "access" },
+  "cli": { "token": "rmc_…", "id": "s_…", "expiresAt": 1767225600000 }
+}
+```
+
+The session ends at the assertion's `exp`, however long CLI sessions
+otherwise last. It mints sign-in links through
+[`POST /api/auth/login`](#post-apiauthlogin) like any CLI session, and the
+browser sessions those links open end with it.
 
 ### POST /api/auth/cloudflare/close
 
