@@ -138,6 +138,8 @@ export interface AuditNote {
   detail?: AuditDetail;
   /** Who did it, when that isn't the request's actor: a login's new session. */
   actor?: AuditActor;
+  /** Fold into the same actor's entry for this target from this hour (see `AuditEntryInput.fold`). */
+  fold?: true;
 }
 
 interface AuditStub {
@@ -237,6 +239,7 @@ export class AuditTrail {
         ...(note.detail === undefined || Object.keys(note.detail).length === 0 ? {} : { detail: note.detail }),
         ...(ctx.ray === undefined ? {} : { ray: ctx.ray }),
         ...(ctx.ip === undefined ? {} : { ip: ctx.ip }),
+        ...(note.fold === true ? { fold: true as const } : {}),
       });
     }
     if (entries.length === 0) return;

@@ -1,4 +1,4 @@
-import type { AuditActor } from "../audit";
+import type { RunActor } from "../audit";
 import type { BatchId, RunId } from "../id";
 import type { SerializedError } from "../serialize";
 import type { DurationInput } from "../duration";
@@ -75,7 +75,7 @@ export interface MemoEntry {
    * public token's grant (design §8.2). Absent when code completed it, and
    * on every other kind of entry. Read-only: the executor never sets it.
    */
-  completedBy?: AuditActor;
+  completedBy?: RunActor;
 }
 
 /**

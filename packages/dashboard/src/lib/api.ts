@@ -230,6 +230,10 @@ export interface AuditEntry {
   detail?: Record<string, string | number | boolean>;
   ray?: string;
   ip?: string;
+  /** How many actions a folded entry stands for (a key's repeats within an hour); absent for one. */
+  count?: number;
+  /** The latest of them, for a folded entry. */
+  last?: number;
 }
 
 /** What `GET /api/audit` filters on. */

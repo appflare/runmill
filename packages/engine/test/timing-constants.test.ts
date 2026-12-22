@@ -36,6 +36,7 @@ const EXEMPT: Record<string, string> = {
   ALERT_SEEN_MAX_MS: "alert deduplication window, user-facing",
   AUTH_TOUCH_MS:
     "a write throttle on a session's last-seen time, compared with the handler's clock, which compression does not move",
+  AUDIT_FOLD_MS: "a clock-hour bucket of the handler's clock for folding audit entries, which compression does not move",
   AUDIT_DEFAULT_RETENTION_MS:
     "data lifetime of an audit entry (90 days), compared with the handler's clock, which compression does not move",
   KEY_TOUCH_MS:

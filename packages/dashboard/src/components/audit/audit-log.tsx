@@ -152,6 +152,14 @@ export function AuditLog() {
                     </td>
                     <td className="py-2 pr-4">
                       {actionLabel(entry.action)}
+                      {entry.count !== undefined && (
+                        <span
+                          className="ml-1 text-xs text-muted-foreground"
+                          title={entry.last === undefined ? undefined : `latest ${formatAbsoluteTime(entry.last)}`}
+                        >
+                          ×{entry.count}
+                        </span>
+                      )}
                       <span className="ml-2 font-mono text-[10px] text-muted-foreground">{entry.action}</span>
                     </td>
                     <td className="max-w-[16rem] break-all py-2 pr-4 font-mono text-xs">

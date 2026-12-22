@@ -11,8 +11,8 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT, type JWK, type JWTPayload } from "jose";
-import { auditDOName, authDOName, type AuditEntry, type Role, type RunId, type RunSnapshot } from "@runmill/engine";
-import { ROUTES, type RouteId } from "../src/auth";
+import { auditDOName, authDOName, newRunId, type AuditEntry, type Role, type RunId, type RunSnapshot } from "@runmill/engine";
+import { matchRoute, ROUTES, type RouteId } from "../src/auth";
 import { createRunmillHandler } from "../src/handler";
 import { configureSdk, sdkConfig } from "../src/config";
 import { clearJwksCache, setJwksFetch } from "../src/jwt";
@@ -62,11 +62,15 @@ interface CallOpts {
   handler?: ReturnType<typeof createRunmillHandler>;
 }
 
+/** The route the latest write went to, read from the route table, never typed by hand. */
+let lastWrite: RouteId | undefined;
+
 async function call(path: string, opts: CallOpts = {}): Promise<Response> {
   const headers: Record<string, string> = { ...opts.headers };
   if (opts.as !== undefined) headers["x-as"] = opts.as;
   if (opts.key === true) headers.Authorization = `Bearer ${KEY}`;
   const method = opts.method ?? (opts.body !== undefined ? "POST" : "GET");
+  if (method !== "GET") lastWrite = matchRoute(method, path.split("?")[0]!)?.route.id;
   const init: RequestInit = { method, headers, redirect: "manual" };
   if (opts.body !== undefined) init.body = JSON.stringify(opts.body);
   return (await (opts.handler ?? handler)(new Request(`${BASE}${path}`, init), opts.vars ?? vars()))!;
@@ -134,7 +138,10 @@ describe("one entry per audited route", () => {
   it("records each action the route table lists, as who did it, with no secret in it", async () => {
     /** Each route and action exercised, to compare with the table at the end. */
     const covered = new Set<string>();
-    const expectEntry = async (route: RouteId, action: string, target?: string) => {
+    // The route is the one the latest write reached, so a case that calls
+    // a route other than the one it means is caught.
+    const expectEntry = async (action: string, target?: string) => {
+      const route = lastWrite;
       const entries = await log(`?action=${encodeURIComponent(action)}`);
       const found = entries.find((e) => target === undefined || `${e.target.kind}:${e.target.id}` === target);
       expect(found, `${route} records ${action}${target === undefined ? "" : ` on ${target}`}`).toBeDefined();
@@ -145,51 +152,55 @@ describe("one entry per audited route", () => {
 
     // Runs: a person's trigger, cancel, replay and completion.
     const parked = await trigger("rd-open", { marker: "a", token: `wp-${envName}` }, operator);
-    const triggered = await expectEntry("POST /api/tasks/:id/trigger", "run.trigger", `run:${parked}`);
+    const triggered = await expectEntry("run.trigger", `run:${parked}`);
     expect(triggered.actor).toMatchObject({ id: "authorize:u-operator", name: "operator@example.com", source: "authorize", role: "operator" });
     expect(triggered.detail).toMatchObject({ task: "rd-open" });
     await runOf(parked, (r) => r.status === "waiting");
     await ok(await call(`/api/waitpoints/wp-${envName}/complete`, { ...operator, body: { ok: true } }), "complete");
-    await expectEntry("POST /api/waitpoints/:id/complete", "waitpoint.complete", `waitpoint:wp-${envName}`);
+    await expectEntry("waitpoint.complete", `waitpoint:wp-${envName}`);
     const toCancel = await trigger("rd-open", { marker: "b", token: `hold-${envName}` }, operator);
     await runOf(toCancel, (r) => r.status === "waiting");
     await ok(await call(`/api/runs/${toCancel}/cancel`, { ...operator, body: {} }), "cancel");
-    await expectEntry("POST /api/runs/:id/cancel", "run.cancel", `run:${toCancel}`);
+    await expectEntry("run.cancel", `run:${toCancel}`);
     await ok(await call(`/api/runs/${parked}/replay`, { ...operator, body: {} }), "replay");
-    const replayed = await expectEntry("POST /api/runs/:id/replay", "run.replay", `run:${parked}`);
+    const replayed = await expectEntry("run.replay", `run:${parked}`);
     expect(replayed.detail).toMatchObject({ payload: "stored" });
 
     // A token over an hour, from either route: the scope, never the token.
     const minted = await ok(await call("/api/tokens", { key: true, body: { scope: `run:${parked}`, expiresIn: "2h" } }), "mint");
     const tokenValue = ((await minted.json()) as { token: string }).token;
-    const mint = await expectEntry("POST /api/tokens", "token.mint", `token:run:${parked}`);
-    expect(mint.detail).toMatchObject({ route: "tokens", expiresInMs: 7_200_000 });
+    // The env key is a machine: its mints name the scope's kind, never the
+    // run, and fold into one entry an hour.
+    const mint = await expectEntry("token.mint", "token:run:");
+    expect(mint.detail).toMatchObject({ route: "tokens", expiresInMs: 7_200_000, scope: "run" });
     const viaTrigger = await ok(
       await call("/api/tasks/rd-open/trigger", { key: true, body: { payload: { marker: "c" }, publicTokenExpiresIn: "3h" } }),
       "trigger with a token"
     );
     const viaTriggerRun = ((await viaTrigger.json()) as { runId: string }).runId;
-    await expectEntry("POST /api/tasks/:id/trigger", "token.mint", `token:run:${viaTriggerRun}`);
+    const folded = await expectEntry("token.mint", "token:run:");
+    expect(folded).toMatchObject({ seq: mint.seq, count: 2, detail: { route: "trigger" } });
+    expect(JSON.stringify(folded)).not.toContain(viaTriggerRun);
 
     // Batches.
     const batch = (await (
       await ok(await call("/api/tasks/rd-open/batch-trigger", { ...operator, body: { payloads: [{ marker: "d" }, { marker: "e" }] } }), "batch")
     ).json()) as { batchId: string };
-    const batched = await expectEntry("POST /api/tasks/:id/batch-trigger", "batch.trigger", `batch:${batch.batchId}`);
+    const batched = await expectEntry("batch.trigger", `batch:${batch.batchId}`);
     expect(batched.detail).toMatchObject({ task: "rd-open", total: 2 });
     await ok(await call(`/api/batches/${batch.batchId}/kick`, { ...operator, body: {} }), "batch kick");
-    await expectEntry("POST /api/batches/:id/kick", "batch.kick", `batch:${batch.batchId}`);
+    await expectEntry("batch.kick", `batch:${batch.batchId}`);
 
     // Bulk actions: a selection, kicked and aborted, and a filter, confirmed.
     const selection = (await (
       await ok(await call("/api/bulk", { ...operator, body: { kind: "cancel", runIds: [viaTriggerRun] } }), "bulk")
     ).json()) as { bulkId: string };
-    const created = await expectEntry("POST /api/bulk", "bulk.create", `bulk:${selection.bulkId}`);
+    const created = await expectEntry("bulk.create", `bulk:${selection.bulkId}`);
     expect(created.detail).toMatchObject({ kind: "cancel", select: "runIds", runs: 1 });
     await ok(await call(`/api/bulk/${selection.bulkId}/kick`, { ...operator, body: {} }), "bulk kick");
-    await expectEntry("POST /api/bulk/:id/abort|kick", "bulk.kick", `bulk:${selection.bulkId}`);
+    await expectEntry("bulk.kick", `bulk:${selection.bulkId}`);
     await ok(await call(`/api/bulk/${selection.bulkId}/abort`, { ...operator, body: {} }), "bulk abort");
-    await expectEntry("POST /api/bulk/:id/abort|kick", "bulk.abort", `bulk:${selection.bulkId}`);
+    await expectEntry("bulk.abort", `bulk:${selection.bulkId}`);
     const filtered = (await (
       await ok(await call("/api/bulk", { key: true, body: { kind: "cancel", filter: { taskId: "no-such-task", since: Date.now() - 3_600_000 } } }), "bulk filter")
     ).json()) as { bulkId: string };
@@ -199,15 +210,15 @@ describe("one entry per audited route", () => {
       if (res.status < 400) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    await expectEntry("POST /api/bulk/:id/confirm", "bulk.confirm", `bulk:${filtered.bulkId}`);
+    await expectEntry("bulk.confirm", `bulk:${filtered.bulkId}`);
 
     // Alerts.
     await ok(await call("/api/alerts/test", { ...operator, body: { channel: "ops" } }), "alert test");
-    await expectEntry("POST /api/alerts/test", "alert.test", "alert-channel:ops");
+    await expectEntry("alert.test", "alert-channel:ops");
     await ok(await call(`/api/alerts/groups/${encodeURIComponent("0:audit-group")}/ack`, { ...operator, body: {} }), "ack");
-    await expectEntry("POST /api/alerts/groups/:key/ack|snooze", "alert.ack", "alert-group:0:audit-group");
+    await expectEntry("alert.ack", "alert-group:0:audit-group");
     await ok(await call(`/api/alerts/groups/${encodeURIComponent("0:audit-group")}/snooze`, { ...operator, body: { for: "1h" } }), "snooze");
-    await expectEntry("POST /api/alerts/groups/:key/ack|snooze", "alert.snooze", "alert-group:0:audit-group");
+    await expectEntry("alert.snooze", "alert-group:0:audit-group");
 
     // Apps: a manifest change, an unchanged repeat (no entry), and a removal.
     const app = `audit-app-${envName}`;
@@ -219,30 +230,30 @@ describe("one entry per audited route", () => {
       queues: {},
     };
     await ok(await call("/api/apps", { key: true, method: "PUT", body: { manifest } }), "register");
-    await expectEntry("PUT /api/apps", "app.register", `app:${app}`);
+    await expectEntry("app.register", `app:${app}`);
     await ok(await call("/api/apps", { key: true, method: "PUT", body: { manifest } }), "register again");
     expect((await log(`?target=${encodeURIComponent(`app:${app}`)}`)).filter((e) => e.action === "app.register")).toHaveLength(1);
     await ok(await call(`/api/apps/${app}`, { key: true, method: "DELETE" }), "remove");
-    await expectEntry("DELETE /api/apps/:name", "app.remove", `app:${app}`);
+    await expectEntry("app.remove", `app:${app}`);
 
     // Queues.
     await ok(await call("/api/queues/rd-open/pause", { ...operator, body: {} }), "pause");
-    await expectEntry("POST /api/queues/:name/pause|resume", "queue.pause", "queue:rd-open");
+    await expectEntry("queue.pause", "queue:rd-open");
     await ok(await call("/api/queues/rd-open/resume", { ...operator, body: {} }), "resume");
-    await expectEntry("POST /api/queues/:name/pause|resume", "queue.resume", "queue:rd-open");
+    await expectEntry("queue.resume", "queue:rd-open");
 
     // Dynamic schedules.
     const sched = `nightly-${envName}`;
     await ok(await call(`/api/schedules/sched-echo/${sched}`, { key: true, method: "PUT", body: { every: "2h", payload: { userId: "u" } } }), "schedule put");
-    await expectEntry("PUT|PATCH /api/schedules/:task/:id", "schedule.update", `schedule:sched-echo/${sched}`);
+    await expectEntry("schedule.update", `schedule:sched-echo/${sched}`);
     await ok(await call(`/api/schedules/sched-echo/${sched}/pause`, { ...operator, body: {} }), "schedule pause");
-    await expectEntry("POST /api/schedules/:task/:id/pause|resume", "schedule.pause", `schedule:sched-echo/${sched}`);
+    await expectEntry("schedule.pause", `schedule:sched-echo/${sched}`);
     await ok(await call(`/api/schedules/sched-echo/${sched}/resume`, { ...operator, body: {} }), "schedule resume");
-    await expectEntry("POST /api/schedules/:task/:id/pause|resume", "schedule.resume", `schedule:sched-echo/${sched}`);
+    await expectEntry("schedule.resume", `schedule:sched-echo/${sched}`);
     await ok(await call(`/api/schedules/${encodeURIComponent(`sched-echo::${sched}`)}/kick`, { ...operator, body: {} }), "schedule kick");
-    await expectEntry("POST /api/schedules/:id/kick", "schedule.kick", `schedule:sched-echo::${sched}`);
+    await expectEntry("schedule.kick", `schedule:sched-echo::${sched}`);
     await ok(await call(`/api/schedules/sched-echo/${sched}`, { key: true, method: "DELETE" }), "schedule delete");
-    await expectEntry("DELETE /api/schedules/:task/:id", "schedule.delete", `schedule:sched-echo/${sched}`);
+    await expectEntry("schedule.delete", `schedule:sched-echo/${sched}`);
 
     // Sign-in: a login, a logout, a revoked session; keys made, changed, revoked.
     const login = async () =>
@@ -250,25 +261,25 @@ describe("one entry per audited route", () => {
         await ok(await call("/api/auth/login", { key: true, body: { want: ["cli"], name: "laptop" } }), "login")
       ).json()) as { cli: { token: string; id: string } };
     const cli = await login();
-    const loggedIn = await expectEntry("POST /api/auth/login", "session.login", `session:${cli.cli.id}`);
+    const loggedIn = await expectEntry("session.login", `session:${cli.cli.id}`);
     expect(loggedIn.actor).toMatchObject({ id: "env-key", source: "cli-session", login: "env-key", session: cli.cli.id });
     expect(loggedIn.detail).toMatchObject({ method: "env-key", outputs: "cli" });
     await ok(await call("/api/auth/logout", { headers: { Authorization: `Bearer ${cli.cli.token}` }, body: {} }), "logout");
-    const out = await expectEntry("POST /api/auth/logout", "session.logout", `session:${cli.cli.id}`);
+    const out = await expectEntry("session.logout", `session:${cli.cli.id}`);
     expect(out.actor).toMatchObject({ source: "cli-session", session: cli.cli.id });
     const other = await login();
     await ok(await call(`/api/sessions/${other.cli.id}`, { key: true, method: "DELETE" }), "revoke session");
-    await expectEntry("DELETE /api/sessions/:id", "session.revoke", `session:${other.cli.id}`);
+    await expectEntry("session.revoke", `session:${other.cli.id}`);
 
     const key = (await (
       await ok(await call("/api/keys", { key: true, body: { name: "ci", role: "operator" } }), "key create")
     ).json()) as { id: string; key: string };
-    const made = await expectEntry("POST /api/keys", "key.create", `key:${key.id}`);
+    const made = await expectEntry("key.create", `key:${key.id}`);
     expect(made.detail).toMatchObject({ name: "ci", role: "operator" });
     await ok(await call(`/api/keys/${key.id}`, { key: true, method: "PATCH", body: { name: "ci-2" } }), "key update");
-    await expectEntry("PATCH /api/keys/:id", "key.update", `key:${key.id}`);
+    await expectEntry("key.update", `key:${key.id}`);
     await ok(await call(`/api/keys/${key.id}`, { key: true, method: "DELETE" }), "key revoke");
-    await expectEntry("DELETE /api/keys/:id", "key.revoke", `key:${key.id}`);
+    await expectEntry("key.revoke", `key:${key.id}`);
 
     // Nothing in the log is a secret: no key, CLI token or public token.
     const everything = JSON.stringify(await log("?limit=200"));
@@ -276,7 +287,7 @@ describe("one entry per audited route", () => {
 
     // The destroy, recorded before its walk, last: it wipes this environment.
     await ok(await call(`/api/environments/${envName}/destroy`, { key: true, body: { confirm: envName } }), "destroy");
-    await expectEntry("POST /api/environments/:name/destroy", "environment.destroy", `environment:${envName}`);
+    await expectEntry("environment.destroy", `environment:${envName}`);
 
     // Every action the table lists for a route is exercised here, except
     // those with a test of their own below.
@@ -289,8 +300,13 @@ describe("one entry per audited route", () => {
       "POST {mount}/auth/access/cli session.login",
       "POST {mount}/auth/access/cli auth.bootstrap-close",
     ]);
-    const listed = ROUTES.flatMap((r) => ("audit" in r ? (r.audit as readonly string[]).map((a) => `${r.id} ${a}`) : []));
+    const listed = ROUTES.flatMap((r) =>
+      "audit" in r && Array.isArray(r.audit) ? (r.audit as readonly string[]).map((a) => `${r.id} ${a}`) : []
+    );
     expect(listed.filter((pair) => !covered.has(pair) && !elsewhere.has(pair))).toEqual([]);
+    // Every write declares what it records, or why it records nothing.
+    const undeclared = ROUTES.filter((r) => (r.methods as readonly string[]).some((m) => m !== "GET") && !("audit" in r));
+    expect(undeclared.map((r) => r.id)).toEqual([]);
   });
 
   it("records an app's manifest change through the identity headers, as the principal that presented them", async () => {
@@ -404,12 +420,112 @@ describe("a run's canceledBy", () => {
   });
 });
 
+describe("public token mints", () => {
+  it("records none for a trigger token's follow tokens, however long the grant lasts", async () => {
+    const minted = (await (
+      await call("/api/tokens", { key: true, body: { scope: "trigger:rd-open", expiresIn: "2h" } })
+    ).json()) as { token: string };
+    const before = (await log("?action=token.mint")).map((e) => [e.seq, e.count ?? 1]);
+    for (const marker of ["t1", "t2", "t3"]) {
+      const res = await call("/api/tasks/rd-open/trigger", {
+        headers: { Authorization: `Bearer ${minted.token}` },
+        body: { payload: { marker } },
+      });
+      const body = (await res.json()) as { token?: string };
+      expect(typeof body.token).toBe("string");
+    }
+    // The env key's one mint of the trigger token, and nothing from the grant.
+    expect((await log("?action=token.mint")).map((e) => [e.seq, e.count ?? 1])).toEqual(before);
+    expect((await log()).filter((e) => e.actor.source === "grant")).toEqual([]);
+  });
+
+  it("folds a key's mints of one scope kind within an hour into one entry, per key", async () => {
+    const key = (await (await call("/api/keys", { key: true, body: { name: "backend", role: "operator" } })).json()) as { key: string };
+    const run = await trigger("rd-open", { marker: "m" }, { key: true });
+    for (let i = 0; i < 100; i++) {
+      await ok(await call("/api/tokens", { key: true, body: { scope: `run:${run}`, expiresIn: "2h" } }), `mint ${i}`);
+    }
+    for (let i = 0; i < 3; i++) {
+      await ok(
+        await call("/api/tokens", { headers: { Authorization: `Bearer ${key.key}` }, body: { scope: `run:${run}`, expiresIn: "2h" } }),
+        `key mint ${i}`
+      );
+    }
+    const mints = await log("?action=token.mint");
+    expect(mints.map((e) => [e.actor.id, e.target.id, e.count])).toEqual([
+      [expect.stringMatching(/^key:k_/), "run:", 3],
+      ["env-key", "run:", 100],
+    ]);
+    expect(mints[1]!.last).toBeGreaterThanOrEqual(mints[1]!.at);
+    // A person's mint (a CLI session) is an entry of its own, naming the scope.
+    const cli = (await (await call("/api/auth/login", { key: true, body: { want: ["cli"] } })).json()) as { cli: { token: string } };
+    await ok(await call("/api/tokens", { headers: { Authorization: `Bearer ${cli.cli.token}` }, body: { scope: `run:${run}` } }), "cli mint");
+    await ok(await call("/api/tokens", { headers: { Authorization: `Bearer ${cli.cli.token}` }, body: { scope: `run:${run}` } }), "cli mint");
+    const own = (await log("?action=token.mint")).filter((e) => e.actor.source === "cli-session");
+    expect(own.map((e) => [e.target.id, e.count])).toEqual([
+      [`run:${run}`, undefined],
+      [`run:${run}`, undefined],
+    ]);
+  });
+
+  it("folds a key's replays of one run within an hour, and keeps a person's apart", async () => {
+    const run = await trigger("rd-open", { marker: "r" }, { key: true });
+    await runOf(run, (r) => r.status === "completed");
+    for (let i = 0; i < 3; i++) await ok(await call(`/api/runs/${run}/replay`, { key: true, body: {} }), "key replay");
+    for (let i = 0; i < 2; i++) await ok(await call(`/api/runs/${run}/replay`, { as: "operator", body: {} }), "person replay");
+    const replays = await log(`?target=run:${run}&action=run.replay`);
+    expect(replays.map((e) => [e.actor.id, e.count])).toEqual([
+      ["authorize:u-operator", undefined],
+      ["authorize:u-operator", undefined],
+      ["env-key", 3],
+    ]);
+  });
+});
+
+describe("a run read with its public token", () => {
+  it("names each actor by source only, on the read and on the live tail, while a principal sees them whole", async () => {
+    const run = await trigger("rd-open", { marker: "f1", token: `f1-${envName}` }, { as: "operator" });
+    await runOf(run, (r) => r.status === "waiting");
+    const token = (await (await call("/api/tokens", { key: true, body: { scope: `run:${run}` } })).json()) as { token: string };
+    await ok(await call(`/api/waitpoints/f1-${envName}/complete`, { as: "admin", body: { ok: true } }), "complete");
+    await runOf(run, (r) => r.status === "completed");
+
+    const asToken = (await (await call(`/api/runs/${run}`, { headers: { Authorization: `Bearer ${token.token}` } })).json()) as {
+      run: RunSnapshot;
+    };
+    expect(asToken.run.initiator).toEqual({ kind: "request", by: { source: "authorize" } });
+    expect(asToken.run.steps.find((s) => s.tokenId === `f1-${envName}`)?.completedBy).toEqual({ source: "authorize" });
+    expect(JSON.stringify(asToken.run)).not.toContain("@example.com");
+    // The run's data is still whole for the token, as it grants.
+    expect(asToken.run.output).toBeDefined();
+
+    const asPrincipal = await runOf(run);
+    expect(asPrincipal.initiator).toMatchObject({ by: { id: "authorize:u-operator", name: "operator@example.com" } });
+
+    // The live tail's snapshot frame, the only frame that carries the run.
+    const res = await (handler as (req: Request, env: unknown) => Promise<Response | undefined>)(
+      new Request(`${BASE}/api/runs/${run}/stream?token=${encodeURIComponent(token.token)}`, { headers: { Upgrade: "websocket" } }),
+      vars()
+    );
+    const ws = res!.webSocket!;
+    const first = new Promise<string>((resolve) => ws.addEventListener("message", (e) => resolve(String(e.data)), { once: true }));
+    ws.accept();
+    const frame = JSON.parse(await first) as { type: string; run: RunSnapshot };
+    ws.close();
+    expect(frame.type).toBe("snapshot");
+    expect(frame.run.initiator).toEqual({ kind: "request", by: { source: "authorize" } });
+    expect(JSON.stringify(frame.run)).not.toContain("@example.com");
+  });
+});
+
 describe("GET /api/audit", () => {
   it("is an operator's, a viewer's for one run, and refuses a grant", async () => {
     const run = await trigger("rd-open", { marker: "v" }, { as: "operator" });
     expect((await call("/api/audit", { as: "viewer" })).status).toBe(403);
     expect(await (await call("/api/audit", { as: "viewer" })).json()).toMatchObject({ error: "forbidden", role: "viewer", need: "operator" });
     expect((await call("/api/audit?target=run:not-a-run", { as: "viewer" })).status).toBe(403);
+    // A run that doesn't exist is one a viewer can't open.
+    expect((await call(`/api/audit?target=run:${newRunId()}`, { as: "viewer" })).status).toBe(404);
     const viewer = await call(`/api/audit?target=run:${run}`, { as: "viewer" });
     expect(viewer.status).toBe(200);
     expect(((await viewer.json()) as { entries: AuditEntry[] }).entries.map((e) => e.action)).toEqual(["run.trigger"]);

@@ -116,6 +116,7 @@ import {
   viewOf,
   type Role,
   type RunView,
+  actorsForGrant,
 } from "../redact";
 import {
   alarmDropped,
@@ -230,6 +231,8 @@ import {
 import {
   AUDIT_APPEND_MAX,
   AUDIT_DEFAULT_RETENTION_MS,
+  AUDIT_FOLD_LOOKBACK,
+  AUDIT_FOLD_MS,
   AUDIT_LIST_MAX,
   AUDIT_PRUNE_BATCH,
   AUDIT_PRUNE_MS,
@@ -4031,6 +4034,8 @@ export function defineRunmill<Env = unknown>(
         this.#tables = undefined;
         this.#runRecord = undefined;
         this.#defaultExecuting = undefined;
+        // A column added inside the transaction went with it.
+        this.#hasInitiatorColumn = false;
         throw err;
       }
     }
@@ -5719,7 +5724,7 @@ export function defineRunmill<Env = unknown>(
         JSON.stringify({
           type: "snapshot",
           seq: this.#tailSeq(),
-          run: view === "full" ? state : redactRunSnapshot(state),
+          run: view === "full" ? state : view === "grant" ? actorsForGrant(state) : redactRunSnapshot(state),
         })
       );
       return new Response(null, { status: 101, webSocket: client });
@@ -5838,7 +5843,11 @@ export function defineRunmill<Env = unknown>(
               : frame
             : view === "full"
               ? frame
-              : redactRunFrame(frame);
+              : view === "grant"
+                ? frame.type === "snapshot" && frame.run !== undefined
+                  ? { ...frame, run: actorsForGrant(frame.run as RunSnapshot) }
+                  : frame
+                : redactRunFrame(frame);
           message = shaped === undefined ? null : JSON.stringify(shaped);
           bodies[view] = message;
         }
@@ -10765,38 +10774,89 @@ export function defineRunmill<Env = unknown>(
         const lastSeq = high === undefined ? Number(this.#meta("audit_seq_floor") ?? 0) : Number(high.seq);
         let lastAt = high === undefined ? 0 : Number(high.at);
         const held = low === undefined ? 0 : lastSeq - Number(low.seq) + 1;
-        const room = Math.max(0, cap - held);
+        let room = Math.max(0, cap - held);
+        let nextSeq = lastSeq;
         const seqs: number[] = [];
-        for (const [i, entry] of entries.slice(0, room).entries()) {
-          const seq = lastSeq + i + 1;
+        let refused = false;
+        for (const { fold, ...entry } of entries) {
+          const target = `${entry.target.kind}:${entry.target.id}`;
+          // A machine's repeat folds into its entry from this hour: one row
+          // rewritten, its indexes untouched, and nothing added to the count.
+          if (fold === true) {
+            const folded = this.#foldAuditEntry(entry, target);
+            if (folded !== undefined) {
+              seqs.push(folded);
+              continue;
+            }
+          }
+          if (room === 0) {
+            refused = true;
+            break;
+          }
+          room -= 1;
+          const seq = ++nextSeq;
           lastAt = Math.max(lastAt, Math.floor(entry.at));
-          const stored = { ...entry, at: lastAt };
           this.#sql.exec(
             `INSERT INTO audit_entry (seq, at, actor, action, target, entry) VALUES (?, ?, ?, ?, ?, ?)`,
             seq,
             lastAt,
             entry.actor.id,
             entry.action,
-            `${entry.target.kind}:${entry.target.id}`,
-            JSON.stringify(stored)
+            target,
+            JSON.stringify({ ...entry, at: lastAt })
           );
           seqs.push(seq);
         }
         if (this.#meta("audit_retention_ms") !== String(args.retentionMs)) {
           this.#setMeta("audit_retention_ms", String(args.retentionMs));
         }
-        if (seqs.length === entries.length) return { seqs };
+        const full = this.#meta("audit_full") !== undefined;
+        if (!refused) {
+          // Room again: the next fill raises `audit.full` again.
+          if (full) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'audit_full'`);
+          return { seqs };
+        }
         // Refused for space. The alert goes out once each time the log
-        // fills: the flag is cleared when the prune makes room.
-        if (this.#meta("audit_full") === undefined) {
+        // fills: the flag is cleared by the next append that fits.
+        if (!full) {
           this.#setMeta("audit_full", String(Date.now()));
-          raise = held + seqs.length;
+          raise = nextSeq - lastSeq + held;
         }
         return { seqs, full: true };
       });
       await this.#armAlarmAt(Date.now() + scaledMs(AUDIT_PRUNE_MS));
       if (raise !== undefined) this.#raiseAuditFull(args.env, raise, cap);
       return result;
+    }
+
+    /**
+     * Fold `entry` into the newest entry of the same action, actor and
+     * target from the same clock hour, among the target's last few, and
+     * return its seq; undefined when there is none to fold into.
+     */
+    #foldAuditEntry(entry: Omit<AuditEntryInput, "fold">, target: string): number | undefined {
+      const hour = Math.floor(entry.at / AUDIT_FOLD_MS);
+      const rows = this.#sql
+        .exec(
+          `SELECT seq, at, actor, action, entry FROM audit_entry WHERE target = ? ORDER BY seq DESC LIMIT ?`,
+          target,
+          AUDIT_FOLD_LOOKBACK
+        )
+        .toArray();
+      for (const row of rows) {
+        if (String(row.actor) !== entry.actor.id || String(row.action) !== entry.action) continue;
+        if (Math.floor(Number(row.at) / AUDIT_FOLD_MS) !== hour) continue;
+        const stored = JSON.parse(String(row.entry)) as Omit<AuditEntry, "seq">;
+        const next: Omit<AuditEntry, "seq"> = {
+          ...stored,
+          count: (stored.count ?? 1) + 1,
+          last: Math.max(stored.last ?? stored.at, Math.floor(entry.at)),
+          ...(entry.detail === undefined ? {} : { detail: entry.detail }),
+        };
+        this.#sql.exec(`UPDATE audit_entry SET entry = ? WHERE seq = ?`, JSON.stringify(next), Number(row.seq));
+        return Number(row.seq);
+      }
+      return undefined;
     }
 
     /** Raise `audit.full` on the alert hub, when a rule names it. */
@@ -10899,8 +10959,6 @@ export function defineRunmill<Env = unknown>(
           if (this.#sql.exec(`SELECT 1 FROM audit_entry LIMIT 1`).toArray().length === 0) {
             this.#setMeta("audit_seq_floor", String(high.seq));
           }
-          // Room again: the next fill raises `audit.full` again.
-          if (this.#meta("audit_full") !== undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'audit_full'`);
         }
         return rows;
       });
@@ -11437,6 +11495,9 @@ export function defineRunmill<Env = unknown>(
       this.#ensure("queue");
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
       this.#assertRole("queue", "enqueue");
+      // Before any transaction opens, so a rolled-back admission never takes
+      // the column back with it (see `#initiatorColumn`).
+      if (item.initiator !== undefined) this.#initiatorColumn();
       this.#chain = item.chain ?? 0;
       const admitted = this.#admit(
         this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item,
@@ -11565,6 +11626,7 @@ export function defineRunmill<Env = unknown>(
       if (args.items.length === 0 && !this.#hasStorage("queue")) return { runIds: [] };
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
+      if (args.items.some((item) => item.initiator !== undefined)) this.#initiatorColumn();
       this.#flushPendingDirectDeletes();
       this.#chain = args.chain ?? 0;
       const runIds: RunId[] = [];
@@ -11779,6 +11841,11 @@ export function defineRunmill<Env = unknown>(
      * first item that carries one. A shard created at format 1 before the
      * column existed lacks it; adding a nullable column changes nothing an
      * older or a newer engine reads (see `queue_item` in `layout.ts`).
+     *
+     * Called at the top of `enqueue` and `enqueueMany`, outside every
+     * transaction: an `ALTER TABLE` inside one is rolled back with it, and
+     * this instance would then believe in a column the table no longer has.
+     * `#tx` forgets what it knows of the column on any rollback, too.
      */
     #initiatorColumn(): void {
       if (this.#hasInitiatorColumn) return;
@@ -11859,7 +11926,6 @@ export function defineRunmill<Env = unknown>(
         admitNow !== undefined &&
         (admitNow.checked === true || this.#startsAtOnce(item.concurrencyKey, score, now, admitNow.chain, item.taskId));
       const rate = direct ? this.#rateLimit() : undefined;
-      if (item.initiator !== undefined) this.#initiatorColumn();
       let lease: number | undefined;
       let existed = false;
       let heldKey: string | undefined;

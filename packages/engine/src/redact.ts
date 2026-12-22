@@ -19,7 +19,7 @@ import type { RunChildRef, RunTrace, TraceSpan } from "./do/trace";
 import type { RunSessionInfo } from "./protocol";
 import type { CodeVersion, RunCodeVersions, RunVersionChange } from "./version";
 import { RUN_STATUSES } from "./do/model";
-import { auditActorOf, type RunCanceler, type RunInitiator } from "./audit";
+import { auditActorOf, type AuditActor, type RunCanceler, type RunInitiator } from "./audit";
 
 /** Who may do what, lowest first. */
 export type Role = "viewer" | "operator" | "admin";
@@ -60,9 +60,36 @@ export function effectiveDataRole(stamp: Role | undefined, current: Role | undef
  * it forwards. A missing or unknown value is `redacted`, so a forwarding
  * path that forgets the header fails closed.
  */
-export type RunView = "full" | "redacted";
+/**
+ * What a run's subscriber is sent: everything, everything but its actors'
+ * identities (`grant`, for a public token's holder, see `actorsForGrant`),
+ * or the redacted view. Anything else reads as redacted, so an engine that
+ * doesn't know a view fails closed.
+ */
+export type RunView = "full" | "grant" | "redacted";
 
-export const viewOf = (value: string | null | undefined): RunView => (value === "full" ? "full" : "redacted");
+export const viewOf = (value: string | null | undefined): RunView =>
+  value === "full" ? "full" : value === "grant" ? "grant" : "redacted";
+
+/**
+ * A run as a public token's holder sees it: its data whole, as the token
+ * grants, and each actor reduced to `{ source }`. A token is a capability
+ * for one run, handed to people Runmill knows nothing about, so it doesn't
+ * name the person, key or session behind the run's trigger, cancel or
+ * completions.
+ */
+export function actorsForGrant(run: RunSnapshot): RunSnapshot {
+  const reduce = <T extends { by?: unknown }>(value: T): T =>
+    value.by === undefined ? value : { ...value, by: { source: (value.by as { source: AuditActor["source"] }).source } };
+  return {
+    ...run,
+    ...(run.initiator === undefined ? {} : { initiator: reduce(run.initiator as RunInitiator & { by?: unknown }) as RunInitiator }),
+    ...(run.canceledBy === undefined ? {} : { canceledBy: reduce(run.canceledBy as RunCanceler & { by?: unknown }) as RunCanceler }),
+    steps: (run.steps ?? []).map((step) =>
+      step.completedBy === undefined ? step : { ...step, completedBy: { source: step.completedBy.source } }
+    ),
+  };
+}
 
 /** Copy `keys` of `from` that are set, and nothing else. */
 function pick<T extends object, K extends keyof T>(from: T, keys: readonly K[]): Pick<T, K> {

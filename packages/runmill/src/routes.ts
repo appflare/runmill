@@ -45,8 +45,13 @@ export interface RouteDef {
    * public token, which are on the run alone), a token mint only from a CLI
    * session or past an hour, an app registration only when the manifest
    * changed.
+   *
+   * Every route but a `GET` declares this: the actions it records, or
+   * `{ none }` with the reason it records none. A test walks the table and
+   * fails on a write that says neither, so a new route can't miss the log
+   * by being left out of it.
    */
-  audit?: readonly string[];
+  audit?: readonly string[] | { readonly none: string };
 }
 
 const decode = (s: string | undefined) => decodeURIComponent(s!);
@@ -218,6 +223,9 @@ export const ROUTES = [
     methods: ["POST"],
     path: /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/(children|batches|starts)$/,
     need: { ticket: true },
+    // A pass's own calls, on its ticket: the runs it starts record it as
+    // their parent, and the app's key is on the run that served them.
+    audit: { none: "a pass's own calls, recorded on the runs they start (initiator: parent)" },
   },
   {
     id: "GET /api/runs/:id/passes/:n/wait/:key",

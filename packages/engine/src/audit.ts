@@ -75,12 +75,27 @@ export interface AuditEntryInput {
   ray?: string;
   /** Only with `audit.ip`: an IP address is personal data. */
   ip?: string;
+  /**
+   * Fold this entry into the entry of the same action, actor and target
+   * from the same clock hour, when there is one, instead of adding a row
+   * (see `AuditEntry.count`). Set by the handler for a machine's actions
+   * that come at machine rate: a key minting long-lived tokens, a key
+   * replaying the same run. Never for a person's.
+   */
+  fold?: true;
 }
 
 /** A stored entry. */
-export interface AuditEntry extends AuditEntryInput {
+export interface AuditEntry extends Omit<AuditEntryInput, "fold"> {
   /** Order within the environment: every entry has a higher one than the entries before it. */
   seq: number;
+  /**
+   * How many actions this entry stands for, when entries were folded into
+   * it (see `AuditEntryInput.fold`); absent for one. `at` is the first
+   * one's time, `last` the latest's, and `detail` the latest's.
+   */
+  count?: number;
+  last?: number;
 }
 
 /** What `auditList` filters on. Every field narrows; none lists everything. */
@@ -141,6 +156,12 @@ export const AUDIT_LIST_MAX = 200;
  */
 export const AUDIT_SCAN_MAX = 5_000;
 
+/** The window a folded entry spans: entries fold only into one from the same clock hour. */
+export const AUDIT_FOLD_MS = 3_600_000;
+
+/** How many of a target's newest entries an append looks through for one to fold into. */
+export const AUDIT_FOLD_LOOKBACK = 20;
+
 /** The most entries one append takes: one request records a handful at most. */
 export const AUDIT_APPEND_MAX = 50;
 
@@ -151,16 +172,23 @@ export const AUDIT_APPEND_MAX = 50;
  * there is no request to attribute it to.
  */
 export type RunInitiator =
-  | { kind: "request"; by: AuditActor }
-  | { kind: "replay"; runId: RunId; by?: AuditActor }
-  | { kind: "bulk"; bulkId: BulkId; runId?: RunId; by?: AuditActor }
-  | { kind: "batch"; batchId: BatchId; by?: AuditActor }
+  | { kind: "request"; by: RunActor }
+  | { kind: "replay"; runId: RunId; by?: RunActor }
+  | { kind: "bulk"; bulkId: BulkId; runId?: RunId; by?: RunActor }
+  | { kind: "batch"; batchId: BatchId; by?: RunActor }
   | { kind: "schedule"; schedule: string }
-  | { kind: "parent"; runId: RunId; by?: AuditActor }
+  | { kind: "parent"; runId: RunId; by?: RunActor }
   | { kind: "code" };
 
 /** Who canceled a run: a request's principal or grant, or a bulk action. */
-export type RunCanceler = { kind: "request"; by: AuditActor } | { kind: "bulk"; bulkId: BulkId };
+export type RunCanceler = { kind: "request"; by: RunActor } | { kind: "bulk"; bulkId: BulkId };
+
+/**
+ * An actor as a run reports it: whole to a principal, and to the holder of
+ * a public token (a `run:` token in `runmill/react`, say) only by what
+ * signed it in, so a run's token shows nobody's id, name or email.
+ */
+export type RunActor = AuditActor | { source: AuditActorSource };
 
 /**
  * What a run's queue item and record keep of the request that started it:

@@ -69,6 +69,7 @@ import {
   type RunId,
   type RunSnapshot,
   type RunStatus,
+  actorsForGrant,
   cancelByActor,
   storedInitiatorText,
   AUDIT_LIST_MAX,
@@ -996,6 +997,21 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return undefined;
     };
 
+    /**
+     * The entry for a public token mint. A person's names the scope whole.
+     * A machine's (a key, the env key) names only its kind, and the task or
+     * app it is for, and folds into the same actor's entry from this hour:
+     * a backend that mints a token per user session writes one entry an hour
+     * per scope kind, not one per token, and never the run, tag or waitpoint
+     * id the scope names.
+     */
+    const mintNote = (scope: PublicScope, text: string, detail: Record<string, string | number>) => {
+      if (isPerson(audit.actor)) return { action: "token.mint", target: { kind: "token", id: text }, detail };
+      const kind = text.slice(0, text.indexOf(":"));
+      const id = "trigger" in scope ? `trigger:${scope.trigger}` : "runner" in scope ? `runner:${scope.runner}` : `${kind}:`;
+      return { action: "token.mint", target: { kind: "token", id }, detail: { ...detail, scope: kind }, fold: true as const };
+    };
+
     // An alert group as this request may see it: whole, or without the
     // error message of its last event, judged by that event's task (an event
     // with no task is redacted below admin).
@@ -1057,11 +1073,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // mints it (design §8.1). Never the token itself.
       const lifetimeMs = parseDuration(expiresIn ?? "15m");
       if (principal?.source === "cli-session" || lifetimeMs > TOKEN_AUDIT_MS) {
-        audit.note({
-          action: "token.mint",
-          target: { kind: "token", id: body.scope as string },
-          detail: { expiresInMs: lifetimeMs, route: "tokens" },
-        });
+        audit.note(mintNote(scope, body.scope as string, { expiresInMs: lifetimeMs, route: "tokens" }));
       }
       return json({ token });
     }
@@ -1241,17 +1253,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             detail: { task: task.id, ...(run.deduplicated ? { deduplicated: true } : {}) },
           });
         }
-        if (followToken !== undefined) {
-          const lifetimeMs =
-            principal === undefined && grant !== undefined
-              ? grant.exp * 1000 - Date.now()
-              : parseDuration(body.publicTokenExpiresIn ?? "15m");
-          if (principal?.source === "cli-session" || lifetimeMs > TOKEN_AUDIT_MS) {
-            audit.note({
-              action: "token.mint",
-              target: { kind: "token", id: `run:${run.runId}` },
-              detail: { expiresInMs: lifetimeMs, route: "trigger" },
-            });
+        // A trigger token's follow token adds no authority and ends with
+        // the grant, so a grant's trigger records no mint: a public trigger
+        // path makes no call to the log.
+        if (followToken !== undefined && principal !== undefined) {
+          const lifetimeMs = parseDuration(body.publicTokenExpiresIn ?? "15m");
+          if (principal.source === "cli-session" || lifetimeMs > TOKEN_AUDIT_MS) {
+            audit.note(mintNote({ run: run.runId }, `run:${run.runId}`, { expiresInMs: lifetimeMs, route: "trigger" }));
           }
         }
         return json({ runId: run.runId, deduplicated: run.deduplicated, token: followToken });
@@ -1466,14 +1474,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         // it: whole for an admin or the run's token, which need no call, and
         // otherwise as the run's effective `dataRole` allows, read with a
         // light call. A run with no object yet refuses the upgrade anyway.
-        let full = isAdmin || principal === undefined;
-        if (!full) {
+        // A token's socket gets the run whole but its actors by source only
+        // (see `actorsForGrant`).
+        let view = isAdmin ? "full" : principal === undefined ? "grant" : "redacted";
+        if (view === "redacted") {
           const header = await stub.runHeader();
-          full = header !== undefined && (await seesRunData(runId, header.taskId, header.dataRole, header));
+          if (header !== undefined && (await seesRunData(runId, header.taskId, header.dataRole, header))) view = "full";
         }
-        return stub.fetch(
-          forwardedUpgrade(req, {}, { ...socketDeadline(), [HEADERS.view]: full ? "full" : "redacted" })
-        );
+        return stub.fetch(forwardedUpgrade(req, {}, { ...socketDeadline(), [HEADERS.view]: view }));
       }
       try {
         // peekState, not getState: a run polled before it starts (delayed or
@@ -1490,7 +1498,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ run: { ...redacted, redacted: [...redacted.redacted, "logs"] }, logCount: lines.length });
         }
         const logs = wantsLogs ? await stub.logs() : undefined;
-        return json({ run, logs });
+        // A token's holder reads the run whole, but not who is behind it.
+        return json({ run: principal === undefined ? actorsForGrant(run) : run, logs });
       } catch (err) {
         // A run object that refuses its own storage is not a missing run. It is
         // there, an older deployment just cannot read it, and reporting 404
@@ -1560,6 +1569,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           action: "run.replay",
           target: { kind: "run", id: runId },
           detail: { runId: replayed.runId, payload: "payload" in override ? "replaced" : "stored" },
+          // A key replaying the same run again within the hour folds into one entry.
+          ...(isPerson(audit.actor) ? {} : { fold: true as const }),
         });
         return json({ runId: replayed.runId });
       } catch (err) {
@@ -2598,7 +2609,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const who = principal!;
       const target = url.searchParams.get("target") ?? undefined;
       const oneRun = target !== undefined && target.startsWith("run:") && isRunId(target.slice(4));
-      if (!roleMeets(who.role, "operator") && !oneRun) return forbidden(who.role, "operator");
+      if (!roleMeets(who.role, "operator")) {
+        if (!oneRun) return forbidden(who.role, "operator");
+        // A viewer reads the entries of a run they can open: one that
+        // exists. Below its `dataRole` they still see who started and
+        // canceled it, as the run's own redacted view says (who acted is
+        // the audit trail's, not run data), and an entry carries no more.
+        if ((await runHeaderOf(target!.slice(4) as RunId)) === undefined) return json({ error: "run not found" }, 404);
+      }
       const query: AuditQuery = {};
       if (target !== undefined) query.target = target;
       const actorParam = url.searchParams.get("actor");

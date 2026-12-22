@@ -36,6 +36,7 @@ import {
 } from "../src/index";
 import { alertDeliveries } from "./fixtures/worker";
 import { meter } from "./meter";
+import { setCoupledWriteInjector } from "../src/test-hooks";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -178,6 +179,52 @@ describe("the audit log", () => {
     await waitFor(full, (d) => d.length === 2);
   });
 
+
+  it("raises audit.full again after an append fits, as when the cap is raised", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL_ALERT, e);
+    const now = Date.now();
+    const full = () => alertDeliveries.filter((d) => d.delivery.env === e && d.delivery.event.type === "audit.full");
+    await append(stub, e, [entry("one", "x:1", now), entry("two", "x:2", now)], 2);
+    expect(await append(stub, e, [entry("three", "x:3", now)], 2)).toEqual({ seqs: [], full: true });
+    await waitFor(full, (d) => d.length === 1);
+    // A larger cap: this one fits, with nothing pruned.
+    expect(await append(stub, e, [entry("three", "x:3", now)], 4)).toEqual({ seqs: [3] });
+    await append(stub, e, [entry("four", "x:4", now)], 4);
+    expect(await append(stub, e, [entry("five", "x:5", now)], 4)).toEqual({ seqs: [], full: true });
+    const raised = await waitFor(full, (d) => d.length === 2);
+    expect(raised[1]!.delivery.event).toMatchObject({ entries: 4, cap: 4 });
+  });
+
+  it("folds a machine's repeats into its entry from the same hour, per actor and target, adding no row", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+    const mint = (actor: AuditActor, at: number, i: number): AuditEntryInput => ({
+      ...entry("token.mint", "token:run:", at, actor),
+      detail: { route: "tokens", i },
+      fold: true,
+    });
+    const other: AuditActor = { id: "key:k_other", name: "other", source: "key", role: "operator" };
+    for (let i = 0; i < 100; i++) await append(stub, e, [mint(ci, hourStart + i, i)], 3);
+    await append(stub, e, [mint(other, hourStart + 200, 0), mint(other, hourStart + 201, 1)], 3);
+    const { entries } = await stub.auditList({ env: e, query: {} });
+    expect(entries.map((x) => [x.actor.id, x.count, x.at, x.last, x.detail?.i])).toEqual([
+      ["key:k_other", 2, hourStart + 200, hourStart + 201, 1],
+      ["key:k_ci", 100, hourStart, hourStart + 99, 99],
+    ]);
+    // A cap of 3 held both, with room for one more: folding counts for nothing.
+    expect((await append(stub, e, [entry("plain", "x:1", hourStart + 300)], 3)).full).toBeUndefined();
+    // The next hour starts an entry of its own; an entry without `fold` is always its own.
+    await append(stub, e, [mint(ci, hourStart + 3_600_000, 100)], 10);
+    await append(stub, e, [entry("token.mint", "token:run:", hourStart + 3_600_001, ci), entry("token.mint", "token:run:", hourStart + 3_600_002, ci)], 10);
+    expect((await stub.auditList({ env: e, query: { actor: "key:k_ci" } })).entries.map((x) => x.count)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      100,
+    ]);
+  });
 });
 
 interface QueueStub {
@@ -278,6 +325,41 @@ describe("a run's own record of who started and canceled it", () => {
       payload: superjson.stringify({ n: 2 }),
       initiator: storedInitiatorText({ by: ci })!,
     });
+    expect((await settled(e, after.runId)).initiator).toEqual({ kind: "request", by: ci });
+  });
+
+  it("keeps the column it added when an admission that carried an initiator rolls back", async () => {
+    const e = freshEnv();
+    const queue = queueOf(e, "simple");
+    const warm = await queue.enqueue({ env: e, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 0 }) });
+    await settled(e, warm.runId);
+    const stub = env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(e, "simple")));
+    // A shard from before the column.
+    await runInDurableObject(stub, async (_i, state) => {
+      state.storage.sql.exec(`ALTER TABLE queue_item DROP COLUMN initiator`);
+    });
+    const initiator = storedInitiatorText({ by: ci })!;
+    // The second item fails as it is stored, and the transaction storing
+    // both rolls back.
+    setCoupledWriteInjector((args) =>
+      args.env === e && args.site === "queue-admit" ? new Error("injected: storing the second item") : undefined
+    );
+    try {
+      await expect(
+        (queue as unknown as { enqueueMany(args: unknown): Promise<unknown> }).enqueueMany({
+          env: e,
+          queue: "simple",
+          items: [
+            { taskId: "simple", payload: superjson.stringify({ n: 1 }), initiator },
+            { taskId: "simple", payload: superjson.stringify({ n: 2 }), initiator, idempotencyKey: "second" },
+          ],
+        })
+      ).rejects.toThrow(/injected/);
+    } finally {
+      setCoupledWriteInjector(undefined);
+    }
+    // The next item that carries one is stored, with it.
+    const after = await queue.enqueue({ env: e, queue: "simple", taskId: "simple", payload: superjson.stringify({ n: 3 }), initiator });
     expect((await settled(e, after.runId)).initiator).toEqual({ kind: "request", by: ci });
   });
 
