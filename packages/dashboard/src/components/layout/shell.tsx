@@ -22,6 +22,7 @@ import { CommandPalette } from "@/components/layout/command-palette";
 import { DESTINATIONS } from "@/components/layout/destinations";
 import { Kbd } from "@/components/shared/kbd";
 import { CopyButton } from "@/components/shared/run-id";
+import { RunmillMark } from "@/components/shared/runmill-mark";
 import { Sheet } from "@/components/shared/side-sheet";
 import { DialogTitle } from "@/components/ui/dialog";
 import {
@@ -108,7 +109,7 @@ export function Shell() {
             <Menu className="h-5 w-5" />
           </button>
           <Link to="/" className="flex items-center gap-2 px-1">
-            <span className="h-3.5 w-3.5 bg-foreground" />
+            <RunmillMark className="h-4 w-4 shrink-0" />
             <span className="text-sm font-semibold">Runmill</span>
           </Link>
           <div className="ml-auto flex min-w-0 items-center gap-1">
@@ -130,7 +131,7 @@ export function Shell() {
             to="/"
             className="flex h-12 items-center gap-2 border-b border-sidebar-border px-3 hover:bg-accent"
           >
-            <span className="h-4 w-4 bg-foreground" />
+            <RunmillMark className="h-[1.125rem] w-[1.125rem] shrink-0" />
             <span className="text-sm font-semibold">Runmill</span>
           </Link>
 
@@ -161,7 +162,7 @@ export function Shell() {
 
       <Sheet open={navOpen} onOpenChange={setNavOpen} side="left" className="bg-sidebar">
         <div className="flex h-12 shrink-0 items-center gap-2 border-b border-sidebar-border px-3">
-          <span className="h-4 w-4 bg-foreground" />
+          <RunmillMark className="h-[1.125rem] w-[1.125rem] shrink-0" />
           <DialogTitle className="text-sm font-semibold">Runmill</DialogTitle>
         </div>
         <div className="border-b border-sidebar-border p-2">{envSwitcher}</div>

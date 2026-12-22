@@ -505,8 +505,11 @@ A [`runmill/alchemy`](/docs/guides/alchemy#deploy) deploy generates the
 API key and keeps it in the stack's state, which often only CI can read. Such
 a deploy also binds a KV namespace as `RUNMILL_LOGIN_KV`, and then the
 sign-in screen's command works with your **Cloudflare login** instead of a
-key: run it in a terminal where `npx wrangler login` has signed you in, or
-with `CLOUDFLARE_API_TOKEN` set. The CLI finds the Worker and its namespace
+key: run it in a terminal where `npx wrangler login` or the `cf` CLI's
+`cf auth login` has signed you in, or with `CLOUDFLARE_API_TOKEN` set. With
+several `cf` profiles, add `--cf-profile <name>`, or bind one to the project
+with `cf auth activate <name>` (see [which Cloudflare
+credential](/docs/reference/cli#which-cloudflare-credential)). The CLI finds the Worker and its namespace
 through the Cloudflare API, proves it can write there, and opens the
 dashboard signed in as an admin.
 

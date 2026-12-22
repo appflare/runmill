@@ -333,7 +333,7 @@ binds it to the Worker as `RUNMILL_LOGIN_KV`, and nowhere else. With it,
 `runmill login` signs you in with your Cloudflare login instead of the key:
 
 ```bash
-npx wrangler login   # or set CLOUDFLARE_API_TOKEN
+npx wrangler login   # or cf auth login, or set CLOUDFLARE_API_TOKEN
 npx runmill login --url https://<your Worker's host>/admin/runmill
 ```
 
@@ -370,8 +370,9 @@ What it needs:
   The "Edit Cloudflare Workers" token template has it. Without it, pass
   `login: false`, and read the key from the state as below.
 - The credential you sign in with needs to read the Worker's settings and
-  write Workers KV in its account: `wrangler login` can, and so can a token
-  from the "Edit Cloudflare Workers" template. A token that can only write KV
+  write Workers KV in its account: `wrangler login` and `cf auth login` can
+  (with several `cf` profiles, pass `--cf-profile <name>`), and so can a
+  token from the "Edit Cloudflare Workers" template. A token that can only write KV
   can pass `--namespace-id <id>` (the namespace's id from the dashboard),
   and then the entry's mount alone keeps it from signing in elsewhere.
 - Cloudflare sign-in is for the `production` environment. A deploy that
