@@ -67,3 +67,48 @@ export const AUTH_PRUNE_MS = 60 * 60_000;
 
 /** How long a live-tail socket a principal opened may stay open before it authenticates again. */
 export const SOCKET_REAUTH_MS = 15 * 60_000;
+
+/** A stored admin key (`rmk_`), without its hash. */
+export interface AuthKeyRecord {
+  /** Public id (`k_…`), for listing and revoking. */
+  id: string;
+  /** A label, not an identity: two keys may share one. */
+  name: string;
+  /** Every key is `admin` until lower roles arrive. */
+  role: "admin";
+  /** Who created it, as the JSON the handler stored. */
+  createdBy: string;
+  createdAt: number;
+}
+
+/** A key to create. */
+export interface AuthKeyInput {
+  /** base64url SHA-256 of the key. The key itself never reaches the hub. */
+  hash: string;
+  name: string;
+  role: "admin";
+  createdBy: string;
+}
+
+/**
+ * Whether the environment's Cloudflare-login bootstrap is closed, and when,
+ * by whom and why. A closure is a row the hub writes once and never deletes.
+ */
+export type AuthBootstrap =
+  | { closed: false }
+  | { closed: true; closedAt: number; closedBy: string; reason: AuthClosureReason };
+
+/** Why the bootstrap closed: the first admin key, or someone closing it by hand. */
+export type AuthClosureReason = "admin-key" | "closed";
+
+/**
+ * The session group of every session a Cloudflare login began, which closing
+ * the bootstrap deletes in the same write.
+ */
+export const CLOUDFLARE_SESSION_GROUP = "cloudflare";
+
+/** The session group of every session that began with the key `id`, which revoking it deletes. */
+export const keySessionGroup = (id: string): string => `${KEY_SESSION_GROUP_PREFIX}${id}`;
+
+/** What every admin key's session group starts with, before the key's id. */
+export const KEY_SESSION_GROUP_PREFIX = "key:";

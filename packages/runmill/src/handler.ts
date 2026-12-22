@@ -82,11 +82,25 @@ import {
   isCookiePrincipal,
   matchRoute,
   mountPublicUrl,
+  normalizeMountUrl,
   roleMeets,
   type Authentication,
   type RouteId,
 } from "./auth";
-import { authLogin, authLogout, authMe, authMethods, deleteSession, listSessions, type AuthRouteContext } from "./auth-routes";
+import {
+  authLogin,
+  authLogout,
+  authMe,
+  authMethods,
+  closeCloudflareLogin,
+  createKey,
+  deleteSession,
+  listKeys,
+  listSessions,
+  loginKvOf,
+  revokeKey,
+  type AuthRouteContext,
+} from "./auth-routes";
 import {
   cookieValues,
   crossSiteCookieRequest,
@@ -426,10 +440,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     const rawKey = vars.RUNMILL_API_KEY;
     const apiKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : undefined;
+    // `runmill login`'s Cloudflare proof reads this namespace. Binding it is
+    // a way to sign in, so it lifts the production lock and ends open mode,
+    // as a key does.
+    const loginKv = loginKvOf(vars);
     // Keyless non-production environments use open mode, on a loopback host
     // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
-    const keyless = apiKey === undefined ? keylessAccess(vars, envInfo, url) : "locked";
+    const keyless = apiKey === undefined && loginKv === undefined ? keylessAccess(vars, envInfo, url) : "locked";
     const openMode = keyless === "open";
     const jwtSecret = signingSecret(vars);
 
@@ -438,7 +456,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // Explain a production configuration with no usable credentials. If a
     // signing key exists, scoped JWT routes still work and admin routes return
     // 401 below.
-    if (apiKey === undefined && envInfo.isProduction && jwtSecret === undefined && rest.startsWith("/api")) {
+    if (
+      apiKey === undefined &&
+      loginKv === undefined &&
+      envInfo.isProduction &&
+      jwtSecret === undefined &&
+      rest.startsWith("/api")
+    ) {
       return json(
         {
           error:
@@ -503,7 +527,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const notices = !!identity.appUrl && rest.startsWith("/api/") && matched?.route.id !== "POST /api/tokens";
     // The session cookie is looked for only on a request that carries a
     // cookie, so a request with a key or a token pays nothing for sessions.
-    const sessions = new SessionStore(ns, envInfo.name, apiKey);
+    const sessions = new SessionStore(ns, envInfo.name, apiKey, {
+      cloudflareLogin: envInfo.isProduction && loginKv !== undefined,
+    });
     const needsAuth = matched !== undefined && ("role" in matched.route.need || "any" in matched.route.need);
     const isLogin = matched?.route.id === "POST /api/auth/login";
     const wantsCookie = isLogin || ((needsAuth || notices) && req.headers.has("Cookie"));
@@ -562,6 +588,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       apiKey,
       signing: jwtSecret !== undefined || openMode,
       publicMountUrl: publicMountUrl ?? mountPublicUrl(vars, url, basePath),
+      ownMountUrl: normalizeMountUrl(`${url.origin}${basePath}`),
+      loginKv,
       allowedOrigins: authOptions!.allowedOrigins,
       lifetimes: authOptions!.lifetimes,
       sessions,
@@ -578,18 +606,25 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (routeId === "DELETE /api/sessions/:id") {
       return deleteSession(authContext(), principal!, decodeURIComponent(m[1]!));
     }
+    if (routeId === "POST /api/auth/cloudflare/close") return closeCloudflareLogin(authContext(), principal!);
+    if (routeId === "GET /api/keys") return listKeys(authContext());
+    if (routeId === "POST /api/keys") return createKey(authContext(), principal!);
+    if (routeId === "DELETE /api/keys/:id") return revokeKey(authContext(), principal!, decodeURIComponent(m[1]!));
 
     /**
      * When a live tail must authenticate again: for a session, the earlier of
      * its expiry and 15 minutes from now, so a logout or an expired session
-     * reaches an open socket by then. A token's socket, and one opened with
-     * the env key or in open mode, has none: neither can be revoked without a
+     * reaches an open socket by then; for an admin key, 15 minutes from now,
+     * so a revoked key does too. A token's socket, and one opened with the
+     * env key or in open mode, has none: neither can be revoked without a
      * deploy, which closes every socket anyway.
      */
     const socketDeadline = (): Record<string, string> => {
-      const session = auth === undefined || auth.refused ? undefined : auth.session;
-      if (session === undefined) return {};
-      return { [HEADERS.until]: String(Math.min(session.expiresAt, sessionNow() + SOCKET_REAUTH_MS)) };
+      if (auth === undefined || auth.refused) return {};
+      const reauth = sessionNow() + SOCKET_REAUTH_MS;
+      if (auth.session !== undefined) return { [HEADERS.until]: String(Math.min(auth.session.expiresAt, reauth)) };
+      if (auth.principal?.source === "key") return { [HEADERS.until]: String(reauth) };
+      return {};
     };
 
     // POST /api/tokens mints a scoped JWT for a browser. WebSocket clients

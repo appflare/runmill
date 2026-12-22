@@ -175,9 +175,9 @@ namespace, which needs no setup.
   the Workers Free plan, with 100,000 Durable Object requests a day, that is
   worth knowing; on the paid plan it is negligible. A request with the API
   key, a public token, a pass ticket or a runner token never reaches it.
-- **Revocation.** Signing out, or ending a session in Settings, reaches every
-  isolate within a minute. Rotating `RUNMILL_API_KEY` ends every session that
-  began with the old key.
+- **Revocation.** Signing out, ending a session in Settings, or revoking an
+  admin key reaches every isolate within a minute. Rotating `RUNMILL_API_KEY`
+  ends every session that began with the old key.
 - **Outages.** While the sign-in object can't be reached, requests that rely
   on a session answer `503`, never a cached answer older than a minute. The
   API key keeps working.
@@ -186,11 +186,53 @@ namespace, which needs no setup.
 - **Logs.** The cookie has `Path=/`, so your app's own routes receive it. Keep
   `Cookie` headers out of your request logs.
 
+Admin keys (`rmk_…`, from **Settings → API keys** or `runmill keys create`)
+live in the same object, stored as a hash, and are cached per isolate the
+same way. See [Admin keys](/docs/guides/dashboard#admin-keys).
+
+### The login namespace
+
+A Worker whose key nobody can read (the default `runmill/alchemy` deploy,
+which generates it) binds a KV namespace as `RUNMILL_LOGIN_KV`, through which
+`runmill login` signs the owner in with their Cloudflare credentials. See
+[Signing in to a fresh deploy](/docs/guides/alchemy#signing-in-to-a-fresh-deploy).
+What that allows, while it lasts: Cloudflare grants Workers KV Storage write
+for the whole account, never for one namespace, so **any API token in the
+account that can write KV can sign in to production as an admin**, including
+tokens made for other projects. That is why it is a bootstrap: production
+only, closed for good by the first admin key or by **Close Cloudflare
+sign-in** in Settings, with shorter sessions while it lasts. Create an admin
+key right after the first sign-in.
+
+To give a Wrangler or `cf` Worker the same sign-in (for a team whose key only
+CI can read), create a namespace for it alone and bind it as
+`RUNMILL_LOGIN_KV`:
+
+```bash
+npx wrangler kv namespace create RUNMILL_LOGIN_KV
+```
+
+```jsonc title="wrangler.jsonc"
+{
+  "kv_namespaces": [{ "binding": "RUNMILL_LOGIN_KV", "id": "<the id it printed>" }]
+}
+```
+
+The namespace must be dedicated: bound to this Worker only, under that name,
+and written by nothing but `runmill login`. Runmill reads entries from it and
+deletes them, and never writes. If your app or another Worker could write to
+it, whatever made them write a chosen key could sign someone in. Remove the
+binding once you have an admin key, if you like: sign-in stays closed either
+way.
+
 Login and session lookups can be reached by anyone. Their secrets are far too
 long to guess, so the only concern is a flood of made-up values, which each
-cost one lookup (an unknown value is then remembered for a minute). If that
+cost one lookup (an unknown value is then remembered for a minute). While
+Cloudflare sign-in is open, each attempt also costs one KV read; once an
+isolate knows it has closed, none. If that
 worries you, add a Cloudflare WAF rate-limiting rule scoped to
-`<mount>/api/auth/*` and to responses with status `401`. Don't scope it to all
+`<mount>/api/auth/*` and to responses with status `401` or `409` (a
+Cloudflare sign-in proof whose entry isn't there answers `409`). Don't scope it to all
 of `<mount>/api/*`: an app server's triggers and pass callbacks from one
 egress IP would be throttled with it.
 

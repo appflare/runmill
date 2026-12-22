@@ -7,9 +7,10 @@
  * handler serves, the lowest role that passes it or the grant that does, and
  * `authorizeRoute()` is the one place the handler checks it.
  *
- * Today's credentials are the env key (`RUNMILL_API_KEY`), public tokens,
- * keyless open mode, and the browser and CLI sessions a login with the env key
- * creates; each principal they produce is an admin.
+ * Today's credentials are the env key (`RUNMILL_API_KEY`), admin keys
+ * (`rmk_`), public tokens, keyless open mode, and the browser and CLI
+ * sessions a login with a key or a Cloudflare proof creates; each principal
+ * they produce is an admin.
  */
 import { isPublicTokenShaped, verifyPublicToken } from "./public-tokens";
 import { secretsEqual } from "./secret-compare";
@@ -17,8 +18,10 @@ import {
   BROWSER_PREFIX,
   CLI_PREFIX,
   cliChecksumOk,
+  KEY_PREFIX,
   LINK_PREFIX,
   SessionStoreUnavailable,
+  type LoginKind,
   type ResolvedSession,
   type SessionStore,
 } from "./sessions";
@@ -33,15 +36,18 @@ export function roleMeets(role: Role, need: Role): boolean {
 }
 
 export interface Principal {
-  /** Stable, and namespaced by what produced it: `"env-key"` or `"open"`. */
+  /**
+   * Stable, and namespaced by what produced it: `"env-key"`, `"key:<id>"`,
+   * `"cloudflare"` or `"open"`.
+   */
   id: string;
-  /** What a person would be shown for this principal. */
+  /** What a person would be shown for this principal: a key's name, or the name a Cloudflare login declared. */
   name?: string;
   role: Role;
   /** What authenticated this request. */
-  source: "env-key" | "open" | "session" | "cli-session";
+  source: "env-key" | "key" | "open" | "session" | "cli-session";
   /** For a session or a CLI session: how it began. */
-  login?: "env-key";
+  login?: LoginKind;
 }
 
 /**
@@ -111,7 +117,8 @@ export interface AuthenticateInput {
  *    `Headers` joins with a comma), or a bare token without a scheme is
  *    refused too. Another scheme (`Basic`, which a browser sends by itself
  *    to a site behind HTTP authentication) is left alone.
- *    A CLI session (`rmc_`) is the principal it signed in as. A browser
+ *    An admin key (`rmk_`) is the key's principal. A CLI session (`rmc_`)
+ *    is the principal it signed in as. A browser
  *    session (`rms_`) or a sign-in link (`rml_`) is refused: a session is
  *    accepted only as its cookie, and a link only by `POST /api/auth/login`.
  * 3. `?token=`, with no `Bearer`: a grant only, never the env key.
@@ -135,6 +142,7 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
       return { principal: ENV_KEY };
     }
     if (!header.oneToken) return REFUSED;
+    if (header.bearer.startsWith(KEY_PREFIX)) return keyOf(header.bearer, input);
     if (header.bearer.startsWith(CLI_PREFIX)) return sessionOf(header.bearer, "cli", input);
     if (header.bearer.startsWith(BROWSER_PREFIX) || header.bearer.startsWith(LINK_PREFIX)) return REFUSED;
     if (isPublicTokenShaped(header.bearer)) return grantOf(header.bearer, input);
@@ -151,6 +159,19 @@ export async function authenticate(input: AuthenticateInput): Promise<Authentica
     return found.refused ? { clearCookie: true } : found;
   }
   return {};
+}
+
+/** The principal an admin key is: unknown, revoked or mistyped keys are refused. */
+async function keyOf(secret: string, input: AuthenticateInput): Promise<Authentication> {
+  if (input.sessions === undefined) return REFUSED;
+  try {
+    const key = await input.sessions.resolveKey(secret);
+    if (key === undefined) return REFUSED;
+    return { principal: { id: `key:${key.id}`, name: key.name, role: key.role, source: "key" } };
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return { unavailable: true };
+    throw err;
+  }
 }
 
 /** The principal a browser or CLI session signs in as. */
@@ -425,6 +446,12 @@ export const ROUTES = [
   // An admin lists and ends any session, anyone else their own.
   { id: "GET /api/sessions", methods: ["GET"], path: "/api/sessions", need: { role: "viewer" } },
   { id: "DELETE /api/sessions/:id", methods: ["DELETE"], path: /^\/api\/sessions\/([^/]+)$/, need: { role: "viewer" } },
+  // Closing the Cloudflare-login bootstrap, and admin keys. Every key is an
+  // admin until lower roles arrive.
+  { id: "POST /api/auth/cloudflare/close", methods: ["POST"], path: "/api/auth/cloudflare/close", need: { role: "admin" } },
+  { id: "GET /api/keys", methods: ["GET"], path: "/api/keys", need: { role: "admin" } },
+  { id: "POST /api/keys", methods: ["POST"], path: "/api/keys", need: { role: "admin" } },
+  { id: "DELETE /api/keys/:id", methods: ["DELETE"], path: /^\/api\/keys\/([^/]+)$/, need: { role: "admin" } },
   // The page a sign-in link opens: the dashboard reads the link from the
   // fragment, which never reaches the server.
   { id: "GET {mount}/login", methods: ["GET"], path: "/login", need: { public: true } },

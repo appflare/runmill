@@ -26,6 +26,7 @@ import type {
   RunTrace,
   WaitpointRow,
 } from "runmill/client";
+import type { KeyDeps, KeyRow } from "./admin-keys";
 import { basePathname, baseUrl } from "./base";
 import {
   cookieNotKept,
@@ -692,6 +693,12 @@ export interface AuthMethods {
   mount: string;
   /** The `runmill login` command for this mount. */
   login: string;
+  /**
+   * Whether `runmill login` can sign in with Cloudflare credentials here:
+   * `"open"` until the first admin key, then `"closed"` for good. `"none"`
+   * where the deployment doesn't offer it.
+   */
+  cloudflareLogin?: "open" | "closed" | "none" | "unavailable";
 }
 
 /** Who this page is signed in as, from `GET /api/auth/me`. */
@@ -742,10 +749,15 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(path: string, init?: RequestInit): Promise<T> {
+/**
+ * A same-origin request with this page's credentials (its cookie, or a key
+ * from memory), answered as is. `call` reads it; the Settings actions in
+ * `admin-keys.ts` take it so they can be tested without a browser.
+ */
+export async function request(path: string, init?: RequestInit): Promise<Response> {
   await authBoot();
   const key = fallbackKey;
-  const res = await fetch(`${baseUrl()}${path}`, {
+  return fetch(`${baseUrl()}${path}`, {
     ...init,
     credentials: "same-origin",
     headers: {
@@ -754,6 +766,25 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
       ...init?.headers,
     },
   });
+}
+
+/**
+ * Tell everything that reads the sign-in state to read it again: the banners
+ * after Cloudflare sign-in closes or the first admin key is created.
+ */
+export function authChanged(): void {
+  authState = { ...authState, version: authState.version + 1 };
+  emitAuth();
+}
+
+/** What `admin-keys.ts` needs of this page. */
+export const keyDeps = (): KeyDeps => ({ request, signIn: signInWithKey });
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  await authBoot();
+  // The key this request is sent with, which a 401 then shows no longer works.
+  const key = fallbackKey;
+  const res = await request(path, init);
   if (res.status === 401) {
     // Only Runmill's own 401 signs the page out. Middleware in front of the
     // mount (an expired app session, say) can answer 401 too, and that says
@@ -867,6 +898,9 @@ export const api = {
   auth: {
     methods: () => call<AuthMethods>("/api/auth/methods"),
     me: () => call<AuthMe>("/api/auth/me"),
+  },
+  keys: {
+    list: async (): Promise<KeyRow[]> => (await call<{ keys: KeyRow[] }>("/api/keys")).keys,
   },
   sessions: {
     list: async (): Promise<SessionRow[]> => (await call<{ sessions: SessionRow[] }>("/api/sessions")).sessions,

@@ -32,6 +32,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { showCloudflareBanner } from "@/lib/admin-keys";
 import { api, authStore } from "@/lib/api";
 import { useEnvironments } from "@/lib/environments";
 import { isDark, toggleTheme } from "@/lib/theme";
@@ -153,6 +154,7 @@ export function Shell() {
 
         <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <OpenModeBanner />
+          <CloudflareLoginBanner />
           <Outlet />
         </main>
       </div>
@@ -208,6 +210,39 @@ function OpenModeBanner() {
   return (
     <div className="shrink-0 border-b border-status-warning/40 bg-status-warning/10 px-3 py-1.5 text-xs text-status-warning sm:px-6">
       Open mode: this environment has no API key, so anyone who can reach this local server is an admin.
+    </div>
+  );
+}
+
+/**
+ * A line across the top for admins while Cloudflare sign-in is open: what it
+ * allows, and where to close it.
+ */
+function CloudflareLoginBanner() {
+  const auth = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
+  const [show, setShow] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([api.auth.methods(), api.auth.me()])
+      .then(([methods, me]) => {
+        if (!cancelled) setShow(showCloudflareBanner(methods, me));
+      })
+      .catch(() => {
+        if (!cancelled) setShow(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth.version]);
+  if (!show) return null;
+  return (
+    <div className="shrink-0 border-b border-status-warning/40 bg-status-warning/10 px-3 py-1.5 text-xs text-status-warning sm:px-6">
+      Cloudflare sign-in is open: any Cloudflare API token in this account that can write Workers KV can sign in
+      here as an admin. Create an admin key in{" "}
+      <Link to="/settings" className="underline">
+        Settings
+      </Link>
+      , which closes it for good.
     </div>
   );
 }

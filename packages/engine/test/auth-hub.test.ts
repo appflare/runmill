@@ -8,7 +8,7 @@
  * A live-tail socket opened with a deadline (`x-runmill-until`) is closed
  * with 4001 at the first frame or message past it, and sent nothing after.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
@@ -18,6 +18,11 @@ import {
   runDOName,
   SOCKET_REAUTH_CODE,
   tagDOName,
+  CLOUDFLARE_SESSION_GROUP,
+  keySessionGroup,
+  type AuthBootstrap,
+  type AuthKeyInput,
+  type AuthKeyRecord,
   type AuthRecord,
   type AuthRowInput,
   type RunId,
@@ -31,7 +36,13 @@ declare module "cloudflare:test" {
 }
 
 interface AuthStub {
-  authCreate(args: { env: string; now: number; rows: AuthRowInput[]; end?: string }): Promise<{ ids: string[] }>;
+  // Typed loosely, so the many cases that create rows can read `ids`; a
+  // refusal carries `refused` and no `ids`, which the cases that expect one
+  // compare whole.
+  authCreate(args: { env: string; now: number; rows: AuthRowInput[]; end?: string; parent?: string }): Promise<{
+    ids: string[];
+    refused?: "revoked" | "closed" | "ended";
+  }>;
   authExchange(args: {
     env: string;
     now: number;
@@ -45,6 +56,34 @@ interface AuthStub {
     hashes: string[];
   }>;
   authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]>;
+  authBootstrap(args: { env: string }): Promise<AuthBootstrap>;
+  authCloseBootstrap(args: { env: string; now: number; by: string }): Promise<{ closed: boolean; hashes: string[] }>;
+  authCloudflareLogin(args: {
+    env: string;
+    now: number;
+    verifier: string;
+    spentUntil: number;
+    rows: AuthRowInput[];
+  }): Promise<{ ids: string[] } | { refused: "closed" | "spent" }>;
+  // Loosely typed like `authCreate`: a refusal carries `refused` alone.
+  authKeyCreate(args: {
+    env: string;
+    now: number;
+    key: AuthKeyInput;
+    caller?: { group?: string; session?: string };
+  }): Promise<{
+    key: AuthKeyRecord;
+    closed: boolean;
+    hashes: string[];
+    refused?: "revoked" | "closed" | "ended";
+  }>;
+  authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
+  authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
+  authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
+    revoked: boolean;
+    hash?: string;
+    hashes: string[];
+  }>;
 }
 
 let n = 0;
@@ -195,7 +234,7 @@ describe("the sign-in hub", () => {
     const { ids } = await hub(e).authCreate({
       env: e,
       now: T0,
-      rows: [row("a"), row("b"), row("c", { principal: other, group: "key:k_1" }), row("d"), row("l", { kind: "link" })],
+      rows: [row("a"), row("b"), row("c", { principal: other, group: "other" }), row("d"), row("l", { kind: "link" })],
     });
     expect(await hub(e).authRevoke({ env: e, hash: "a" })).toEqual({ hashes: ["a"] });
     expect(await hub(e).authRevoke({ env: e, id: ids[2]!, principal: "env-key" })).toEqual({ hashes: [] });
@@ -257,6 +296,233 @@ async function tail(stub: { fetch(input: string, init?: RequestInit): Promise<Re
     },
   };
 }
+
+const cfRow = (hash: string, over: Partial<AuthRowInput> = {}): AuthRowInput =>
+  row(hash, {
+    principal: JSON.stringify({ id: "cloudflare", name: "me@box", role: "admin", login: "cloudflare" }),
+    group: CLOUDFLARE_SESSION_GROUP,
+    basis: JSON.stringify({ kind: "cloudflare" }),
+    ...over,
+  });
+
+const adminKey = (hash: string, name = "mine"): AuthKeyInput => ({
+  hash,
+  name,
+  role: "admin",
+  createdBy: JSON.stringify({ id: "cloudflare", name: "me@box" }),
+});
+
+describe("the Cloudflare-login bootstrap", () => {
+  it("is open until closed, and a Cloudflare login spends its verifier once", async () => {
+    const e = newEnv();
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: false });
+    const login = (verifier: string, rows: AuthRowInput[]) =>
+      hub(e).authCloudflareLogin({ env: e, now: T0, verifier, spentUntil: T0 + 600_000, rows });
+    const first = await login("v1", [cfRow("l1", { kind: "link" }), cfRow("c1", { kind: "cli" })]);
+    expect("ids" in first && first.ids).toHaveLength(2);
+    // A retry of the same call answers with what it made.
+    expect(await login("v1", [cfRow("l1", { kind: "link" }), cfRow("c1", { kind: "cli" })])).toEqual(first);
+    // The same verifier with new rows (a replay) is refused, and writes nothing.
+    expect(await login("v1", [cfRow("c2", { kind: "cli" })])).toEqual({ refused: "spent" });
+    expect(await hub(e).authLookup({ env: e, now: T0, hash: "c2" })).toBeUndefined();
+    expect((await hub(e).authLookup({ env: e, now: T0, hash: "c1" }))?.group).toBe(CLOUDFLARE_SESSION_GROUP);
+  });
+
+  it("closes by hand once, deleting every Cloudflare session and link and nothing else, and stays closed", async () => {
+    const e = newEnv();
+    await hub(e).authCloudflareLogin({
+      env: e,
+      now: T0,
+      verifier: "v",
+      spentUntil: T0 + 600_000,
+      rows: [cfRow("cb"), cfRow("cl", { kind: "link" })],
+    });
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("envkey")] });
+    const closed = await hub(e).authCloseBootstrap({ env: e, now: T0 + 1, by: "{\"id\":\"cloudflare\"}" });
+    expect(closed.closed).toBe(true);
+    expect(closed.hashes.sort()).toEqual(["cb", "cl"]);
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "cb" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "envkey" })).toBeDefined();
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({
+      closed: true,
+      closedAt: T0 + 1,
+      closedBy: "{\"id\":\"cloudflare\"}",
+      reason: "closed",
+    });
+    // Closing again changes nothing, and a Cloudflare login is refused.
+    expect(await hub(e).authCloseBootstrap({ env: e, now: T0 + 3, by: "x" })).toEqual({ closed: false, hashes: [] });
+    expect((await hub(e).authBootstrap({ env: e })) as { closedAt: number }).toMatchObject({ closedAt: T0 + 1 });
+    expect(
+      await hub(e).authCloudflareLogin({ env: e, now: T0, verifier: "v2", spentUntil: T0 + 600_000, rows: [cfRow("c9")] })
+    ).toEqual({ refused: "closed" });
+  });
+
+  it("closes at the first admin key, in the same write that creates it", async () => {
+    const e = newEnv();
+    await hub(e).authCloudflareLogin({ env: e, now: T0, verifier: "v", spentUntil: T0 + 600_000, rows: [cfRow("cb")] });
+    const first = await hub(e).authKeyCreate({ env: e, now: T0 + 5, key: adminKey("k1") });
+    expect(first.key).toMatchObject({ id: expect.stringMatching(/^k_[0-9a-f]{20}$/), name: "mine", role: "admin", createdAt: T0 + 5 });
+    expect(first.key).not.toHaveProperty("hash");
+    expect(first).toMatchObject({ closed: true, hashes: ["cb"] });
+    expect(await hub(e).authBootstrap({ env: e })).toMatchObject({ closed: true, reason: "admin-key" });
+    // A retry returns the same key; a second key closes nothing new.
+    expect(await hub(e).authKeyCreate({ env: e, now: T0 + 6, key: adminKey("k1") })).toEqual({
+      key: first.key,
+      closed: false,
+      hashes: [],
+    });
+    expect((await hub(e).authKeyCreate({ env: e, now: T0 + 7, key: adminKey("k2", "mine") })).closed).toBe(false);
+  });
+});
+
+describe("admin keys", () => {
+  it("are found by hash, listed newest first without hashes, and revoked with their sessions", async () => {
+    const e = newEnv();
+    const a = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("ka", "ci") })).key;
+    const b = (await hub(e).authKeyCreate({ env: e, now: T0 + 1, key: adminKey("kb", "laptop") })).key;
+    expect(await hub(e).authKeyLookup({ env: e, hash: "ka" })).toEqual(a);
+    expect(await hub(e).authKeyLookup({ env: e, hash: "nothing" })).toBeUndefined();
+    expect((await hub(e).authKeyList({ env: e })).map((k) => k.name)).toEqual(["laptop", "ci"]);
+
+    await hub(e).authCreate({
+      env: e,
+      now: T0,
+      rows: [row("sa", { group: keySessionGroup(a.id) }), row("sb", { group: keySessionGroup(b.id) })],
+    });
+    const revoked = await hub(e).authKeyRevoke({ env: e, now: T0 + 2, id: a.id, by: "x" });
+    expect(revoked).toEqual({ revoked: true, hash: "ka", hashes: ["sa"] });
+    expect(await hub(e).authKeyLookup({ env: e, hash: "ka" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 3, hash: "sa" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 3, hash: "sb" })).toBeDefined();
+    expect((await hub(e).authKeyList({ env: e })).map((k) => k.id)).toEqual([b.id]);
+    // Revoking again (a retry of a call that committed) answers as the first
+    // did, so the caller still forgets the key; an unknown id changes nothing.
+    expect(await hub(e).authKeyRevoke({ env: e, now: T0 + 4, id: a.id, by: "x" })).toEqual({
+      revoked: true,
+      hash: "ka",
+      hashes: [],
+    });
+    expect(await hub(e).authKeyRevoke({ env: e, now: T0 + 4, id: "k_nope", by: "x" })).toEqual({ revoked: false, hashes: [] });
+  });
+
+  it("creates no session for a key revoked or a bootstrap closed before the write, nor under an ended parent", async () => {
+    const e = newEnv();
+    const k = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("kk") })).key;
+    const keyRow = (hash: string, over: Partial<AuthRowInput> = {}) =>
+      row(hash, { group: keySessionGroup(k.id), basis: JSON.stringify({ kind: "key" }), ...over });
+    const cli = await hub(e).authCreate({ env: e, now: T0, rows: [keyRow("parent", { kind: "cli", expiresAt: T0 + 600_000 })] });
+    expect("ids" in cli).toBe(true);
+    // A login the parent CLI session authorizes works while it lives.
+    expect("ids" in (await hub(e).authCreate({ env: e, now: T0, rows: [keyRow("child1")], parent: "parent" }))).toBe(true);
+    await hub(e).authKeyRevoke({ env: e, now: T0 + 1, id: k.id, by: "x" });
+    // The handler may still hold the key or its session in its cache.
+    expect(await hub(e).authCreate({ env: e, now: T0 + 2, rows: [keyRow("late")] })).toEqual({ refused: "revoked" });
+    // The group is checked first: its key is revoked, though the parent ended with it too.
+    expect(await hub(e).authCreate({ env: e, now: T0 + 2, rows: [keyRow("late2")], parent: "parent" })).toEqual({
+      refused: "revoked",
+    });
+    expect(await hub(e).authCreate({ env: e, now: T0 + 2, rows: [row("x", { group: keySessionGroup("k_nope") })] })).toEqual({
+      refused: "revoked",
+    });
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "late" })).toBeUndefined();
+
+    // The same for a Cloudflare login once the bootstrap is closed.
+    const c = newEnv();
+    await hub(c).authCloseBootstrap({ env: c, now: T0, by: "x" });
+    expect(await hub(c).authCreate({ env: c, now: T0, rows: [cfRow("cfl")] })).toEqual({ refused: "closed" });
+    // An expired parent is ended too; an env-key login is the handler's to recheck.
+    const p = newEnv();
+    await hub(p).authCreate({ env: p, now: T0, rows: [row("old", { kind: "cli", expiresAt: T0 + 10 })] });
+    expect(await hub(p).authCreate({ env: p, now: T0 + 10, rows: [row("n")], parent: "old" })).toEqual({ refused: "ended" });
+    expect("ids" in (await hub(p).authCreate({ env: p, now: T0, rows: [row("n2")] }))).toBe(true);
+  });
+
+  it("drops, at lookup and exchange, a row whose key was revoked or whose bootstrap closed", async () => {
+    const e = newEnv();
+    const k = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("kk") })).key;
+    // Rows that predate the revoke and closure, as one written by an older
+    // engine, or by a write that raced them, would be.
+    await runInDurableObject(env.RUNMILL.get(env.RUNMILL.idFromName(authDOName(e))), async (_i, state) => {
+      const insert = (hash: string, kind: string, group: string) =>
+        state.storage.sql.exec(
+          `INSERT INTO auth_session (hash, id, kind, principal, grp, basis, created_at, last_seen_at, expires_at)
+           VALUES (?, ?, ?, '{}', ?, '{}', ?, ?, ?)`,
+          hash,
+          `s_${hash}`,
+          kind,
+          group,
+          T0,
+          T0,
+          T0 + 600_000
+        );
+      insert("ks", "browser", keySessionGroup(k.id));
+      insert("kl", "link", keySessionGroup(k.id));
+      insert("cs", "browser", CLOUDFLARE_SESSION_GROUP);
+      // Creating the key closed the bootstrap already.
+      state.storage.sql.exec(`UPDATE auth_key SET revoked_at = ? WHERE id = ?`, T0, k.id);
+    });
+    expect(await hub(e).authLookup({ env: e, now: T0 + 1, hash: "ks" })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 1, hash: "cs" })).toBeUndefined();
+    expect(
+      await hub(e).authExchange({ env: e, now: T0 + 1, link: "kl", bases: ["{}"], session: { hash: "nb", expiresAt: T0 + 60_000 } })
+    ).toBeUndefined();
+    expect(await hub(e).authList({ env: e, now: T0 + 1 })).toEqual([]);
+  });
+
+  it("creates no key for a caller whose key was revoked, whose session ended, or whose bootstrap closed", async () => {
+    const e = newEnv();
+    const k = (await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("k0") })).key;
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("sess", { kind: "cli", expiresAt: T0 + 600_000 })] });
+    // Live callers create keys.
+    const byKey = await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("k1"), caller: { group: keySessionGroup(k.id) } });
+    expect(byKey.refused).toBeUndefined();
+    expect((await hub(e).authKeyCreate({ env: e, now: T0, key: adminKey("k2"), caller: { session: "sess" } })).refused).toBeUndefined();
+    await hub(e).authKeyRevoke({ env: e, now: T0 + 1, id: k.id, by: "x" });
+    await hub(e).authRevoke({ env: e, hash: "sess" });
+    expect(await hub(e).authKeyCreate({ env: e, now: T0 + 2, key: adminKey("k3"), caller: { group: keySessionGroup(k.id) } })).toEqual({
+      refused: "revoked",
+    });
+    expect(await hub(e).authKeyCreate({ env: e, now: T0 + 2, key: adminKey("k4"), caller: { session: "sess" } })).toEqual({
+      refused: "ended",
+    });
+    expect(await hub(e).authKeyLookup({ env: e, hash: "k3" })).toBeUndefined();
+    expect(await hub(e).authKeyLookup({ env: e, hash: "k4" })).toBeUndefined();
+
+    // A live Cloudflare session creates the first key, which closes the
+    // bootstrap; once it is closed, a stale Cloudflare caller creates none.
+    const c = newEnv();
+    await hub(c).authCloudflareLogin({ env: c, now: T0, verifier: "v", spentUntil: T0 + 600_000, rows: [cfRow("cfc", { kind: "cli" })] });
+    const first = await hub(c).authKeyCreate({
+      env: c,
+      now: T0,
+      key: adminKey("c1"),
+      caller: { group: CLOUDFLARE_SESSION_GROUP, session: "cfc" },
+    });
+    expect(first).toMatchObject({ closed: true, hashes: ["cfc"] });
+    expect(
+      await hub(c).authKeyCreate({ env: c, now: T0, key: adminKey("c2"), caller: { group: CLOUDFLARE_SESSION_GROUP, session: "cfc" } })
+    ).toEqual({ refused: "closed" });
+  });
+
+  it("voids a sign-in link when the CLI session that minted it is revoked on its own", async () => {
+    const e = newEnv();
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("cli", { kind: "cli", expiresAt: T0 + 600_000 })] });
+    await hub(e).authCreate({ env: e, now: T0, rows: [row("l1", { kind: "link" }), row("l2", { kind: "link" })], parent: "cli" });
+    const session = (hash: string) => ({ hash, expiresAt: T0 + 60_000 });
+    // While the CLI session lives, its link signs in.
+    expect(await hub(e).authExchange({ env: e, now: T0 + 1, link: "l1", bases: [BASIS], session: session("b1") })).toBeDefined();
+    await hub(e).authRevoke({ env: e, hash: "cli" });
+    expect(await hub(e).authExchange({ env: e, now: T0 + 2, link: "l2", bases: [BASIS], session: session("b2") })).toBeUndefined();
+    expect(await hub(e).authLookup({ env: e, now: T0 + 2, hash: "b2" })).toBeUndefined();
+  });
+
+  it("answers reads on a hub that has none without creating it", async () => {
+    const e = newEnv();
+    expect(await hub(e).authKeyList({ env: e })).toEqual([]);
+    expect(await hub(e).authKeyLookup({ env: e, hash: "x" })).toBeUndefined();
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: false });
+  });
+});
 
 describe("a live tail's deadline", () => {
   it("closes a run socket with 4001 at its first frame past the deadline, sending it nothing", async () => {

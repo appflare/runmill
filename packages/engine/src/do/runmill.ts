@@ -201,7 +201,19 @@ import {
   type DestroyProgress,
   type DestroyStatus,
 } from "../destroy";
-import { AUTH_PRUNE_MS, AUTH_TOUCH_MS, type AuthRecord, type AuthRowInput } from "../auth";
+import {
+  AUTH_PRUNE_MS,
+  AUTH_TOUCH_MS,
+  CLOUDFLARE_SESSION_GROUP,
+  KEY_SESSION_GROUP_PREFIX,
+  keySessionGroup,
+  type AuthBootstrap,
+  type AuthClosureReason,
+  type AuthKeyInput,
+  type AuthKeyRecord,
+  type AuthRecord,
+  type AuthRowInput,
+} from "../auth";
 import {
   alertDOName,
   authDOName,
@@ -731,6 +743,17 @@ function authRecordOf(r: Record<string, SqlStorageValue>): AuthRecord {
     expiresAt: Number(r.expires_at),
     ...(r.idle_until === null || r.idle_until === undefined ? {} : { idleUntil: Number(r.idle_until) }),
     ...(r.user_agent === null || r.user_agent === undefined ? {} : { userAgent: String(r.user_agent) }),
+  };
+}
+
+/** A stored key, as the hub hands it out: without its hash. */
+function authKeyOf(r: Record<string, SqlStorageValue>): AuthKeyRecord {
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    role: "admin",
+    createdBy: String(r.created_by),
+    createdAt: Number(r.created_at),
   };
 }
 
@@ -9573,6 +9596,15 @@ export function defineRunmill<Env = unknown>(
      * Create rows in one write: the outputs of one login. `end` is the hash of
      * a session the login replaces, which is deleted in the same write.
      *
+     * What the login stood on is checked in the same write, so a row is never
+     * created for something revoked a moment before, however long the
+     * handler's cache still held it: each row's group must still hold (an
+     * admin key's group needs the key unrevoked, a Cloudflare login's needs
+     * the bootstrap open), and `parent`, the hash of the CLI session that
+     * authorized the login, must still be a live CLI session. Otherwise
+     * nothing is written: `revoked` for a key, `closed` for the bootstrap,
+     * `ended` for the parent.
+     *
      * A retry of a call that already committed changes nothing: a row whose
      * hash exists keeps its id, which is returned again. Each hash is of a
      * secret the handler just generated, so a hash that exists is this call's.
@@ -9582,16 +9614,37 @@ export function defineRunmill<Env = unknown>(
       now: number;
       rows: AuthRowInput[];
       end?: string;
-    }): Promise<{ ids: string[] }> {
+      parent?: string;
+    }): Promise<{ ids: string[] } | { refused: "revoked" | "closed" | "ended" }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authCreate");
-      const ids = this.#tx(() => {
+      const result = this.#tx((): { ids: string[] } | { refused: "revoked" | "closed" | "ended" } => {
+        const done = args.rows.map((row) => this.#authRow(row.hash)?.id);
+        if (args.rows.length > 0 && done.every((id) => id !== undefined)) return { ids: done as string[] };
+        // The group first, so a closed bootstrap answers as closed, though
+        // closing it ended the parent session too.
+        for (const row of args.rows) {
+          if (!this.#groupHolds(row.group)) {
+            return { refused: row.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
+          }
+        }
+        if (args.parent !== undefined && !this.#liveSession(args.parent, args.now, "cli")) return { refused: "ended" };
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
-        return args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
+        const ids = args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
+        // A link the CLI session minted stands on that session, which may be
+        // revoked on its own before the link is spent.
+        const links = args.rows.filter((row) => row.kind === "link");
+        if (args.parent !== undefined && links.length > 0) {
+          this.#need("auth_link");
+          for (const link of links) {
+            this.#sql.exec(`INSERT OR REPLACE INTO auth_link (hash, parent) VALUES (?, ?)`, link.hash, args.parent);
+          }
+        }
+        return { ids };
       });
-      await this.#armAuthPrune();
-      return { ids };
+      if ("ids" in result) await this.#armAuthPrune();
+      return result;
     }
 
     /**
@@ -9626,6 +9679,14 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(`DELETE FROM auth_session WHERE hash = ? AND kind = 'link'`, args.link);
         if (link === undefined || link.kind !== "link" || link.expiresAt <= args.now) return undefined;
         if (!args.bases.includes(link.basis)) return undefined;
+        // A link of a key revoked, or of a bootstrap closed, since it was
+        // made, or of a CLI session ended since.
+        if (!this.#groupHolds(link.group)) return undefined;
+        const parent = this.#read("auth_link", `SELECT parent FROM auth_link WHERE hash = ?`, args.link)[0];
+        if (parent !== undefined) {
+          this.#sql.exec(`DELETE FROM auth_link WHERE hash = ?`, args.link);
+          if (!this.#liveSession(String(parent.parent), args.now, "cli")) return undefined;
+        }
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
         const expiresAt = Math.min(args.session.expiresAt, link.sessionUntil ?? Infinity);
         this.#insertAuthRow(
@@ -9657,7 +9718,14 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("auth", "authLookup");
       const row = this.#authRow(args.hash);
       if (row === undefined || row.kind === "link") return undefined;
-      if (row.expiresAt <= args.now || (row.idleUntil !== undefined && row.idleUntil <= args.now)) {
+      // Expired, or standing on a key revoked or a bootstrap closed since:
+      // revoking and closing delete such rows, and this catches any made
+      // in between.
+      if (
+        row.expiresAt <= args.now ||
+        (row.idleUntil !== undefined && row.idleUntil <= args.now) ||
+        !this.#groupHolds(row.group)
+      ) {
         this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.hash);
         return undefined;
       }
@@ -9723,6 +9791,232 @@ export function defineRunmill<Env = unknown>(
         .filter((r) => args.principal === undefined || principalIdOf(r.principal) === args.principal);
     }
 
+    /**
+     * Whether the Cloudflare-login bootstrap is closed. The handler caches a
+     * closed answer for the isolate's life, since nothing reopens it.
+     */
+    async authBootstrap(args: { env: string }): Promise<AuthBootstrap> {
+      if (!this.#hasStorage()) return { closed: false };
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authBootstrap");
+      return this.#bootstrapState();
+    }
+
+    /**
+     * Close the Cloudflare-login bootstrap by hand, and delete every session
+     * and sign-in link a Cloudflare login began, in one write. `closed` is
+     * whether this call closed it; a bootstrap closed already stays as it was
+     * and its sessions are gone already. Returns the hashes deleted, so the
+     * caller's cache can forget them.
+     */
+    async authCloseBootstrap(args: { env: string; now: number; by: string }): Promise<{ closed: boolean; hashes: string[] }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authCloseBootstrap");
+      return this.#tx(() => this.#closeBootstrap(args.now, args.by, "closed"));
+    }
+
+    /**
+     * Sign in with a Cloudflare proof: spend the verifier's hash and create
+     * the login's rows (a sign-in link and a CLI session), in one write, so a
+     * verifier signs in once. Refused, with nothing written, when the
+     * bootstrap is closed or the verifier is spent. The hash stays spent until
+     * `spentUntil`, past the time any entry for it could be accepted.
+     *
+     * A retry of a call that already committed returns the ids it created:
+     * each row's hash is of a secret the handler just generated.
+     */
+    async authCloudflareLogin(args: {
+      env: string;
+      now: number;
+      verifier: string;
+      spentUntil: number;
+      rows: AuthRowInput[];
+    }): Promise<{ ids: string[] } | { refused: "closed" | "spent" }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authCloudflareLogin");
+      const result = this.#tx((): { ids: string[] } | { refused: "closed" | "spent" } => {
+        const done = args.rows.map((row) => this.#authRow(row.hash)?.id);
+        if (args.rows.length > 0 && done.every((id) => id !== undefined)) return { ids: done as string[] };
+        if (this.#bootstrapState().closed) return { refused: "closed" };
+        const spent = this.#read("auth_spent", `SELECT hash FROM auth_spent WHERE hash = ?`, args.verifier);
+        if (spent.length > 0) return { refused: "spent" };
+        this.#need("auth_spent");
+        this.#sql.exec(`INSERT INTO auth_spent (hash, until) VALUES (?, ?)`, args.verifier, args.spentUntil);
+        return { ids: args.rows.map((row) => this.#insertAuthRow(row, args.now)) };
+      });
+      if ("ids" in result) await this.#armAuthPrune();
+      return result;
+    }
+
+    /**
+     * Create a key. Creating an admin key closes the Cloudflare-login
+     * bootstrap and deletes every session a Cloudflare login began, in the
+     * same write; `closed` says whether this call closed it, and `hashes` are
+     * the sessions it deleted.
+     *
+     * A retry of a call that already committed returns the key it created:
+     * the hash is of a key the handler just generated.
+     */
+    async authKeyCreate(args: {
+      env: string;
+      now: number;
+      key: AuthKeyInput;
+      caller?: { group?: string; session?: string };
+    }): Promise<{ key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authKeyCreate");
+      return this.#tx((): { key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" } => {
+        const existing = this.#keyRow(args.key.hash);
+        if (existing !== undefined) return { key: authKeyOf(existing), closed: false, hashes: [] };
+        // Who is creating it must still stand, as for any login: the handler
+        // may hold a revoked key or an ended session in its cache. Checked
+        // before this key closes the bootstrap, so a live Cloudflare session
+        // still creates the first key.
+        const caller = args.caller;
+        if (caller?.group !== undefined && !this.#groupHolds(caller.group)) {
+          return { refused: caller.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
+        }
+        if (caller?.session !== undefined && !this.#liveSession(caller.session, args.now)) return { refused: "ended" };
+        this.#need("auth_key");
+        const id = `k_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+        this.#sql.exec(
+          `INSERT INTO auth_key (hash, id, name, role, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          args.key.hash,
+          id,
+          args.key.name,
+          args.key.role,
+          args.key.createdBy,
+          args.now
+        );
+        const closure =
+          args.key.role === "admin"
+            ? this.#closeBootstrap(args.now, args.key.createdBy, "admin-key")
+            : { closed: false, hashes: [] };
+        return { key: authKeyOf(this.#keyRow(args.key.hash)!), ...closure };
+      });
+    }
+
+    /** The key stored under `hash`, or undefined when there is none or it is revoked. */
+    async authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined> {
+      if (!this.#hasStorage()) return undefined;
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authKeyLookup");
+      const row = this.#keyRow(args.hash);
+      return row === undefined || row.revoked_at !== null ? undefined : authKeyOf(row);
+    }
+
+    /** Keys that are not revoked, newest first, without their hashes. */
+    async authKeyList(args: { env: string }): Promise<AuthKeyRecord[]> {
+      if (!this.#hasStorage()) return [];
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authKeyList");
+      return this.#read(
+        "auth_key",
+        `SELECT * FROM auth_key WHERE revoked_at IS NULL ORDER BY created_at DESC, id`
+      ).map(authKeyOf);
+    }
+
+    /**
+     * Revoke the key with public id `id`, and delete every session and
+     * sign-in link that began with it, in one write. `hash` is the revoked
+     * key's, and `hashes` the sessions', so the caller's caches can forget
+     * them. `revoked` is false only when there is no such key: revoking a key
+     * revoked already (a retry of a call that committed) answers as the first
+     * call did, with its hash, so the caller still forgets it.
+     */
+    async authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
+      revoked: boolean;
+      hash?: string;
+      hashes: string[];
+    }> {
+      if (!this.#hasStorage()) return { revoked: false, hashes: [] };
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authKeyRevoke");
+      return this.#tx(() => {
+        const row = this.#read("auth_key", `SELECT * FROM auth_key WHERE id = ?`, args.id)[0];
+        if (row === undefined) return { revoked: false, hashes: [] };
+        if (row.revoked_at === null) {
+          this.#sql.exec(`UPDATE auth_key SET revoked_at = ?, revoked_by = ? WHERE id = ?`, args.now, args.by, args.id);
+        }
+        const group = keySessionGroup(args.id);
+        const hashes = this.#sql
+          .exec(`SELECT hash FROM auth_session WHERE grp = ?`, group)
+          .toArray()
+          .map((r) => String(r.hash));
+        this.#sql.exec(`DELETE FROM auth_session WHERE grp = ?`, group);
+        return { revoked: true, hash: String(row.hash), hashes };
+      });
+    }
+
+    #bootstrapState(): AuthBootstrap {
+      const row = this.#read("auth_bootstrap", `SELECT * FROM auth_bootstrap WHERE id = 1`)[0];
+      if (row === undefined) return { closed: false };
+      return {
+        closed: true,
+        closedAt: Number(row.closed_at),
+        closedBy: String(row.closed_by),
+        reason: String(row.reason) as AuthClosureReason,
+      };
+    }
+
+    /**
+     * Write the bootstrap's closure if there is none, and delete every row a
+     * Cloudflare login began. Runs inside the caller's transaction.
+     */
+    #closeBootstrap(now: number, by: string, reason: AuthClosureReason): { closed: boolean; hashes: string[] } {
+      if (this.#bootstrapState().closed) return { closed: false, hashes: [] };
+      this.#need("auth_bootstrap");
+      this.#sql.exec(
+        `INSERT INTO auth_bootstrap (id, closed_at, closed_by, reason) VALUES (1, ?, ?, ?)`,
+        now,
+        by,
+        reason
+      );
+      const hashes = this.#sql
+        .exec(`SELECT hash FROM auth_session WHERE grp = ?`, CLOUDFLARE_SESSION_GROUP)
+        .toArray()
+        .map((r) => String(r.hash));
+      this.#sql.exec(`DELETE FROM auth_session WHERE grp = ?`, CLOUDFLARE_SESSION_GROUP);
+      return { closed: true, hashes };
+    }
+
+    /**
+     * Whether what a session group stands on still holds: an admin key's
+     * group (`key:<id>`) needs the key, unrevoked; a Cloudflare login's needs
+     * the bootstrap open. Every other group (the env key's) is the handler's
+     * to recheck.
+     */
+    #groupHolds(group: string): boolean {
+      if (group === CLOUDFLARE_SESSION_GROUP) return !this.#bootstrapState().closed;
+      if (!group.startsWith(KEY_SESSION_GROUP_PREFIX)) return true;
+      const id = group.slice(KEY_SESSION_GROUP_PREFIX.length);
+      const key = this.#read("auth_key", `SELECT revoked_at FROM auth_key WHERE id = ?`, id)[0];
+      return key !== undefined && key.revoked_at === null;
+    }
+
+    /**
+     * Whether `hash` is a session (of `kind`, when given) that is live at
+     * `now`, and still stands on what it began with. A link is never one.
+     */
+    #liveSession(hash: string, now: number, kind?: "browser" | "cli"): boolean {
+      const row = this.#authRow(hash);
+      return (
+        row !== undefined &&
+        row.kind !== "link" &&
+        (kind === undefined || row.kind === kind) &&
+        row.expiresAt > now &&
+        (row.idleUntil === undefined || row.idleUntil > now) &&
+        this.#groupHolds(row.group)
+      );
+    }
+
+    #keyRow(hash: string): Record<string, SqlStorageValue> | undefined {
+      return this.#read("auth_key", `SELECT * FROM auth_key WHERE hash = ?`, hash)[0];
+    }
+
     #insertAuthRow(row: AuthRowInput, now: number): string {
       const id = `s_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
       this.#sql.exec(
@@ -9770,7 +10064,14 @@ export function defineRunmill<Env = unknown>(
         now,
         now
       );
-      const left = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM auth_session`).toArray()[0]?.n ?? 0);
+      if (this.#has("auth_spent")) this.#sql.exec(`DELETE FROM auth_spent WHERE until <= ?`, now);
+      // A link's parent row outlives nothing: it goes with the link.
+      if (this.#has("auth_link")) {
+        this.#sql.exec(`DELETE FROM auth_link WHERE hash NOT IN (SELECT hash FROM auth_session)`);
+      }
+      const left =
+        Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM auth_session`).toArray()[0]?.n ?? 0) +
+        Number(this.#read("auth_spent", `SELECT COUNT(*) AS n FROM auth_spent`)[0]?.n ?? 0);
       if (left > 0) await this.#setAlarm(Date.now() + scaledMs(AUTH_PRUNE_MS));
     }
 

@@ -32,12 +32,12 @@ status `401` with this body:
 
 ## Authentication
 
-Runmill accepts an admin API key, a scoped public token, a CLI session from
-`runmill login`, and the dashboard's session cookie. The handler checks these
-locations in order:
+Runmill accepts the env key (`RUNMILL_API_KEY`), an [admin key](#admin-keys)
+(`rmk_…`), a scoped public token, a CLI session from `runmill login`, and the
+dashboard's session cookie. The handler checks these locations in order:
 
-1. `Authorization: Bearer <credential>` header, which carries the admin API
-   key, a CLI session (`rmc_…`) or a scoped public token. The scheme matches in
+1. `Authorization: Bearer <credential>` header, which carries the env key, an
+   admin key, a CLI session (`rmc_…`) or a scoped public token. The scheme matches in
    any case (`bearer` works). The header alone decides the request: a
    credential the handler doesn't accept returns `401`, even when `?token=`
    holds a valid token or the request carries a session cookie. A browser
@@ -96,8 +96,9 @@ every deployed environment.
 
 The key is compared in constant time.
 
-In production, if neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is set,
-every `/api` request returns status `403` with this body:
+In production, if none of `RUNMILL_API_KEY`, `RUNMILL_SIGNING_KEY` and a
+`RUNMILL_LOGIN_KV` binding is set, every `/api` request returns status `403`
+with this body:
 
 ```json
 { "error": "RUNMILL_API_KEY is not set. The API is locked in production. Set it with `wrangler secret put RUNMILL_API_KEY` or `cf workers secrets update RUNMILL_API_KEY --worker <name>`. For a local environment, name it instead with RUNMILL_ENV: in .dev.vars under Wrangler, or with runmill/cf's `environment` option under cf, which drops variables its config does not declare. A cf project without @cloudflare/vite-plugin runs on Wrangler's bundler, which passes the config no mode: start it with `cf dev --mode development`. Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy." }
@@ -105,7 +106,8 @@ every `/api` request returns status `403` with this body:
 
 ### Open mode
 
-With no key, a non-production environment is in open mode: it answers `/api`
+With no key and no `RUNMILL_LOGIN_KV` binding, a non-production environment is
+in open mode: it answers `/api`
 requests without a credential, on a loopback host only (`localhost`,
 `*.localhost`, `127.0.0.0/8`, `[::1]`). On any other host they return `403`,
 with a body that names the environment and the host and says to give the
@@ -129,6 +131,34 @@ data, and the dashboard signs in to the API with a session.
 
 Every API response carries `Cache-Control: no-store`. The dashboard's HTML
 (`private, no-cache`) and assets keep their own caching.
+
+### Admin keys
+
+`rmk_` followed by 30 random letters and digits and a 6-character CRC32
+checksum. The handler refuses a key whose checksum doesn't match without a
+lookup; a well-formed key is looked up in the environment's sign-in store and
+cached in the isolate for a minute (unknown keys too). Runmill stores only its
+SHA-256. Keys belong to one environment, as public tokens do, and every key is
+an admin for now. Create them with [`POST /api/keys`](#post-apikeys),
+`runmill keys create`, or **Settings → API keys**.
+
+### Cloudflare sign-in
+
+A Worker that binds a KV namespace as `RUNMILL_LOGIN_KV` (what
+[`runmill/alchemy`](/docs/guides/alchemy#signing-in-to-a-fresh-deploy) does
+when it generates the key) lets `runmill login` sign in with the user's
+Cloudflare credentials: the CLI writes an entry to that namespace through the
+Cloudflare API and posts its verifier to
+[`POST /api/auth/login`](#post-apiauthlogin). The binding counts as a way to
+sign in: it lifts the production lock and ends open mode.
+
+It is a bootstrap, for the `production` environment only. It closes for good
+the first time an admin key is created, or through
+[`POST /api/auth/cloudflare/close`](#post-apiauthcloudflareclose); closing
+deletes every session a Cloudflare login began, and nothing reopens it. While
+it is open, any credential that can write Workers KV in the account can sign
+in as an admin. The handler reads the namespace and deletes from it, and never
+writes it; nothing else should bind or write it.
 
 ### Scoped public tokens
 
@@ -168,36 +198,47 @@ views.
 
 ## Sessions
 
-A session is what signing in with a key turns into. A **browser session** is
-the dashboard's cookie; it lasts 24 hours from sign-in, with no idle timeout.
-A **CLI session** (`rmc_…`) is a bearer `runmill login` keeps; it ends after 7
-days unused, or 30 days after login. A **sign-in link**
-(`<mount>/login#rml_…`) signs a browser in once, within two minutes. The
-lifetimes are set with `auth.sessions` on `createRunmill` or the handler
-(`absolute`, `cliIdle`, `cliAbsolute`).
+A session is what signing in with a key or a Cloudflare proof turns into. A
+**browser session** is the dashboard's cookie; it lasts 24 hours from
+sign-in, with no idle timeout. A **CLI session** (`rmc_…`) is a bearer
+`runmill login` keeps; it ends after 7 days unused, or 30 days after login. A
+**sign-in link** (`<mount>/login#rml_…`) signs a browser in once, within two
+minutes. The lifetimes are set with `auth.sessions` on `createRunmill` or the
+handler (`absolute`, `cliIdle`, `cliAbsolute`). Sessions a Cloudflare login
+began are shorter, and not configurable: 8 hours in a browser; 1 day unused or
+7 days at most for a CLI session.
 
 Ending a session takes effect in the isolate that ended it at once, and in
 every other within a minute. A session that began with the env key ends when
-`RUNMILL_API_KEY` changes.
+`RUNMILL_API_KEY` changes; one that began with an admin key ends when the key
+is revoked; one that began with a Cloudflare login ends when Cloudflare
+sign-in closes, or when the Worker no longer binds `RUNMILL_LOGIN_KV`.
 
 ### GET /api/auth/methods
 
-How this mount signs people in. Public, and costs no lookup.
+How this mount signs people in. Public. It looks up whether Cloudflare
+sign-in is open at most once a minute per isolate while it is, and never once
+it has closed.
 
 ```json
 {
   "environment": "production",
   "isProduction": true,
   "open": false,
-  "methods": ["key"],
+  "methods": ["key", "cloudflare"],
+  "cloudflareLogin": "open",
   "signing": true,
   "mount": "https://example.com/admin/runmill",
   "login": "npx runmill login --url https://example.com/admin/runmill"
 }
 ```
 
-`methods` lists `"key"` when the Worker has a `RUNMILL_API_KEY`. `open` is
-true in open mode. `signing` says whether public tokens can be signed.
+`methods` lists `"key"` when the Worker has a `RUNMILL_API_KEY` or binds
+`RUNMILL_LOGIN_KV`, and `"cloudflare"` while Cloudflare sign-in is open.
+`cloudflareLogin` is `"open"`, `"closed"`, `"none"` (not production, or no
+`RUNMILL_LOGIN_KV`), or `"unavailable"` while the sign-in store can't be
+reached. `open` is true in open mode. `signing` says whether public tokens
+can be signed.
 
 ### GET /api/auth/me
 
@@ -210,20 +251,25 @@ Who the request is: any principal or public token. `401` otherwise.
 }
 ```
 
-`principal.source` is `env-key`, `session`, `cli-session` or `open`. A public
-token answers `{ "grant": { "scope": "run:…", "exp": 1767225600 } }`.
+`principal.source` is `env-key`, `key`, `session`, `cli-session` or `open`;
+`principal.login` (`env-key`, `key` or `cloudflare`) says how a session began.
+An admin key's principal is `{ "id": "key:k_…", "name": "<the key's name>" }`;
+a Cloudflare login's is `{ "id": "cloudflare", "name": "<the name the CLI
+declared>" }`. A public token answers
+`{ "grant": { "scope": "run:…", "exp": 1767225600 } }`.
 
 ### POST /api/auth/login
 
-Signs in with exactly one input: an explicit credential as the bearer (the API
-key, or a CLI session), or a sign-in link in the body. Two inputs, or none, is
-a `400`, and so is a public token, which is a capability for one resource and
-never signs in.
+Signs in with exactly one input: an explicit credential as the bearer (the env
+key, an admin key, or a CLI session), a sign-in link in the body, or a
+Cloudflare proof in the body. Two inputs, or none, is a `400`, and so is a
+public token, which is a capability for one resource and never signs in.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `want` | string[] | No | What to create: any of `"cookie"`, `"link"`, `"cli"`. Default `["cookie"]` |
+| `want` | string[] | No | What to create: any of `"cookie"`, `"link"`, `"cli"`. Default `["cookie"]`, or `["link", "cli"]` for a Cloudflare proof |
 | `link` | string | No | The `rml_…` value of a sign-in link, instead of a bearer. Yields a cookie only |
+| `cloudflare` | object | No | `{ "verifier": "<43 base64url characters>", "name": "<who>" }`, from `runmill login`'s [Cloudflare sign-in](#cloudflare-sign-in). Yields a link and a CLI session, never a cookie |
 | `name` | string | No | A label for the session list, at most 200 characters |
 
 ```bash
@@ -258,13 +304,98 @@ A wrong key, an unknown or ended CLI session, or a link that is unknown,
 used, expired, or minted with an API key the Worker no longer has returns
 `401`, sets no cookie, and leaves the session the browser already had alone.
 
+A Cloudflare proof is checked in this order:
+
+| Answer | When |
+|---|---|
+| `403` | The environment isn't `production`, the Worker binds no `RUNMILL_LOGIN_KV`, or Cloudflare sign-in has closed (the body then carries `"cloudflareLogin": "closed"`). A closed one costs no KV read once the isolate knows it |
+| `400` | The verifier isn't 43 base64url characters, or `want` asks for a cookie |
+| `409` | No entry `login:<base64url SHA-256 of the verifier>` has reached this location yet: `{ "retry": "new-verifier" }`. Nothing is spent; the CLI starts over with a new verifier, since KV caches a miss |
+| `401` | The entry isn't `{ "v": 1, "aud", "exp" }`; its `aud` is neither the mount's public URL nor the request's own origin with the mount path; its `exp` has passed or is more than three minutes away; or the verifier was used already |
+| `503` | The namespace or the sign-in store can't be reached |
+
+A verifier signs in once: the call that creates the link and the CLI session
+also spends its hash, and the entry is deleted.
+
 ### POST /api/auth/logout
 
 Ends the session or CLI session that authenticated the request, and clears
 the cookie. `{ "all": true }` ends every session that began the same way: for
-the env key, every browser and CLI session anyone opened with it. Answers
+the env key or a Cloudflare login, every browser and CLI session anyone opened
+that way; for an admin key, every session of that key. Answers
 `{ "ended": <count> }`. A request with no session (the API key, a token, open
 mode) returns `400`, as does a body that is not a JSON object.
+
+### POST /api/auth/cloudflare/close
+
+Admin. Closes Cloudflare sign-in for good, and ends every session and sign-in
+link a Cloudflare login began, the caller's own included (a browser's cookie
+is cleared). Closing one that is closed already changes nothing.
+
+```json
+{ "closed": true, "cloudflareLogin": "closed", "ended": 3 }
+```
+
+`closed` is whether this request closed it.
+
+### GET /api/keys
+
+Admin. The environment's admin keys, newest first, after `RUNMILL_API_KEY`
+when the Worker has one, which can't be revoked here. Keys are never listed.
+
+```json
+{
+  "keys": [
+    { "id": "env-key", "name": "RUNMILL_API_KEY", "role": "admin", "revocable": false },
+    {
+      "id": "k_7d2e…",
+      "name": "laptop",
+      "role": "admin",
+      "createdAt": 1767139200000,
+      "createdBy": { "id": "cloudflare", "name": "owner@laptop" },
+      "revocable": true
+    }
+  ]
+}
+```
+
+### POST /api/keys
+
+Admin. Creates an admin key and returns it, this once.
+
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `name` | string | Yes | A label, 1 to 100 printable characters. Two keys may share one |
+| `role` | string | No | `"admin"`, the only role for now; anything else is a `400` |
+
+Response `201`: the key's row as `GET /api/keys` lists it, plus:
+
+```json
+{ "key": "rmk_…", "closedCloudflareLogin": true, "ended": 2 }
+```
+
+The first admin key closes Cloudflare sign-in in the same write, and ends
+every session it began, the caller's own included: `closedCloudflareLogin`
+says whether this one did, and `ended` how many sessions ended. If this
+response is lost, sign-in is closed regardless; recover with a key of your own
+set in the Worker's secrets.
+
+### DELETE /api/keys/:id
+
+Admin. Revokes a key and ends every session it began: at once in the isolate
+that answers, and everywhere within a minute. Answers
+`{ "revoked": true, "ended": <count> }`, and the same for a key revoked
+already, so a retry is safe; `404` for an unknown id, and `400` for
+`env-key`, which is rotated in the Worker's secrets instead.
+
+A login, a new admin key, a sign-in link or a session that stands on a key
+revoked, a session ended (a link stands on the CLI session that minted it),
+or a Cloudflare sign-in closed, a moment before is refused by the sign-in
+store itself, however long an isolate's cache still held the credential: nothing
+created from it outlives the revocation. A live tail opened with an admin
+key must authenticate again within 15 minutes, as one opened with a session
+does: it closes with `4001`, and opening it again with a revoked key is a
+`401`.
 
 ### GET /api/sessions
 

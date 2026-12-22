@@ -701,6 +701,51 @@ export const TABLES = {
     ],
   },
 
+  // Admin keys (`rmk_`), keyed by the SHA-256 of the key, which the hub never
+  // sees. A revoked key keeps its row, so its id is never handed out again.
+  auth_key: {
+    table: `CREATE TABLE IF NOT EXISTS auth_key (
+      hash TEXT PRIMARY KEY,
+      id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      role TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      revoked_by TEXT
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE UNIQUE INDEX IF NOT EXISTS auth_key_id ON auth_key (id)`],
+  },
+
+  // The Cloudflare-login bootstrap's closure: one row, written once and never
+  // deleted, so nothing reopens Cloudflare login.
+  auth_bootstrap: {
+    table: `CREATE TABLE IF NOT EXISTS auth_bootstrap (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      closed_at INTEGER NOT NULL,
+      closed_by TEXT NOT NULL,
+      reason TEXT NOT NULL
+    )`,
+  },
+
+  // The CLI session each sign-in link it minted stands on, so revoking that
+  // one session voids its links too.
+  auth_link: {
+    table: `CREATE TABLE IF NOT EXISTS auth_link (
+      hash TEXT PRIMARY KEY,
+      parent TEXT NOT NULL
+    ) WITHOUT ROWID`,
+  },
+
+  // Cloudflare-login verifiers already spent, by the SHA-256 of the verifier,
+  // until no entry for them could be accepted any more.
+  auth_spent: {
+    table: `CREATE TABLE IF NOT EXISTS auth_spent (
+      hash TEXT PRIMARY KEY,
+      until INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
+
   // App-hosted and connected runners.
   app_registry: {
     table: `CREATE TABLE IF NOT EXISTS app_registry (
@@ -799,7 +844,9 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly TableName[]; lazy: re
   destroyer: { eager: ["destroy_meta", "destroy_target"], lazy: [] },
   apps: { eager: ["app_registry"], lazy: [] },
   pool: { eager: ["pool_instance", "pool_assignment", "pool_waiting"], lazy: [] },
-  auth: { eager: ["auth_session"], lazy: [] },
+  // Keys, the bootstrap's closure and spent verifiers arrived after the hub
+  // itself, so a hub created before them gains each on its first write.
+  auth: { eager: ["auth_session"], lazy: ["auth_key", "auth_bootstrap", "auth_spent", "auth_link"] },
 };
 
 /** Create one table in its current shape, with its indexes and triggers. */

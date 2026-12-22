@@ -313,6 +313,10 @@ const SAMPLES: Record<RouteId, [method: string, path: string]> = {
   "POST /api/auth/logout": ["POST", "/api/auth/logout"],
   "GET /api/sessions": ["GET", "/api/sessions"],
   "DELETE /api/sessions/:id": ["DELETE", "/api/sessions/s_1"],
+  "POST /api/auth/cloudflare/close": ["POST", "/api/auth/cloudflare/close"],
+  "GET /api/keys": ["GET", "/api/keys"],
+  "POST /api/keys": ["POST", "/api/keys"],
+  "DELETE /api/keys/:id": ["DELETE", "/api/keys/k_1"],
   "GET {mount}/login": ["GET", "/login"],
   "GET {mount}/*": ["GET", "/"],
 };

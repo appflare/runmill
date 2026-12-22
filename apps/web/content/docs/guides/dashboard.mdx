@@ -485,10 +485,56 @@ When the Worker has a `RUNMILL_API_KEY` secret, the first `401` brings up the
 sign-in screen. It offers two ways in:
 
 - **From a terminal**: the exact `runmill login` command for this mount. Run
-  it with the key (`--key`, or `RUNMILL_API_KEY` with `RUNMILL_URL` set to the
+  it with a key (`--key`, or `RUNMILL_API_KEY` with `RUNMILL_URL` set to the
   mount). It opens the dashboard signed in through a single-use link, and
   signs the CLI in too. See [`runmill login`](/docs/reference/cli#runmill-login).
-- **Paste an API key**: the key is exchanged for a session and not kept.
+- **Paste an API key**: the env key or an admin key. It is exchanged for a
+  session and not kept.
+
+### A fresh deploy whose key nobody can read
+
+A [`runmill/alchemy`](/docs/guides/alchemy#deploy) deploy generates the
+API key and keeps it in the stack's state, which often only CI can read. Such
+a deploy also binds a KV namespace as `RUNMILL_LOGIN_KV`, and then the
+sign-in screen's command works with your **Cloudflare login** instead of a
+key: run it in a terminal where `npx wrangler login` has signed you in, or
+with `CLOUDFLARE_API_TOKEN` set. The CLI finds the Worker and its namespace
+through the Cloudflare API, proves it can write there, and opens the
+dashboard signed in as an admin.
+
+This is a bootstrap, and it is production only:
+
+- While it is open, a banner tells admins so. Any Cloudflare API token in the
+  account that can write Workers KV can sign in this way, including tokens
+  made for other projects, because Cloudflare grants KV write for the whole
+  account.
+- It closes **for good** the first time an admin key is created, or when an
+  admin clicks **Close Cloudflare sign-in** in **Settings → Sign-in**.
+  Closing ends every session a Cloudflare login began, yours included; the
+  dashboard and the CLI say so first. Nothing reopens it: not a redeploy, a
+  new env key, or removing and adding the namespace.
+- Sessions from a Cloudflare login are shorter: 8 hours in a browser, and in
+  the CLI 1 day unused or 7 days at most.
+- A branch or preview environment never offers it, even on the same Worker.
+
+So the first thing to do after signing in this way is **Settings → API keys →
+Create admin key**. The key is shown once; keep it in a password manager. The
+dashboard signs itself in again with it, since creating it ended the
+Cloudflare session. If that response is lost, the bootstrap is closed anyway:
+recover by setting a key of your own (`env({ apiKey })`) and deploying.
+
+### Admin keys
+
+**Settings → API keys** (admins) creates, lists and revokes admin keys, and
+so does [`runmill keys`](/docs/reference/cli#runmill-keys). A key looks like
+`rmk_` and 36 letters and digits, the last six a checksum, so a mistyped key
+is refused at once and secret scanners can find a leaked one. Runmill keeps
+only its SHA-256. Names are labels: two keys may share one, which is how you
+rotate (create the new one, move to it, revoke the old one). Revoking a key
+ends it and the sessions it began, everywhere within a minute.
+`RUNMILL_API_KEY` is listed too, as a key you rotate in the Worker's secrets
+rather than revoke here. Every key is an admin for now; keys with lower roles
+come later.
 
 Either way the browser gets a session cookie, and the dashboard holds no
 credential: nothing is kept in `sessionStorage` or `localStorage`. A session
@@ -500,8 +546,9 @@ checks the session again.
 session on the server, and only then shows the sign-in screen; a page that
 was using a key from memory asks the server too, in case the browser holds a
 session cookie as well. **Sign out everywhere** ends every session that began
-the same way: for the env key, every browser and CLI session anyone opened
-with it. **Settings** lists the environment's sessions (who, how, when they
+the same way: for the env key or a Cloudflare login, every browser and CLI
+session anyone opened that way; for an admin key, every session of that key.
+**Settings** lists the environment's sessions (who, how, when they
 were created and last seen, the client) and ends any of them. Ending a session
 reaches every isolate of the Worker within a minute.
 

@@ -245,7 +245,11 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
   destroyer: { tables: ["_rm_meta", "destroy_meta", "destroy_target"], indexes: ["destroy_target_todo"] },
   apps: { tables: ["_rm_meta", "app_registry"] },
   pool: { tables: ["_rm_meta", "pool_assignment", "pool_instance", "pool_waiting"] },
-  auth: { tables: ["_rm_meta", "auth_session"], indexes: ["auth_session_grp", "auth_session_id"] },
+  auth: {
+    tables: ["_rm_meta", "auth_session"],
+    indexes: ["auth_session_grp", "auth_session_id"],
+    lazy: ["auth_bootstrap", "auth_key", "auth_link", "auth_spent"],
+  },
 };
 
 const expectedNames = (role: DORole) => ({
@@ -465,6 +469,13 @@ describe("a new object of each role", () => {
     expect(await auth.authLookup!({ env: e, now: Date.now(), hash: "nothing" })).toBeUndefined();
     expect(await auth.authList!({ env: e, now: Date.now() })).toEqual([]);
     expect(await auth.authRevoke!({ env: e, group: "env-key" })).toEqual({ hashes: [] });
+    expect(await auth.authBootstrap!({ env: e })).toEqual({ closed: false });
+    expect(await auth.authKeyList!({ env: e })).toEqual([]);
+    expect(await auth.authKeyLookup!({ env: e, hash: "nothing" })).toBeUndefined();
+    expect(await auth.authKeyRevoke!({ env: e, now: Date.now(), id: "k_nothing", by: "x" })).toEqual({
+      revoked: false,
+      hashes: [],
+    });
     expect(
       await auth.authExchange!({ env: e, now: Date.now(), link: "nothing", bases: [], session: { hash: "x", expiresAt: 1 } })
     ).toBeUndefined();
