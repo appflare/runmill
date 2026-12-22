@@ -497,7 +497,9 @@ The live tail rides the same cookie, and reconnects every 15 minutes, which
 checks the session again.
 
 **Sign out** (in Settings and in the command palette) ends this browser's
-session on the server. **Sign out everywhere** ends every session that began
+session on the server, and only then shows the sign-in screen; a page that
+was using a key from memory asks the server too, in case the browser holds a
+session cookie as well. **Sign out everywhere** ends every session that began
 the same way: for the env key, every browser and CLI session anyone opened
 with it. **Settings** lists the environment's sessions (who, how, when they
 were created and last seen, the client) and ends any of them. Ending a session
@@ -509,7 +511,9 @@ once `GET /api/auth/me` shows the browser kept the session. When it can't (the
 server answers `503`, or can't be reached, or is a deployment that predates
 sessions during a gradual rollout, or the browser didn't keep the cookie), it
 keeps the key, uses it for that page load as before, and tries again on the
-next.
+next. Once a tab has seen the browser drop the cookie, it stops trying in that
+tab, since each try creates a session the browser won't keep; a new tab tries
+once more.
 **Remember on this device** is gone: a session lasts its 24 hours.
 
 ### The cookie
@@ -532,9 +536,11 @@ __Host-runmill-session-<mountHash>=rms_…; Path=/; Secure; HttpOnly; SameSite=S
   set in `RUNMILL_PUBLIC_URL` still gets the `Secure` cookie.
 - On plain `http` at any other address (a dev server reached by LAN address,
   a Tailscale name or a container's), browsers drop a `Secure` cookie, so
-  there is no session. The dashboard there keeps using a stored key, or a
-  pasted one for that tab only, and the sign-in screen says so. Serve it over
-  `https` or reach it at `localhost` for sessions.
+  there is no session: `POST /api/auth/login` refuses to make one for a page
+  there. The dashboard keeps using a stored key, or a pasted one held in the
+  tab's memory until the page reloads, after which you paste it again; the
+  sign-in screen and Settings say so. Serve it over `https` or reach it at
+  `localhost` for sessions.
 - `Path=/` means your app's own routes receive the cookie too. Don't log
   `Cookie` headers; a value that reached a log works for at most its 24 hours,
   and ends with **Sign out**.

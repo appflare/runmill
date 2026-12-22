@@ -90,6 +90,7 @@ import { authLogin, authLogout, authMe, authMethods, deleteSession, listSessions
 import {
   cookieValues,
   crossSiteCookieRequest,
+  crossSiteRefused,
   resolveAuthOptions,
   sessionCookie,
   sessionNow,
@@ -538,7 +539,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       isCookiePrincipal(principal) &&
       crossSiteCookieRequest(req, url, publicMountUrl ?? mountPublicUrl(vars, url, basePath), authOptions.allowedOrigins)
     ) {
-      return json({ error: "cross-site request refused" }, 403);
+      return crossSiteRefused(url, publicMountUrl ?? mountPublicUrl(vars, url, basePath));
     }
     if (isAdmin && notices) {
       try {

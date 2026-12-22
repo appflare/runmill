@@ -24,10 +24,18 @@
  * reached by LAN address, a container's name) can't hold the session cookie:
  * it is `Secure`, which browsers drop there. Such a page doesn't migrate its
  * key at all, and keeps using it as a bearer.
+ *
+ * Elsewhere a browser can still drop the cookie (a `Secure` cookie on
+ * `http://localhost` in a browser that doesn't count loopback as secure). Each
+ * exchange creates a session row on the server, so once one isn't kept the
+ * tab notes it in `sessionStorage` and stops exchanging: the key stays a
+ * bearer for the tab's later loads, and a new tab tries once more.
  */
 
 /** The storage key the dashboard kept the API key under before sessions. */
 export const STORED_KEY = "runmill:apiKey";
+/** Set in `sessionStorage` once this tab saw the browser drop a session cookie. */
+export const COOKIE_NOT_KEPT = "runmill:sessionCookieNotKept";
 
 export interface SignInDeps {
   fetch: (url: string, init: RequestInit) => Promise<Response>;
@@ -35,6 +43,8 @@ export interface SignInDeps {
   base: string;
   /** Where an earlier dashboard may have left a key: sessionStorage, then localStorage. */
   stores: Array<Pick<Storage, "getItem" | "removeItem">>;
+  /** This tab's `sessionStorage`, for the `COOKIE_NOT_KEPT` note; none where storage is blocked. */
+  tab?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
 }
 
 /** What a page load found. */
@@ -77,6 +87,33 @@ export async function runmillUnauthorized(res: Response): Promise<boolean> {
   return body?.error === "unauthorized";
 }
 
+/** Whether this tab already saw the browser drop a session cookie. */
+export function cookieNotKept(deps: Pick<SignInDeps, "tab">): boolean {
+  try {
+    return deps.tab?.getItem(COOKIE_NOT_KEPT) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Note that the browser dropped a session cookie, so this tab stops creating sessions it can't hold. */
+export function noteCookieNotKept(deps: Pick<SignInDeps, "tab">): void {
+  try {
+    deps.tab?.setItem(COOKIE_NOT_KEPT, "1");
+  } catch {
+    // Without storage, the next load tries again.
+  }
+}
+
+/** Forget the note: this tab just held a session, so the setup that dropped the cookie is fixed. */
+export function clearCookieNotKept(deps: Pick<SignInDeps, "tab">): void {
+  try {
+    deps.tab?.removeItem(COOKIE_NOT_KEPT);
+  } catch {
+    // Storage that can't be written holds no note either.
+  }
+}
+
 /** Delete the key an earlier dashboard stored, from every store. */
 export function forgetStoredKey(stores: SignInDeps["stores"]): void {
   for (const store of stores) {
@@ -104,17 +141,27 @@ function login(deps: SignInDeps, init: { bearer?: string; body: unknown }): Prom
 /**
  * Whether this browser now holds the session a login answered with: a 2xx
  * that names a session, and `GET /api/auth/me` over the cookie alone saying
- * so. A browser that dropped the cookie answers 401 to the second.
+ * so. A browser that dropped the cookie answers Runmill's 401 to the second,
+ * which is noted for the tab (`noteCookieNotKept`).
  */
-export async function sessionConfirmed(deps: Pick<SignInDeps, "fetch" | "base">, res: Response): Promise<boolean> {
+export async function sessionConfirmed(
+  deps: Pick<SignInDeps, "fetch" | "base" | "tab">,
+  res: Response
+): Promise<boolean> {
   if (!res.ok) return false;
   const body = (await res.clone().json().catch(() => undefined)) as { session?: { id?: unknown } } | undefined;
   if (typeof body?.session?.id !== "string") return false;
   try {
     const me = await deps.fetch(`${deps.base}/api/auth/me`, { method: "GET" });
+    if (await runmillUnauthorized(me)) {
+      noteCookieNotKept(deps);
+      return false;
+    }
     if (!me.ok) return false;
     const who = (await me.json().catch(() => undefined)) as { session?: { id?: unknown } } | undefined;
-    return who?.session?.id === body.session.id;
+    const held = who?.session?.id === body.session.id;
+    if (held) clearCookieNotKept(deps);
+    return held;
   } catch {
     return false;
   }
@@ -163,13 +210,15 @@ export function storedKey(stores: SignInDeps["stores"]): string | undefined {
 
 /**
  * Exchange a stored key for a session cookie, and delete it when that
- * settles whether it works. `insecureOrigin` (see `sessionsNeedSecureOrigin`)
- * keeps the key without trying: the cookie couldn't be held.
+ * settles whether it works. `insecureOrigin` (see `sessionsNeedSecureOrigin`),
+ * or a tab that already saw the cookie dropped (`cookieNotKept`), keeps the
+ * key without trying: the cookie couldn't be held, and the session the
+ * exchange created would never be used.
  */
 export async function migrateStoredKey(deps: SignInDeps & { insecureOrigin?: boolean }): Promise<BootOutcome> {
   const key = storedKey(deps.stores);
   if (key === undefined) return { kind: "none" };
-  if (deps.insecureOrigin === true) return { kind: "kept", key };
+  if (deps.insecureOrigin === true || cookieNotKept(deps)) return { kind: "kept", key };
   let res: Response;
   try {
     res = await login(deps, { bearer: key, body: { want: ["cookie"] } });

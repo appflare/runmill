@@ -1311,7 +1311,8 @@ Answers: no credential, or a bad one, is 401 `{ "error": "unauthorized" }`
 sign in. A principal below the route's role gets 403
 `{ "error": "forbidden", "role": "viewer", "need": "operator" }`. A grant that
 doesn't cover the route keeps today's 401. A refused cross-site request gets
-403 `{ "error": "cross-site request refused" }`. A method that can't check its
+403 `{ "error": "cross-site request refused", "hint": … }`, the hint naming
+the origin it expected. A method that can't check its
 credential gets 503 (§3.3).
 
 The table lives in code beside the routes, and a test walks every route the
@@ -1665,7 +1666,11 @@ Set-Cookie: __Host-runmill-session-k3f9a2qd=rms_…; Path=/; Secure; HttpOnly; S
 - **Local development.** On an `http:` loopback origin the cookie is
   `runmill-session-<mountHash>` with `Path=/` and without `Secure` or a
   prefix, because some browsers refuse `Secure` cookies over plain HTTP even
-  on localhost.
+  on localhost. A login asking for a cookie from a page on plain `http:`
+  that isn't loopback (by its `Origin`) gets a 400 and no session row:
+  browsers drop the `Secure` cookie there, so the row would never be used.
+  A dashboard tab that sees a cookie dropped anywhere else stops exchanging
+  its key in that tab, for the same reason.
 - **More than one value under the name.** A browser that implements the
   prefix can't hold two `__Host-` cookies of one name for one host, so two
   values mean something is wrong. The request is treated as having no session

@@ -493,13 +493,15 @@ The CLI posts the key to `POST /api/auth/login` and gets back:
   minutes. It is opened only when it is exactly the mount's own `/login`
   page with an `rml_` fragment, so a server can't point your browser
   elsewhere, and it is handed to the browser without a shell. It is printed
-  with `--no-open`, or when no browser could be started. The secret rides in
+  with `--no-open`, or when the opener (`open`, `xdg-open` or `rundll32`)
+  could not start or exited with an error. The secret rides in
   the URL fragment, which never reaches a server or a log;
 - a **CLI session**, `rmc_…`, stored in `credentials.json` under
   `$XDG_CONFIG_HOME/runmill` (else `~/.config/runmill`, or
   `%APPDATA%\runmill` on Windows, where the folder's ACLs protect it), keyed
   by mount URL. The directory is mode `0700` and the file `0600`, written to
-  a new file and renamed into place. It ends after 7 days unused, or 30 days
+  a new file, flushed to disk, and renamed into place. An unreadable file is
+  reported once and treated as holding no session. It ends after 7 days unused, or 30 days
   after login. A login with a key replaces the CLI session stored for the
   mount, and ends the old one on the server.
 

@@ -18,7 +18,9 @@ import { secretsEqual } from "./secret-compare";
 import {
   CLI_PREFIX,
   cliChecksumOk,
+  cookieWouldBeDropped,
   crossSiteCookieRequest,
+  crossSiteRefused,
   envKeyHash,
   hashSecret,
   LINK_PREFIX,
@@ -59,8 +61,6 @@ export interface AuthRouteContext {
 }
 
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
-
-const crossSite = () => json({ error: "cross-site request refused" }, 403);
 
 /** What `me` and a login say about a principal. */
 function principalView(p: Principal): Record<string, unknown> {
@@ -140,7 +140,21 @@ export async function authLogin(ctx: AuthRouteContext): Promise<Response> {
   }
   // Login CSRF: a page on another site must not sign the browser in.
   if (wants.has("cookie") && crossSiteCookieRequest(ctx.req, ctx.url, ctx.publicMountUrl, ctx.allowedOrigins)) {
-    return crossSite();
+    return crossSiteRefused(ctx.url, ctx.publicMountUrl, { publicOnly: true });
+  }
+  // A browser on plain http away from loopback drops the `Secure` cookie, so
+  // a session made for it would never be used: none is made, and a link is
+  // left unspent.
+  if (wants.has("cookie") && cookieWouldBeDropped(ctx.req.headers.get("Origin"), ctx.cookie!)) {
+    return json(
+      {
+        error:
+          `sessions need https or localhost: a browser at ${new URL(ctx.req.headers.get("Origin")!).origin} ` +
+          `drops the Secure session cookie, so no session was created. Open the dashboard over https or on localhost, ` +
+          `or send the key as the Bearer on each request`,
+      },
+      400
+    );
   }
   try {
     if (link !== undefined) return await exchangeLink(ctx, link, wants);

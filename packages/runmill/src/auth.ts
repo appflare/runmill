@@ -506,7 +506,12 @@ export function mountPublicUrl(vars: Record<string, unknown>, requestUrl: URL, b
 // One entry: a Worker has one RUNMILL_PUBLIC_URL.
 let checkedPublicUrl: { value: string; origin: string } | undefined;
 
-/** `RUNMILL_PUBLIC_URL` without a trailing slash, checked once, with an error that names it. */
+/**
+ * `RUNMILL_PUBLIC_URL` as the parsed URL's origin and path, without a
+ * trailing slash, a query or a fragment, checked once, with an error that
+ * names it. A path is kept: it is a prefix a proxy in front of the Worker
+ * adds, such as `https://example.com/jobs`.
+ */
 function publicOrigin(value: string): string {
   if (checkedPublicUrl?.value === value) return checkedPublicUrl.origin;
   let url: URL | undefined;
@@ -520,7 +525,7 @@ function publicOrigin(value: string): string {
       `RUNMILL_PUBLIC_URL is ${JSON.stringify(value)}, which is not an http(s) URL; set it to the Worker's public origin, such as https://jobs.example.com`
     );
   }
-  const origin = value.replace(/\/+$/, "");
+  const origin = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
   checkedPublicUrl = { value, origin };
   return origin;
 }
