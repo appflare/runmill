@@ -95,9 +95,14 @@ describe("env()", () => {
   });
 
   it("keeps a generated key on a deploy that names its environment", async () => {
-    const { env } = await plan(RunmillAlchemy.env({ environment: "staging" }), { dev: false });
+    const { env, resources } = await plan(RunmillAlchemy.env({ environment: "staging" }), { dev: false });
     expect(env.RUNMILL_ENV).toBe("staging");
     expect(Object.keys(env)).toContain("RUNMILL_API_KEY");
+    // Cloudflare sign-in is production only, so another environment gets no namespace.
+    expect(Object.keys(env)).not.toContain("RUNMILL_LOGIN_KV");
+    expect(resources).toEqual(["RunmillApiKey"]);
+    const named = await plan(RunmillAlchemy.env({ environment: "production" }), { dev: false });
+    expect(Object.keys(named.env)).toContain("RUNMILL_LOGIN_KV");
   });
 
   it("refuses an empty apiKey", async () => {

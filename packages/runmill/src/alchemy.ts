@@ -103,8 +103,9 @@ export interface EnvOptions {
    */
   signingKey?: true | Secret;
   /**
-   * Whether a deploy that generates the API key also creates a KV namespace
-   * for the stage and binds it as `RUNMILL_LOGIN_KV`, so the owner, who
+   * Whether a deploy of the production environment that generates the API
+   * key also creates a KV namespace for the stage and binds it as
+   * `RUNMILL_LOGIN_KV`, so the owner, who
    * can't read the generated key, signs in with `npx runmill login` and
    * their Cloudflare login. Default `true`. A deploy given `apiKey` binds no
    * namespace either way: whoever set the key knows it.
@@ -166,12 +167,16 @@ export const variables = (options: EnvOptions = {}) =>
       vars.RUNMILL_API_KEY = apiKey;
       // Nobody can read a generated key, so its owner signs in with their
       // Cloudflare login, through a namespace bound to this Worker alone.
-      if (generated && options.login !== false) {
+      // Cloudflare sign-in exists only in production, so another
+      // environment gets no namespace.
+      const production = environment === undefined || environment === "production";
+      if (generated && production && options.login !== false) {
         vars.RUNMILL_LOGIN_KV = yield* Cloudflare.KV.Namespace("RunmillLoginKv");
         yield* Effect.logInfo(
           "Runmill: the API key is generated, so sign in to the dashboard with your Cloudflare login: " +
-            "npx runmill login --url <the Worker's URL>/admin/runmill (it works until you create an admin key " +
-            "with runmill keys create, which closes it for good)."
+            "npx runmill login --url <the Worker's URL>/admin/runmill. Cloudflare sign-in stays open, to any " +
+            "token in the account that can write Workers KV, until the first admin key is created: run " +
+            "npx runmill keys create <name> right after, which closes it for good."
         );
       }
     } else {
