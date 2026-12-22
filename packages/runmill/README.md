@@ -1,4 +1,9 @@
-# Runmill
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/appflare/runmill/main/docs/brand/logo-dark.svg">
+    <img alt="Runmill" src="https://raw.githubusercontent.com/appflare/runmill/main/docs/brand/logo-light.svg" height="56">
+  </picture>
+</h1>
 
 Runmill runs background tasks, schedules, and durable workflows on Cloudflare
 Workers. Workflow state stays in Durable Objects in your Cloudflare account.

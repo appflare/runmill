@@ -12,6 +12,12 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <title>Runmill</title>
+    <!--
+      One file per browser theme: assets carry a deny-all CSP, so an SVG cannot
+      switch colors with styles of its own.
+    -->
+    <link rel="icon" type="image/svg+xml" href="/favicon-light.svg" media="(prefers-color-scheme: light)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon-dark.svg" media="(prefers-color-scheme: dark)" />
     <!-- Sets the dark class before the first paint. See public/theme.js. -->
     <script src="/theme.js"></script>
   </head>
