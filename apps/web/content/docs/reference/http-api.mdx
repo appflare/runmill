@@ -62,8 +62,14 @@ entry of `auth.allowedOrigins`; or, without an `Origin`, its `Sec-Fetch-Site`
 is not `same-origin` or `none`; or it has neither header.
 
 ```json
-{ "error": "cross-site request refused" }
+{
+  "error": "cross-site request refused",
+  "hint": "a request signed in with the session cookie must come from a page on https://example.com, with its Origin header; add another origin to auth.allowedOrigins, or send an API key as the Bearer instead"
+}
 ```
+
+The `hint` names the origin it expected: the public origin, and the request's
+own when that differs.
 
 A session is checked against the environment's sign-in store at most once a
 minute per isolate. While that store can't be reached, a request that needs a
