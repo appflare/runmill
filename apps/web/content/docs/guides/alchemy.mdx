@@ -372,8 +372,8 @@ What it needs:
   can pass `--namespace-id <id>` (the namespace's id from the dashboard),
   and then the entry's mount alone keeps it from signing in elsewhere.
 - Cloudflare sign-in is for the `production` environment. A deploy that
-  names another `environment` keeps its key, binds the namespace, and still
-  signs in only with a key.
+  names another `environment` keeps its generated key and binds no
+  namespace: sign in there with a key.
 
 The namespace is Runmill's alone: the Worker reads and deletes entries in it
 and never writes, and nothing else should bind or write it.

@@ -231,7 +231,8 @@ cost one lookup (an unknown value is then remembered for a minute). While
 Cloudflare sign-in is open, each attempt also costs one KV read; once an
 isolate knows it has closed, none. If that
 worries you, add a Cloudflare WAF rate-limiting rule scoped to
-`<mount>/api/auth/*` and to responses with status `401`. Don't scope it to all
+`<mount>/api/auth/*` and to responses with status `401` or `409` (a
+Cloudflare sign-in proof whose entry isn't there answers `409`). Don't scope it to all
 of `<mount>/api/*`: an app server's triggers and pass callbacks from one
 egress IP would be throttled with it.
 

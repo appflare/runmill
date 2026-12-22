@@ -539,6 +539,14 @@ Workers KV can take a moment to reach the Worker's location. When the entry
 hasn't arrived, the Worker says so and the CLI starts over with a new
 verifier, after 2, 5, 15 and 45 seconds, then gives up.
 
+`runmill login` refuses a plain `http` URL on another machine, since it
+sends a credential and receives a session; `http` to this machine is fine.
+`--account` and `--namespace-id` take Cloudflare's 32-digit hexadecimal ids,
+and `--worker` is ignored beside `--namespace-id`. A key configured for
+another URL is not sent: when no key is configured for this one, the CLI
+tries Cloudflare sign-in if the mount offers it, and otherwise says how to
+pass a key.
+
 The credential needs to read Workers settings and write Workers KV in the
 Worker's account: `wrangler login` can, and so can a token from the "Edit
 Cloudflare Workers" template. A token that can only write KV passes
@@ -599,7 +607,9 @@ with the new key, so the next command still works.
 `list` shows the keys, `RUNMILL_API_KEY` first, which you rotate in the
 Worker's secrets rather than revoke here. `revoke` takes the `k_…` id from
 the list; the key and every session it began stop working at once on the
-Worker isolate that answered, and everywhere within a minute.
+Worker isolate that answered, and everywhere within a minute. Once
+Cloudflare sign-in is closed, revoking the last admin key asks for `--yes`:
+it may be the only way in for an owner who can't read `RUNMILL_API_KEY`.
 
 ## Connection resolution
 

@@ -44,8 +44,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
   the stream closes within 15 minutes so a sign out reaches it. Catch it and
   subscribe again. A subscription opened with the API key or a public token
   never gets it.
-- **A `runmill/alchemy` deploy that generates the API key now creates a KV
-  namespace for the stage and binds it as `RUNMILL_LOGIN_KV`** (#53), so the
+- **A `runmill/alchemy` deploy of the production environment that generates
+  the API key now creates a KV namespace for the stage and binds it as
+  `RUNMILL_LOGIN_KV`** (#53), so the
   owner can sign in with `npx runmill login` and their Cloudflare login. The
   deploy token needs Workers KV Storage write, which the "Edit Cloudflare
   Workers" template has; without it, pass `env({ login: false })`. A deploy
@@ -53,6 +54,10 @@ dashboard would notice. Internal fixes that change no answer are left out.
   token in the account with Workers KV write can sign in to that production
   environment as an admin: create one right after your first sign-in
   (`runmill keys create <name>`, or Settings → API keys), which closes it.
+- **A `runmill/client` subscription opened with an admin key can end with
+  `SubscriptionClosedError`** (`code` `4001`) within 15 minutes, as one
+  opened with a CLI session does, so a revoked key reaches it. Subscribe
+  again.
 - **A Worker that binds `RUNMILL_LOGIN_KV` is not in open mode, and is not
   locked in production without a key.** Binding it is a way to sign in, so
   it counts as a key does.
