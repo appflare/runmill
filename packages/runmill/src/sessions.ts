@@ -123,6 +123,14 @@ export interface AuthOptions {
    * canceled and completed it stays on the run either way.
    */
   audit?: AuditOptions | false;
+  /**
+   * Accept calls through the `RunmillInternal` entrypoint, which only a
+   * service binding or `ctx.exports` reaches, at most at `role`: a binding's
+   * `props.role` is capped at it, and a binding that names none gets it.
+   * Unset or `false`, every call through the entrypoint answers 403. Read
+   * from `createRunmill`'s `auth` only.
+   */
+  internal?: { role: Role } | false;
   sessions?: {
     /** How long a browser session lasts. Default `"24h"`; there is no idle timeout. */
     absolute?: DurationInput;

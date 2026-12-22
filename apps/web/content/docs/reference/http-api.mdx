@@ -664,11 +664,13 @@ curl "https://example.com/admin/runmill/api/audit?action=run.&since=7d" \
 
 An actor is `{ id, name?, source, role?, scope?, login?, session? }`:
 `source` is what authenticated the request (`env-key`, `key`, `session`,
-`cli-session`, `authorize`, `jwt`, `open`, or `grant` for a public token,
+`cli-session`, `authorize`, `jwt`, `internal` for a service binding or a
+`ctx.exports` call, whose `id` is `internal:<caller>`, `open`, or `grant`
+for a public token,
 whose `scope` it names); `login` is how a session began; `session` is its
 public id. `detail` holds small facts (a count, a method, a reason), never a
 payload, a key or a token. `ip` is present only with `auth.audit.ip`, and only
-for an admin. A folded entry (a key's or the env key's `token.mint` for one
+for an admin. A folded entry (a key's, the env key's or an internal caller's `token.mint` for one
 scope, or `run.replay` of one run, within one clock hour, from one address
 when `ip` is recorded; never a session's) adds `count`, how many actions it
 stands for, and `last`, the latest one's time; `at` and `ray` are the first

@@ -698,7 +698,9 @@ createRunmillHandler({
 ```
 
 `auth` is accepted by `createRunmill` too, for every mount; a handler's own
-fields win.
+fields win. `auth.internal`, which turns on calls through
+[service bindings](/docs/guides/service-bindings), is accepted by
+`createRunmill` only.
 
 With `dashboard: false`, the handler continues to serve triggers, runs,
 waitpoints, alerts, and schedules. Unknown GET paths under the mount return

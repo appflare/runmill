@@ -166,13 +166,16 @@ export const AUDIT_FOLD_LOOKBACK = 20;
  * What a folding entry is stored with, and what a later one must match to
  * fold into it: the action, and the actor's source and id, and its IP
  * address when one is recorded. Undefined for an entry that may not fold:
- * only a key's and the env key's, outside any session, do. A browser or CLI
- * session that began with a key carries the key's actor id, so the id alone
- * would fold a key's actions into a person's entry.
+ * only a machine's, outside any session, do: a key's, the env key's, and a
+ * service binding's (`internal:<caller>`, so each caller folds apart). A
+ * browser or CLI session that began with a key carries the key's actor id,
+ * so the id alone would fold a key's actions into a person's entry.
  */
 export function auditFoldKey(entry: Pick<AuditEntryInput, "action" | "actor" | "ip">): string | undefined {
   const a = entry.actor;
-  if ((a.source !== "key" && a.source !== "env-key") || a.session !== undefined) return undefined;
+  if ((a.source !== "key" && a.source !== "env-key" && a.source !== "internal") || a.session !== undefined) {
+    return undefined;
+  }
   return JSON.stringify([entry.action, a.source, a.id, entry.ip ?? null]);
 }
 

@@ -54,6 +54,18 @@ async function pollDetail(
 }
 
 describe("runmill/client", () => {
+  it("refuses, when it is made, to send requests with neither a key nor a binding's fetch", () => {
+    // `apiKey: env.KEY!` with no such secret, or untyped JavaScript.
+    const env: Record<string, string | undefined> = {};
+    expect(() => createClient<typeof jobs>({ url: "https://example.com/admin/runmill", apiKey: env.KEY! })).toThrow(
+      /needs an apiKey, or the fetch of a service binding/
+    );
+    expect(() => createClient({ url: "https://example.com/admin/runmill" } as never)).toThrow(TypeError);
+    // A binding's fetch alone, or a key alone, is fine.
+    expect(() => createClient({ url: "https://internal/admin/runmill", fetch: async () => new Response() })).not.toThrow();
+    expect(() => createClient({ url: "https://example.com/admin/runmill", apiKey: "k" })).not.toThrow();
+  });
+
   it("preserves a Date in a trigger payload", async () => {
     const when = new Date("2026-08-26T12:00:00.000Z");
     const { runId, deduplicated } = await client.trigger("echo-when", {

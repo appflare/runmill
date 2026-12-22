@@ -349,6 +349,36 @@ setup that registered before (breaking). What changes:
   and no recheck accepts (#86). It expires within a day; an admin can end it
   from **Settings → Sessions**.
 
+### Service bindings
+
+- **`RunmillInternal`, a named entrypoint for service bindings and
+  same-Worker calls** (#53). Re-export it from the Worker that hosts Runmill
+  (`export { RunmillInternal } from "runmill/worker"`) and turn it on with
+  `createRunmill({ auth: { internal: { role } } })`. A Worker in the same
+  account binds to it by entrypoint name, with `props: { caller, role? }`,
+  and calls the HTTP API with no key, as `internal:<caller>`; `props.role` is
+  capped at `auth.internal.role`, and without it the caller gets that role.
+  `ctx.exports.RunmillInternal({ props })` does the same from inside the
+  Worker, under the same cap. Off unless `auth.internal` is set: every call
+  through the entrypoint then answers `403`, and so does one whose props name
+  no `caller` or a role that isn't one. The default export reads nothing that
+  makes a request internal, and a call through the entrypoint reads no
+  credential from the request: the sign-in routes answer `404` there, and
+  the audit trail records no IP address or ray for an internal call.
+  `props.caller` is letters, digits, `.`, `_` and `-`, at most 64
+  characters. `auth.internal` is refused on
+  `createRunmillHandler`, and does not lift the production lock for HTTP
+  callers.
+- **`runmill/client` works over a binding**: `apiKey` is optional when
+  `fetch` is given, so
+  `createClient({ url, fetch: env.JOBS.fetch.bind(env.JOBS) })` sends no
+  `Authorization` header. With neither `apiKey` nor `fetch` (a key undefined
+  at runtime), `createClient` throws a `TypeError` rather than sending
+  requests with no credential.
+- **An internal caller's machine-rate actions fold**, as a key's do, one
+  caller apart from another: its `token.mint` entries for one scope and its
+  `run.replay` entries for one run, within an hour.
+
 ### Dashboard
 
 - **Runmill has a logo.** The dashboard shows it in place of the plain square,

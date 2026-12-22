@@ -115,13 +115,37 @@ type OutputFor<M, I> = Extract<Entries<M>, { id: I }>["output"];
 type ScheduleTaskId<M> = [TaskIds<M>] extends [never] ? string : TaskIds<M> & string;
 type SchedulePayloadFor<M, I> = [TaskIds<M>] extends [never] ? unknown : PayloadFor<M, I>;
 
-export interface ClientOptions {
-  /** Absolute handler mount, e.g. "https://myapp.com/admin/runmill". */
-  url: string;
-  apiKey: string;
-  /** Fetch implementation. Defaults to `globalThis.fetch`. */
-  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
-}
+/** A fetch the client calls the handler with. */
+export type ClientFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
+/**
+ * Where the client reaches the handler, and as whom.
+ *
+ * Over HTTP, `apiKey` is a key it sends as `Authorization: Bearer`. Over a
+ * service binding to `RunmillInternal`, pass the binding's fetch and no key:
+ * the binding's `props` say who the caller is.
+ *
+ *   createClient({ url: "https://internal/admin/runmill", fetch: env.JOBS.fetch.bind(env.JOBS) })
+ */
+export type ClientOptions =
+  | {
+      /** Absolute handler mount, e.g. "https://myapp.com/admin/runmill". */
+      url: string;
+      apiKey: string;
+      /** Fetch implementation. Defaults to `globalThis.fetch`. */
+      fetch?: ClientFetch;
+    }
+  | {
+      /**
+       * Absolute handler mount. Over a service binding the host is not
+       * looked up, so any will do; the path is the mount path.
+       */
+      url: string;
+      /** No key: the binding authenticates the call. */
+      apiKey?: undefined;
+      /** A service binding's fetch, bound to it: `env.JOBS.fetch.bind(env.JOBS)`. */
+      fetch: ClientFetch;
+    };
 
 export interface ClientTriggerOptions {
   idempotencyKey?: string;
@@ -324,13 +348,29 @@ export class RunmillClientError extends Error {
 }
 
 export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
+  // A key that is undefined at runtime (`apiKey: env.KEY!` with no such
+  // secret, or untyped JavaScript) would otherwise send every request with
+  // no Authorization header. Only a service binding's fetch goes without one.
+  if (opts.apiKey === undefined && opts.fetch === undefined) {
+    throw new TypeError(
+      "createClient needs an apiKey, or the fetch of a service binding to RunmillInternal: apiKey is undefined"
+    );
+  }
   const base = opts.url.replace(/\/+$/, "");
   const doFetch = opts.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
-  const headers = { Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json" };
+  const headers: Record<string, string> =
+    opts.apiKey === undefined
+      ? { "Content-Type": "application/json" }
+      : { Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json" };
 
   async function call(path: string, init?: RequestInit): Promise<Response> {
     const res = await doFetch(`${base}${path}`, { ...init, headers: { ...headers, ...init?.headers } });
-    if (res.status === 401) throw new RunmillClientError(401, "unauthorized. Check the apiKey");
+    if (res.status === 401) {
+      throw new RunmillClientError(
+        401,
+        opts.apiKey === undefined ? "unauthorized. Pass an apiKey, or a fetch that reaches RunmillInternal" : "unauthorized. Check the apiKey"
+      );
+    }
     return res;
   }
 

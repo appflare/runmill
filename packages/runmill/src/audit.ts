@@ -188,8 +188,13 @@ export class AuditTrail {
     actor?: AuditActor;
     config: ResolvedAudit;
   }): void {
-    const ray = ctx.req.headers.get("cf-ray") ?? undefined;
-    const ip = ctx.config.ip ? (ctx.req.headers.get("CF-Connecting-IP") ?? undefined) : undefined;
+    // A call through RunmillInternal carries the headers the calling Worker
+    // built, not ones Cloudflare's edge set: its `cf-ray` and
+    // `CF-Connecting-IP` say nothing verified, and varying them would
+    // defeat folding. Neither is recorded for it.
+    const fromEdge = ctx.actor?.source !== "internal";
+    const ray = fromEdge ? (ctx.req.headers.get("cf-ray") ?? undefined) : undefined;
+    const ip = fromEdge && ctx.config.ip ? (ctx.req.headers.get("CF-Connecting-IP") ?? undefined) : undefined;
     this.#ctx = {
       ns: ctx.ns,
       env: ctx.env,
