@@ -127,6 +127,30 @@ dashboard would notice. Internal fixes that change no answer are left out.
   or in open mode behave as before.
 - **An environment destroy ends its sessions**, except when a deployment
   destroys its own environment, which it goes on serving.
+- **Follow-ups from the sessions review** (#53):
+  - **Sign out asks the server first** on a page using a key from memory
+    too, so a session cookie the browser also holds is ended, not left
+    behind. When the server can't be reached the page stays signed in and
+    says so, as a page with a session already did.
+  - **No session is made for a cookie that won't be kept.**
+    `POST /api/auth/login` answers `400` for a cookie when the request's
+    `Origin` is plain `http` on an address other than this machine, where
+    the browser drops the `Secure` cookie; a sign-in link sent from there is
+    not spent. A dashboard tab that saw the browser drop the cookie elsewhere
+    stops exchanging its key in that tab.
+  - **A refused cross-site request names the origin it expected**, in a new
+    `hint` field beside `error`.
+  - **`runmill login` prints the sign-in link when the browser opener
+    fails**, not only when it can't start: it waits for the opener's exit
+    status (an opener still running after 5 seconds is taken to be the
+    browser).
+  - **The credentials file**: a `null` or malformed entry counts as no
+    session instead of throwing; an unreadable file is reported once per
+    command; writes are flushed to disk before the rename.
+  - **`RUNMILL_PUBLIC_URL` is used as its parsed origin and path**, so a
+    query or fragment in it no longer swallows the mount path.
+  - **The dashboard says when a pasted key lasts only until reload**: on the
+    sign-in screen and in Settings, where a page can't hold a session.
 
 ### Environments
 

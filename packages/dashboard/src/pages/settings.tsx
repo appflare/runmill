@@ -33,8 +33,10 @@ import {
 } from "@/lib/admin-keys";
 import {
   api,
+  fallbackKeySource,
   insecureOrigin,
   keyDeps,
+  keyLastsUntilReload,
   signOut,
   usingFallbackKey,
   type AuthMe,
@@ -431,15 +433,24 @@ function SignedInAs({ me }: { me: AuthMe }) {
       {me.session !== undefined && (
         <span className="text-muted-foreground">, until {formatAbsoluteTime(me.session.expiresAt)}</span>
       )}
-      {usingFallbackKey() && (
-        <span className="block text-xs text-muted-foreground">
-          {insecureOrigin()
-            ? "This page is using a key from memory: sessions need https or localhost, so it can't hold one at this address."
-            : "This page is using a saved key it could not exchange for a session yet. It tries again on the next load."}
-        </span>
-      )}
+      {usingFallbackKey() && <span className="block text-xs text-muted-foreground">{fallbackKeyNote()}</span>}
     </p>
   );
+}
+
+/** Why this page is using a key from memory, and how long it lasts. */
+function fallbackKeyNote(): string {
+  const why = insecureOrigin()
+    ? "sessions need https or localhost, so it can't hold one at this address"
+    : keyLastsUntilReload()
+      ? "this browser did not keep the session cookie"
+      : "the server could not exchange it for a session yet";
+  if (fallbackKeySource() === "pasted") {
+    return `This page is using the key you pasted, from memory: ${why}. Reloading the page signs you out, and you paste the key again.`;
+  }
+  return keyLastsUntilReload()
+    ? `This page is using its saved key: ${why}.`
+    : `This page is using its saved key: ${why}. It tries again on the next load.`;
 }
 
 function describePrincipal(p: { id?: string; name?: string; login?: string; source?: string }): string {

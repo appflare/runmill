@@ -749,6 +749,45 @@ export class SessionStore {
  * 3. Otherwise the request is refused: every browser sends `Origin` on these
  *    requests, and a client outside one can send it, or use a key.
  */
+/**
+ * The 403 for a request `crossSiteCookieRequest` refuses, naming the origin
+ * it expected: the mount's public origin, and the request's own when that
+ * differs (a direct `workers.dev` request beside a `RUNMILL_PUBLIC_URL`).
+ * `publicOnly` names the public origin alone, for a caller that hasn't
+ * authenticated: behind a proxy, the request's own origin is the Worker's
+ * internal one.
+ */
+export function crossSiteRefused(url: URL, publicMountUrl: string, opts: { publicOnly?: boolean } = {}): Response {
+  const expected = new URL(publicMountUrl).origin;
+  const origins = url.origin === expected || opts.publicOnly === true ? expected : `${expected} or ${url.origin}`;
+  return Response.json(
+    {
+      error: "cross-site request refused",
+      hint:
+        `a request signed in with the session cookie must come from a page on ${origins}, with its Origin header; ` +
+        `set RUNMILL_PUBLIC_URL to the origin the page is served from, add another origin to auth.allowedOrigins, or send an API key as the Bearer instead`,
+    },
+    { status: 403 }
+  );
+}
+
+/**
+ * Whether a browser at `origin` (the `Origin` header) would drop `cookie`: a
+ * `Secure` cookie set for a page on plain `http:` that isn't loopback.
+ * Browsers store `Secure` cookies only from secure origins, and treat
+ * loopback as one.
+ */
+export function cookieWouldBeDropped(origin: string | null, cookie: SessionCookie): boolean {
+  if (!cookie.secure || origin === null) return false;
+  let from: URL;
+  try {
+    from = new URL(origin);
+  } catch {
+    return false;
+  }
+  return from.protocol === "http:" && !isLoopbackHost(from.hostname);
+}
+
 export function crossSiteCookieRequest(
   req: Request,
   url: URL,

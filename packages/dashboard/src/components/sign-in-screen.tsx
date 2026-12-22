@@ -3,7 +3,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { CopyButton } from "@/components/shared/run-id";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { api, authStore, insecureOrigin, signInWithKey, type AuthMethods } from "@/lib/api";
+import { api, authStore, insecureOrigin, keyLastsUntilReload, signInWithKey, type AuthMethods } from "@/lib/api";
 
 /**
  * The sign-in screen, shown after Runmill answers 401. It is built from
@@ -117,8 +117,10 @@ export function SignInScreen() {
             </form>
             <p className="text-xs text-muted-foreground">
               {insecureOrigin()
-                ? "Sessions need https or localhost, so at this address the key is used for this tab only, until it reloads."
-                : "The key is exchanged for a session that lasts 24 hours. The browser does not keep it."}
+                ? "Sessions need https or localhost, so at this address the key is kept in this tab's memory only. Reloading the page signs you out, and you paste the key again."
+                : keyLastsUntilReload()
+                  ? "This browser did not keep the session cookie, so the key is kept in this tab's memory only. Reloading the page signs you out, and you paste the key again."
+                  : "The key is exchanged for a session that lasts 24 hours. The browser does not keep it."}
             </p>
             {error && <p className="text-xs text-status-error">{error}</p>}
           </section>
