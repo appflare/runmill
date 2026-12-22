@@ -937,7 +937,7 @@ async function cloudflareLogin(conn, flags, name, known) {
   }
   if (methods.cloudflareLogin === "unavailable") fail(`${noKey}\n${conn.url} could not say whether Cloudflare sign-in is open; try again shortly.`);
   if (methods.cloudflareLogin !== "open") fail(`${noKey}\nThe key is RUNMILL_API_KEY as the Worker has it.`);
-  for (const flag of ["account", "worker", "namespace-id"]) {
+  for (const flag of ["account", "worker", "namespace-id", "cf-profile"]) {
     if (flags[flag] === true || flags[flag] === "") fail(`--${flag} needs a value`);
   }
   for (const flag of ["account", "namespace-id"]) {
@@ -949,8 +949,14 @@ async function cloudflareLogin(conn, flags, name, known) {
     console.log("--namespace-id is given, so --worker is ignored: the CLI doesn't look the Worker up.");
   }
 
-  const credential = cloudflareCredential();
+  const credential = cloudflareCredential({ cfProfile: flags["cf-profile"] });
   if (credential.error !== undefined) fail(credential.error);
+  if (credential.ignoredAccountId && flags.account === undefined) {
+    console.log(
+      `CLOUDFLARE_ACCOUNT_ID is ignored with a cf profile (${credential.source}), as it goes with CLOUDFLARE_API_TOKEN or Wrangler's login; ` +
+        "pass --account <id> to pick one."
+    );
+  }
   const cf = cloudflareApi({ token: credential.token, base: process.env.CLOUDFLARE_API_BASE_URL || DEFAULT_API_BASE });
   try {
     const accounts = await accountsOf(cf, { accountId: flags.account ?? credential.accountId });
@@ -1007,7 +1013,7 @@ async function cloudflareLogin(conn, flags, name, known) {
         `${err.message}.` +
           (err.status === 401 || err.status === 403
             ? "\nThe credential needs to read Workers settings and write Workers KV in the Worker's account " +
-              "(Wrangler's login can; for an API token, start from the Edit Cloudflare Workers template). " +
+              "(a Wrangler or cf CLI login can; for an API token, start from the Edit Cloudflare Workers template). " +
               "A token that can only write KV can pass --namespace-id <id> instead."
             : "")
       );
@@ -1259,13 +1265,13 @@ Usage:
                                             they last ran on, before a deploy changes a task;
                                             --fail-on-runs exits 2 when any are found
   runmill login [--url <mount>] [--key <key>] [--name n] [--no-open]
-                [--account <id>] [--worker <name>] [--namespace-id <id>]
+                [--account <id>] [--worker <name>] [--namespace-id <id>] [--cf-profile <name>]
                                             open the dashboard signed in, and keep a CLI session
                                             (7 days unused, 30 at most) for the commands here;
                                             with no key, on a fresh deployment whose key nobody
                                             can read, prove access with your Cloudflare login
-                                            (CLOUDFLARE_API_TOKEN, or wrangler login) until the
-                                            first admin key exists
+                                            (CLOUDFLARE_API_TOKEN, a cf CLI profile, or wrangler
+                                            login) until the first admin key exists
   runmill logout [--all]                    end the CLI session; --all ends every session that
                                             began the same way, in every browser and CLI
   runmill whoami                            say who the CLI is signed in as

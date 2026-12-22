@@ -11,13 +11,16 @@
  * credential never goes to it: a look-alike URL finds no Worker in the
  * user's account, and an entry names the mount it was written for.
  *
+ * The credential is `CLOUDFLARE_API_TOKEN`, a `cf` CLI profile or Wrangler's
+ * login (see `cloudflareCredential`), and it goes only to the Cloudflare API.
+ *
  * Every Cloudflare call goes through `cloudflareApi`, whose `fetch` and base
  * URL tests replace (`CLOUDFLARE_API_BASE_URL`, which Wrangler reads too).
  */
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import process from "node:process";
 import { normalizeMount } from "./credentials.mjs";
 
@@ -41,6 +44,23 @@ export function newVerifier() {
 }
 
 /**
+ * The platform's config directory, as `xdg-app-paths` places it for both
+ * Wrangler and `cf`: `XDG_CONFIG_HOME` when it is set, else
+ * `~/Library/Preferences` on macOS, `%APPDATA%\xdg.config` on Windows and
+ * `~/.config` elsewhere.
+ */
+function configHome(env, platform, home) {
+  return (
+    env.XDG_CONFIG_HOME ||
+    (platform === "darwin"
+      ? join(home, "Library", "Preferences")
+      : platform === "win32"
+        ? join(env.APPDATA || join(home, "AppData", "Roaming"), "xdg.config")
+        : join(home, ".config"))
+  );
+}
+
+/**
  * Where Wrangler keeps its login: `~/.wrangler` when that directory exists
  * (older Wrangler), else `.wrangler` in the platform's config directory, as
  * Wrangler's own `xdg-app-paths` places it.
@@ -53,17 +73,16 @@ export function wranglerConfigPath(env = process.env, platform = process.platfor
   } catch {
     base = undefined;
   }
-  if (base === undefined) {
-    const config =
-      env.XDG_CONFIG_HOME ||
-      (platform === "darwin"
-        ? join(home, "Library", "Preferences")
-        : platform === "win32"
-          ? join(env.APPDATA || join(home, "AppData", "Roaming"), "xdg.config")
-          : join(home, ".config"));
-    base = join(config, ".wrangler");
-  }
-  return join(base, "config", "default.toml");
+  return join(base ?? join(configHome(env, platform, home), ".wrangler"), "config", "default.toml");
+}
+
+/**
+ * Where the `cf` CLI keeps its profiles and directory bindings: `cloudflare`
+ * in the same config directory Wrangler uses, with no dot and no legacy
+ * home-directory location (cf 1.3.0's `getGlobalConfigPath`).
+ */
+export function cfConfigDir(env = process.env, platform = process.platform, home = env.HOME || homedir()) {
+  return join(configHome(env, platform, home), "cloudflare");
 }
 
 /** A string value from Wrangler's flat TOML login file. */
@@ -72,17 +91,154 @@ function tomlString(text, key) {
   return m === null ? undefined : m[1];
 }
 
+/** A token this close to its expiry is treated as expired: it would lapse mid-login. */
+const EXPIRY_MARGIN_MS = 30_000;
+
+/** `cf`'s own rule for a profile name, which also keeps a name from leaving its directory. */
+const CF_PROFILE_NAME = /^[a-zA-Z0-9_-]+$/;
+
 /**
- * The Cloudflare credential to use: `CLOUDFLARE_API_TOKEN` (with
- * `CLOUDFLARE_ACCOUNT_ID`, when set) when it is set, else the OAuth token of
- * `wrangler login`. `{ token, accountId?, source }`, or `{ error }` saying
- * how to get one.
+ * How to renew a `cf` profile's expired token. `cf auth whoami --profile`
+ * refreshes it from the refresh token and rewrites the file (cf 1.3.0's
+ * `getOAuthTokenFromLocalState`), but only with no `CLOUDFLARE_API_TOKEN`
+ * set, which cf would use instead. A new login is the fallback.
  */
-export function cloudflareCredential({ env = process.env, platform = process.platform, now = Date.now() } = {}) {
+function cfRenew(name, canRefresh) {
+  const login = name === "default" ? "cf auth login" : `cf auth create ${name}`;
+  return canRefresh
+    ? `Run \`cf auth whoami --profile ${name}\` with CLOUDFLARE_API_TOKEN unset, which renews it, or \`${login}\` to sign in again`
+    : `Run \`${login}\` to sign in again`;
+}
+
+/** The `cf` profiles that exist: one per `.json` file, or `.enc` when cf encrypts it, in `config`. */
+function cfProfiles(dir) {
+  let files;
+  try {
+    files = readdirSync(join(dir, "config"));
+  } catch {
+    return [];
+  }
+  const names = new Set();
+  for (const f of files) {
+    const m = /^(.+)\.(json|enc)$/.exec(f);
+    if (m !== null && CF_PROFILE_NAME.test(m[1])) names.add(m[1]);
+  }
+  return [...names].sort();
+}
+
+/**
+ * The profile bound to `cwd` or its nearest parent by `cf auth activate`, as
+ * cf resolves it: the longest bound directory that is `cwd` or contains it.
+ * `{ profile, dir }`, or undefined. A bindings file that isn't a JSON object
+ * binds nothing, as for cf.
+ */
+export function cfBoundProfile(dir, cwd) {
+  let bindings;
+  try {
+    bindings = JSON.parse(readFileSync(join(dir, "profiles", "directory-bindings.json"), "utf8"));
+  } catch {
+    return undefined;
+  }
+  if (bindings === null || typeof bindings !== "object" || Array.isArray(bindings)) return undefined;
+  const here = resolve(cwd);
+  const bound = Object.entries(bindings)
+    .filter(([, profile]) => typeof profile === "string")
+    .sort(([a], [b]) => b.length - a.length);
+  for (const [d, profile] of bound) {
+    if (here === d || (here.startsWith(d) && here[d.length] === sep)) return { profile, dir: d };
+  }
+  return undefined;
+}
+
+/**
+ * The OAuth token of one `cf` profile, once it is known to be fresh.
+ * `{ token, source }`, or `{ error }`. No message carries the token, or
+ * anything else read from the file. Scopes aren't checked here: a login
+ * that lacks one gets the Cloudflare API's 403 and the CLI's hint for it.
+ */
+function cfProfileToken(dir, name, now, how) {
+  if (!CF_PROFILE_NAME.test(name)) {
+    return { error: `"${name}" is not a cf profile name: those are letters, digits, hyphens and underscores` };
+  }
+  const path = join(dir, "config", `${name}.json`);
+  // cf reads the encrypted file when there is one, so a plaintext file
+  // beside it may be stale.
+  if (existsSync(join(dir, "config", `${name}.enc`))) {
+    return {
+      error:
+        `cf keeps the profile ${name} (${how}) encrypted with your system keyring, which runmill can't read. ` +
+        "Set CLOUDFLARE_API_TOKEN instead, or sign in with `npx wrangler login`.",
+    };
+  }
+  if (!existsSync(path)) {
+    const names = cfProfiles(dir);
+    return {
+      error:
+        `no cf profile named ${name} (${how}) in ${join(dir, "config")}. ` +
+        (names.length === 0 ? `${cfRenew(name, false)}.` : `cf has: ${names.join(", ")}.`),
+    };
+  }
+  let profile;
+  try {
+    profile = JSON.parse(readFileSync(path, "utf8"));
+  } catch (err) {
+    // A parse error can quote the file, so only its kind is said.
+    const why = err instanceof SyntaxError ? "not JSON" : err.code === "EISDIR" ? "a directory, not a file" : err.message;
+    return { error: `could not read the cf profile ${name} (${path}): ${why}` };
+  }
+  const token = typeof profile?.oauth_token === "string" ? profile.oauth_token : "";
+  const canRefresh = typeof profile?.refresh_token === "string" && profile.refresh_token !== "";
+  if (token === "") return { error: `the cf profile ${name} holds no login. ${cfRenew(name, false)}, then run runmill login again.` };
+  // A missing time is expired, as cf takes one; so is one that doesn't parse.
+  const expires = Date.parse(typeof profile.expiration_time === "string" ? profile.expiration_time : "");
+  if (!Number.isFinite(expires) || expires <= now + EXPIRY_MARGIN_MS) {
+    return { error: `the cf profile ${name}'s Cloudflare login has expired. ${cfRenew(name, canRefresh)}, then run runmill login again.` };
+  }
+  return { token, source: `cf profile ${name}` };
+}
+
+const WRANGLER_EXPIRED =
+  "Wrangler's Cloudflare login has expired. Run `npx wrangler whoami`, which renews it, or `npx wrangler login`, " +
+  "then run runmill login again.";
+
+/**
+ * The Cloudflare credential to use, `{ token, accountId?, source }`, or
+ * `{ error }` saying how to get one. The first of:
+ *
+ * 1. the `cf` profile `cfProfile` names (`--cf-profile`);
+ * 2. `CLOUDFLARE_API_TOKEN`;
+ * 3. the `cf` profile `CLOUDFLARE_AUTH_PROFILE` names, as cf reads it;
+ * 4. the OAuth token of `wrangler login`, while it is fresh;
+ * 5. the `cf` profile bound to `cwd` or a parent;
+ * 6. the only `cf` profile, a convenience of runmill's (plain cf falls back
+ *    to `default` alone), or else the one named `default`, as plain cf does.
+ *
+ * Several `cf` profiles with none bound and no `default` is an error naming
+ * them, never a guess. An expired Wrangler login is reported only when no
+ * `cf` profile could be used instead. `CLOUDFLARE_ACCOUNT_ID` narrows the
+ * environment's token or Wrangler's login, whose account it names, and never
+ * a `cf` profile, which may be another account's: then the credential says
+ * `ignoredAccountId`. A token found is never refreshed here.
+ */
+export function cloudflareCredential({
+  env = process.env,
+  platform = process.platform,
+  now = Date.now(),
+  cwd = process.cwd(),
+  cfProfile,
+} = {}) {
+  const cf = cfConfigDir(env, platform);
   const accountId = env.CLOUDFLARE_ACCOUNT_ID || undefined;
+  // A cf profile's account is its own, not the one the environment names.
+  const fromCf = (found) => (found.error === undefined && accountId !== undefined ? { ...found, ignoredAccountId: true } : found);
+  if (cfProfile !== undefined) return fromCf(cfProfileToken(cf, cfProfile, now, "--cf-profile"));
   if (env.CLOUDFLARE_API_TOKEN) {
     return { token: env.CLOUDFLARE_API_TOKEN, accountId, source: "CLOUDFLARE_API_TOKEN" };
   }
+  if (env.CLOUDFLARE_AUTH_PROFILE) {
+    return fromCf(cfProfileToken(cf, env.CLOUDFLARE_AUTH_PROFILE, now, "CLOUDFLARE_AUTH_PROFILE"));
+  }
+  let wranglerExpired = false;
   const path = wranglerConfigPath(env, platform);
   if (existsSync(path)) {
     let text;
@@ -94,22 +250,61 @@ export function cloudflareCredential({ env = process.env, platform = process.pla
     const token = tomlString(text, "oauth_token");
     const expires = Date.parse(tomlString(text, "expiration_time") ?? "");
     if (token) {
-      if (Number.isFinite(expires) && expires <= now + 30_000) {
-        return {
-          error:
-            "Wrangler's Cloudflare login has expired. Run `npx wrangler whoami`, which renews it, " +
-            "or `npx wrangler login`, then run runmill login again.",
-        };
+      if (!(Number.isFinite(expires) && expires <= now + EXPIRY_MARGIN_MS)) {
+        return { token, accountId, source: "wrangler login" };
       }
-      return { token, accountId, source: "wrangler login" };
+      // Usual for someone who moved to cf: a cf profile may serve instead.
+      wranglerExpired = true;
+    } else {
+      const apiToken = tomlString(text, "api_token");
+      if (apiToken) return { token: apiToken, accountId, source: "wrangler's stored API token" };
     }
-    const apiToken = tomlString(text, "api_token");
-    if (apiToken) return { token: apiToken, accountId, source: "wrangler's stored API token" };
+  }
+  const found = cfFallback(cf, cwd, now);
+  if (found.error === undefined) return fromCf(found);
+  if (!wranglerExpired) return { error: found.error };
+  if (found.bound) {
+    // Renewing Wrangler's login first would make it outrank the bound
+    // profile from then on, perhaps on another account.
+    return {
+      error:
+        `${found.error}\nWrangler's Cloudflare login has expired too; renewing it (\`npx wrangler whoami\`) ` +
+        "would make runmill use it here instead of the bound profile.",
+    };
   }
   return {
+    error: found.none
+      ? `${WRANGLER_EXPIRED} Or sign in with the cf CLI: \`cf auth login\`.`
+      : `${WRANGLER_EXPIRED}\nNor can a cf login be used instead: ${found.error}`,
+  };
+}
+
+/**
+ * The bound, lone or `default` `cf` profile. A failure says `bound` when a
+ * profile is bound here, and `none` when cf has no profile at all.
+ */
+function cfFallback(cf, cwd, now) {
+  const bound = cfBoundProfile(cf, cwd);
+  if (bound !== undefined) {
+    const found = cfProfileToken(cf, bound.profile, now, `bound to ${bound.dir} by cf auth activate`);
+    return found.error === undefined ? found : { ...found, bound: true };
+  }
+  const names = cfProfiles(cf);
+  if (names.length === 1) return cfProfileToken(cf, names[0], now, "the only cf profile");
+  if (names.includes("default")) return cfProfileToken(cf, "default", now, "cf's default profile");
+  if (names.length > 1) {
+    return {
+      error:
+        `there are several cf profiles (${names.join(", ")}), none bound to this directory and none named default, ` +
+        "so runmill won't pick one. Pass --cf-profile <name>, or bind one here with `cf auth activate <name>`.",
+    };
+  }
+  return {
+    none: true,
     error:
       "no Cloudflare credentials: set CLOUDFLARE_API_TOKEN (with Workers Scripts read and Workers KV Storage write, " +
-      "and CLOUDFLARE_ACCOUNT_ID when the token reaches several accounts), or run `npx wrangler login`. " +
+      "and CLOUDFLARE_ACCOUNT_ID when the token reaches several accounts), run `npx wrangler login`, " +
+      "or sign in with the cf CLI (`cf auth login`). " +
       "Or sign in with a key: runmill login --key <key>.",
   };
 }
