@@ -569,6 +569,7 @@ describe("what authenticated before sessions", () => {
       isProduction: false,
       open: false,
       methods: ["key"],
+      cloudflareLogin: "none",
       signing: true,
       mount: BASE,
       login: `npx runmill login --url ${BASE}`,

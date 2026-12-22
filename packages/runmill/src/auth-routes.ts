@@ -5,22 +5,36 @@
  * and the session list (`GET /api/sessions`, `DELETE /api/sessions/:id`).
  *
  * A login takes exactly one input: an explicit credential as the `Bearer`
- * (the env key, or a CLI session), or a sign-in link in the body. A session
- * cookie on the request plays no part, except that a login that sets a cookie
- * ends the session the old one named. Links and CLI sessions are minted only
- * for an explicit credential, never for a cookie, so a script on the host's
- * origin can't turn an open tab into a credential it keeps.
+ * (the env key, an admin key, or a CLI session), a sign-in link in the body,
+ * or a Cloudflare proof in the body. A session cookie on the request plays no
+ * part, except that a login that sets a cookie ends the session the old one
+ * named. Links and CLI sessions are minted only for an explicit credential or
+ * a proof, never for a cookie, so a script on the host's origin can't turn an
+ * open tab into a credential it keeps.
+ *
+ * Also here: closing the Cloudflare-login bootstrap
+ * (`POST /api/auth/cloudflare/close`) and admin keys (`/api/keys`).
  */
-import type { AuthRecord, AuthRowInput } from "@runmill/engine";
-import { readAuthorization, roleMeets, sessionsUnavailable, type Authentication, type Principal } from "./auth";
+import { CLOUDFLARE_SESSION_GROUP, keySessionGroup, type AuthKeyRecord, type AuthRecord, type AuthRowInput } from "@runmill/engine";
+import {
+  normalizeMountUrl,
+  readAuthorization,
+  roleMeets,
+  sessionsUnavailable,
+  type Authentication,
+  type Principal,
+} from "./auth";
 import { isPublicTokenShaped } from "./public-tokens";
 import { secretsEqual } from "./secret-compare";
 import {
   CLI_PREFIX,
+  CLOUDFLARE_BASIS,
+  CLOUDFLARE_LIFETIMES,
   cliChecksumOk,
   crossSiteCookieRequest,
   envKeyHash,
   hashSecret,
+  KEY_PREFIX,
   LINK_PREFIX,
   newCliSecret,
   newSecret,
@@ -28,6 +42,7 @@ import {
   sessionNow,
   SessionStoreUnavailable,
   setCookieHeader,
+  type BootstrapState,
   type ResolvedSession,
   type SessionBasis,
   type SessionCookie,
@@ -35,6 +50,24 @@ import {
   type SessionStore,
   type StoredPrincipal,
 } from "./sessions";
+
+/**
+ * `RUNMILL_LOGIN_KV`, the namespace dedicated to `runmill login`'s
+ * Cloudflare proof. Runmill reads entries from it and deletes them, and never
+ * writes it: only the CLI does.
+ */
+export interface LoginKv {
+  get(key: string): Promise<string | null>;
+  delete(key: string): Promise<void>;
+}
+
+/** `RUNMILL_LOGIN_KV` when the Worker binds a KV namespace under that name. */
+export function loginKvOf(vars: Record<string, unknown>): LoginKv | undefined {
+  const kv = vars.RUNMILL_LOGIN_KV as Partial<LoginKv> | undefined;
+  return kv !== null && typeof kv === "object" && typeof kv.get === "function" && typeof kv.delete === "function"
+    ? (kv as LoginKv)
+    : undefined;
+}
 
 export interface AuthRouteContext {
   req: Request;
@@ -46,6 +79,10 @@ export interface AuthRouteContext {
   /** Whether a signing secret exists, so public tokens can be minted. */
   signing: boolean;
   publicMountUrl: string;
+  /** The request's own origin and the mount's path, which a Cloudflare login's audience may name too. */
+  ownMountUrl: string;
+  /** `RUNMILL_LOGIN_KV`, when the Worker binds it. */
+  loginKv: LoginKv | undefined;
   allowedOrigins: readonly string[];
   lifetimes: SessionLifetimes;
   sessions: SessionStore;
@@ -73,15 +110,44 @@ function principalView(p: Principal): Record<string, unknown> {
   };
 }
 
-/** `GET /api/auth/methods`: what the sign-in screen offers. Public, and makes no hub call. */
-export function authMethods(ctx: AuthRouteContext): Response {
+/**
+ * Whether this deployment offers Cloudflare login at all: the production
+ * environment of a Worker that binds `RUNMILL_LOGIN_KV`. A branch or preview
+ * environment never does, since the namespace belongs to the Worker and each
+ * environment would otherwise open a bootstrap of its own.
+ */
+export const offersCloudflareLogin = (ctx: Pick<AuthRouteContext, "isProduction" | "loginKv">): boolean =>
+  ctx.isProduction && ctx.loginKv !== undefined;
+
+/**
+ * `GET /api/auth/methods`: what the sign-in screen offers. Public. It calls
+ * the sign-in hub only to learn whether Cloudflare login is open, at most
+ * once a minute per isolate while it is, and never once it is closed.
+ *
+ * `cloudflareLogin` is `"open"`, `"closed"`, `"none"` where this deployment
+ * doesn't offer it, or `"unavailable"` while the hub can't be reached.
+ */
+export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   const methods: string[] = [];
-  if (ctx.apiKey !== undefined) methods.push("key");
+  // Admin keys exist only where someone signed in as an admin, which takes
+  // the env key or a Cloudflare login.
+  if (ctx.apiKey !== undefined || ctx.loginKv !== undefined) methods.push("key");
+  let cloudflareLogin: BootstrapState | "none" | "unavailable" = "none";
+  if (offersCloudflareLogin(ctx)) {
+    try {
+      cloudflareLogin = await ctx.sessions.bootstrap();
+    } catch (err) {
+      if (!(err instanceof SessionStoreUnavailable)) throw err;
+      cloudflareLogin = "unavailable";
+    }
+  }
+  if (cloudflareLogin === "open") methods.push("cloudflare");
   return json({
     environment: ctx.envName,
     isProduction: ctx.isProduction,
     open: ctx.openMode,
     methods,
+    cloudflareLogin,
     signing: ctx.signing,
     mount: ctx.publicMountUrl,
     login: `npx runmill login --url ${ctx.publicMountUrl}`,
@@ -106,7 +172,7 @@ const OUTPUTS: readonly Output[] = ["cookie", "link", "cli"];
 
 /** `POST /api/auth/login`. */
 export async function authLogin(ctx: AuthRouteContext): Promise<Response> {
-  let body: { link?: unknown; want?: unknown; name?: unknown };
+  let body: { link?: unknown; cloudflare?: unknown; want?: unknown; name?: unknown };
   try {
     const text = await ctx.req.text();
     body = text.trim() === "" ? {} : JSON.parse(text);
@@ -119,13 +185,19 @@ export async function authLogin(ctx: AuthRouteContext): Promise<Response> {
   const header = readAuthorization(ctx.req.headers.get("Authorization"));
   if (header === "malformed") return json({ error: "unauthorized" }, 401);
   const link = body.link;
-  if ((header !== undefined) === (link !== undefined)) {
+  const proof = body.cloudflare;
+  const inputs = [header !== undefined, link !== undefined, proof !== undefined].filter(Boolean).length;
+  if (inputs !== 1) {
     return json(
-      { error: "send exactly one of: an API key or a CLI session as the Bearer, or { link } from runmill login" },
+      {
+        error:
+          "send exactly one of: an API key or a CLI session as the Bearer, { link } from runmill login, " +
+          "or { cloudflare } from runmill login's Cloudflare sign-in",
+      },
       400
     );
   }
-  const want = body.want === undefined ? ["cookie"] : body.want;
+  const want = body.want === undefined ? (proof !== undefined ? ["link", "cli"] : ["cookie"]) : body.want;
   if (
     !Array.isArray(want) ||
     want.length === 0 ||
@@ -144,6 +216,7 @@ export async function authLogin(ctx: AuthRouteContext): Promise<Response> {
   }
   try {
     if (link !== undefined) return await exchangeLink(ctx, link, wants);
+    if (proof !== undefined) return await loginWithCloudflare(ctx, proof, wants);
     return await loginWithBearer(ctx, header!.bearer, wants, body.name as string | undefined);
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
@@ -208,6 +281,13 @@ async function loginWithBearer(
     principal = { id: "env-key", ...(name === undefined ? {} : { name }), role: "admin", login: "env-key" };
     basis = { kind: "env-key", keyHash: await envKeyHash(ctx.apiKey) };
     group = "env-key";
+  } else if (bearer.startsWith(KEY_PREFIX)) {
+    // A key's sessions carry its name, and end when it is revoked.
+    const key = await ctx.sessions.resolveKey(bearer);
+    if (key === undefined) return json({ error: "unauthorized" }, 401);
+    principal = { id: `key:${key.id}`, name: key.name, role: key.role, login: "key" };
+    basis = { kind: "key" };
+    group = keySessionGroup(key.id);
   } else if (bearer.startsWith(CLI_PREFIX)) {
     // A CLI session mints links and cookies but never another CLI session,
     // so its absolute expiry holds.
@@ -232,16 +312,19 @@ async function loginWithBearer(
     secrets[output] = secret;
     rows.push({ ...row, hash: await hashSecret(secret), principal: stored, group, basis: basisJson });
   };
-  // A browser session from a CLI session never outlives it.
-  const cap = (ms: number) => Math.min(now + ms, fromCli?.expiresAt ?? Infinity);
-  if (wants.has("cookie")) await add("cookie", { kind: "browser", expiresAt: cap(ctx.lifetimes.browser), ...ua });
+  // A browser session from a CLI session never outlives it, nor the cap of
+  // the login that CLI session began with.
+  const browserMs = basis.kind === "cloudflare" ? CLOUDFLARE_LIFETIMES.browser : ctx.lifetimes.browser;
+  const ceiling = Math.min(fromCli?.expiresAt ?? Infinity, basis.kind === "cloudflare" ? now + browserMs : Infinity);
+  const cap = (ms: number) => Math.min(now + ms, ceiling);
+  if (wants.has("cookie")) await add("cookie", { kind: "browser", expiresAt: cap(browserMs), ...ua });
   // Nor does one a link from a CLI session signs in, which the hub caps by
   // the link's `sessionUntil`.
   if (wants.has("link")) {
     await add("link", {
       kind: "link",
       expiresAt: cap(ctx.lifetimes.link),
-      ...(fromCli === undefined ? {} : { sessionUntil: fromCli.expiresAt }),
+      ...(ceiling === Infinity ? {} : { sessionUntil: ceiling }),
     });
   }
   if (wants.has("cli")) {
@@ -267,6 +350,170 @@ async function loginWithBearer(
   }
   return json(response);
 }
+
+/** A verifier as the CLI makes one: 32 random bytes in base64url. */
+const VERIFIER = /^[A-Za-z0-9_-]{43}$/;
+
+/** How far ahead an entry's `exp` may be: its two minutes, and a minute for the CLI's clock. */
+const ENTRY_MAX_AHEAD_MS = 3 * 60_000;
+
+/** How long a spent verifier's hash is kept: longer than any entry for it can be accepted. */
+const SPENT_MS = 10 * 60_000;
+
+/**
+ * Sign in with a Cloudflare proof: the verifier whose hash names the entry
+ * `runmill login` wrote to `RUNMILL_LOGIN_KV` with the user's Cloudflare
+ * credentials. Checked cheapest first: that this deployment offers
+ * Cloudflare login and the bootstrap is open (the isolate's cache, so a closed
+ * one costs no read); one KV read, whose entry must name this mount and
+ * expire within three minutes; then one hub call that checks the bootstrap
+ * again, spends the hash and creates a sign-in link and a CLI session.
+ *
+ * An entry that isn't there may not have reached this location yet: the
+ * answer is a 409 asking for a new verifier, and nothing is spent.
+ */
+async function loginWithCloudflare(ctx: AuthRouteContext, proof: unknown, wants: Set<Output>): Promise<Response> {
+  if (!ctx.isProduction) {
+    return json(
+      {
+        error:
+          `Cloudflare sign-in exists only in the production environment, and this is "${ctx.envName}". ` +
+          "Sign in with a key instead: runmill login --key <key>.",
+      },
+      403
+    );
+  }
+  if (ctx.loginKv === undefined) {
+    return json(
+      { error: "this Worker binds no RUNMILL_LOGIN_KV namespace, so it has no Cloudflare sign-in; sign in with a key" },
+      403
+    );
+  }
+  if (wants.has("cookie")) {
+    return json({ error: 'a Cloudflare sign-in is for runmill login: want "link" and "cli", not "cookie"' }, 400);
+  }
+  if (typeof proof !== "object" || proof === null || Array.isArray(proof)) {
+    return json({ error: "cloudflare must be { verifier, name }" }, 400);
+  }
+  const { verifier, name } = proof as { verifier?: unknown; name?: unknown };
+  if (typeof verifier !== "string" || !VERIFIER.test(verifier)) {
+    return json({ error: "cloudflare.verifier must be 32 random bytes in base64url" }, 400);
+  }
+  if (name !== undefined && (typeof name !== "string" || name.length > 200)) {
+    return json({ error: "cloudflare.name must be a string of at most 200 characters" }, 400);
+  }
+  if ((await ctx.sessions.bootstrap()) === "closed") return cloudflareClosed();
+
+  const hash = await hashSecret(verifier);
+  const entryKey = `login:${hash}`;
+  let raw: string | null;
+  try {
+    raw = await ctx.loginKv.get(entryKey);
+  } catch (err) {
+    console.warn("[runmill] RUNMILL_LOGIN_KV could not be read", err);
+    return json({ error: "could not read RUNMILL_LOGIN_KV; try again shortly" }, 503);
+  }
+  if (raw === null) {
+    return json(
+      {
+        error: "no sign-in entry for this verifier has reached this location yet; start again with a new verifier",
+        retry: "new-verifier",
+      },
+      409
+    );
+  }
+  let entry: { v?: unknown; aud?: unknown; exp?: unknown };
+  try {
+    entry = JSON.parse(raw);
+  } catch {
+    entry = {};
+  }
+  if (entry === null || typeof entry !== "object" || entry.v !== 1 || typeof entry.aud !== "string" || typeof entry.exp !== "number") {
+    return json({ error: "the sign-in entry is not one runmill login writes" }, 401);
+  }
+  let aud: string | undefined;
+  try {
+    aud = normalizeMountUrl(entry.aud);
+  } catch {
+    aud = undefined;
+  }
+  // The mount's public URL, or the request's own origin with the mount path,
+  // so a direct workers.dev login works beside a RUNMILL_PUBLIC_URL.
+  if (aud !== ctx.publicMountUrl && aud !== ctx.ownMountUrl) {
+    return json({ error: "the sign-in entry names another mount than this one" }, 401);
+  }
+  const now = sessionNow();
+  if (entry.exp <= now) return json({ error: "the sign-in entry has expired; run runmill login again" }, 401);
+  if (entry.exp > now + ENTRY_MAX_AHEAD_MS) {
+    return json({ error: "the sign-in entry expires too far ahead; check this computer's clock" }, 401);
+  }
+
+  const principal: StoredPrincipal = {
+    id: "cloudflare",
+    ...(name === undefined || name === "" ? {} : { name }),
+    role: "admin",
+    login: "cloudflare",
+  };
+  const stored = JSON.stringify(principal);
+  const ua = userAgent(ctx.req);
+  const rows: AuthRowInput[] = [];
+  const secrets: Partial<Record<Output, string>> = {};
+  const common = { principal: stored, group: CLOUDFLARE_SESSION_GROUP, basis: CLOUDFLARE_BASIS };
+  if (wants.has("link")) {
+    secrets.link = newSecret(LINK_PREFIX);
+    rows.push({
+      ...common,
+      hash: await hashSecret(secrets.link),
+      kind: "link",
+      expiresAt: now + ctx.lifetimes.link,
+      // The browser session it signs in lasts 8 hours from this proof at most.
+      sessionUntil: now + CLOUDFLARE_LIFETIMES.browser,
+    });
+  }
+  if (wants.has("cli")) {
+    secrets.cli = newCliSecret();
+    rows.push({
+      ...common,
+      hash: await hashSecret(secrets.cli),
+      kind: "cli",
+      expiresAt: now + CLOUDFLARE_LIFETIMES.cliAbsolute,
+      idleMs: CLOUDFLARE_LIFETIMES.cliIdle,
+      ...ua,
+    });
+  }
+  const result = await ctx.sessions.cloudflareLogin({ verifier: hash, spentUntil: now + SPENT_MS, rows });
+  if ("refused" in result) {
+    if (result.refused === "closed") return cloudflareClosed();
+    return json({ error: "this sign-in entry was used already; run runmill login again" }, 401);
+  }
+  // Best effort: the entry's TTL removes it anyway, and its hash is spent.
+  try {
+    await ctx.loginKv.delete(entryKey);
+  } catch (err) {
+    console.warn("[runmill] a spent sign-in entry could not be deleted from RUNMILL_LOGIN_KV", err);
+  }
+  const response: Record<string, unknown> = { principal: principalView({ ...principal, source: "cli-session" }) };
+  rows.forEach((row, i) => {
+    if (row.kind === "link") {
+      response.link = `${ctx.publicMountUrl}/login#${secrets.link}`;
+      response.linkExpiresAt = row.expiresAt;
+    } else {
+      response.cli = { token: secrets.cli, id: result.ids[i], expiresAt: row.expiresAt };
+    }
+  });
+  return json(response);
+}
+
+const cloudflareClosed = () =>
+  json(
+    {
+      error:
+        "Cloudflare sign-in is closed for this deployment: an admin key was created, or an admin closed it. " +
+        "Sign in with a key: runmill login --key <key>.",
+      cloudflareLogin: "closed",
+    },
+    403
+  );
 
 function userAgent(req: Request): { userAgent?: string } {
   const ua = req.headers.get("User-Agent");
@@ -352,4 +599,129 @@ export async function deleteSession(ctx: AuthRouteContext, principal: Principal,
     ctx.setCookies.push(setCookieHeader(ctx.cookie, undefined));
   }
   return json({ ended });
+}
+
+/** Who did something, as the hub stores it: the principal's id and name. */
+const actor = (p: Principal): string => JSON.stringify({ id: p.id, ...(p.name === undefined ? {} : { name: p.name }) });
+
+/** The session this request came with, when closing or revoking ended it: a browser's cookie is cleared. */
+function clearEndedCookie(ctx: AuthRouteContext, ended: (session: ResolvedSession) => boolean): void {
+  const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
+  if (session !== undefined && session.kind === "browser" && ended(session) && ctx.cookie !== undefined) {
+    ctx.setCookies.push(setCookieHeader(ctx.cookie, undefined));
+  }
+}
+
+/**
+ * `POST /api/auth/cloudflare/close`: close the Cloudflare-login bootstrap for
+ * good, which ends every session a Cloudflare login began, the caller's own
+ * included.
+ */
+export async function closeCloudflareLogin(ctx: AuthRouteContext, principal: Principal): Promise<Response> {
+  let result: { closed: boolean; ended: number };
+  try {
+    result = await ctx.sessions.closeBootstrap(actor(principal));
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+    throw err;
+  }
+  clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
+  return json({ closed: result.closed, cloudflareLogin: "closed", ended: result.ended });
+}
+
+/** A key as `GET /api/keys` lists it. */
+function keyView(k: AuthKeyRecord): Record<string, unknown> {
+  let createdBy: Record<string, unknown> = {};
+  try {
+    const by = JSON.parse(k.createdBy) as { id?: unknown; name?: unknown };
+    createdBy = {
+      ...(typeof by.id === "string" ? { id: by.id } : {}),
+      ...(typeof by.name === "string" ? { name: by.name } : {}),
+    };
+  } catch {
+    // A creator that can't be read is left out; the key is still listed.
+  }
+  return { id: k.id, name: k.name, role: k.role, createdAt: k.createdAt, createdBy, revocable: true };
+}
+
+/**
+ * `GET /api/keys`: the admin keys, newest first, after `RUNMILL_API_KEY`,
+ * which is listed as a key that can't be revoked from here.
+ */
+export async function listKeys(ctx: AuthRouteContext): Promise<Response> {
+  let keys: AuthKeyRecord[];
+  try {
+    keys = await ctx.sessions.listKeys();
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+    throw err;
+  }
+  const envKey =
+    ctx.apiKey === undefined ? [] : [{ id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false }];
+  return json({ keys: [...envKey, ...keys.map(keyView)] });
+}
+
+/** Names are labels for people: printable, and short enough to show in a table. */
+const KEY_NAME = /^[^\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]{1,100}$/;
+
+/**
+ * `POST /api/keys` `{ name }`: create an admin key, returned once and never
+ * again. The first one closes the Cloudflare-login bootstrap and ends every
+ * Cloudflare session, the caller's own included, in the same write.
+ */
+export async function createKey(ctx: AuthRouteContext, principal: Principal): Promise<Response> {
+  let body: { name?: unknown; role?: unknown };
+  try {
+    const text = await ctx.req.text();
+    body = text.trim() === "" ? {} : JSON.parse(text);
+  } catch {
+    return json({ error: "request body is not valid JSON" }, 400);
+  }
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return json({ error: "request body must be a JSON object" }, 400);
+  }
+  const name = typeof body.name === "string" ? body.name.trim() : undefined;
+  if (name === undefined || !KEY_NAME.test(name)) {
+    return json({ error: "name must be 1 to 100 printable characters, such as \"laptop\" or \"ci\"" }, 400);
+  }
+  if (body.role !== undefined && body.role !== "admin") {
+    return json({ error: 'every key is "admin" for now; keys with lower roles come later' }, 400);
+  }
+  let created: Awaited<ReturnType<SessionStore["createKey"]>>;
+  try {
+    created = await ctx.sessions.createKey({ name, createdBy: actor(principal) });
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+    throw err;
+  }
+  clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
+  return json(
+    {
+      ...keyView(created.key),
+      key: created.secret,
+      closedCloudflareLogin: created.closed,
+      ended: created.ended,
+    },
+    201
+  );
+}
+
+/** `DELETE /api/keys/:id`: revoke a key and end its sessions, everywhere within a minute. */
+export async function revokeKey(ctx: AuthRouteContext, principal: Principal, id: string): Promise<Response> {
+  if (id === "env-key") {
+    return json(
+      { error: "RUNMILL_API_KEY can't be revoked from here: rotate it in the Worker's secrets, which ends its sessions" },
+      400
+    );
+  }
+  let result: { revoked: boolean; ended: number };
+  try {
+    result = await ctx.sessions.revokeKey(id, actor(principal));
+  } catch (err) {
+    if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
+    throw err;
+  }
+  if (!result.revoked) return json({ error: `unknown key "${id}"` }, 404);
+  clearEndedCookie(ctx, (s) => s.group === keySessionGroup(id));
+  return json({ revoked: true, ended: result.ended });
 }

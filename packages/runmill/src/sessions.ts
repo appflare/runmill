@@ -11,13 +11,20 @@
  * 60 seconds. When the hub can't be reached, a lookup that needs it fails
  * (the handler answers 503) rather than reuse an answer older than a minute.
  *
+ * Admin keys (`rmk_`) live in the same hub, behind a cache of their own, and
+ * so does the Cloudflare-login bootstrap's closure, which the isolate caches
+ * for good once it is closed.
+ *
  * Nothing here runs for the env key, a public token, an app or a runner: only
- * a request that presents a session reaches the hub.
+ * a request that presents a session or a key reaches the hub.
  */
 import {
   authDOName,
   parseDuration,
   retryDOCall,
+  type AuthBootstrap,
+  type AuthKeyInput,
+  type AuthKeyRecord,
   type AuthRecord,
   type AuthRowInput,
   type DurationInput,
@@ -56,6 +63,16 @@ export const DEFAULT_LIFETIMES: SessionLifetimes = {
   cliAbsolute: 30 * 86_400_000,
   link: 2 * 60_000,
 };
+
+/**
+ * Sessions a Cloudflare login begins, which are shorter because a token with
+ * KV write is a weaker proof than a key. Not configurable.
+ */
+export const CLOUDFLARE_LIFETIMES = {
+  browser: 8 * 3_600_000,
+  cliIdle: 86_400_000,
+  cliAbsolute: 7 * 86_400_000,
+} as const;
 
 /** The handler's settings over `createRunmill`'s, field by field. */
 export function resolveAuthOptions(own: AuthOptions | undefined): {
@@ -110,6 +127,7 @@ export const sessionNow = (): number => clock();
 export const BROWSER_PREFIX = "rms_";
 export const LINK_PREFIX = "rml_";
 export const CLI_PREFIX = "rmc_";
+export const KEY_PREFIX = "rmk_";
 
 const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
@@ -169,6 +187,31 @@ export function cliChecksumOk(value: string): boolean {
   if (!/^rmc_[0-9A-Za-z]{49}$/.test(value)) return false;
   const body = value.slice(4, 47);
   return base62(BigInt(crc32(body)), 6) === value.slice(47);
+}
+
+/**
+ * A new admin key: `rmk_`, 30 random base62 digits (about 178 bits), and a
+ * 6-digit base62 CRC32 of those digits, the layout GitHub uses for its
+ * tokens, so a secret scanner can recognize one and a mistyped key is refused
+ * without a lookup. Each digit is drawn by rejection sampling, so every one
+ * of the 62 is equally likely.
+ */
+export function newKeySecret(): string {
+  let body = "";
+  while (body.length < 30) {
+    for (const b of random(32)) {
+      // 248 is the largest multiple of 62 under 256.
+      if (b < 248 && body.length < 30) body += BASE62[b % 62];
+    }
+  }
+  return `${KEY_PREFIX}${body}${base62(BigInt(crc32(body)), 6)}`;
+}
+
+/** Whether an admin key's checksum matches. A wrong one is refused without I/O. */
+export function keyChecksumOk(value: string): boolean {
+  if (!/^rmk_[0-9A-Za-z]{36}$/.test(value)) return false;
+  const body = value.slice(4, 34);
+  return base62(BigInt(crc32(body)), 6) === value.slice(34);
 }
 
 /** base64url SHA-256: what the hub stores a secret as. */
@@ -270,15 +313,27 @@ export function setCookieHeader(cookie: SessionCookie, value: string | undefined
 
 // What a session stands for
 
-/** How a session began, which its recheck re-derives the principal from. */
-export type SessionBasis = { kind: "env-key"; keyHash: string };
+/**
+ * How a session began, which its recheck re-derives the principal from: the
+ * env key (by its hash), an admin key, or a Cloudflare login. A key session's
+ * key is its principal's id and its group (`key:<id>`), which revoking the
+ * key deletes, so the basis names only the kind, and a sign-in link of any
+ * key can be accepted by kind.
+ */
+export type SessionBasis = { kind: "env-key"; keyHash: string } | { kind: "key" } | { kind: "cloudflare" };
+
+export const KEY_BASIS = JSON.stringify({ kind: "key" } satisfies SessionBasis);
+export const CLOUDFLARE_BASIS = JSON.stringify({ kind: "cloudflare" } satisfies SessionBasis);
+
+/** How a session began, as a principal names it. */
+export type LoginKind = "env-key" | "key" | "cloudflare";
 
 /** The principal a session row stores: everything but how this request presented it. */
 export interface StoredPrincipal {
   id: string;
   name?: string;
   role: "viewer" | "operator" | "admin";
-  login: "env-key";
+  login: LoginKind;
 }
 
 /** A session that resolved, as the handler uses it. */
@@ -360,6 +415,9 @@ const unknown = new Lru<true>(CACHE_MAX);
 export function clearSessionCache(): void {
   known.clear();
   unknown.clear();
+  knownKeys.clear();
+  unknownKeys.clear();
+  bootstraps.clear();
 }
 
 /** The hub the environment's sessions live in, as the handler calls it. */
@@ -378,7 +436,40 @@ interface AuthHubStub {
     hashes: string[];
   }>;
   authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]>;
+  authBootstrap(args: { env: string }): Promise<AuthBootstrap>;
+  authCloseBootstrap(args: { env: string; now: number; by: string }): Promise<{ closed: boolean; hashes: string[] }>;
+  authCloudflareLogin(args: {
+    env: string;
+    now: number;
+    verifier: string;
+    spentUntil: number;
+    rows: AuthRowInput[];
+  }): Promise<{ ids: string[] } | { refused: "closed" | "spent" }>;
+  authKeyCreate(args: { env: string; now: number; key: AuthKeyInput }): Promise<{
+    key: AuthKeyRecord;
+    closed: boolean;
+    hashes: string[];
+  }>;
+  authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
+  authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
+  authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
+    revoked: boolean;
+    hash?: string;
+    hashes: string[];
+  }>;
 }
+
+const knownKeys = new Lru<AuthKeyRecord>(CACHE_MAX);
+const unknownKeys = new Lru<true>(CACHE_MAX);
+
+/**
+ * Each environment's bootstrap as this isolate last saw it: closed for the
+ * isolate's life, since nothing reopens it, and open for a minute.
+ */
+const bootstraps = new Map<string, { closed: true } | { closed: false; at: number }>();
+
+/** The Cloudflare-login bootstrap as the sign-in routes report it. */
+export type BootstrapState = "open" | "closed";
 
 /** Thrown when the sign-in hub can't be reached. The handler answers 503. */
 export class SessionStoreUnavailable extends Error {
@@ -386,18 +477,23 @@ export class SessionStoreUnavailable extends Error {
 }
 
 /**
- * One environment's sessions, for one request. `apiKey` is the env key the
- * deployment has now, which an env-key session is rechecked against.
+ * One environment's sessions and keys, for one request. `apiKey` is the env
+ * key the deployment has now, which an env-key session is rechecked against;
+ * `cloudflareLogin` is whether this deployment offers Cloudflare login at all
+ * (production, with `RUNMILL_LOGIN_KV` bound), which a Cloudflare session
+ * needs.
  */
 export class SessionStore {
   readonly #ns: DurableObjectNamespace;
   readonly #env: string;
   readonly #apiKey: string | undefined;
+  readonly #cloudflareLogin: boolean;
 
-  constructor(ns: DurableObjectNamespace, env: string, apiKey: string | undefined) {
+  constructor(ns: DurableObjectNamespace, env: string, apiKey: string | undefined, opts: { cloudflareLogin?: boolean } = {}) {
     this.#ns = ns;
     this.#env = env;
     this.#apiKey = apiKey;
+    this.#cloudflareLogin = opts.cloudflareLogin === true;
   }
 
   #hub(): AuthHubStub {
@@ -455,15 +551,38 @@ export class SessionStore {
     return { id: record.id, kind: record.kind, hash, principal, basis, group: record.group, expiresAt: record.expiresAt };
   }
 
-  /** Whether a session's basis holds now: an env-key session needs the env key the Worker has. */
+  /**
+   * Whether a session's basis holds now:
+   *
+   * - an env-key session needs the env key the Worker has;
+   * - a key session needs its row, which revoking the key deletes;
+   * - a Cloudflare session needs its row, which closing the bootstrap
+   *   deletes, and a deployment that still offers Cloudflare login. An
+   *   isolate that knows the bootstrap closed refuses one at once.
+   */
   async #basisHolds(basis: SessionBasis): Promise<boolean> {
-    if (basis?.kind !== "env-key") return false;
-    return this.#apiKey !== undefined && basis.keyHash === (await envKeyHash(this.#apiKey));
+    switch (basis?.kind) {
+      case "env-key":
+        return this.#apiKey !== undefined && basis.keyHash === (await envKeyHash(this.#apiKey));
+      case "key":
+        return true;
+      case "cloudflare":
+        return this.#cloudflareLogin && bootstraps.get(this.#env)?.closed !== true;
+      default:
+        return false;
+    }
   }
 
-  /** The bases a session may begin from now, as the JSON rows store: the current env key's, if any. */
+  /**
+   * The bases a sign-in link may still sign in from, as the JSON rows store
+   * them: the current env key's, a key's (revoking a key deletes its links
+   * with its sessions), and a Cloudflare login's while it is offered.
+   */
   async #bases(): Promise<string[]> {
-    return this.#apiKey === undefined ? [] : [await envKeyBasis(this.#apiKey)];
+    const bases = this.#apiKey === undefined ? [] : [await envKeyBasis(this.#apiKey)];
+    bases.push(KEY_BASIS);
+    if (await this.#basisHolds({ kind: "cloudflare" })) bases.push(CLOUDFLARE_BASIS);
+    return bases;
   }
 
   /** Create the outputs of one login in one call, ending the session `end` names. */
@@ -500,6 +619,113 @@ export class SessionStore {
 
   async list(principal?: string): Promise<AuthRecord[]> {
     return this.#call((hub) => hub.authList({ env: this.#env, now: clock(), principal }));
+  }
+
+  // Admin keys
+
+  /**
+   * The key a secret is, from the cache when it was checked within a minute,
+   * else from the hub. Undefined for an unknown or revoked key; a value whose
+   * checksum is wrong never reaches the hub.
+   */
+  async resolveKey(secret: string): Promise<AuthKeyRecord | undefined> {
+    if (!keyChecksumOk(secret)) return undefined;
+    const hash = await hashSecret(secret);
+    const now = clock();
+    const cacheKey = `${this.#env}\0${hash}`;
+    const hit = knownKeys.get(cacheKey, now);
+    if (hit !== undefined) return hit;
+    if (unknownKeys.get(cacheKey, now) !== undefined) return undefined;
+    const record = await this.#call((hub) => hub.authKeyLookup({ env: this.#env, hash }));
+    if (record === undefined) unknownKeys.set(cacheKey, true, now);
+    else knownKeys.set(cacheKey, record, now);
+    return record;
+  }
+
+  /**
+   * Create an admin key, which closes the Cloudflare-login bootstrap in the
+   * same write. Returns the key, once, with the record and how many
+   * Cloudflare sessions closing the bootstrap ended.
+   */
+  async createKey(args: { name: string; createdBy: string }): Promise<{
+    secret: string;
+    key: AuthKeyRecord;
+    closed: boolean;
+    ended: number;
+  }> {
+    const secret = newKeySecret();
+    const hash = await hashSecret(secret);
+    const result = await this.#call((hub) =>
+      hub.authKeyCreate({ env: this.#env, now: clock(), key: { hash, name: args.name, role: "admin", createdBy: args.createdBy } })
+    );
+    this.#markClosed();
+    this.forget(result.hashes);
+    unknownKeys.delete(`${this.#env}\0${hash}`);
+    return { secret, key: result.key, closed: result.closed, ended: result.hashes.length };
+  }
+
+  async listKeys(): Promise<AuthKeyRecord[]> {
+    return this.#call((hub) => hub.authKeyList({ env: this.#env }));
+  }
+
+  /**
+   * Revoke a key and end its sessions. This isolate forgets both at once;
+   * others stop accepting them within a minute.
+   */
+  async revokeKey(id: string, by: string): Promise<{ revoked: boolean; ended: number }> {
+    const result = await this.#call((hub) => hub.authKeyRevoke({ env: this.#env, now: clock(), id, by }));
+    if (result.hash !== undefined) knownKeys.delete(`${this.#env}\0${result.hash}`);
+    this.forget(result.hashes);
+    return { revoked: result.revoked, ended: result.hashes.length };
+  }
+
+  // The Cloudflare-login bootstrap
+
+  /**
+   * Whether the bootstrap is open: from the isolate's cache when it is known
+   * closed (for good) or was seen open within a minute, else from the hub.
+   * The call that signs someone in checks the hub's row itself.
+   */
+  async bootstrap(): Promise<BootstrapState> {
+    const cached = bootstraps.get(this.#env);
+    const now = clock();
+    if (cached?.closed === true) return "closed";
+    if (cached !== undefined && now - cached.at < CACHE_MS && now >= cached.at) return "open";
+    const state = await this.#call((hub) => hub.authBootstrap({ env: this.#env }));
+    if (state.closed) this.#markClosed();
+    else this.#remember({ closed: false, at: now });
+    return state.closed ? "closed" : "open";
+  }
+
+  /** Close the bootstrap by hand, ending every Cloudflare session. */
+  async closeBootstrap(by: string): Promise<{ closed: boolean; ended: number }> {
+    const result = await this.#call((hub) => hub.authCloseBootstrap({ env: this.#env, now: clock(), by }));
+    this.#markClosed();
+    this.forget(result.hashes);
+    return { closed: result.closed, ended: result.hashes.length };
+  }
+
+  /**
+   * Spend a Cloudflare-login verifier's hash and create the login's rows, in
+   * one call. `closed` and `spent` say why nothing was created.
+   */
+  async cloudflareLogin(args: { verifier: string; spentUntil: number; rows: AuthRowInput[] }): Promise<
+    { ids: string[] } | { refused: "closed" | "spent" }
+  > {
+    const result = await this.#call((hub) => hub.authCloudflareLogin({ env: this.#env, now: clock(), ...args }));
+    if ("refused" in result && result.refused === "closed") this.#markClosed();
+    return result;
+  }
+
+  #markClosed(): void {
+    this.#remember({ closed: true });
+  }
+
+  #remember(state: { closed: true } | { closed: false; at: number }): void {
+    // A Worker serves an environment or two; the bound only stops a stream
+    // of environment names from growing the map.
+    if (!bootstraps.has(this.#env) && bootstraps.size >= 32) bootstraps.clear();
+    bootstraps.set(this.#env, state);
   }
 
   /** Drop hashes from this isolate's cache. Other isolates notice within a minute. */
