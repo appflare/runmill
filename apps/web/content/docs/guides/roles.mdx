@@ -102,9 +102,18 @@ no other:
 - connect its [runners](/docs/guides/apps#connected-runners) and mint their
   `runner:<app>` tokens;
 - pass trigger parentage (`parentRunId`), which an app's passes send, when the
-  parent run's task is the app's own;
-- read its own tasks' runs whole, whatever their `dataRole`, since an app
-  reads its own runs' outputs, and mint `run:` and `trigger:` tokens for them.
+  parent run is the app's own;
+- read its own runs whole, whatever their `dataRole`, since an app reads its
+  own runs' outputs, and mint `run:` and `trigger:` tokens for them.
+
+A run is the app's own when that app served it: the app named on the run's
+latest pass. A run no pass has reached yet belongs to the app serving its
+task now, which is who will serve it; a run that ended before any pass, or
+one no app ever served, belongs to no app, and only the role and the run's
+`dataRole` decide who reads it. So when a task id moves from one app to
+another, the runs the first app served stay its own. Rows that list several
+runs (batch outcomes, bulk members, alert groups) are judged by the role
+alone: a grant doesn't reach them.
 
 Without the grant each of those is `403`
 `{ "error": "forbidden", "why": "app", "app": "…" }`. An admin holds every
@@ -140,9 +149,10 @@ The rules that make a grant hold, whatever credential registers:
   seconds and reads at most 1 MB, and a pass is never sent on through a
   redirect: a `3xx` answer fails the pass.
 - **Queues have one owner.** The Worker owns every queue its configuration
-  names or one of its tasks runs on (a task's default queue is its id);
-  otherwise the first app whose tasks use a queue, or that declares settings
-  for it, owns it. A manifest that declares settings (`concurrency`,
+  names or one of its tasks runs on (a task's default queue is its id).
+  Otherwise an app that declares settings for a queue owns it, whenever it
+  registered; and a queue no app declares belongs to the earliest-registered
+  app whose tasks use it (then by name). A manifest that declares settings (`concurrency`,
   `shards`, `rateLimit`, in its `queues` or a task's `queueConfig`) for a
   queue another app owns, or for a Worker queue other than the Worker's own
   declared settings exactly, is refused with `409`. Using another owner's

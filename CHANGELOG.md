@@ -32,8 +32,9 @@ setup that registered before (breaking). What changes:
   settings exactly is still accepted. Settings count wherever a manifest
   gives them: in its `queues`, and in a task's own `queueConfig`. A queue is
   owned by the Worker when its configuration names it or one of its tasks
-  runs on it (a task's default queue is its id), and otherwise by the first
-  app whose tasks use it or that declares settings for it. Fix: declare the
+  runs on it (a task's default queue is its id), otherwise by the app that
+  declares settings for it, whenever that app registered, and for a queue no
+  app declares, by the earliest-registered app whose tasks use it. Fix: declare the
   queue's settings in one place, and have the other side use the queue
   without settings. `DELETE /api/apps/:name` frees an app's queues. Where an
   app repeats the Worker's settings, changing them is a matter of deploy
@@ -65,7 +66,11 @@ setup that registered before (breaking). What changes:
   preview deployment may destroy only its own environment. Destroying
   production from one would have wiped production's sign-in store, the
   Cloudflare-login closure included. Fix: destroy the environment from the
-  production deployment, or from its own.
+  production deployment, or from its own. In-Worker code that destroys
+  production itself, `destroyEnvironment("production")`, now needs
+  `RUNMILL_ENV=production` set on the production Worker: without a binding
+  that names the caller's environment, it can't be told apart from a call
+  whose `{ env }` left the name out, and it throws.
 - **A runner's control socket closes with `4001` when its credential
   expires**: a `runner:` token at its `exp`, a key or session 15 minutes after
   connecting. `runmill/node`'s `connect()` reconnects with a fresh token, as
@@ -187,7 +192,11 @@ setup that registered before (breaking). What changes:
   the identity headers), connecting its runners and minting `runner:<app>`
   tokens, and trigger parentage onto its runs need an admin or a key granted
   that app (`403` with `"why": "app"` otherwise). A key granted an app reads
-  that app's runs whole and mints `run:` and `trigger:` tokens for them.
+  the runs that app served whole and mints `run:` and `trigger:` tokens for
+  them: a run belongs to the app named on its latest pass, so the runs an app
+  served stay its own when its task id moves to another app, and a run that
+  ended before any pass belongs to none. Rows that list several runs (batch
+  outcomes, bulk members, alert groups) are judged by the role alone.
   Runner sockets are bound to the app they were authorized for, runners are
   keyed by app and instance, and a pass goes only to a runner of its task's
   app. Roles stay environment-wide: a grant isolates acting as an app, not

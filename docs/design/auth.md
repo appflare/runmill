@@ -970,9 +970,9 @@ their next recheck.
   make the engine fetch a manifest);
 - mint `runner:<app>` tokens;
 - pass trigger parentage (`parentRunId`, `rootRunId`, `childKey`), which app
-  passes send, when the parent run's task is that app's;
-- read the runs of that app's tasks whole: for them a grant meets the
-  `dataRole` (§6.3), since an app reads its own runs' outputs.
+  passes send, when the parent run is that app's (§5.4);
+- read that app's runs whole, the ones it served (§5.4): for them a grant
+  meets the `dataRole` (§6.3), since an app reads its own runs' outputs.
 
 A key with grants needs at least `operator`: registering an app is the most
 powerful write in the API (A4), and a viewer has no business doing it. An
@@ -1406,19 +1406,35 @@ word (§1.3); from P3 none does:
   reads at most 1 MB. A manifest URL receives every pass of its tasks,
   payloads included (A4), so the engine doesn't send them anywhere a caller
   names without these checks.
-- **Queues and schedules.** The apps hub records who owns each queue: the
-  Worker, for the queues its configuration declares, and otherwise the first
-  app whose manifest declares it. A manifest that declares settings for a
-  queue the Worker or another app owns is refused with 409; one app's
-  registration can't change another's limits, or the Worker's.
+- **Queues and schedules.** The apps hub decides who owns each queue: the
+  Worker, for every queue its configuration declares or one of its tasks
+  runs on (a task's default queue is its id); otherwise the app that declares
+  settings for it, in its `queues` or a task's `queueConfig`, whenever it
+  registered; and, for a queue no app declares, the earliest-registered app
+  whose tasks use it, then by name. A manifest that declares settings for a
+  queue the Worker or another app owns is refused with 409, except an exact
+  repeat of the Worker's own declared settings, which changes nothing; one
+  app's registration can't change another's limits, or the Worker's. (As
+  implemented in P3.)
   `DELETE /api/apps/:name` frees the queues the app owned. A manifest arms
   only the schedules of tasks it serves: a task id already belongs to one app
   (the hub refuses a clash today), and a manifest task id may not contain
   `::`, the separator of dynamic schedule keys, so no manifest reaches a
   schedule object that isn't its own.
 - **Parentage.** A trigger that passes `parentRunId` needs the grant of the
-  app that serves the parent run's task, read with `runHeader()` on the
-  parent: one app's key can't attach runs to another app's.
+  app the parent run belongs to, read with `runHeader()` on the parent: one
+  app's key can't attach runs to another app's. Below admin the child's root
+  is the parent's.
+- **Which app a run belongs to** (as implemented in P3). A grant is judged
+  by the app that served the run: `runHeader()` reports `servedBy`, the app
+  named on the run's latest session row, which every app pass already
+  writes, so nothing new is stored. A run no pass has reached yet, and that
+  hasn't ended, belongs to the app serving its task now, which is who will
+  serve it; a run that ended before any pass, or one no app ever served,
+  belongs to none, and only the role and its `dataRole` decide. So the runs
+  an app served stay its own when its task id moves to another app. Rows
+  that list several runs (batch outcomes, bulk members, alert groups) are
+  judged by the role alone.
 - **Runner grants expire.** A runner's grant lasts 24 hours, and today a
   connected runner stays connected past that, so revoking an app's key
   doesn't reach its runners. From P3, the pool keeps the grant's `exp` in the
