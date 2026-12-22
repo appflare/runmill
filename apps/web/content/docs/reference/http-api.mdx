@@ -1412,19 +1412,25 @@ won't register (below); or `409` when a task id belongs to another app or to
 the Worker, or the manifest declares settings for a queue another app owns,
 or other settings than the Worker's for a queue the Worker declares.
 
-The manifest's `url` must be `https:` (plain `http:` only for a loopback host
-outside production), with no user name or password and not an IP address in
-a private, loopback or link-local range; or exactly `connect:<app>` for an app
-whose runners connect. Its task ids may not contain `::`, and each task's
-`dataRole`, when given, must be `viewer`, `operator` or `admin`.
+In production the manifest's `url` must be `https:`, with no user name or
+password, to a host that is neither loopback (`localhost`, `*.localhost`, a
+trailing dot included) nor an IP address in a private or special-use range,
+IPv4 or IPv6, an IPv6 form that carries or reaches IPv4 included. Outside
+production any `http:` or `https:` URL without credentials is accepted.
+Anywhere, `connect:<app>` must name the manifest's own app. Its `queues`, when
+present, must be an object; its task ids may not contain `::`; and each
+task's `dataRole`, when given, must be `viewer`, `operator` or `admin`. A
+task's `queueConfig` counts as settings for its queue, as `queues` does.
 
 Any `/api` request from an app may carry `x-runmill-app` and
 `x-runmill-app-url` instead: when the caller holds the app's grant, an
 unknown deployment has its manifest fetched from the URL and registered. The
-URL must be an `https:` URL by the rules above, never `connect:`; the fetch
+URL must be an http(s) URL by the rules above, never `connect:`; the fetch
 follows no redirects, gives up after 5 seconds and reads at most 1 MB; and the
 manifest must name the app in `x-runmill-app`, or it is not registered. A
-request with `x-runmill-app-url` and no `x-runmill-app` is `400`.
+request with `x-runmill-app-url` and no `x-runmill-app` is `400`. A
+registration refused this way is a warning in the Worker's log, and the
+request is answered as usual; the stored manifest keeps serving.
 
 ### GET /api/apps
 

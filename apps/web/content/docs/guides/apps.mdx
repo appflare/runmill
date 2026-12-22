@@ -228,15 +228,24 @@ secret.
 
 Whatever key it uses, registration follows these rules:
 
-- the manifest's `url` is `https:`, or plain `http:` on a loopback host
-  outside production, with no user name or password and no private, loopback
-  or link-local IP address; or exactly `connect:<app>` for connected runners;
+- in production, the manifest's `url` is `https:` to a public host, with no
+  user name or password, and no loopback host or private or special-use IP
+  address; outside production any `http:` or `https:` URL without credentials
+  (a Docker service name, a LAN address); or, anywhere, exactly
+  `connect:<app>` for connected runners;
 - a manifest fetched from the URL an app sends must name the app it sends
   beside it;
-- a queue's settings are declared once, by the Worker or by the first app
-  that declares them; another app declaring them, or an app declaring other
-  settings than the Worker's, is refused with `409`;
+- a queue's settings are declared once, by the Worker (for the queues its
+  configuration names or its tasks run on) or by the first app that uses or
+  declares the queue; another app declaring them, or an app declaring other
+  settings than the Worker's, is refused with `409`. Changing settings an
+  app repeats from the Worker depends on deploy order: the Worker first;
 - task ids hold no `::`.
+
+A registration refused through the identity headers the app sends on its
+calls is logged by the engine Worker; the call is answered as usual and the
+stored manifest keeps serving, so check the Worker's logs after changing an
+app's URL or queues, or `PUT` the route, which says why.
 
 ## Resident waits
 

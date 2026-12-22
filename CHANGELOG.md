@@ -11,26 +11,53 @@ Nothing that works today stops working for an admin, which every existing
 credential is, except the app isolation rules below, which can refuse a
 setup that registered before (breaking). What changes:
 
-- **App URLs must be `https:` in production** (breaking, #53). A manifest's
-  `url`, and the `x-runmill-app-url` an app sends, must be `https:`, with no
-  user name or password and no IP address in a private, loopback or
-  link-local range. Plain `http:` stays allowed for a loopback host outside
-  production (`next dev`). A connected runner's `connect:<app>` must name its
-  own app exactly. Fix: serve the app's route over `https:`.
+- **In production, app URLs must be `https:` to a public host** (breaking,
+  #53). There a manifest's `url`, and the `x-runmill-app-url` an app sends,
+  must be `https:`, with no user name or password, and a host that is neither
+  loopback (`localhost`, `*.localhost`, a trailing dot included) nor an IP
+  address in a private or special-use range (private, loopback, link-local,
+  shared, multicast and reserved IPv4; unique local, link-local, site-local
+  and multicast IPv6; and the IPv6 forms that carry or reach IPv4: mapped,
+  compatible, translated, NAT64 and 6to4). Outside production any `http:` or
+  `https:` URL without credentials is accepted, so Docker service names, LAN
+  addresses and devcontainers keep working. Everywhere, a connected runner's
+  `connect:<app>` must name its own app exactly, and the URL header never
+  takes `connect:`. Fix: serve a production app's route over `https:` on a
+  public host.
 - **A queue's settings are declared in one place** (breaking, #53). A
   manifest that declares `concurrency`, `shards` or `rateLimit` for a queue
   another app declared first, or other settings than the Worker's own
   configuration gives a queue it declares, is refused with `409`; it used to
   be accepted, with the Worker's numbers winning. Repeating the Worker's
-  settings exactly is still accepted. Fix: declare the queue's settings in
-  one place, and have the other side use the queue without settings.
-  `DELETE /api/apps/:name` frees an app's queues.
+  settings exactly is still accepted. Settings count wherever a manifest
+  gives them: in its `queues`, and in a task's own `queueConfig`. A queue is
+  owned by the Worker when its configuration names it or one of its tasks
+  runs on it (a task's default queue is its id), and otherwise by the first
+  app whose tasks use it or that declares settings for it. Fix: declare the
+  queue's settings in one place, and have the other side use the queue
+  without settings. `DELETE /api/apps/:name` frees an app's queues. Where an
+  app repeats the Worker's settings, changing them is a matter of deploy
+  order: deploy the Worker's new numbers first, then the app's; until the
+  app matches, its registrations are refused and its stored manifest keeps
+  serving.
 - **Manifest task ids may not contain `::`** (breaking, #53), the separator
   of dynamic schedule keys. Fix: rename the task.
 - **A manifest fetched from `x-runmill-app-url` must name the app in
-  `x-runmill-app`**, and a request with the URL header and no app header is
-  `400`. Runmill's own apps always send both. The fetch follows no redirects,
-  gives up after 5 seconds and reads at most 1 MB.
+  `x-runmill-app`** (breaking), and a request with the URL header and no app
+  header is `400` (breaking). Runmill's own apps always send both. The fetch
+  follows no redirects, gives up after 5 seconds and reads at most 1 MB.
+- **A registration refused through the identity headers is a log line, not
+  an error.** The request it rode on is answered as usual, the Worker logs a
+  warning saying why, and the manifest the engine already stored for the
+  app keeps serving its tasks. Watch the Worker's logs after changing an
+  app's URL or queues, or register with `PUT /api/apps`, which answers the
+  refusal.
+- **A manifest's `queues` must be an object** when present (`400`).
+- **A pass is never sent on through a redirect.** An app route that answers
+  a pass with a `3xx` fails that pass, and the run retries on its backoff.
+- **With `auth.envKey: false`, a `RUNMILL_SIGNING_KEY` equal to
+  `RUNMILL_API_KEY` signs nothing**: public tokens, completion URLs, the
+  protocol and in-Worker triggers refuse it, as the handler does.
 - **A manifest's `dataRole` must be a role**: anything else is `400` at
   `PUT /api/apps` (#77). SDK-built manifests always are.
 - **`destroyEnvironment` refuses another environment outside production**

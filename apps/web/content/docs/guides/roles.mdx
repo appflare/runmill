@@ -125,20 +125,32 @@ The rules that make a grant hold, whatever credential registers:
 
 - **A manifest names one app.** A manifest fetched from `x-runmill-app-url`
   must name the app in `x-runmill-app`, and a URL header without an app
-  header is `400`.
-- **App URLs.** A manifest's `url` is `https:` (plain `http:` only for a
-  loopback host outside production, as `next dev` is), with no user name or
-  password, and not an IP address in a private, loopback or link-local range;
-  or exactly `connect:<app>` for an app whose runners connect. The URL header
-  must be such an `https:` URL, never `connect:`. A manifest fetch follows no
-  redirects, gives up after 5 seconds and reads at most 1 MB.
-- **Queues have one owner.** A queue's settings (`concurrency`, `shards`,
-  `rateLimit`) are declared by the Worker, for the queues its configuration
-  names, or by the first app whose manifest declares them. A manifest that
-  declares settings for a queue another app owns, or other settings than the
-  Worker's for a queue the Worker owns, is refused with `409`; repeating the
-  Worker's settings exactly changes nothing and is accepted.
-  `DELETE /api/apps/:name` frees the app's queues.
+  header is `400`. A registration the identity headers carry that is refused
+  is logged by the Worker, not answered: the request goes on, and the stored
+  manifest keeps serving.
+- **App URLs.** In production a manifest's `url` is `https:`, with no user
+  name or password, to a host that is neither loopback (a trailing dot
+  included) nor an IP address in a private or special-use range, IPv4 or
+  IPv6 (an IPv6 form that carries or reaches IPv4 included). Outside
+  production any `http:` or `https:` URL without credentials is accepted, so
+  a Docker service name, a LAN address, a devcontainer or a preview stack's
+  private network works. Everywhere, `connect:<app>` names the manifest's own
+  app exactly, for an app whose runners connect, and the URL header never
+  takes `connect:`. A manifest fetch follows no redirects, gives up after 5
+  seconds and reads at most 1 MB, and a pass is never sent on through a
+  redirect: a `3xx` answer fails the pass.
+- **Queues have one owner.** The Worker owns every queue its configuration
+  names or one of its tasks runs on (a task's default queue is its id);
+  otherwise the first app whose tasks use a queue, or that declares settings
+  for it, owns it. A manifest that declares settings (`concurrency`,
+  `shards`, `rateLimit`, in its `queues` or a task's `queueConfig`) for a
+  queue another app owns, or for a Worker queue other than the Worker's own
+  declared settings exactly, is refused with `409`. Using another owner's
+  queue without settings is fine. `DELETE /api/apps/:name` frees the app's
+  queues. Where an app repeats the Worker's settings, changing them depends
+  on deploy order: deploy the Worker's numbers first, then the app's, whose
+  registrations are refused until it matches while its stored manifest
+  keeps serving.
 - **Task ids** in a manifest may not contain `::`, which separates a dynamic
   schedule's task id from its own id. A task id still belongs to one app.
 - **`dataRole`** in a manifest must be a role; anything else is `400`.
