@@ -7,9 +7,10 @@
  * leave the page behind.
  */
 import { env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRunmillHandler } from "../src/handler";
 import {
+  COOKIE_NOT_KEPT,
   exchangeLink,
   linkInLocation,
   migrateStoredKey,
@@ -34,6 +35,7 @@ function store(initial: Record<string, string> = {}) {
   return {
     items,
     getItem: (k: string) => items.get(k) ?? null,
+    setItem: (k: string, v: string) => void items.set(k, v),
     removeItem: (k: string) => void items.delete(k),
   };
 }
@@ -44,17 +46,25 @@ function store(initial: Record<string, string> = {}) {
  * is a browser that drops the cookie, as one does a `Secure` cookie on a
  * plain-http page that isn't loopback.
  */
-function viaHandler(opts: { keepCookies?: boolean } = {}): { deps: Omit<SignInDeps, "stores">; cookies: string[] } {
+function viaHandler(opts: { keepCookies?: boolean; base?: string } = {}): {
+  deps: Omit<SignInDeps, "stores">;
+  cookies: string[];
+  logins: () => number;
+} {
   const cookies: string[] = [];
   let jar: string | undefined;
+  let logins = 0;
   const envName = `signin${crypto.randomUUID().slice(0, 8)}`;
   return {
     cookies,
+    logins: () => logins,
     deps: {
-      base: BASE,
+      base: opts.base ?? BASE,
       fetch: async (url, init) => {
         const headers = new Headers(init.headers);
-        if ((init.method ?? "GET") !== "GET") headers.set("Origin", "https://app");
+        // A same-origin request, as the page's own fetch sends it.
+        if ((init.method ?? "GET") !== "GET") headers.set("Origin", new URL(url).origin);
+        if (url.endsWith("/api/auth/login")) logins += 1;
         if (jar !== undefined) headers.set("Cookie", jar);
         const res = (await handler(new Request(url, { ...init, headers }), {
           RUNMILL: env.RUNMILL,
@@ -157,6 +167,50 @@ describe("migrating a stored key", () => {
     expect(called).toBe(false);
   });
 
+  it("stops exchanging in a tab that saw the cookie dropped, so no unused sessions pile up", async () => {
+    const tab = store();
+    const local = store({ [STORED_KEY]: KEY });
+    const { deps, cookies, logins } = viaHandler({ keepCookies: false });
+    expect(await migrateStoredKey({ ...deps, tab, stores: [store(), local] })).toEqual({ kind: "kept", key: KEY });
+    expect(tab.items.get(COOKIE_NOT_KEPT)).toBe("1");
+    // The next loads of this tab use the key as before, and create no session.
+    for (let load = 0; load < 3; load++) {
+      expect(await migrateStoredKey({ ...deps, tab, stores: [store(), local] })).toEqual({ kind: "kept", key: KEY });
+    }
+    expect(logins()).toBe(1);
+    expect(cookies).toHaveLength(1);
+    expect(local.items.get(STORED_KEY)).toBe(KEY);
+  });
+
+  it("doesn't note a dropped cookie for a /me that failed another way", async () => {
+    const tab = store();
+    const { deps: real } = viaHandler();
+    const deps: typeof real = {
+      ...real,
+      fetch: async (url, init) =>
+        url.endsWith("/api/auth/me") ? Response.json({ error: "sessions are unavailable" }, { status: 503 }) : real.fetch(url, init),
+    };
+    const local = store({ [STORED_KEY]: KEY });
+    expect(await migrateStoredKey({ ...deps, tab, stores: [local] })).toEqual({ kind: "kept", key: KEY });
+    expect(tab.items.has(COOKIE_NOT_KEPT)).toBe(false);
+  });
+
+  it("is refused by the server, with no session made, for a page on plain http that isn't loopback", async () => {
+    const local = store({ [STORED_KEY]: KEY });
+    const { deps, cookies } = viaHandler({ base: "http://192.168.1.5:8787/admin/runmill" });
+    const res = await deps.fetch(`${deps.base}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ want: ["cookie"] }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("http://192.168.1.5:8787 drops the Secure session cookie");
+    expect(cookies).toHaveLength(0);
+    // An old dashboard that tries anyway keeps its key.
+    expect(await migrateStoredKey({ ...deps, stores: [local] })).toEqual({ kind: "kept", key: KEY });
+    expect(cookies).toHaveLength(0);
+  });
+
   it("skips an empty stored value for one in the next store", async () => {
     const local = store({ [STORED_KEY]: KEY });
     const { deps } = viaHandler();
@@ -218,5 +272,94 @@ describe("a sign-in link", () => {
     const outcome = await exchangeLink({ ...deps, stores: [local] }, secret);
     expect(outcome).toMatchObject({ kind: "link", ok: false, error: expect.stringContaining("did not keep") });
     expect(local.items.get(STORED_KEY)).toBe("an-old-key");
+  });
+
+  it("is refused before it is spent, with no cookie, when the page is on plain http away from loopback", async () => {
+    const { deps: lan, cookies } = viaHandler({ base: "http://devbox.lan/admin/runmill" });
+    const minted = await lan.fetch(`${lan.base}/api/auth/login`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({ want: ["link"] }),
+    });
+    const { link } = (await minted.json()) as { link: string };
+    const secret = linkInLocation(new URL(link), "/admin/runmill")!;
+    const refused = await exchangeLink({ ...lan, stores: [] }, secret);
+    expect(refused).toMatchObject({ ok: false, error: expect.stringContaining("sessions need https or localhost") });
+    expect(cookies).toHaveLength(0);
+  });
+});
+
+/**
+ * The dashboard's `api.ts`, imported by a path tsc doesn't follow: it is
+ * written against the DOM's types, which this package's Worker types don't
+ * have.
+ */
+const DASHBOARD_API = "../../dashboard/src/lib/api";
+interface DashboardApi {
+  authBoot(): Promise<unknown>;
+  signOut(opts?: { everywhere?: boolean }): Promise<{ ok: true } | { ok: false; error: string }>;
+  usingFallbackKey(): boolean;
+}
+
+describe("signing out", () => {
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  /**
+   * Load the dashboard's `api.ts` as a page at `${BASE}/runs` would, its
+   * fetch answered by the handler with a one-cookie jar. `failMe` answers the
+   * first `GET /api/auth/me` with a 503, so the boot can't confirm the cookie
+   * it was given and keeps the stored key as its bearer.
+   */
+  async function page(opts: { failMe?: boolean } = {}) {
+    const { deps } = viaHandler();
+    const sent: Array<{ path: string; authorization: string | null }> = [];
+    let meFailed = false;
+    globalThis.fetch = (async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = String(input);
+      sent.push({ path: new URL(url).pathname, authorization: new Headers(init.headers).get("Authorization") });
+      if (opts.failMe === true && !meFailed && url.endsWith("/api/auth/me")) {
+        meFailed = true;
+        return Response.json({ error: "sessions are unavailable" }, { status: 503 });
+      }
+      return deps.fetch(url, init);
+    }) as typeof fetch;
+    const session = store();
+    vi.stubGlobal("window", {
+      location: new URL(`${BASE}/runs`),
+      history: { replaceState() {} },
+      sessionStorage: session,
+      localStorage: store({ [STORED_KEY]: KEY }),
+    });
+    vi.stubGlobal("document", { querySelector: () => ({ getAttribute: () => "/admin/runmill" }) });
+    const api = (await import(/* @vite-ignore */ DASHBOARD_API)) as DashboardApi;
+    await api.authBoot();
+    return { api, sent, deps };
+  }
+
+  it("ends the session cookie on the server even on a page using a key from memory", async () => {
+    const { api, sent, deps } = await page({ failMe: true });
+    expect(api.usingFallbackKey()).toBe(true);
+    // The browser holds the cookie the boot could not confirm.
+    expect((await deps.fetch(`${BASE}/api/auth/me`, { method: "GET" })).status).toBe(200);
+    sent.length = 0;
+    expect(await api.signOut()).toEqual({ ok: true });
+    expect(sent).toEqual([{ path: "/admin/runmill/api/auth/logout", authorization: null }]);
+    expect((await deps.fetch(`${BASE}/api/auth/me`, { method: "GET" })).status).toBe(401);
+    expect(api.usingFallbackKey()).toBe(false);
+  });
+
+  it("stays signed in on a page using a key from memory when the server can't be asked", async () => {
+    const { api } = await page({ failMe: true });
+    globalThis.fetch = (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as typeof fetch;
+    const result = await api.signOut();
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("still signed in") });
+    expect(api.usingFallbackKey()).toBe(true);
   });
 });

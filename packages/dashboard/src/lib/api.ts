@@ -28,6 +28,7 @@ import type {
 } from "runmill/client";
 import { basePathname, baseUrl } from "./base";
 import {
+  cookieNotKept,
   exchangeLink,
   forgetStoredKey,
   linkInLocation,
@@ -480,6 +481,8 @@ let boot: Promise<BootOutcome> | undefined;
  * session cookie. It is kept in memory for this page load only.
  */
 let fallbackKey: string | undefined;
+/** Where `fallbackKey` came from: a stored key is there again on the next load, a pasted one is not. */
+let fallbackFrom: "stored" | "pasted" | undefined;
 /** The sign-in link `captureSignInLink` took out of the address, until the boot spends it. */
 let pendingLink: string | undefined;
 
@@ -502,7 +505,31 @@ export function insecureOrigin(): boolean {
 }
 
 function signInDeps(): SignInDeps {
-  return { fetch: (url, init) => fetch(url, init), base: baseUrl(), stores: storesOrNone() };
+  return { fetch: (url, init) => fetch(url, init), base: baseUrl(), stores: storesOrNone(), tab: tabOrNone() };
+}
+
+/** This tab's `sessionStorage`, or none where site data is blocked. */
+function tabOrNone(): SignInDeps["tab"] {
+  try {
+    return window.sessionStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a key used on this page lasts only until it reloads: the page
+ * can't hold a session cookie (`insecureOrigin`), or this tab saw the
+ * browser drop one.
+ */
+export function keyLastsUntilReload(): boolean {
+  return insecureOrigin() || cookieNotKept({ tab: tabOrNone() });
+}
+
+/** Use `key` as this page's bearer. */
+function useFallback(key: string | undefined, from: "stored" | "pasted"): void {
+  fallbackKey = key;
+  fallbackFrom = key === undefined ? undefined : from;
 }
 
 /** What the page load did about signing in. Starts it on the first call. */
@@ -520,11 +547,11 @@ export function authBoot(): Promise<BootOutcome> {
       emitAuth();
       // A key an earlier dashboard stored may still sign this page in.
       const fallback = await migrateStoredKey({ ...deps, insecureOrigin: insecureOrigin() });
-      if (fallback.kind === "kept") fallbackKey = fallback.key;
+      if (fallback.kind === "kept") useFallback(fallback.key, "stored");
       return fallback.kind === "none" ? outcome : fallback;
     }
     const outcome = await migrateStoredKey({ ...deps, insecureOrigin: insecureOrigin() });
-    if (outcome.kind === "kept") fallbackKey = outcome.key;
+    if (outcome.kind === "kept") useFallback(outcome.key, "stored");
     return outcome;
   })();
   return boot;
@@ -541,14 +568,17 @@ function storesOrNone(): SignInDeps["stores"] {
 
 /**
  * Exchange a pasted key for a session cookie. The key is not stored. On a
- * page that can't hold the cookie (see `insecureOrigin`), or when the browser
- * didn't keep it, the key is used from memory for this page load instead.
+ * page that can't hold the cookie (`keyLastsUntilReload`), or when the
+ * browser didn't keep it, the key is used from memory for this page load
+ * instead, and checked with `GET /api/auth/me` rather than exchanged, so no
+ * session is created that the browser can't hold.
  */
 export async function signInWithKey(key: string): Promise<{ ok: true } | { ok: false; error: string }> {
   const deps = signInDeps();
+  const noCookie = keyLastsUntilReload();
   let res: Response;
   try {
-    res = insecureOrigin()
+    res = noCookie
       ? await fetch(`${baseUrl()}/api/auth/me`, { headers: { Authorization: `Bearer ${key}` } })
       : await fetch(`${baseUrl()}/api/auth/login`, {
           method: "POST",
@@ -568,7 +598,7 @@ export async function signInWithKey(key: string): Promise<{ ok: true } | { ok: f
         : (body.error ?? `sign-in failed (${res.status})`),
     };
   }
-  fallbackKey = insecureOrigin() || !(await sessionConfirmed(deps, res)) ? key : undefined;
+  useFallback(noCookie || !(await sessionConfirmed(deps, res)) ? key : undefined, "pasted");
   forgetStoredKey(deps.stores);
   scopedTokens.clear();
   authState = { unauthorized: false, version: authState.version + 1 };
@@ -579,20 +609,23 @@ export async function signInWithKey(key: string): Promise<{ ok: true } | { ok: f
 /**
  * End this session, or every session that began the same way, and show the
  * sign-in screen. When the server can't confirm it, the page stays signed in
- * and the error is returned. A page with no session (one using a key from
- * memory) just forgets its key.
+ * and the error is returned.
+ *
+ * The server is always asked first, over the cookie alone, even on a page
+ * using a key from memory: the browser may hold a session cookie the page
+ * couldn't confirm (a `GET /api/auth/me` that failed), and forgetting the key
+ * must not leave it signed in. Runmill's 401 means there was none to end.
  */
 export async function signOut(opts: { everywhere?: boolean } = {}): Promise<{ ok: true } | { ok: false; error: string }> {
   await authBoot();
   const signedOut = () => {
-    fallbackKey = undefined;
+    useFallback(undefined, "stored");
     forgetStoredKey(storesOrNone());
     scopedTokens.clear();
     authState = { unauthorized: true, notice: "Signed out.", version: authState.version + 1 };
     emitAuth();
     return { ok: true } as const;
   };
-  if (fallbackKey !== undefined) return signedOut();
   let res: Response;
   try {
     res = await fetch(`${baseUrl()}/api/auth/logout`, {
@@ -613,6 +646,11 @@ export async function signOut(opts: { everywhere?: boolean } = {}): Promise<{ ok
 /** Whether this page is using a key from memory as a bearer, because it has no session. */
 export function usingFallbackKey(): boolean {
   return fallbackKey !== undefined;
+}
+
+/** Where the key from memory came from, when `usingFallbackKey`. */
+export function fallbackKeySource(): "stored" | "pasted" | undefined {
+  return fallbackFrom;
 }
 
 // Scoped WebSocket tokens, only for a page on a fallback key: a session
@@ -723,7 +761,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     if (await runmillUnauthorized(res)) {
       // A stored key that is refused no longer works: it is not tried again.
       if (key !== undefined && key === fallbackKey) {
-        fallbackKey = undefined;
+        useFallback(undefined, "stored");
         forgetStoredKey(storesOrNone());
       }
       // Only a change is announced: every poller refetches on one, and each
