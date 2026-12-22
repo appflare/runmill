@@ -473,8 +473,9 @@ that creates the session.
 Under the mount. Returns a CLI session for the Access identity, for
 `runmill login` through `cloudflared`. It refuses with `403` a request that
 carries an `Origin` or `Referer` header, any `Sec-Fetch-*` header, or a
-`CF_Authorization` cookie, and with `401` one without the `cf-access-token`
-header or without a valid assertion. The body is an optional JSON object.
+`CF_Authorization` cookie, and with `401` one without a valid assertion. The
+CLI also sends the token as `cf-access-token`, which the route doesn't
+require: any client can set a header. The body is ignored.
 
 ```json
 {

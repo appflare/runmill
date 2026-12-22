@@ -61,6 +61,20 @@ prints: `runmill({ access: { teamDomain, aud, roles } })`. In code,
 sets the same, field by field over the variables; `cloudflareAccess: false`
 turns Access off even where the variables are set.
 
+**Local development.** Access can't sit in front of `localhost`, and the
+`RUNMILL_ACCESS_*` variables (or `runmill({ access })`, or
+`auth.cloudflareAccess`) end keyless open mode wherever they are set, local
+dev included. Leave them out of `.dev.vars` and local config, as
+`runmill/alchemy` does under `alchemy dev`, or sign in locally with a key.
+
+**`workers.dev` and other hostnames.** The Access application covers only the
+hostnames it lists. A Worker reached on its `workers.dev` host too, outside
+Alchemy, either turns `workers.dev` off or adds that host to the application:
+`runmill access setup` covers the host of the `--url` it is given, so run it
+once per host, or add the destination in the Zero Trust dashboard. An
+assertion is accepted on any host the application covers, and the
+application's audience tag is what pins it.
+
 Configuring Access ends keyless open mode and lifts the production lock. A
 configuration that is half there (a team without an audience tag, say), or
 wrong, fails only Access: its login paths answer `500` with what is wrong,
@@ -114,7 +128,8 @@ npx runmill login --url https://jobs.example.com/admin/runmill --access
 The CLI asks [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
 for the application's token (`cloudflared access token -app=<mount>/auth/access`,
 running `cloudflared access login` first when it has none), posts it to
-`{mount}/auth/access/cli` as the `cf-access-token` header, and keeps the CLI
+`{mount}/auth/access/cli` as the `cf-access-token` header (which the route
+doesn't require; Access attaches the assertion it checks), and keeps the CLI
 session it gets back, which ends with the Access session. It also opens the
 dashboard signed in. Without `--access`, `runmill login` picks Access by
 itself when the mount offers it and there is no key and no open Cloudflare

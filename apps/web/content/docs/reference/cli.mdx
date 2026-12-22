@@ -652,7 +652,12 @@ not open.
    session (the assertion's `exp`), and opens the dashboard signed in with a
    link from it.
 
-Plain `http` to another machine is refused. Install `cloudflared` from
+Before it runs `cloudflared`, the CLI asks `/api/auth/methods`, and stops
+when the mount doesn't offer Access or reports its configuration wrong. The
+post to `/auth/access/cli` gives up after 30 seconds, and connects directly:
+it doesn't read `HTTPS_PROXY` or `NO_PROXY` (`cloudflared` follows its own
+proxy settings). Plain `http` to another machine is refused. Install
+`cloudflared` from
 [Cloudflare's downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/).
 
 ## runmill access setup

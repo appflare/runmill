@@ -42,7 +42,7 @@ handler's own `auth.jwt` replaces `createRunmill`'s.
 | `roleClaim` | none | The claim with the token's roles, or a dot path into one (`"realm_access.roles"`). A string, a list, or space-separated values. |
 | `roles` | none | The claim values that give each role. The highest match wins. |
 | `defaultRole` | none | The role of a valid token that matched nothing. Without it that is a `403` naming who signed in. |
-| `role` | none | `(claims) => role \| null`, instead of `roleClaim` and `roles`. A throw answers `500` and lets nobody in. |
+| `role` | none | `(claims) => role \| null`, instead of `roleClaim` and `roles`. `null` is no role (then `defaultRole`); a throw, or any other answer (`undefined` included), answers `500` and lets nobody in. |
 | `idClaim` | `"sub"` | The claim that identifies the person. The principal is `jwt:<iss>#<id>`. |
 | `nameClaim` | `"email"`, then `"name"` | What the dashboard shows. |
 
@@ -50,7 +50,9 @@ Several issuers are an array of configs: the token's (unverified) `iss`
 picks one, and that config's keys and rules verify it. A configuration that
 breaks a rule is refused when it loads, with a message that names the rule:
 `audience: null` without `requiredClaims`, `none` or an `HS*` algorithm, an
-`http:` key set, a mapping that gives nobody a role.
+`http:` key set, a mapping that gives nobody a role, an empty string in
+`requiredClaims`, and two configs that read one header with different
+schemes.
 
 ## What is verified
 
@@ -82,7 +84,8 @@ verify this token"), never `401`, and never with another method's answer.
   session cookie.
 - **A cookie, or another header**, is read after the session cookie and
   `authorize`. A value there whose issuer no config reading that place names,
-  or that doesn't verify, is `401`.
+  or that doesn't verify, is `401`, and so is a request with two values under
+  the cookie's name, as for Runmill's own session cookie.
 
 ## Ambient tokens and cross-site requests
 
