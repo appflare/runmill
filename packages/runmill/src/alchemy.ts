@@ -50,7 +50,11 @@
  * reached on any other host is locked. Under `alchemy deploy` they
  * leave the environment unnamed, which is `production`, and bind an API key
  * Alchemy generates once and keeps in the stack's state (`RunmillApiKey`),
- * so a deploy is locked with no manual step. A stage is a Worker of its own
+ * so a deploy is locked with no manual step. Because nobody can read that
+ * key, the deploy also creates a KV namespace for the stage and binds it as
+ * `RUNMILL_LOGIN_KV`, through which `npx runmill login` signs the owner in
+ * with their Cloudflare login, until the first admin key closes it
+ * (`login: false` leaves it out). A stage is a Worker of its own
  * with its own Durable Objects, so each deployed stage is a `production` of
  * its own, with its own key.
  *
@@ -99,6 +103,20 @@ export interface EnvOptions {
    */
   signingKey?: true | Secret;
   /**
+   * Whether a deploy that generates the API key also creates a KV namespace
+   * for the stage and binds it as `RUNMILL_LOGIN_KV`, so the owner, who
+   * can't read the generated key, signs in with `npx runmill login` and
+   * their Cloudflare login. Default `true`. A deploy given `apiKey` binds no
+   * namespace either way: whoever set the key knows it.
+   *
+   * Until the first admin key is created (`runmill keys create`, or
+   * Settings → API keys), any Cloudflare API token in the account with
+   * Workers KV write can sign in to the production environment as an admin.
+   * `false` leaves the namespace out, for a deploy token without Workers KV
+   * write, or an owner who reads the key from Alchemy's state instead.
+   */
+  login?: boolean;
+  /**
    * An R2 bucket for large payloads, bound as `RUNMILL_BUCKET`. Pass
    * `payloads: { spillTo: "RUNMILL_BUCKET" }` to `createRunmill` (or to
    * {@link engine}) to use it.
@@ -115,6 +133,8 @@ export interface RunmillVariables {
   RUNMILL_OPEN?: "loopback";
   RUNMILL_SIGNING_KEY?: Secret;
   RUNMILL_BUCKET?: Cloudflare.R2.Bucket;
+  /** The namespace `runmill login` signs in through, bound when a deploy generates the key. */
+  RUNMILL_LOGIN_KV?: Cloudflare.KV.Namespace;
 }
 
 /** The Durable Object binding of an async Worker: the class its module exports as `Runmill`. */
@@ -140,9 +160,20 @@ export const variables = (options: EnvOptions = {}) =>
     const vars: RunmillVariables = { CF_VERSION_METADATA: Cloudflare.Workers.VersionMetadata() };
     const environment = options.environment ?? (dev ? "development" : undefined);
     if (environment !== undefined) vars.RUNMILL_ENV = environment;
+    const generated = options.apiKey === undefined && !dev;
     const apiKey = options.apiKey ?? (dev ? undefined : yield* Alchemy.makeRandom("RunmillApiKey"));
     if (apiKey !== undefined) {
       vars.RUNMILL_API_KEY = apiKey;
+      // Nobody can read a generated key, so its owner signs in with their
+      // Cloudflare login, through a namespace bound to this Worker alone.
+      if (generated && options.login !== false) {
+        vars.RUNMILL_LOGIN_KV = yield* Cloudflare.KV.Namespace("RunmillLoginKv");
+        yield* Effect.logInfo(
+          "Runmill: the API key is generated, so sign in to the dashboard with your Cloudflare login: " +
+            "npx runmill login --url <the Worker's URL>/admin/runmill (it works until you create an admin key " +
+            "with runmill keys create, which closes it for good)."
+        );
+      }
     } else {
       // A keyless Worker answers localhost only: if it runs live after all
       // (`.pipe(Alchemy.remote())` on the Worker itself, which this cannot

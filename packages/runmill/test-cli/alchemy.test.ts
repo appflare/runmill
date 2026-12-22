@@ -54,22 +54,32 @@ describe("env()", () => {
     expect(resources).toEqual([]);
   });
 
-  it("on a deploy, leaves the environment production and binds a key it generates", async () => {
+  it("on a deploy, leaves the environment production, binds a key it generates, and a namespace to sign in through", async () => {
     const { env, resources } = await plan(RunmillAlchemy.env(), { dev: false });
-    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
-    expect(resources).toEqual(["RunmillApiKey"]);
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY", "RUNMILL_LOGIN_KV"]);
+    expect(resources.sort()).toEqual(["RunmillApiKey", "RunmillLoginKv"]);
+    expect((env.RUNMILL_LOGIN_KV as { Type?: string }).Type).toBe("Cloudflare.KV.Namespace");
+  });
+
+  it("binds no namespace with login: false, nor on a deploy given its key", async () => {
+    const off = await plan(RunmillAlchemy.env({ login: false }), { dev: false });
+    expect(Object.keys(off.env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
+    expect(off.resources).toEqual(["RunmillApiKey"]);
+    const given = await plan(RunmillAlchemy.env({ apiKey: Redacted.make("mine") }), { dev: false });
+    expect(Object.keys(given.env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
+    expect(given.resources).toEqual([]);
   });
 
   it("on a deploy with ALCHEMY_DEV=true in the environment, still binds a key", async () => {
     const { env, resources } = await plan(RunmillAlchemy.env(), { dev: false, ALCHEMY_DEV: "true" });
-    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
-    expect(resources).toEqual(["RunmillApiKey"]);
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY", "RUNMILL_LOGIN_KV"]);
+    expect(resources.sort()).toEqual(["RunmillApiKey", "RunmillLoginKv"]);
   });
 
   it("under alchemy dev inside remote(), where the Worker runs live, binds a key", async () => {
     const { env, resources } = await plan(RunmillAlchemy.env().pipe(Alchemy.remote()), { dev: true });
-    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY"]);
-    expect(resources).toEqual(["RunmillApiKey"]);
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL", "RUNMILL_API_KEY", "RUNMILL_LOGIN_KV"]);
+    expect(resources.sort()).toEqual(["RunmillApiKey", "RunmillLoginKv"]);
   });
 
   it("binds a key it is given under alchemy dev too, and a signing key and bucket when asked", async () => {
@@ -219,6 +229,6 @@ describe("the engine's Durable Object, through Alchemy's bridge", () => {
 describe("variables()", () => {
   it("gives the variables env() gives, without the RUNMILL binding and without an engine", async () => {
     const { env } = await plan(RunmillAlchemy.variables(), { dev: false });
-    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL_API_KEY"]);
+    expect(Object.keys(env).sort()).toEqual(["CF_VERSION_METADATA", "RUNMILL_API_KEY", "RUNMILL_LOGIN_KV"]);
   });
 });
