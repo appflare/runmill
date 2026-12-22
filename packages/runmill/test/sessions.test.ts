@@ -170,7 +170,7 @@ describe("logging in with the env key", () => {
     for (const headers of [{ Origin: "https://evil.example" }, { Origin: "null" }, {}] as Array<Record<string, string>>) {
       const res = await call("/api/auth/login", { headers: { ...bearer(KEY), ...headers }, body: {} });
       expect(res.status, JSON.stringify(headers)).toBe(403);
-      expect(await res.json()).toEqual({ error: "cross-site request refused" });
+      expect(await res.json()).toEqual({ error: "cross-site request refused", hint: expect.stringContaining(`a page on ${ORIGIN},`) });
     }
     // A CLI asking for no cookie sends no Origin, and is not a browser.
     const cli = await call("/api/auth/login", { headers: bearer(KEY), body: { want: ["link", "cli"] } });
@@ -468,7 +468,7 @@ describe("cross-site requests with the cookie", () => {
     ] as Array<Record<string, string>>) {
       const res = await cancel(headers);
       expect(res.status, JSON.stringify(headers)).toBe(403);
-      expect(await res.json()).toEqual({ error: "cross-site request refused" });
+      expect(await res.json()).toEqual({ error: "cross-site request refused", hint: expect.stringContaining(`a page on ${ORIGIN},`) });
     }
     // Reads are not writes.
     expect((await call("/api/tasks", { headers: { Cookie: cookie, Origin: "https://evil.example" } })).status).toBe(200);
@@ -666,14 +666,8 @@ describe("review round 1", () => {
     expect(proxied.status).toBe(200);
     expect(setCookie(proxied).name).toMatch(/^__Host-/);
     expect(setCookie(proxied).attrs).toContain("Secure");
-    // A dev server reached by LAN address gets the Secure cookie too, which
-    // the browser drops; the dashboard keeps its key there instead.
-    const lan = await call("/api/auth/login", {
-      base: "http://192.168.1.5:8787/admin/runmill",
-      headers: { ...bearer(KEY), Origin: "http://192.168.1.5:8787" },
-      body: {},
-    });
-    expect(setCookie(lan).attrs).toContain("Secure");
+    // A dev server reached by LAN address gets no cookie at all: see "makes
+    // no session for a browser on plain http away from loopback".
   });
 
   it("refuses a session at once, from the cache, when the env key has rotated", async () => {
@@ -727,6 +721,43 @@ describe("review round 1", () => {
       vars()
     ))!;
     expect(res.status).toBe(400);
+  });
+
+  it("names the origin it expected when it refuses a cross-site request", async () => {
+    const pub = vars({ RUNMILL_PUBLIC_URL: "https://jobs.example" });
+    const cookie = await login({ vars: pub });
+    const res = await call(`/api/runs/${newRunId()}/cancel`, {
+      vars: pub,
+      method: "POST",
+      headers: { Cookie: cookie, Origin: "https://evil.example" },
+    });
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: string; hint: string };
+    expect(body.error).toBe("cross-site request refused");
+    // The public origin, and the request's own, which a direct request beside RUNMILL_PUBLIC_URL uses.
+    expect(body.hint).toContain(`a page on https://jobs.example or ${ORIGIN},`);
+    expect(body.hint).toContain("auth.allowedOrigins");
+  });
+
+  it("makes no session for a browser on plain http away from loopback, which would drop the Secure cookie", async () => {
+    const lan = "http://192.168.1.5:8787";
+    const before = hubCalls;
+    const res = await call("/api/auth/login", { base: `${lan}/admin/runmill`, headers: { ...bearer(KEY), Origin: lan }, body: {} });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain(`a browser at ${lan} drops the Secure session cookie`);
+    expect(res.headers.get("Set-Cookie")).toBeNull();
+    expect(hubCalls).toBe(before);
+    // A CLI asking for no cookie is unaffected, and so is a page on a loopback
+    // dev server, whose cookie isn't Secure.
+    const cli = await call("/api/auth/login", { base: `${lan}/admin/runmill`, headers: bearer(KEY), body: { want: ["link", "cli"] } });
+    expect(cli.status).toBe(200);
+    const local = await call("/api/auth/login", {
+      base: "http://localhost:8787/admin/runmill",
+      headers: { ...bearer(KEY), Origin: "http://localhost:8787" },
+      body: {},
+    });
+    expect(local.status).toBe(200);
+    expect(local.headers.get("Set-Cookie")).not.toContain("Secure");
   });
 
   it("names a RUNMILL_PUBLIC_URL or an allowedOrigins entry that is not a URL", async () => {

@@ -491,6 +491,16 @@ describe("the mount's public URL", () => {
     );
   });
 
+  it("takes RUNMILL_PUBLIC_URL as the parsed origin and path, so a query or fragment can't swallow the mount path", () => {
+    const url = new URL("http://engine.internal:8787/admin/runmill/api/runs");
+    expect(mountPublicUrl({ RUNMILL_PUBLIC_URL: "https://jobs.example.com/?from=deploy" }, url, "/admin/runmill")).toBe(
+      "https://jobs.example.com/admin/runmill"
+    );
+    expect(mountPublicUrl({ RUNMILL_PUBLIC_URL: "HTTPS://Jobs.Example.com:443/proxy/#top" }, url, "/admin/runmill")).toBe(
+      "https://jobs.example.com/proxy/admin/runmill"
+    );
+  });
+
   it("compares as origin and path, in lower case, without a default port or a trailing slash", () => {
     expect(normalizeMountUrl("HTTPS://Example.COM:443/admin/runmill/")).toBe("https://example.com/admin/runmill");
     expect(normalizeMountUrl("http://example.com:80/x?q=1#f")).toBe("http://example.com/x");
