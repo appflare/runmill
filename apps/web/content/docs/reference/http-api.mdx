@@ -138,7 +138,8 @@ completing waitpoints, pausing and resuming queues and schedules, kicks,
 acknowledging and snoozing alerts, a test alert, and minting public tokens.
 `admin`: bulk actions over a filter and confirming them, creating, replacing
 and deleting schedules, removing apps, destroying environments, `force` on a
-trigger, and keys, sessions of others and closing Cloudflare sign-in.
+trigger, and keys, sessions of others and closing Cloudflare sign-in. The
+audit log (`GET /api/audit`) is an `operator`'s, and a `viewer`'s for one run.
 Registering an app, connecting its runners, minting its `runner:` tokens and
 attaching runs to its runs (`parentRunId`) need an admin, or an `operator`
 key granted that app; without the grant they are `403` with `"why": "app"`:
@@ -619,6 +620,87 @@ Ends one session by its id: any session for an admin, else one of the
 caller's own. `404` for an unknown id. Ending the request's own browser
 session clears its cookie.
 
+## GET /api/audit
+
+The environment's [audit log](/docs/guides/audit), newest first: who signed
+in and out, changed keys and sessions, canceled and replayed runs, started
+bulk actions, changed schedules, queues and apps, minted long-lived tokens,
+and destroyed an environment. Triggers, batch triggers and waitpoint
+completions are on the log when a person made them; a key, the env key or a
+public token makes those at machine rate, and they are recorded on the run
+only (`initiator`, `completedBy`). An `operator` reads the whole log; a
+`viewer` only one run's entries, with `target=run:<id>`, else `403` naming
+`operator`. A public token is `401`.
+
+| Name | Type | Description |
+|---|---|---|
+| `target` | string | `<kind>:<id>`, such as `run:run_…`, `key:k_…`, `session:s_…`, `bulk:bulk_…`, `schedule:<task>/<id>`, `app:<name>` |
+| `actor` | string | An actor's id, such as `key:k_…`, `access:<sub>`, `env-key` |
+| `action` | string | One action (`run.cancel`), or every action of a family with a trailing dot (`run.`) |
+| `since`, `until` | string | A duration back from now (`24h`) or a datetime, as `GET /api/runs` takes them |
+| `before` | number | A page's `next`, for the entries before it |
+| `limit` | number | 1 to 200; default 50 |
+
+```bash
+curl "https://example.com/admin/runmill/api/audit?action=run.&since=7d" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+```json
+{
+  "entries": [
+    {
+      "seq": 412,
+      "at": 1767139200000,
+      "actor": { "id": "access:4f1c…", "name": "alice@example.com", "source": "session", "role": "operator", "login": "access", "session": "s_3f9a…" },
+      "action": "run.cancel",
+      "target": { "kind": "run", "id": "run_01jx…" },
+      "ray": "8f0c2b1e9a7d4c3b-LHR"
+    }
+  ],
+  "next": 412
+}
+```
+
+An actor is `{ id, name?, source, role?, scope?, login?, session? }`:
+`source` is what authenticated the request (`env-key`, `key`, `session`,
+`cli-session`, `authorize`, `jwt`, `open`, or `grant` for a public token,
+whose `scope` it names); `login` is how a session began; `session` is its
+public id. `detail` holds small facts (a count, a method, a reason), never a
+payload, a key or a token. `ip` is present only with `auth.audit.ip`, and only
+for an admin. One request reads at most 5,000 entries, so a filter that
+matches little answers a page with fewer entries and a `next` to go on from;
+a page with no `next` is the last.
+
+The actions:
+
+| Action | Recorded by |
+|---|---|
+| `run.trigger`, `batch.trigger`, `waitpoint.complete` | a person, on the trigger, batch trigger and complete routes |
+| `run.cancel`, `run.replay` | the cancel (when it canceled the run) and replay routes |
+| `batch.kick`, `bulk.create`, `bulk.confirm`, `bulk.abort`, `bulk.kick` | the batch and bulk routes |
+| `token.mint` | `POST /api/tokens`, and a trigger's `token`, for a token lasting over an hour or minted by a CLI session |
+| `alert.test`, `alert.ack`, `alert.snooze` | the alert routes |
+| `app.register`, `app.remove` | `PUT /api/apps` and the app identity headers when the manifest changed, and `DELETE /api/apps/:name` |
+| `queue.pause`, `queue.resume` | the queue routes |
+| `schedule.update`, `schedule.delete`, `schedule.pause`, `schedule.resume`, `schedule.kick` | the schedule routes |
+| `environment.destroy` | `POST /api/environments/:name/destroy`, before the walk starts |
+| `session.login`, `session.logout`, `session.revoke` | `POST /api/auth/login`, the Access login paths, `POST /api/auth/logout` and `DELETE /api/sessions/:id` |
+| `session.orphaned` | a refused Access link exchange whose session couldn't be ended (below) |
+| `key.create`, `key.update`, `key.revoke` | the key routes |
+| `auth.bootstrap-close` | closing Cloudflare sign-in: by hand, by the first admin key, or by the first admin `authorize`, a `jwt` issuer or Access signs in |
+
+An entry is written once the action succeeds. When the log can't be reached,
+or holds its cap, the entry goes to the Worker's log in full and the response
+still succeeds. There is no route that changes or deletes an entry.
+
+A sign-in link minted by an Access session signs in as the role its email has
+when the link is used. When the email has none any more, the link is refused,
+and the session the exchange made is ended at once; if that can't be done,
+`session.orphaned` names the session, which no cookie holds and no recheck
+accepts, and which an admin can end from **Settings → Sessions** before it
+expires.
+
 ## POST /api/tokens
 
 Mints a scoped public token. It needs an `operator` or admin principal with an
@@ -963,6 +1045,8 @@ The `run` object has these `RunSnapshot` fields:
 | `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
 | `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. `version` is the code the pass ran on, and `previousVersion` the code the run ran on before its latest version change up to that pass, equal to `version` when the run had run on one version only. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `pendingVersion` | object? | Present while the run is `pending-version`: `{ since }`, when it parked. Its queue shard checks for the task, so the run has no check time of its own to report. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
+| `initiator` | object | How the run started: `{ kind: "request", by }` for a trigger through this API, `{ kind: "replay", runId, by? }`, `{ kind: "bulk", bulkId, runId? }`, `{ kind: "batch", batchId, by? }`, `{ kind: "schedule", schedule }`, `{ kind: "parent", runId, by? }`, or `{ kind: "code" }` for a trigger from code inside the Worker. `by` is an [actor](#get-apiaudit). Kept in a redacted view. See [the audit trail](/docs/guides/audit) |
+| `canceledBy` | object? | Who canceled a canceled run: `{ kind: "request", by }` or `{ kind: "bulk", bulkId }`. Absent when code canceled it |
 | `interrupted` | object[]? | Replay passes that ended without settling, oldest first and at most the latest 10: `{ pass, attempt, startedAt, foundAt }`, from the pass opening to when it was first found cut off: by a read of the run, by the next pass opening, or by the write that ended the run. Most often the run's object was reset while the pass ran (a deploy, an eviction, a crash) or the app running it went away; an error in the engine before the settle leaves one too. Absent for a run with none. See [Interrupted passes](/docs/concepts/observability#interrupted-passes) |
 
 The `steps` array contains `MemoEntry` objects:
@@ -981,6 +1065,7 @@ The `steps` array contains `MemoEntry` objects:
 | `tokenId` | string? | Externally addressable waitpoint id for token entries |
 | `aborted` | boolean? | `true` when `AbortRunError` ended the step without a retry |
 | `createdAt` | number | Epoch ms |
+| `completedBy` | object? | On a token wait: the [actor](#get-apiaudit) that completed it through `POST /api/waitpoints/:id/complete`, a public token's grant included. Absent when code completed it |
 
 The `logs` array contains `LogLine` objects:
 

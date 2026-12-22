@@ -121,6 +121,8 @@ can use it to produce the same text.
 - `task.missing`: `[runmill:production] runs of "send-receipt" on queue "emails" are parked as pending-version: nothing deployed serves the task. They resume when a deploy or an app serves it again.`
 - `task.missing` digest: `[runmill:production] "send-receipt" went missing on 3 more queue shard(s) in the last 1h (latest: queue "emails")`
 - `engine.fault`: `[runmill:production] engine fault on queue "emails" (queue.lane-record), corrected: 1 lane record(s) disagreed with the queue and were corrected: ... This should never happen; please report it.`
+- `auth.key-created`: `[runmill:production] API key "ci" (k_…, operator) created by owner@example.com.`
+- `audit.full`: `[runmill:production] the audit log holds 1000000 entries, its cap of 1000000. New entries go to the Worker's log until older ones age out; raise auth.audit.maxEntries or lower auth.audit.retention.`
 - `test`: `[runmill:production] test alert. This channel is configured correctly.`
 
 ## Writing a custom channel
@@ -171,9 +173,9 @@ channels and the rules that route events to them.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, `"queue.depth"`, `"run.drifted"`, `"task.missing"`, or `"engine.fault"`. |
+| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, `"queue.depth"`, `"run.drifted"`, `"task.missing"`, `"engine.fault"`, `"auth.key-created"`, or `"audit.full"`. |
 | `channels` | `string[]` | required | Names into `AlertsConfig.channels`. |
-| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name (for `run.drifted`, the same task id and drift kind; for `task.missing`, the same task id; for `engine.fault`, the same kind and queue) into one digest. `queue.depth` ignores it. |
+| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name (for `run.drifted`, the same task id and drift kind; for `task.missing`, the same task id; for `engine.fault`, the same kind and queue; for `auth.key-created`, never: each key is its own) into one digest. `queue.depth` ignores it. |
 | `queue` | `string` | every queue | `queue.depth` only. Queue to watch, without a shard suffix. |
 | `threshold` | `number` | required for `queue.depth` | Pending items that fire the rule. A whole number of at least 1, or `createRunmill` throws `EngineError`. A queue with `shards: N` applies `ceil(threshold / N)` per shard. |
 
@@ -186,7 +188,9 @@ type AlertEventType =
   | "queue.depth"
   | "run.drifted"
   | "task.missing"
-  | "engine.fault";
+  | "engine.fault"
+  | "auth.key-created"
+  | "audit.full";
 ```
 
 ### AlertEvent
@@ -271,6 +275,28 @@ type AlertEvent =
       queue: string;
       /** What was found and what it was corrected to. */
       detail: string;
+      at: number;
+    }
+  | {
+      /** Someone created an API key. Never carries the key itself. */
+      type: "auth.key-created";
+      /** The key's public id (`k_…`). */
+      keyId: string;
+      name: string;
+      role: "viewer" | "operator" | "admin";
+      /** Who created it: a name, else a principal id. */
+      createdBy?: string;
+      at: number;
+    }
+  | {
+      /**
+       * The audit log holds its cap (`auth.audit.maxEntries`) and refuses new
+       * entries, which go to the Worker's log instead. Raised once each time
+       * the log fills.
+       */
+      type: "audit.full";
+      entries: number;
+      cap: number;
       at: number;
     }
   | { type: "test"; at: number };

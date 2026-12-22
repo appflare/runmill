@@ -1,0 +1,154 @@
+---
+title: Audit trail
+description: Who triggered, canceled, replayed and completed what, who signed in and changed keys, and how long Runmill keeps it.
+---
+
+Runmill records who did what in two places, by volume:
+
+- **On the run**, at no extra cost: how it started (`initiator`), who
+  canceled it (`canceledBy`), and who completed each waitpoint it waited on
+  (`completedBy`). These ride on writes the run already makes, so a run
+  triggered a thousand times a second costs nothing more for them.
+- **In the environment's audit log**: one entry per action a person takes,
+  such as a login, a key created, a run canceled from the dashboard, a bulk
+  action, or a schedule changed. The dashboard shows it in **Settings → Audit
+  log**, and `GET /api/audit` serves it.
+
+## On the run
+
+`GET /api/runs/:id` (and the dashboard's run page) reports:
+
+| Field | Says |
+|---|---|
+| `initiator` | `{ kind: "request", by }` for a trigger through the API, by whoever made it; `{ kind: "replay", runId, by? }`; `{ kind: "bulk", bulkId, runId? }` for a bulk action's replay; `{ kind: "batch", batchId, by? }`; `{ kind: "schedule", schedule }`; `{ kind: "parent", runId, by? }` for a child; `{ kind: "code" }` for a trigger from code inside the Worker, which has no request to attribute it to. |
+| `canceledBy` | `{ kind: "request", by }`, or `{ kind: "bulk", bulkId }`. Absent when code canceled the run. |
+| `completedBy` | On each token wait in `steps`: who completed it through `POST /api/waitpoints/:id/complete`. A webhook holding the completion URL shows as a public token (`source: "grant"`, `scope: "waitpoint:<id>"`). |
+
+`by` is an actor: `{ id, name?, source, role?, scope?, login?, session? }`.
+`source` is what authenticated the request: `env-key`, `key`, `session` and
+`cli-session` (with `login`, how they began), `authorize`, `jwt`, `open`, or
+`grant` for a public token. An actor never holds a secret.
+
+The run page's **Activity** panel reads these, and adds what the log says
+about the run, such as "Replayed by bob@example.com (Access) as run_…".
+These fields are kept in a redacted view: a viewer below a task's
+`dataRole` still sees who started and canceled its runs.
+
+A run created before this release reads as what its other start facts say
+(a replay, a schedule, a parent, a batch), else `code`.
+
+## The audit log
+
+Each environment has one log, kept in its own Durable Object. An entry is
+written after the action succeeds, and the handler waits for the write
+before it answers. Recorded:
+
+- logins, logouts and ended sessions, from every way of signing in:
+  a pasted key, `runmill login` with a key or Cloudflare credentials, and
+  Cloudflare Access;
+- API keys created, changed and revoked;
+- Cloudflare sign-in closing, by hand or by the first admin key, or the
+  first admin that `authorize`, a `jwt` issuer or Access signs in;
+- cancels, replays, bulk actions, batch and bulk kicks;
+- schedule, queue and app changes, and test alerts, acks and snoozes;
+- public tokens lasting longer than an hour, or minted by a CLI session;
+- environment destroys, recorded before the walk starts;
+- triggers, batch triggers and waitpoint completions by a person.
+
+Triggers, batch triggers and waitpoint completions by a key, the env key or
+a public token are **not** on the log. Machines make them at thousands a
+second, and they are on each run already (`initiator`, `completedBy`). There
+is no setting to log them as well: it would put a write on every trigger.
+
+Failed sign-ins are not entries either; they go to the Worker's log, where
+Workers Logs or a tail can count them.
+
+Each entry has a `seq` (its order in the environment), `at`, the `actor`,
+the `action` (such as `run.cancel` or `key.create`), its `target` (such as
+`run:run_…`), small `detail` (a count, a method, a reason; never a payload),
+and `ray`, the request's `cf-ray`, to find it in Cloudflare's logs. The
+[HTTP API reference](/docs/reference/http-api#get-apiaudit) lists every
+action.
+
+### Who reads it
+
+An operator or an admin reads the whole log, in **Settings → Audit log** or
+with `GET /api/audit`, filtered by actor, action (`run.` for every run
+action), target and time. A viewer reads one run's entries, which is what the
+run page shows. A public token reads none.
+
+### Retention and space
+
+Entries are kept for 90 days by default. A daily alarm deletes older ones,
+oldest first; age is the only reason an entry is removed, and no route edits
+or deletes one.
+
+At 1,000,000 entries, far beyond what people do in 90 days, the log stops
+accepting entries rather than evict old ones. Each refused entry goes to the
+Worker's log in full, the `audit.full` alert fires once, and the actions
+themselves keep working: an audit log that blocked cancels during an incident
+would do more harm than one that records them in the Worker's log. To make
+room, raise `maxEntries` or lower `retention`. Route the alert to a channel:
+
+```ts
+alerts: {
+  channels: { ops: slack({ webhookUrl: { secret: "SLACK_ALERTS_URL" } }) },
+  rules: [
+    { on: "audit.full", channels: ["ops"] },
+    { on: "auth.key-created", channels: ["ops"] },
+  ],
+},
+```
+
+`auth.key-created` fires for every API key created, with its id, name, role
+and creator, never the key.
+
+When the log can't be reached, the entry goes to the Worker's log the same
+way and the response still succeeds: the action happened and can't be
+undone.
+
+### What it costs
+
+One entry is one request to the log's object and three rows written (the
+row and its two indexes), about $3 per million audited actions on the paid
+plan. Nothing is added to the path a run takes.
+
+### Environments and destroying them
+
+A destroy is recorded in the log of the environment that served the request,
+before the walk starts. Destroying another environment, which only
+production may do, wipes that environment's log and its sign-in hub. A
+deployment that destroys its own environment keeps both: the entry recording
+the destroy survives, and so do its keys and sessions. Its entries still age
+out with retention. To remove the log by hand, delete the Durable Object
+named `<environment>:audit:hub` in the Runmill namespace.
+
+## Configuration
+
+```ts
+createRunmill({
+  auth: {
+    audit: {
+      retention: "90d",       // how long an entry is kept
+      maxEntries: 1_000_000,  // the most the log holds
+      ip: false,              // record the caller's IP address
+    },
+  },
+});
+```
+
+`audit: false` writes no log at all; what a run records about who started,
+canceled and completed it stays either way. A handler's own `auth.audit`
+wins over `createRunmill`'s, field by field.
+
+`ip: true` records the caller's address (`CF-Connecting-IP`) on each entry.
+An IP address is personal data, so it is off by default, and only an admin
+reads it back.
+
+A refused Access sign-in can leave one session behind: a sign-in link an
+Access session minted signs in as the role its email has when it is used,
+and when the email has none any more the link is refused and the session the
+exchange made is ended at once. If ending it fails, the entry
+`session.orphaned` names the session. No cookie holds it and no recheck
+accepts it; it expires within a day, and an admin can end it sooner from
+**Settings → Sessions**.
