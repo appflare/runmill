@@ -189,6 +189,61 @@ export interface StepEntry {
   resumeAt?: number;
   tokenId?: string;
   createdAt: number;
+  /** Who completed a token wait through a request. Absent when code completed it. */
+  completedBy?: AuditActor;
+}
+
+/** Who did something, as the audit trail records it: never a secret. */
+export interface AuditActor {
+  id: string;
+  name?: string;
+  source: "internal" | "env-key" | "key" | "cli-session" | "session" | "authorize" | "jwt" | "access" | "open" | "grant";
+  role?: "viewer" | "operator" | "admin";
+  /** A public token's scope. */
+  scope?: string;
+  /** How a session or CLI session began. */
+  login?: string;
+  /** The session's public id. */
+  session?: string;
+}
+
+/** How a run started (`RunDetail.initiator`). */
+export type RunInitiator =
+  | { kind: "request"; by: AuditActor }
+  | { kind: "replay"; runId: string; by?: AuditActor }
+  | { kind: "bulk"; bulkId: string; runId?: string; by?: AuditActor }
+  | { kind: "batch"; batchId: string; by?: AuditActor }
+  | { kind: "schedule"; schedule: string }
+  | { kind: "parent"; runId: string; by?: AuditActor }
+  | { kind: "code" };
+
+/** Who canceled a run (`RunDetail.canceledBy`). */
+export type RunCanceler = { kind: "request"; by: AuditActor } | { kind: "bulk"; bulkId: string };
+
+/** One entry of the environment's audit log, from `GET /api/audit`. */
+export interface AuditEntry {
+  seq: number;
+  at: number;
+  actor: AuditActor;
+  action: string;
+  target: { kind: string; id: string };
+  detail?: Record<string, string | number | boolean>;
+  ray?: string;
+  ip?: string;
+  /** How many actions a folded entry stands for (a key's repeats within an hour); absent for one. */
+  count?: number;
+  /** The latest of them, for a folded entry. */
+  last?: number;
+}
+
+/** What `GET /api/audit` filters on. */
+export interface AuditQuery {
+  target?: string;
+  actor?: string;
+  action?: string;
+  since?: string;
+  before?: number;
+  limit?: number;
 }
 
 /** One task body attempt of a run. Step retries stay inside one attempt. */
@@ -281,6 +336,10 @@ export interface RunDetail {
   metadataKeys?: string[];
   /** For a redacted run: how many chunks each stream holds. */
   streamChunks?: Record<string, number>;
+  /** How the run started: who, through which request, schedule, parent, replay, batch or bulk action. */
+  initiator?: RunInitiator;
+  /** Who canceled the run, when the cancel named someone. */
+  canceledBy?: RunCanceler;
 }
 
 export interface LogLine {
@@ -934,6 +993,17 @@ export const api = {
   },
   keys: {
     list: async (): Promise<KeyRow[]> => (await call<{ keys: KeyRow[] }>("/api/keys")).keys,
+  },
+  audit: {
+    /** A page of the audit log, newest first; pass `next` back as `before` for the page after. */
+    list: (query: AuditQuery = {}) => {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(query)) {
+        if (value !== undefined && value !== "") params.set(key, String(value));
+      }
+      const qs = params.toString();
+      return call<{ entries: AuditEntry[]; next?: number }>(`/api/audit${qs === "" ? "" : `?${qs}`}`);
+    },
   },
   sessions: {
     list: async (): Promise<SessionRow[]> => (await call<{ sessions: SessionRow[] }>("/api/sessions")).sessions,

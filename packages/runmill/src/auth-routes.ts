@@ -15,6 +15,7 @@
  * Also here: closing the Cloudflare-login bootstrap
  * (`POST /api/auth/cloudflare/close`) and keys (`/api/keys`).
  */
+import { sessionActor, type AuditTrail } from "./audit";
 import {
   CLOUDFLARE_SESSION_GROUP,
   isRole,
@@ -123,6 +124,8 @@ export interface AuthRouteContext {
   /** Where the dashboard sends someone to sign in to, and out of, the host app. */
   loginUrl?: string;
   logoutUrl?: string;
+  /** The request's audit trail: logins, logouts, and session and key changes go to the log. */
+  audit: AuditTrail;
 }
 
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
@@ -290,6 +293,15 @@ export async function authLogin(ctx: AuthRouteContext): Promise<Response> {
   }
 }
 
+/** A stored principal, or an unnamed one when the row's JSON can't be read. */
+function parsePrincipal(json: string): StoredPrincipal {
+  try {
+    return JSON.parse(json) as StoredPrincipal;
+  } catch {
+    return { id: "unknown", role: "viewer", login: "access" };
+  }
+}
+
 /** The session the request's cookie names, which a login that sets a new cookie ends. */
 async function replacedSession(ctx: AuthRouteContext): Promise<string | undefined> {
   const value = ctx.cookieValues.length === 1 ? ctx.cookieValues[0]! : undefined;
@@ -316,7 +328,23 @@ async function exchangeLink(ctx: AuthRouteContext, link: unknown, wants: Set<Out
   );
   // An unknown, spent or expired link, or one minted with an env key the
   // Worker no longer has: no cookie is set, and the browser's current
-  // session, if any, is left alone.
+  // session, if any, is left alone. A link an Access session minted whose
+  // email has no role any more is refused too, after the exchange: by then
+  // the hub has spent the link and ended the browser's current session,
+  // which fails closed.
+  if (record !== undefined && "orphan" in record) {
+    // The refused session couldn't be ended: its row stays until it
+    // expires, though no cookie names it and no recheck accepts it. The log
+    // says which, so an admin can revoke it from Settings → Sessions.
+    await ctx.audit.now({
+      action: "session.orphaned",
+      target: { kind: "session", id: record.orphan.id },
+      detail: { reason: "access-role-gone", expiresAt: record.orphan.expiresAt },
+      // Whose link it was: the person the refused session would have signed in.
+      actor: sessionActor(parsePrincipal(record.orphan.principal), "browser", record.orphan.id),
+    });
+    return json({ error: "this sign-in link is unknown, used or expired; run runmill login again" }, 401);
+  }
   if (record === undefined) {
     return json({ error: "this sign-in link is unknown, used or expired; run runmill login again" }, 401);
   }
@@ -327,6 +355,12 @@ async function exchangeLink(ctx: AuthRouteContext, link: unknown, wants: Set<Out
   } catch {
     return json({ error: "unauthorized" }, 401);
   }
+  ctx.audit.note({
+    action: "session.login",
+    target: { kind: "session", id: record.id },
+    detail: { method: "link", ...(principal.login === undefined ? {} : { login: principal.login }) },
+    actor: sessionActor(principal, "browser", record.id),
+  });
   return json({
     principal: principalView({ ...principal, source: "session" }),
     session: { id: record.id, kind: "browser", expiresAt: record.expiresAt },
@@ -424,6 +458,16 @@ async function loginWithBearer(
   if (secrets.cli !== undefined) {
     response.cli = { token: secrets.cli, id: idOf("cli"), expiresAt: expiryOf("cli") };
   }
+  // One entry per login: the session it made (a browser's, else a CLI's),
+  // or for a link alone the CLI session that asked for it. Never a secret.
+  const made = secrets.cookie !== undefined ? "browser" : secrets.cli !== undefined ? "cli" : undefined;
+  const sessionId = made === undefined ? (fromCli?.id ?? idOf("link")) : idOf(made);
+  ctx.audit.note({
+    action: "session.login",
+    target: { kind: "session", id: sessionId },
+    detail: { method: fromCli !== undefined ? "cli-session" : basis.kind, outputs: [...wants].sort().join(",") },
+    actor: sessionActor(principal, made ?? "cli", sessionId),
+  });
   return json(response);
 }
 
@@ -571,6 +615,14 @@ async function loginWithCloudflare(ctx: AuthRouteContext, proof: unknown, wants:
     console.warn("[runmill] a spent sign-in entry could not be deleted from RUNMILL_LOGIN_KV", err);
   }
   const response: Record<string, unknown> = { principal: principalView({ ...principal, source: "cli-session" }) };
+  const cliIndex = rows.findIndex((row) => row.kind === "cli");
+  const sessionId = result.ids[cliIndex >= 0 ? cliIndex : 0]!;
+  ctx.audit.note({
+    action: "session.login",
+    target: { kind: "session", id: sessionId },
+    detail: { method: "cloudflare", outputs: [...wants].sort().join(",") },
+    actor: sessionActor(principal, "cli", sessionId),
+  });
   rows.forEach((row, i) => {
     if (row.kind === "link") {
       response.link = `${mount}/login#${secrets.link}`;
@@ -623,6 +675,11 @@ export async function authLogout(ctx: AuthRouteContext): Promise<Response> {
     throw err;
   }
   if (session.kind === "browser" && ctx.cookie !== undefined) ctx.setCookies.push(setCookieHeader(ctx.cookie, undefined));
+  ctx.audit.note({
+    action: "session.logout",
+    target: { kind: "session", id: session.id },
+    detail: { all: body.all === true, ended },
+  });
   // A session Access began ends the Access session too, when the browser
   // goes to the team's logout on the mount's host.
   return json({
@@ -680,6 +737,7 @@ export async function deleteSession(ctx: AuthRouteContext, principal: Principal,
     throw err;
   }
   if (ended === 0) return json({ error: `unknown session "${id}"` }, 404);
+  ctx.audit.note({ action: "session.revoke", target: { kind: "session", id } });
   const current = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
   if (current?.id === id && current.kind === "browser" && ctx.cookie !== undefined) {
     ctx.setCookies.push(setCookieHeader(ctx.cookie, undefined));
@@ -713,6 +771,13 @@ export async function closeCloudflareLogin(ctx: AuthRouteContext, principal: Pri
     throw err;
   }
   clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
+  if (result.closed) {
+    ctx.audit.note({
+      action: "auth.bootstrap-close",
+      target: { kind: "auth", id: "cloudflare-login" },
+      detail: { reason: "closed", ended: result.ended },
+    });
+  }
   return json({ closed: result.closed, cloudflareLogin: "closed", ended: result.ended });
 }
 
@@ -896,6 +961,24 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
   // Only an admin key closes the bootstrap, and with it this page's
   // Cloudflare session; a key below admin leaves both alone.
   if (created.closed) clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
+  // What the key may do, never the key: its secret is shown once, to its creator.
+  ctx.audit.note({
+    action: "key.create",
+    target: { kind: "key", id: created.key.id },
+    detail: {
+      name: created.key.name,
+      role: created.key.role,
+      ...(created.key.apps === undefined ? {} : { apps: created.key.apps === "*" ? "*" : created.key.apps.join(",") }),
+      ...(created.key.expiresAt === undefined ? {} : { expiresAt: created.key.expiresAt }),
+    },
+  });
+  if (created.closed) {
+    ctx.audit.note({
+      action: "auth.bootstrap-close",
+      target: { kind: "auth", id: "cloudflare-login" },
+      detail: { reason: "admin-key", key: created.key.id, ended: created.ended },
+    });
+  }
   return json(
     {
       ...keyView(created.key, now),
@@ -959,6 +1042,14 @@ export async function updateKey(ctx: AuthRouteContext, principal: Principal, id:
   }
   if (key === undefined) return json({ error: `unknown key "${id}"` }, 404);
   if ("refused" in key) return callerEnded(key.refused);
+  ctx.audit.note({
+    action: "key.update",
+    target: { kind: "key", id },
+    detail: {
+      ...(patch.name === undefined ? {} : { name: patch.name }),
+      ...(patch.expiresAt === undefined ? {} : { expiresAt: patch.expiresAt ?? "never" }),
+    },
+  });
   return json(keyView(key, now));
 }
 
@@ -980,5 +1071,6 @@ export async function revokeKey(ctx: AuthRouteContext, principal: Principal, id:
   if ("refused" in result) return callerEnded(result.refused);
   if (!result.revoked) return json({ error: `unknown key "${id}"` }, 404);
   clearEndedCookie(ctx, (s) => s.group === keySessionGroup(id));
+  ctx.audit.note({ action: "key.revoke", target: { kind: "key", id }, detail: { ended: result.ended } });
   return json({ revoked: true, ended: result.ended });
 }

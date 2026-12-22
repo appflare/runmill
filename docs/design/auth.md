@@ -1973,6 +1973,57 @@ ends early.
 
 There is no route that deletes an entry. Pruning by age is the only removal.
 
+### 8.5 As implemented in P5
+
+- **The cap is `audit.maxEntries`** (default 1,000,000), beside `retention`
+  and `ip`. An append that would cross it stores the entries that fit and
+  refuses the rest; `audit.full` goes out on the first refusal after the log
+  last had room.
+- **The row count costs two seeks.** The log keeps `at` from decreasing as
+  `seq` grows (an entry from an isolate whose clock is behind takes the time
+  of the entry before it), so the prune only ever removes the lowest seqs,
+  the range stays contiguous, and its two ends give the count without a
+  scan. An emptied log goes on from the last seq it handed out.
+- **A listing reads at most 5,000 rows**, so a filter that matches little
+  answers a short page with a `next` instead of reading the whole log.
+- **`initiator` on the queue item** is a nullable `initiator` column, set
+  only for an item a request started. A shard created before it gains the
+  column the first time it is handed such an item; an item without one is
+  written exactly as before. A nullable column is read the same by an older
+  and a newer engine, so it takes no format of its own (a format change
+  would also need run objects to climb, which they can't yet). Batch members
+  carry it in their existing `options`, and bulk replays name their action.
+- **`completedBy`** rides on the token object's delivery row, its kept
+  completions and its owed offers, and on the wait's memo write in the run.
+- **`ip`** is shown by `GET /api/audit` to admins only. Addresses recorded
+  while it was on stay until retention removes their entries.
+- **Machine-rate actions fold** (review rounds 1 and 2). A key's or the env
+  key's `token.mint` entries for one scope (`run:` and `waitpoint:` by kind,
+  `tag:<tag>`, `trigger:<task>`, `runner:<app>`; never a run id), and its
+  `run.replay` entries for one run, within one clock hour fold into one entry
+  with a `count` and a `last` time: one row rewritten, nothing added to the
+  count. A folding row is stored with its fold key (the action, the actor's
+  source and id, and the IP address when recorded), and only a row with the
+  same key takes a fold: a session that began with a key carries the key's
+  id, and must never take a key's actions. A folded entry keeps the longest
+  `expiresInMs` and the first `ray`, and `since` matches it by `last`. An
+  append that only folded doesn't clear `audit.full`.
+  A backend minting an hour-long token per user session would otherwise
+  fill the cap in about three months. A person's actions never fold. A
+  trigger token's follow token records no mint, since it adds nothing the
+  grant can't do and ends with it, so a public trigger path makes no call
+  to the log.
+- **A public token's holder sees a run's actors by `source` only**, on the
+  read and on the live tail (a third socket view, `grant`, which an engine
+  that doesn't know it reads as redacted).
+- **Every write route declares its actions** in the route table, or why it
+  records none, and a test walks the table.
+- **A refused Access link exchange** whose session can't be ended records
+  `session.orphaned` with the session's public id; the row expires on its
+  own and no recheck accepts it. `jwt` makes no session, so it has no login
+  to record; the bootstrap closure an `authorize`, `jwt` or Access admin
+  makes is recorded as `auth.bootstrap-close`.
+
 ## 9. Deploy integrations
 
 ### 9.1 `runmill/alchemy`: the default

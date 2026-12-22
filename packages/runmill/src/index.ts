@@ -198,4 +198,10 @@ export {
   type DestroyPhase,
   type DestroyProgress,
   type DestroyStatus,
+  type AuditActor,
+  type AuditEntry,
+  type AuditPage,
+  type RunCanceler,
+  type RunInitiator,
 } from "@runmill/engine";
+export type { AuditOptions } from "./audit";

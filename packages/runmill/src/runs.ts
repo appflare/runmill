@@ -128,7 +128,7 @@ interface RunStateStub {
   getState(): Promise<RunSnapshot>;
   /** Named `getTrace` because Workers reserves `trace` on an entrypoint. */
   getTrace(opts?: { logs?: number }): Promise<RunTrace>;
-  cancel(): Promise<RunCancelResult>;
+  cancel(args?: { by?: string }): Promise<RunCancelResult>;
   replaySource(): Promise<ReplaySource>;
 }
 
@@ -147,8 +147,16 @@ interface QueueEnqueueStub {
     replayOf?: RunId;
     scheduleTick?: ScheduleTick;
     chain?: number;
+    initiator?: string;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
+
+/**
+ * Who a cancel or a replay acts for, as the handler passes it: the text the
+ * run records as `canceledBy`, or as its `initiator`. Internal: the package
+ * does not export it, so only a request's actor fills it.
+ */
+export const actingAs = Symbol("runmill.actingAs");
 
 export interface ReplayOptions {
   /** Worker bindings to use when called outside `withRunmill`. */
@@ -324,11 +332,12 @@ export const runs = {
    * run first, as this used to, answered a moment earlier than the cancel
    * landed and cost a round trip to learn something the cancel already knew.
    */
-  async cancel(runId: RunId, opts: { env?: unknown } = {}): Promise<Omit<RunCancelResult, "by">> {
+  async cancel(runId: RunId, opts: { env?: unknown; [actingAs]?: string } = {}): Promise<Omit<RunCancelResult, "by">> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
+    const by = opts[actingAs];
     const result = await retryDOCall(() => {
       const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
-      return stub.cancel();
+      return stub.cancel(by === undefined ? undefined : { by });
     });
     if (result.pending) {
       // A queued run never told its object which queue holds it, so every
@@ -368,7 +377,7 @@ export const runs = {
    * validated against the task's schema and spills on its own if it is
    * oversized.
    */
-  async replay(runId: RunId, opts: ReplayOptions = {}): Promise<{ runId: RunId } | undefined> {
+  async replay(runId: RunId, opts: ReplayOptions & { [actingAs]?: string } = {}): Promise<{ runId: RunId } | undefined> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
     let source: ReplaySource;
     try {
@@ -422,6 +431,7 @@ export const runs = {
           // A replay of a scheduled run reports the tick the source ran for.
           scheduleTick: source.scheduleTick,
           chain,
+          ...(opts[actingAs] === undefined ? {} : { initiator: opts[actingAs] }),
         });
       });
     } catch (err) {

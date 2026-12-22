@@ -3,6 +3,7 @@
   "pages": [
     "dashboard",
     "roles",
+    "audit",
     "authorize",
     "cloudflare-access",
     "jwt",

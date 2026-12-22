@@ -1,4 +1,5 @@
 import { defineRunmill, type RunmillClass } from "@runmill/engine/do";
+import { checkAuditOptions as resolveAuditOptions } from "./audit";
 import {
   EngineError,
   isRole,
@@ -225,6 +226,8 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
   // A jwt configuration that breaks a rule is refused here, when the Worker
   // loads, with a message that names the rule.
   compileJwt(config.auth?.jwt);
+  // A bad audit setting is refused now, with a message that names it.
+  if (config.auth?.audit !== undefined && config.auth.audit !== false) resolveAuditOptions(config.auth.audit);
   configureSdk({
     binding,
     className,

@@ -69,6 +69,11 @@ import {
   type RunId,
   type RunSnapshot,
   type RunStatus,
+  actorsForGrant,
+  cancelByActor,
+  storedInitiatorText,
+  AUDIT_LIST_MAX,
+  type AuditQuery,
 } from "@runmill/engine";
 import {
   ENGINE_FORMAT_VERSION,
@@ -179,6 +184,15 @@ import {
   TaskDisabledError,
 } from "./task";
 import { queueNameOf } from "./queue";
+import { actingAs } from "./runs";
+import {
+  AuditTrail,
+  auditLog,
+  isPerson,
+  requestActor,
+  resolveAudit,
+  type ResolvedAudit,
+} from "./audit";
 
 export interface HandlerOptions {
   /**
@@ -215,6 +229,9 @@ export interface RunmillRequestContext {
   waitUntil?(promise: Promise<unknown>): void;
   authorize?: Authorize<any>;
 }
+
+/** A public token lasting longer than this is recorded in the audit log, whoever mints it (design §8.1). */
+const TOKEN_AUDIT_MS = 3_600_000;
 
 /** Below admin, a public token lasts at most this long, from either route. */
 export const PUBLIC_TOKEN_MAX_BELOW_ADMIN_MS = 24 * 3_600_000;
@@ -566,11 +583,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
   // Read on the first request, after `createRunmill` has registered its own.
   let authOptions: ReturnType<typeof resolveAuthOptions> | undefined;
 
+  // Read on the first request, as the sign-in settings are.
+  let auditConfig: ResolvedAudit | undefined;
+
   const route = async (
     req: Request,
     env: unknown,
     setCookies: string[],
-    reqCtx: RunmillRequestContext | undefined
+    reqCtx: RunmillRequestContext | undefined,
+    audit: AuditTrail
   ): Promise<Response | undefined> => {
     const url = new URL(req.url);
     if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
@@ -742,6 +763,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         : undefined;
     // A cookie that named no session is cleared, whatever the route answers.
     if (auth?.clearCookie && cookie !== undefined) setCookies.push(setCookieHeader(cookie, undefined));
+    // What this request records goes to the environment's audit log once the
+    // route has answered with success (see `answer`), as whoever it
+    // authenticated as.
+    auditConfig ??= resolveAudit(opts.auth?.audit);
+    audit.bind({ ns, env: envInfo.name, req, actor: requestActor(auth), config: auditConfig });
     if (matched !== undefined) {
       const refusal = authorizeRoute(matched.route.need, auth ?? {}, matched.m, url);
       if (refusal) return refusal;
@@ -771,7 +797,17 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       loginKv !== undefined
     ) {
       try {
-        if ((await sessions.bootstrap()) === "open") await sessions.closeBootstrap(actor(principal), principal.source);
+        if ((await sessions.bootstrap()) === "open") {
+          const closed = await sessions.closeBootstrap(actor(principal), principal.source);
+          // Closed whatever the route answers next, so recorded now.
+          if (closed.closed) {
+            await audit.now({
+              action: "auth.bootstrap-close",
+              target: { kind: "auth", id: "cloudflare-login" },
+              detail: { reason: principal.source, ended: closed.ended },
+            });
+          }
+        }
       } catch (err) {
         if (err instanceof SessionStoreUnavailable) return sessionsUnavailable();
         throw err;
@@ -786,7 +822,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     const noticed = notices && identity.app !== undefined && holdsApp(principal, identity.app);
     if (noticed) {
       try {
-        await noticeApp(vars, identity);
+        const registered = await noticeApp(vars, identity);
+        // The manifest changed whatever the route answers next.
+        if (registered?.changed) {
+          await audit.now({
+            action: "app.register",
+            target: { kind: "app", id: identity.app! },
+            detail: { via: "headers" },
+          });
+        }
       } catch (err) {
         console.warn("[runmill] app registration on request failed", err);
       }
@@ -818,6 +862,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       authorize: authorizeFn !== undefined,
       jwt: jwtOn,
       access,
+      audit,
       ...(authOptions!.loginUrl === undefined ? {} : { loginUrl: authOptions!.loginUrl }),
       ...(authOptions!.logoutUrl === undefined ? {} : { logoutUrl: authOptions!.logoutUrl }),
     });
@@ -834,6 +879,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         cookieValues: cookieHeld,
         setCookies,
         closesBootstrap: envInfo.isProduction && loginKv !== undefined,
+        audit,
       };
       return routeId === "GET {mount}/auth/access" ? accessLogin(accessContext) : accessCli(accessContext);
     }
@@ -951,6 +997,30 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return undefined;
     };
 
+    /**
+     * The entry for a public token mint. A person's names the scope whole.
+     * A machine's (a key, the env key) names only its kind, and the task,
+     * app or tag it is for, and folds into the same actor's entry from this
+     * hour: a backend that mints a token per user session writes one entry
+     * an hour per scope, not one per token, and never the run or waitpoint id
+     * the scope names.
+     */
+    const mintNote = (scope: PublicScope, text: string, detail: Record<string, string | number>) => {
+      if (isPerson(audit.actor)) return { action: "token.mint", target: { kind: "token", id: text }, detail };
+      const kind = text.slice(0, text.indexOf(":"));
+      // A tag token reads many runs, so which tag matters, and a tag names
+      // no single run; a run's or a waitpoint's id is per action, and goes.
+      const id =
+        "trigger" in scope
+          ? `trigger:${scope.trigger}`
+          : "runner" in scope
+            ? `runner:${scope.runner}`
+            : "tag" in scope
+              ? `tag:${scope.tag}`
+              : `${kind}:`;
+      return { action: "token.mint", target: { kind: "token", id }, detail: { ...detail, scope: kind }, fold: true as const };
+    };
+
     // An alert group as this request may see it: whole, or without the
     // error message of its last event, judged by that event's task (an event
     // with no task is redacted below admin).
@@ -1008,6 +1078,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         );
       }
       const token = await mintPublicToken(scope, { secret, env: envInfo.name, expiresIn });
+      // A token a CLI session mints, or one lasting over an hour, whoever
+      // mints it (design §8.1). Never the token itself.
+      const lifetimeMs = parseDuration(expiresIn ?? "15m");
+      if (principal?.source === "cli-session" || lifetimeMs > TOKEN_AUDIT_MS) {
+        audit.note(mintNote(scope, body.scope as string, { expiresInMs: lifetimeMs, route: "tokens" }));
+      }
       return json({ token });
     }
 
@@ -1136,6 +1212,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         // POST /api/tokens). An admin's is minted as the run starts.
         const signs = jwtSecret !== undefined || openMode;
         const ambient = isAmbientPrincipal(principal);
+        // Who started it, which the run keeps as its `initiator` on writes it
+        // makes anyway (design §8.2).
+        const initiator = audit.actor === undefined ? undefined : storedInitiatorText({ by: audit.actor });
         const run = await task[routeStart](
           payload,
           {
@@ -1151,7 +1230,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             rootRunId,
           },
           child,
-          { mint: isAdmin && !ambient && signs }
+          { mint: isAdmin && !ambient && signs, ...(initiator === undefined ? {} : { initiator }) }
         );
         let followToken: string | undefined;
         if (isAdmin) {
@@ -1172,6 +1251,24 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
               { run: run.runId },
               { secret: jwtSecret, env: envInfo.name, expiresIn: body.publicTokenExpiresIn }
             );
+          }
+        }
+        // People's triggers go to the log too; a machine's, which can come
+        // thousands a second, are on the run only.
+        if (isPerson(audit.actor)) {
+          audit.note({
+            action: "run.trigger",
+            target: { kind: "run", id: run.runId },
+            detail: { task: task.id, ...(run.deduplicated ? { deduplicated: true } : {}) },
+          });
+        }
+        // A trigger token's follow token adds no authority and ends with
+        // the grant, so a grant's trigger records no mint: a public trigger
+        // path makes no call to the log.
+        if (followToken !== undefined && principal !== undefined) {
+          const lifetimeMs = parseDuration(body.publicTokenExpiresIn ?? "15m");
+          if (principal.source === "cli-session" || lifetimeMs > TOKEN_AUDIT_MS) {
+            audit.note(mintNote({ run: run.runId }, `run:${run.runId}`, { expiresInMs: lifetimeMs, route: "trigger" }));
           }
         }
         return json({ runId: run.runId, deduplicated: run.deduplicated, token: followToken });
@@ -1247,10 +1344,23 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         );
       }
       try {
+        // Each member's run keeps who started the batch, on its member row.
+        const initiator = audit.actor === undefined ? undefined : storedInitiatorText({ by: audit.actor });
         const started = await startBatch(
-          parsed.map((payload) => ({ taskId, payload: superjson.stringify(payload) })),
+          parsed.map((payload) => ({
+            taskId,
+            payload: superjson.stringify(payload),
+            ...(initiator === undefined ? {} : { options: { initiator } }),
+          })),
           { env: vars }
         );
+        if (isPerson(audit.actor)) {
+          audit.note({
+            action: "batch.trigger",
+            target: { kind: "batch", id: started.batchId },
+            detail: { task: taskId, total: started.total },
+          });
+        }
         return json(started);
       } catch (err) {
         if (err instanceof TaskDisabledError) return json({ error: err.message }, 403);
@@ -1373,14 +1483,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         // it: whole for an admin or the run's token, which need no call, and
         // otherwise as the run's effective `dataRole` allows, read with a
         // light call. A run with no object yet refuses the upgrade anyway.
-        let full = isAdmin || principal === undefined;
-        if (!full) {
+        // A token's socket gets the run whole but its actors by source only
+        // (see `actorsForGrant`).
+        let view = isAdmin ? "full" : principal === undefined ? "grant" : "redacted";
+        if (view === "redacted") {
           const header = await stub.runHeader();
-          full = header !== undefined && (await seesRunData(runId, header.taskId, header.dataRole, header));
+          if (header !== undefined && (await seesRunData(runId, header.taskId, header.dataRole, header))) view = "full";
         }
-        return stub.fetch(
-          forwardedUpgrade(req, {}, { ...socketDeadline(), [HEADERS.view]: full ? "full" : "redacted" })
-        );
+        return stub.fetch(forwardedUpgrade(req, {}, { ...socketDeadline(), [HEADERS.view]: view }));
       }
       try {
         // peekState, not getState: a run polled before it starts (delayed or
@@ -1397,7 +1507,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ run: { ...redacted, redacted: [...redacted.redacted, "logs"] }, logCount: lines.length });
         }
         const logs = wantsLogs ? await stub.logs() : undefined;
-        return json({ run, logs });
+        // A token's holder reads the run whole, but not who is behind it.
+        return json({ run: principal === undefined ? actorsForGrant(run) : run, logs });
       } catch (err) {
         // A run object that refuses its own storage is not a missing run. It is
         // there, an older deployment just cannot read it, and reporting 404
@@ -1428,7 +1539,10 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (routeId === "POST /api/runs/:id/cancel") {
       const runId = decodeURIComponent(m[1]!);
       if (!isRunId(runId)) return json({ canceled: false });
-      const { canceled } = await runs.cancel(runId, { env: vars });
+      // The run records who canceled it on the status write the cancel makes.
+      const by = audit.actor === undefined ? undefined : cancelByActor(audit.actor);
+      const { canceled } = await runs.cancel(runId, { env: vars, ...(by === undefined ? {} : { [actingAs]: by }) });
+      if (canceled) audit.note({ action: "run.cancel", target: { kind: "run", id: runId } });
       return json({ canceled });
     }
 
@@ -1453,8 +1567,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             ? { payload: body.payload }
             : {};
       try {
-        const replayed = await runs.replay(runId, { env: vars, ...override });
+        const initiator = audit.actor === undefined ? undefined : storedInitiatorText({ by: audit.actor });
+        const replayed = await runs.replay(runId, {
+          env: vars,
+          ...override,
+          ...(initiator === undefined ? {} : { [actingAs]: initiator }),
+        });
         if (!replayed) return json({ error: "run not found" }, 404);
+        audit.note({
+          action: "run.replay",
+          target: { kind: "run", id: runId },
+          detail: { runId: replayed.runId, payload: "payload" in override ? "replaced" : "stored" },
+          // A key replaying the same run again within the hour folds into one entry.
+          ...(isPerson(audit.actor) ? {} : { fold: true as const }),
+        });
         return json({ runId: replayed.runId });
       } catch (err) {
         if (err instanceof PayloadValidationError) {
@@ -1516,12 +1642,18 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
+      // Each wait it settles records who completed it, on the writes the
+      // completion makes anyway.
+      const completedBy = audit.actor === undefined ? undefined : JSON.stringify(audit.actor);
       const completed = await retryDOCall(() => {
         const dir = ns.get(ns.idFromName(tokenDOName(envInfo.name, key))) as unknown as {
-          completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+          completeTokenById(args: { env: string; key: string; resultJson: string; completedBy?: string }): Promise<boolean>;
         };
-        return dir.completeTokenById({ env: envInfo.name, key, resultJson });
+        return dir.completeTokenById({ env: envInfo.name, key, resultJson, ...(completedBy === undefined ? {} : { completedBy }) });
       });
+      if (completed && isPerson(audit.actor)) {
+        audit.note({ action: "waitpoint.complete", target: { kind: "waitpoint", id: key } });
+      }
       return json({ completed }, completed ? 200 : 404);
     }
 
@@ -1583,6 +1715,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const progress = await batches.kick(batchId, { env: vars });
       if (!progress) return json({ error: `unknown batch "${batchId}"` }, 404);
+      audit.note({ action: "batch.kick", target: { kind: "batch", id: batchId } });
       return json({ progress: shaped(progress, redactBatchProgress) });
     }
 
@@ -1670,6 +1803,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           }
         }
         const started = await startBulk(kind, body.runIds as RunId[], { env: vars, name });
+        audit.note({
+          action: "bulk.create",
+          target: { kind: "bulk", id: started.bulkId },
+          detail: { kind, select: "runIds", runs: body.runIds.length },
+        });
         return json(started);
       }
       // Nothing bounds how many runs a filter resolves to, so an action over
@@ -1678,6 +1816,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const parsed = readBulkFilter(body.filter);
       if ("error" in parsed) return json({ error: parsed.error }, 400);
       const started = await startBulk(kind, { filter: parsed.filter }, { env: vars, name });
+      audit.note({ action: "bulk.create", target: { kind: "bulk", id: started.bulkId }, detail: { kind, select: "filter" } });
       return json(started);
     }
 
@@ -1712,6 +1851,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
             ? await bulk.abort(bulkId, { env: vars })
             : await bulk.kick(bulkId, { env: vars });
       if (!record) return json({ error: `unknown bulk action "${bulkId}"` }, 404);
+      audit.note({ action: `bulk.${m[2]}`, target: { kind: "bulk", id: bulkId } });
       return json({ bulk: isAdmin ? record : redactBulkRecord(record) });
     }
 
@@ -1753,6 +1893,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         env: envInfo.name,
         channel: body.channel,
       });
+      audit.note({ action: "alert.test", target: { kind: "alert-channel", id: body.channel } });
       return json(result, result.ok ? 200 : 502);
     }
 
@@ -1780,6 +1921,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (m[2] === "ack") {
         const acked = await hub.ackAlert({ env: envInfo.name, key });
         if (!acked.ok) return json({ error: `unknown alert group "${key}"` }, 404);
+        audit.note({ action: "alert.ack", target: { kind: "alert-group", id: key } });
         return json({ group: acked.group === undefined ? undefined : await alertGroupView(acked.group) });
       }
       let body: { until?: unknown; for?: unknown };
@@ -1806,6 +1948,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
       const snoozed = await hub.snoozeAlert({ env: envInfo.name, key, until });
       if (!snoozed.ok) return json({ error: `unknown alert group "${key}"` }, 404);
+      audit.note({ action: "alert.snooze", target: { kind: "alert-group", id: key }, detail: { until } });
       return json({ group: snoozed.group === undefined ? undefined : await alertGroupView(snoozed.group) });
     }
 
@@ -1863,6 +2006,13 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!holdsApp(principal, manifest.app)) return forbiddenApp(principal!.role, manifest.app);
       try {
         const result = await registerApp(vars, manifest, body.bypassSecret);
+        if (result.changed) {
+          audit.note({
+            action: "app.register",
+            target: { kind: "app", id: manifest.app },
+            detail: { via: "api", tasks: manifest.tasks.length },
+          });
+        }
         return json({ registered: true, changed: result.changed, app: manifest.app, tasks: manifest.tasks.length });
       } catch (err) {
         if (err instanceof AppRegistrationError) return json({ error: err.message }, 400);
@@ -1874,6 +2024,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
     if (routeId === "DELETE /api/apps/:name") {
       const removed = await removeApp(vars, decodeURIComponent(m[1]!));
+      if (removed) audit.note({ action: "app.remove", target: { kind: "app", id: decodeURIComponent(m[1]!) } });
       return json({ removed }, removed ? 200 : 404);
     }
 
@@ -2134,6 +2285,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           ? await queues.pause(name, { env: vars })
           : await queues.resume(name, { env: vars });
       if (!info) return json({ error: `unknown queue "${name}"` }, 404);
+      audit.note({ action: `queue.${m[2]}`, target: { kind: "queue", id: name } });
       return json({ queue: shaped(info, redactQueueInfo) });
     }
 
@@ -2189,6 +2341,18 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           400
         );
       }
+      // Recorded in this deployment's own log before the walk starts. A
+      // deployment destroying its own environment keeps its log (and its
+      // sign-in hub), so this entry, and every one before it, survives.
+      await audit.now({
+        action: "environment.destroy",
+        target: { kind: "environment", id: name },
+        detail: {
+          ...(typeof body.since === "string" ? { since: body.since } : {}),
+          ...(body.full === true ? { full: true } : {}),
+          ...(name === envInfo.name ? { own: true } : {}),
+        },
+      });
       // The walk runs on its own object and its own alarm, so this returns
       // the handle rather than the result. 202 says exactly that: accepted,
       // not finished. `GET` on the same path is where the result appears.
@@ -2312,6 +2476,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const schedule =
         m[3] === "pause" ? await schedules.pause(taskId, ref) : await schedules.resume(taskId, ref);
       if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      audit.note({ action: `schedule.${m[3]}`, target: { kind: "schedule", id: `${taskId}/${id}` } });
       return json({ schedule: dynamicScheduleDetail(schedule, !(await seesTaskData(taskId))) });
     }
     if (routeId === "GET /api/schedules/:task/:id") {
@@ -2326,6 +2491,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const id = decodeURIComponent(m[2]!);
       const deleted = await schedules.delete(taskId, { id, env: vars });
       if (!deleted) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      audit.note({ action: "schedule.delete", target: { kind: "schedule", id: `${taskId}/${id}` } });
       return json({ deleted });
     }
     // PUT replaces a dynamic schedule (creating it if need be); PATCH changes
@@ -2394,6 +2560,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
               ...(hasPayload ? { payload } : {}),
             })
           : await schedules.create(task, { id, payload, ...fields });
+        audit.note({
+          action: "schedule.update",
+          target: { kind: "schedule", id: `${taskId}/${id}` },
+          detail: { method: req.method },
+        });
         return json({ schedule: dynamicScheduleDetail(schedule) });
       } catch (err) {
         if (err instanceof ScheduleNotFoundError) {
@@ -2434,7 +2605,54 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // schedule's own id and stored payload, which must not replace the key
       // the caller named or leak out here.
       const { taskId, active, cron, everyMs, timezone, nextTick } = state;
+      audit.note({ action: "schedule.kick", target: { kind: "schedule", id } });
       return json({ schedule: { id, taskId, active, cron, everyMs, timezone, nextTick } });
+    }
+
+    // GET /api/audit?target=&actor=&action=&since=&until=&before=&limit=
+    // pages the environment's audit log, newest first, by `seq`: pass a
+    // page's `next` back as `before`. An operator reads all of it; a viewer
+    // the entries of one run (`target=run:<id>`), which is what the run page
+    // shows. Nothing deletes an entry: retention is the only removal.
+    if (routeId === "GET /api/audit") {
+      const who = principal!;
+      const target = url.searchParams.get("target") ?? undefined;
+      const oneRun = target !== undefined && target.startsWith("run:") && isRunId(target.slice(4));
+      if (!roleMeets(who.role, "operator")) {
+        if (!oneRun) return forbidden(who.role, "operator");
+        // A viewer reads the entries of a run they can open: one that
+        // exists. Below its `dataRole` they still see who started and
+        // canceled it, as the run's own redacted view says (who acted is
+        // the audit trail's, not run data), and an entry carries no more.
+        if ((await runHeaderOf(target!.slice(4) as RunId)) === undefined) return json({ error: "run not found" }, 404);
+      }
+      const query: AuditQuery = {};
+      if (target !== undefined) query.target = target;
+      const actorParam = url.searchParams.get("actor");
+      if (actorParam !== null && actorParam !== "") query.actor = actorParam;
+      const actionParam = url.searchParams.get("action");
+      if (actionParam !== null && actionParam !== "") query.action = actionParam;
+      for (const param of ["since", "until"] as const) {
+        const read = readSince(url, param);
+        if ("error" in read) return json({ error: read.error }, 400);
+        if (read.value !== undefined) query[param] = parseSince(read.value);
+      }
+      for (const param of ["before", "limit"] as const) {
+        const raw = url.searchParams.get(param);
+        if (raw === null) continue;
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1 || (param === "limit" && n > AUDIT_LIST_MAX)) {
+          return json(
+            { error: param === "limit" ? `limit must be a whole number from 1 to ${AUDIT_LIST_MAX}` : "before must be a page's next" },
+            400
+          );
+        }
+        query[param] = n;
+      }
+      const page = await auditLog(ns, envInfo.name).auditList({ env: envInfo.name, query });
+      // An IP address, recorded only with `audit.ip`, is personal data: an admin's to read.
+      const entries = isAdmin ? page.entries : page.entries.map(({ ip: _ip, ...entry }) => entry);
+      return json(page.next === undefined ? { entries } : { entries, next: page.next });
     }
 
     // Everything else under the mount is the dashboard SPA (GET only), the
@@ -2472,8 +2690,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     setCookies: string[],
     reqCtx: RunmillRequestContext | undefined
   ): Promise<Response | undefined> => {
+    const audit = new AuditTrail();
     try {
-      return await route(req, env, setCookies, reqCtx);
+      const res = await route(req, env, setCookies, reqCtx, audit);
+      // The action happened: what it noted is written now, and awaited, so
+      // an isolate that ends early loses no entry (never `waitUntil`). A
+      // write that fails goes to the Worker's log and the answer stands.
+      await audit.flush(res !== undefined && res.status < 400);
+      return res;
     } catch (err) {
       if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
       // A runs listing or metrics read over a window wider than one read of

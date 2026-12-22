@@ -2,6 +2,7 @@ import type { RunId } from "./id";
 import type { DurationInput } from "./duration";
 import { EngineError } from "./errors";
 import type { ReplayDriftKind } from "./replay/types";
+import type { Role } from "./redact";
 
 /**
  * The engine emits alert events, groups or throttles them, and records each
@@ -14,7 +15,9 @@ export type AlertEventType =
   | "queue.depth"
   | "run.drifted"
   | "task.missing"
-  | "engine.fault";
+  | "engine.fault"
+  | "auth.key-created"
+  | "audit.full";
 
 export type AlertEvent =
   | {
@@ -97,6 +100,34 @@ export type AlertEvent =
       queue: string;
       /** What was found and what it was corrected to. */
       detail: string;
+      at: number;
+    }
+  | {
+      /**
+       * Someone created an API key (`POST /api/keys`, `runmill keys
+       * create`). Off unless a rule names it, so a team can route new keys
+       * to a channel it watches.
+       */
+      type: "auth.key-created";
+      /** The key's public id (`k_…`). Never the key itself. */
+      keyId: string;
+      name: string;
+      role: Role;
+      /** Who created it: a name, else a principal id. */
+      createdBy?: string;
+      at: number;
+    }
+  | {
+      /**
+       * The audit log holds its cap (`audit.maxEntries`) and refuses new
+       * entries, which go to the Worker's log instead. Nothing is evicted.
+       * Raised once each time the log fills.
+       */
+      type: "audit.full";
+      /** Entries the log holds. */
+      entries: number;
+      /** The cap it reached. */
+      cap: number;
       at: number;
     }
   | { type: "test"; at: number };
@@ -203,6 +234,12 @@ export function alertGroupKey(event: AlertEvent): string {
       return `task.missing:${event.taskId}`;
     case "engine.fault":
       return `engine.fault:${event.kind}:${event.queue}`;
+    // Each key is its own occurrence: a throttle that folded two keys into
+    // one digest would hide the second.
+    case "auth.key-created":
+      return `auth.key-created:${event.keyId}`;
+    case "audit.full":
+      return "audit.full";
     case "test":
       return "test";
   }

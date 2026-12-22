@@ -302,10 +302,61 @@ setup that registered before (breaking). What changes:
   says sign-in stays open until the first admin key is created, because the
   deploy can't tell whether one has been (#76).
 
+### Audit trail
+
+- **Runs record who started, canceled and completed them** (#53). A run
+  snapshot carries `initiator`: a request's actor (a person, a key, the env
+  key or a public token's grant), a replay, a bulk action, a batch, a
+  schedule, a parent run, or `{ kind: "code" }` for a trigger from the
+  Worker's own code. A canceled run carries `canceledBy`, and a token wait
+  `completedBy`. Each rides on a write the run, its queue item or its token
+  object makes anyway: no row is added. They are kept in a redacted view.
+  A run created before this reads as its other start facts say, else `code`.
+- **An audit log per environment** (#53): logins, logouts and ended sessions
+  (keys, `runmill login`, Cloudflare and Access), keys created, changed and
+  revoked, Cloudflare sign-in closing (by hand, by the first admin key, or by
+  the first admin `authorize`, `jwt` or Access signs in), cancels, replays,
+  bulk actions, kicks, schedule, queue and app changes, alert controls,
+  public tokens over an hour or from a CLI session, and environment destroys.
+  Triggers, batch triggers and waitpoint completions are logged for people
+  only; a machine's are on the run. Entries are kept 90 days and never
+  evicted for space: at 1,000,000 the log refuses new entries, which go to
+  the Worker's log instead, and the actions keep working. No entry holds a
+  key, a token or a cookie.
+- **`GET /api/audit`**: the log, newest first, filtered by `target`, `actor`,
+  `action` (or a family, `run.`), `since` and `until`, paged by `before`. An
+  operator's; a viewer's for one run that exists (`target=run:<id>`).
+- **A key's machine-rate actions fold**: its `token.mint` entries for one
+  scope (a run's or a waitpoint's by kind, a tag, task or app by name), and
+  its `run.replay` entries for one run, within an hour are one entry with a
+  `count` and a `last` time. A session's never fold, even one that began
+  with a key, and a trigger token's follow token records no mint.
+- **A run read with its public token names its actors by `source` only**
+  (`initiator`, `canceledBy`, `completedBy`), on `GET /api/runs/:id` and the
+  live tail; a principal sees them whole.
+- **`auth.audit`** on `createRunmill` and the handler: `retention` (`"90d"`),
+  `maxEntries` (1,000,000), `ip` (`false`; an IP address is personal data),
+  or `false` for no log.
+- **Two alert events**, off unless a rule names them: `auth.key-created`
+  for each new API key (never the key), and `audit.full` when the log
+  reaches its cap.
+- **An environment's destroy is recorded before its walk starts**, in the
+  log of the deployment that served it. Destroying another environment
+  wipes that environment's log and sign-in hub; a deployment destroying its
+  own keeps both, so the entry survives.
+- **A refused Access link exchange whose session can't be ended is
+  recorded** as `session.orphaned`, naming the session, which no cookie holds
+  and no recheck accepts (#86). It expires within a day; an admin can end it
+  from **Settings → Sessions**.
+
 ### Dashboard
 
 - **Runmill has a logo.** The dashboard shows it in place of the plain square,
   and its browser tab has an icon.
+- **A run's Activity**: who triggered, replayed, canceled it and completed
+  its waitpoints, on the run page, for every role.
+- **Settings → Audit log**, for operators and admins: who did what, filtered
+  by actor, action, target and time.
 
 ## 0.1.0-alpha.4
 

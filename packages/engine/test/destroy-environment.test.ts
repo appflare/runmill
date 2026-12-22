@@ -15,6 +15,7 @@ import { env } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  auditDOName,
   authDOName,
   bulkDirDOName,
   bulkDOName,
@@ -132,6 +133,21 @@ interface AuthStub {
   authLookup(args: { env: string; now: number; hash: string }): Promise<unknown>;
 }
 
+interface AuditStub {
+  auditAppend(args: { env: string; entries: unknown[]; retentionMs: number; maxEntries: number }): Promise<unknown>;
+  auditList(args: { env: string; query: object }): Promise<{ entries: Array<{ action: string }> }>;
+}
+
+/** Append one entry to the environment's audit log. */
+async function audit(action: string): Promise<void> {
+  await stub<AuditStub>(auditDOName(testEnv)).auditAppend({
+    env: testEnv,
+    entries: [{ at: Date.now(), actor: { id: "env-key", source: "env-key" }, action, target: { kind: "environment", id: testEnv } }],
+    retentionMs: 90 * 86_400_000,
+    maxEntries: 1_000_000,
+  });
+}
+
 /** Give the environment's sign-in hub one session, stored under `hash`. */
 async function signIn(hash: string): Promise<void> {
   await stub<AuthStub>(authDOName(testEnv)).authCreate({
@@ -237,22 +253,32 @@ describe("an environment destroy", () => {
     expect(final.destroyed.runs).toBe(0);
   });
 
-  it("wipes the sign-in hub, and keeps it when the deployment destroys its own environment", { timeout: 90_000 }, async () => {
+  it("wipes the sign-in hub and the audit log, and keeps both when the deployment destroys its own environment", { timeout: 90_000 }, async () => {
     const hub = stub<AuthStub>(authDOName(testEnv));
+    const log = stub<AuditStub>(auditDOName(testEnv));
+    const actions = async () => (await log.auditList({ env: testEnv, query: {} })).entries.map((e) => e.action);
     await signIn("h-other");
+    await audit("before.other");
     await start();
     expect((await finished()).status).toBe("completed");
     expect(await hub.authLookup({ env: testEnv, now: Date.now(), hash: "h-other" })).toBeUndefined();
+    expect(await actions()).toEqual([]);
 
+    // The handler records the destroy before the walk starts; this walk
+    // keeps the log, so that entry, and the one before it, survive.
     await signIn("h-self");
+    await audit("before.self");
+    await audit("environment.destroy");
     await start({ keepAuth: true });
     expect((await finished()).status).toBe("completed");
     expect(await hub.authLookup({ env: testEnv, now: Date.now(), hash: "h-self" })).toMatchObject({ kind: "browser" });
+    expect(await actions()).toEqual(["environment.destroy", "before.self"]);
 
-    // A later walk that does not keep it wipes it after all.
+    // A later walk that does not keep them wipes them after all.
     await start();
     expect((await finished()).status).toBe("completed");
     expect(await hub.authLookup({ env: testEnv, now: Date.now(), hash: "h-self" })).toBeUndefined();
+    expect(await actions()).toEqual([]);
   });
 
   it("joins a walk already running instead of forking a second one", { timeout: 90_000 }, async () => {

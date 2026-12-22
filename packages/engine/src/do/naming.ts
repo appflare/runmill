@@ -25,7 +25,8 @@ export type DORole =
   | "pool"
   | "queuedir"
   | "indexdir"
-  | "auth";
+  | "auth"
+  | "audit";
 
 export interface ParsedDOName {
   env: string;
@@ -221,6 +222,16 @@ export const queueDirDOName = (env: string) => `${env}:queuedir:hub`;
  */
 export const authDOName = (env: string) => `${env}:auth:hub`;
 
+/**
+ * Name the environment's audit log: who did what, one row per human-scale
+ * action, appended by the handler after the action succeeds. One object per
+ * environment, because its entries are ordered within the environment and
+ * people act at human scale; machine triggers stay off it (see `audit.ts`).
+ * `audit` shares no prefix with any other role (`auth` is not a prefix of
+ * it, nor it of `auth`).
+ */
+export const auditDOName = (env: string) => `${env}:audit:hub`;
+
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
   // the end of the string, so a sharded queue key such as `emails#2` parses
@@ -231,7 +242,7 @@ export function parseDOName(name: string): ParsedDOName {
   // relying on backtracking. Those are the only five pairs where one role is a
   // prefix of another, so the rest of the alternation may stay in any order.
   const m =
-    /^(.+?):(run|queuedir|queue|indexdir|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|auth):(.+)$/.exec(
+    /^(.+?):(run|queuedir|queue|indexdir|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|auth|audit):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

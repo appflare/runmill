@@ -250,6 +250,10 @@ const EXPECTED: Record<DORole, { tables: string[]; indexes?: string[]; triggers?
     indexes: ["auth_session_grp", "auth_session_id"],
     lazy: ["auth_bootstrap", "auth_key", "auth_key_scope", "auth_link", "auth_spent"],
   },
+  audit: {
+    tables: ["_rm_meta", "audit_entry"],
+    indexes: ["audit_entry_actor", "audit_entry_target"],
+  },
 };
 
 const expectedNames = (role: DORole) => ({

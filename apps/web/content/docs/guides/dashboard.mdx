@@ -692,6 +692,7 @@ createRunmillHandler({
   auth: {
     allowedOrigins: ["https://ops.example.com"], // pages that may send cookie-authenticated writes
     sessions: { absolute: "24h", cliIdle: "7d", cliAbsolute: "30d" }, // the defaults
+    audit: { retention: "90d", maxEntries: 1_000_000, ip: false }, // the defaults; see the audit guide
   },
 });
 ```

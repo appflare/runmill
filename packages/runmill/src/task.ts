@@ -225,6 +225,7 @@ interface QueueStub {
     rootRunId?: RunId;
     recordOnParent?: boolean;
     chain?: number;
+    initiator?: string;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
 
@@ -549,9 +550,9 @@ export class TaskHandle<P, O, Id extends string = string> {
     rawPayload: P,
     opts: TriggerOptions,
     child?: DerivedChild,
-    route: { mint?: boolean } = {}
+    route: { mint?: boolean; initiator?: string } = {}
   ): Promise<RunHandle<O>> {
-    return this.#start(rawPayload, opts, child, false, route.mint !== false);
+    return this.#start(rawPayload, opts, child, false, route.mint !== false, route.initiator);
   }
 
   /**
@@ -628,7 +629,8 @@ export class TaskHandle<P, O, Id extends string = string> {
     opts: TriggerOptions,
     derived?: DerivedChild,
     inTask = false,
-    mint = true
+    mint = true,
+    initiator?: string
   ): Promise<RunHandle<O>> {
     assertCallerKey(opts.idempotencyKey);
     // A handle a task body gets mints its token on demand, and the route
@@ -716,6 +718,9 @@ export class TaskHandle<P, O, Id extends string = string> {
         rootRunId: parentRootId !== undefined && isRunId(parentRootId) ? parentRootId : undefined,
         recordOnParent: link ? false : undefined,
         chain: link?.chain(),
+        // Who started it through a request, which the run records (the
+        // trigger route sets it; a trigger from code has none).
+        ...(initiator === undefined ? {} : { initiator }),
       });
     });
     // Register enqueueing with waitUntil so an unawaited trigger may finish

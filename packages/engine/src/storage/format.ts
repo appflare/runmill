@@ -23,6 +23,22 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  */
 export const ENGINE_FORMAT_VERSION = 1;
 
+/*
+ * One exception to "raise it whenever how an object stores anything
+ * changes": `queue_item.initiator` (auth P5, #53). It is a nullable column
+ * that only a newer engine writes and reads, and an older one never names
+ * (its INSERTs list their columns, and it reads rows by name), so both read
+ * the table either way. A shard created before it gains it by
+ * `ALTER TABLE ... ADD COLUMN` on the first item that carries one, outside
+ * any transaction (`#initiatorColumn` in `do/runmill.ts`); `TABLES` carries
+ * it for new shards. It took no format of its own because raising this
+ * number would also need run objects to climb, which they can't yet.
+ *
+ * The next rung that touches `queue_item` must therefore add `initiator`
+ * when it is missing (`ifTable`, then a check of the table's columns), so
+ * every shard at that format has it, and `#initiatorColumn` can go.
+ */
+
 /**
  * Run behavior version stored when a run is created. Only one value has ever
  * existed and nothing dispatches on it yet: it is room for a future engine to

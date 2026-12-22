@@ -538,12 +538,12 @@ export interface AppIdentity {
  * which is how a fresh deploy, a preview, or a local `next dev` shows up
  * without a step of its own.
  */
-export async function noticeApp(env: unknown, identity: AppIdentity): Promise<void> {
+export async function noticeApp(env: unknown, identity: AppIdentity): Promise<{ changed: boolean } | undefined> {
   // The handler notices an app only for a caller granted it, which names it.
-  if (!identity.appUrl || !identity.app) return;
+  if (!identity.appUrl || !identity.app) return undefined;
   const deployment = identity.deploymentId ?? "";
   const { envName, ns } = resolveTarget(env, "noticeApp");
-  if (seenDeployments.get(seenKey(envName, identity.app, identity.appUrl)) === deployment) return;
+  if (seenDeployments.get(seenKey(envName, identity.app, identity.appUrl)) === deployment) return undefined;
   const apps = await retryDOCall(() => hub(ns, envName).listApps({ env: envName }));
   const known = apps.find((a) => a.url === identity.appUrl && a.app === identity.app);
   // A registration still settling is redone below, so a step that failed on
@@ -551,10 +551,11 @@ export async function noticeApp(env: unknown, identity: AppIdentity): Promise<vo
   if (known && (known.deploymentId ?? "") === deployment && !known.settling) {
     markSeen(envName, identity.app, identity.appUrl, deployment);
     adoptQueues(Object.fromEntries(known.tasks.filter((t) => t.queueConfig).map((t) => [t.queue, t.queueConfig!])));
-    return;
+    return { changed: false };
   }
   const result = await refreshApp(env, identity.appUrl, identity.bypass, identity.app);
   if (result) markSeen(envName, identity.app, identity.appUrl, deployment);
+  return result;
 }
 
 /**

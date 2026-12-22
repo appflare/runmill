@@ -1,3 +1,4 @@
+import type { RunActor } from "../audit";
 import type { BatchId, RunId } from "../id";
 import type { SerializedError } from "../serialize";
 import type { DurationInput } from "../duration";
@@ -69,6 +70,12 @@ export interface MemoEntry {
    * between entries of the attempt that is running. Absent reads as 0.
    */
   bodyAttempt?: number;
+  /**
+   * Who completed this token wait through a request: a principal, or a
+   * public token's grant (design §8.2). Absent when code completed it, and
+   * on every other kind of entry. Read-only: the executor never sets it.
+   */
+  completedBy?: RunActor;
 }
 
 /**

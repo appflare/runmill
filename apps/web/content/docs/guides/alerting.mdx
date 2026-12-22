@@ -31,8 +31,10 @@ export const Runmill = createRunmill({
 
 ## Events
 
-Six event types exist. The first five are about your runs, schedules and
-queues; the sixth, `engine.fault`, is about Runmill itself and is opt-in:
+Eight event types exist. The first five are about your runs, schedules and
+queues; `engine.fault` is about Runmill itself; `auth.key-created` and
+`audit.full` are about who may sign in and the [audit trail](/docs/guides/audit).
+Each fires only for a rule that names it:
 
 - **`run.failed`.** Fires after Runmill exhausts retries and marks the run
   failed. A step that fails twice and succeeds on its third attempt does not
@@ -62,6 +64,15 @@ queues; the sixth, `engine.fault`, is about Runmill itself and is opt-in:
   It is never expected; each one is an engine bug worth reporting. Without a
   rule for `engine.fault` the correction is still made and logged with
   `console.error`, and nothing is sent.
+- **`auth.key-created`.** Fires when someone creates an API key, in the
+  dashboard's **Settings → API keys** or with `runmill keys create`. It
+  carries the key's id, name and role and who created it, never the key. Route
+  it to a channel your team watches, so a key nobody expected is noticed.
+- **`audit.full`.** Fires once when the audit log reaches its cap
+  (`auth.audit.maxEntries`, 1,000,000 by default) and starts refusing new
+  entries, which then go to the Worker's log in full. Nothing is evicted to
+  make room, and the actions themselves keep working. It fires again the next
+  time the log fills after older entries age out.
 
 ## Replay drift
 
