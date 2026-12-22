@@ -29,6 +29,11 @@ Runmill records who did what in two places, by volume:
 `cli-session` (with `login`, how they began), `authorize`, `jwt`, `open`, or
 `grant` for a public token. An actor never holds a secret.
 
+A public token's holder (a `run:` token in `runmill/react`, say) reads the
+run whole, as the token grants, but each `by` and `completedBy` as
+`{ source }` only: a token handed to a browser names nobody's id, name or
+email. A principal sees them whole.
+
 The run page's **Activity** panel reads these, and adds what the log says
 about the run, such as "Replayed by bob@example.com (Access) as run_…".
 These fields are kept in a redacted view: a viewer below a task's
@@ -70,12 +75,30 @@ and `ray`, the request's `cf-ray`, to find it in Cloudflare's logs. The
 [HTTP API reference](/docs/reference/http-api#get-apiaudit) lists every
 action.
 
+### Machine-rate actions fold
+
+A key or the env key can do some logged actions at machine rate: a backend
+minting a long-lived token per user session, or a script replaying the same
+run. Those fold: a key's `token.mint` entries for one scope kind (`run:`,
+`tag:`, `waitpoint:`, or `trigger:<task>` and `runner:<app>`) within one
+clock hour are one entry, and so are a key's `run.replay` entries for one
+run. A folded entry has `count`, how many actions it stands for, `at`, the
+first one's time, `last`, the latest's, and the latest's `detail`. A
+machine's mint never names the run, tag or waitpoint id its scope holds. A
+person's actions never fold: each is an entry of its own, naming the scope
+whole.
+
+A trigger token's follow token, the `token` a trigger made with a
+`trigger:` token returns, records no mint: it adds nothing the trigger token
+can't already do, and ends when it does.
+
 ### Who reads it
 
 An operator or an admin reads the whole log, in **Settings → Audit log** or
 with `GET /api/audit`, filtered by actor, action (`run.` for every run
-action), target and time. A viewer reads one run's entries, which is what the
-run page shows. A public token reads none.
+action), target and time. A viewer reads the entries of one run that exists,
+which is what the run page shows: who started and canceled a run is on its
+redacted view too, and an entry holds no run data. A public token reads none.
 
 ### Retention and space
 
@@ -143,7 +166,8 @@ wins over `createRunmill`'s, field by field.
 
 `ip: true` records the caller's address (`CF-Connecting-IP`) on each entry.
 An IP address is personal data, so it is off by default, and only an admin
-reads it back.
+reads it back. Turning it off stops recording addresses, and those already
+recorded stay on their entries until retention removes them.
 
 A refused Access sign-in can leave one session behind: a sign-in link an
 Access session minted signs in as the role its email has when it is used,

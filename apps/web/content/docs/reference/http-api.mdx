@@ -668,7 +668,14 @@ An actor is `{ id, name?, source, role?, scope?, login?, session? }`:
 whose `scope` it names); `login` is how a session began; `session` is its
 public id. `detail` holds small facts (a count, a method, a reason), never a
 payload, a key or a token. `ip` is present only with `auth.audit.ip`, and only
-for an admin. One request reads at most 5,000 entries, so a filter that
+for an admin. A folded entry (a key's or the env key's `token.mint` for one
+scope kind, or `run.replay` of one run, within one clock hour) adds `count`,
+how many actions it stands for, and `last`, the latest one's time; `at` is
+the first one's, and `detail` the latest one's. A machine's `token.mint`
+target names the scope's kind (`token:run:`), or the task or app
+(`token:trigger:<task>`, `token:runner:<app>`), never a run, tag or
+waitpoint id. A viewer reading `target=run:<id>` gets `404` for a run that
+doesn't exist. One request reads at most 5,000 entries, so a filter that
 matches little answers a page with fewer entries and a `next` to go on from;
 a page with no `next` is the last.
 
@@ -679,7 +686,7 @@ The actions:
 | `run.trigger`, `batch.trigger`, `waitpoint.complete` | a person, on the trigger, batch trigger and complete routes |
 | `run.cancel`, `run.replay` | the cancel (when it canceled the run) and replay routes |
 | `batch.kick`, `bulk.create`, `bulk.confirm`, `bulk.abort`, `bulk.kick` | the batch and bulk routes |
-| `token.mint` | `POST /api/tokens`, and a trigger's `token`, for a token lasting over an hour or minted by a CLI session |
+| `token.mint` | `POST /api/tokens`, and a trigger's `token` (but never the follow token of a `trigger:` token), for a token lasting over an hour or minted by a CLI session |
 | `alert.test`, `alert.ack`, `alert.snooze` | the alert routes |
 | `app.register`, `app.remove` | `PUT /api/apps` and the app identity headers when the manifest changed, and `DELETE /api/apps/:name` |
 | `queue.pause`, `queue.resume` | the queue routes |
@@ -1045,7 +1052,7 @@ The `run` object has these `RunSnapshot` fields:
 | `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
 | `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. `version` is the code the pass ran on, and `previousVersion` the code the run ran on before its latest version change up to that pass, equal to `version` when the run had run on one version only. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `pendingVersion` | object? | Present while the run is `pending-version`: `{ since }`, when it parked. Its queue shard checks for the task, so the run has no check time of its own to report. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
-| `initiator` | object | How the run started: `{ kind: "request", by }` for a trigger through this API, `{ kind: "replay", runId, by? }`, `{ kind: "bulk", bulkId, runId? }`, `{ kind: "batch", batchId, by? }`, `{ kind: "schedule", schedule }`, `{ kind: "parent", runId, by? }`, or `{ kind: "code" }` for a trigger from code inside the Worker. `by` is an [actor](#get-apiaudit). Kept in a redacted view. See [the audit trail](/docs/guides/audit) |
+| `initiator` | object | Read with a public token, each `by` here, in `canceledBy` and in `completedBy` is `{ source }` only. How the run started: `{ kind: "request", by }` for a trigger through this API, `{ kind: "replay", runId, by? }`, `{ kind: "bulk", bulkId, runId? }`, `{ kind: "batch", batchId, by? }`, `{ kind: "schedule", schedule }`, `{ kind: "parent", runId, by? }`, or `{ kind: "code" }` for a trigger from code inside the Worker. `by` is an [actor](#get-apiaudit). Kept in a redacted view. See [the audit trail](/docs/guides/audit) |
 | `canceledBy` | object? | Who canceled a canceled run: `{ kind: "request", by }` or `{ kind: "bulk", bulkId }`. Absent when code canceled it |
 | `interrupted` | object[]? | Replay passes that ended without settling, oldest first and at most the latest 10: `{ pass, attempt, startedAt, foundAt }`, from the pass opening to when it was first found cut off: by a read of the run, by the next pass opening, or by the write that ended the run. Most often the run's object was reset while the pass ran (a deploy, an eviction, a crash) or the app running it went away; an error in the engine before the settle leaves one too. Absent for a run with none. See [Interrupted passes](/docs/concepts/observability#interrupted-passes) |
 

@@ -325,7 +325,14 @@ setup that registered before (breaking). What changes:
   key, a token or a cookie.
 - **`GET /api/audit`**: the log, newest first, filtered by `target`, `actor`,
   `action` (or a family, `run.`), `since` and `until`, paged by `before`. An
-  operator's; a viewer's for one run (`target=run:<id>`).
+  operator's; a viewer's for one run that exists (`target=run:<id>`).
+- **A key's machine-rate actions fold**: its `token.mint` entries for one
+  scope kind, and its `run.replay` entries for one run, within an hour are
+  one entry with a `count` and a `last` time. A person's never fold, and a
+  trigger token's follow token records no mint.
+- **A run read with its public token names its actors by `source` only**
+  (`initiator`, `canceledBy`, `completedBy`), on `GET /api/runs/:id` and the
+  live tail; a principal sees them whole.
 - **`auth.audit`** on `createRunmill` and the handler: `retention` (`"90d"`),
   `maxEntries` (1,000,000), `ip` (`false`; an IP address is personal data),
   or `false` for no log.
