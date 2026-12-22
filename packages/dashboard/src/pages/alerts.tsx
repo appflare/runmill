@@ -22,6 +22,7 @@ import {
   type AlertGroupRow,
 } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
+import { may, useRole } from "@/lib/role";
 import { cn, formatAbsoluteTime, formatDuration, formatRelativeTime } from "@/lib/utils";
 
 /** Durations the snooze buttons offer. The route accepts any duration string. */
@@ -87,6 +88,7 @@ function RowSkeleton({ rows = 3 }: { rows?: number }) {
 /* ---------------------------------------------------------------- channels */
 
 function ChannelRow({ channel }: { channel: AlertChannelInfo }) {
+  const canTest = may(useRole(), "POST", "/api/alerts/test");
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<TestResult | undefined>(undefined);
 
@@ -122,16 +124,18 @@ function ChannelRow({ channel }: { channel: AlertChannelInfo }) {
         )}
       </td>
       <td className="py-1.5 text-right">
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-7 px-2 text-xs"
-          disabled={testing}
-          onClick={() => void sendTest()}
-        >
-          {testing && <Loader2 className="h-3 w-3 animate-spin" />}
-          Send test
-        </Button>
+        {canTest && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 text-xs"
+            disabled={testing}
+            onClick={() => void sendTest()}
+          >
+            {testing && <Loader2 className="h-3 w-3 animate-spin" />}
+            Send test
+          </Button>
+        )}
       </td>
     </tr>
   );
@@ -220,6 +224,7 @@ function GroupState({ group }: { group: AlertGroupRow }) {
 }
 
 function GroupRow({ group: polled }: { group: AlertGroupRow }) {
+  const canControl = may(useRole(), "POST", "/api/alerts/groups/x/ack");
   const [group, setGroup] = useState(polled);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
@@ -281,6 +286,7 @@ function GroupRow({ group: polled }: { group: AlertGroupRow }) {
               {error}
             </span>
           )}
+          {canControl && (
           <Button
             variant="outline"
             size="sm"
@@ -290,8 +296,9 @@ function GroupRow({ group: polled }: { group: AlertGroupRow }) {
           >
             Ack
           </Button>
-          <span className="pl-1 text-[11px] text-muted-foreground">Snooze</span>
-          {SNOOZE_OPTIONS.map((duration) => (
+          )}
+          {canControl && <span className="pl-1 text-[11px] text-muted-foreground">Snooze</span>}
+          {canControl && SNOOZE_OPTIONS.map((duration) => (
             <Button
               key={duration}
               variant="ghost"

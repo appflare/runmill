@@ -24,6 +24,7 @@ import { api, type QueueDepthSeries, type QueueInfo } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
 import { searchParser } from "@/lib/url-state";
 import { cn } from "@/lib/utils";
+import { may, useRole } from "@/lib/role";
 
 /** The counters move with dispatch, so they refresh on the list cadence. */
 const POLL_MS = 5_000;
@@ -65,7 +66,9 @@ function useQueueToggle(queue: QueueInfo, onChanged: () => void) {
     }
   };
 
-  return { row, busy, error, toggle };
+  // Pausing and resuming is an operator's; a viewer sees the state only.
+  const allowed = may(useRole(), "POST", `/api/queues/${encodeURIComponent(row.name)}/pause`);
+  return { row, busy, error, toggle, allowed };
 }
 
 /** Paused and active read the same way in both presentations. */
@@ -88,7 +91,7 @@ function StateBadge({ paused }: { paused: boolean }) {
 }
 
 function QueueCard({ queue, onChanged }: { queue: QueueInfo; onChanged: () => void }) {
-  const { row, busy, error, toggle } = useQueueToggle(queue, onChanged);
+  const { row, busy, error, toggle, allowed } = useQueueToggle(queue, onChanged);
 
   return (
     <RecordCard
@@ -112,15 +115,17 @@ function QueueCard({ queue, onChanged }: { queue: QueueInfo; onChanged: () => vo
       ]}
       actions={
         <>
-          <Button
-            variant="outline"
-            size="sm"
-            className="tap h-9 px-3 text-xs"
-            disabled={busy}
-            onClick={() => void toggle()}
-          >
-            {row.paused ? "Resume" : "Pause"}
-          </Button>
+          {allowed && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="tap h-9 px-3 text-xs"
+              disabled={busy}
+              onClick={() => void toggle()}
+            >
+              {row.paused ? "Resume" : "Pause"}
+            </Button>
+          )}
           {error !== undefined && (
             <span className="text-[11px] text-destructive">{error}</span>
           )}
@@ -143,7 +148,7 @@ function QueueRow({
   until: number;
   onChanged: () => void;
 }) {
-  const { row, busy, error, toggle } = useQueueToggle(queue, onChanged);
+  const { row, busy, error, toggle, allowed } = useQueueToggle(queue, onChanged);
 
   const points = depth?.points ?? [];
   const peak = Math.max(0, ...points.map((p) => p.pending));
@@ -203,15 +208,17 @@ function QueueRow({
               {error}
             </span>
           )}
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-7 px-2 text-xs"
-            disabled={busy}
-            onClick={() => void toggle()}
-          >
-            {row.paused ? "Resume" : "Pause"}
-          </Button>
+          {allowed && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              disabled={busy}
+              onClick={() => void toggle()}
+            >
+              {row.paused ? "Resume" : "Pause"}
+            </Button>
+          )}
         </span>
       </td>
     </tr>

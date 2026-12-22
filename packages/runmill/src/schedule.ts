@@ -14,6 +14,7 @@ import {
   workerCodeVersion,
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
+import type { Role } from "@runmill/engine";
 import { ambientContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { TaskHandle, type TaskRetention } from "./task";
@@ -38,6 +39,8 @@ export interface ScheduleDef<O> {
    * schedule whose ticks mostly find nothing to do.
    */
   retention?: TaskRetention;
+  /** Who sees this schedule's run data, as on `task()`. */
+  dataRole?: Role;
   /**
    * Schedules recur in every environment by default. Use
    * `enabled: (env) => env.isProduction` to restrict recurrence.
@@ -84,6 +87,7 @@ export class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
       queue: scheduleDef.queue,
       retry: scheduleDef.retry,
       retention: scheduleDef.retention,
+      dataRole: scheduleDef.dataRole,
       // `enabled` controls recurrence during reconciliation, not manual triggers.
       run: scheduleDef.run,
     });

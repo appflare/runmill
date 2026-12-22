@@ -10,6 +10,7 @@
  * import cycle.
  */
 import type { BatchId, RunId } from "./id";
+import type { Role } from "./redact";
 
 /**
  * Members one append RPC carries. The number is the only enforced batch limit:
@@ -143,6 +144,11 @@ export interface BatchOutcomeRow {
   /** SuperJSON-encoded output of a member that completed. */
   outputJson?: string;
   error?: { name: string; message: string };
+  /**
+   * The member run's `dataRole` stamp, written with its outcome. Absent on a
+   * row written before stamps, which goes by its task's current setting.
+   */
+  dataRole?: Role;
 }
 
 /** One page of stored outcome rows, as the batch object returns it. */

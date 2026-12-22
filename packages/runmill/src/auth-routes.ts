@@ -95,6 +95,11 @@ export interface AuthRouteContext {
   auth: Authentication | undefined;
   /** `Set-Cookie` values for the response. */
   setCookies: string[];
+  /** Whether the host app's `authorize` signs people in. */
+  authorize: boolean;
+  /** Where the dashboard sends someone to sign in to, and out of, the host app. */
+  loginUrl?: string;
+  logoutUrl?: string;
 }
 
 const json = (body: unknown, status = 200): Response => Response.json(body, { status });
@@ -107,6 +112,7 @@ function principalView(p: Principal): Record<string, unknown> {
     role: p.role,
     source: p.source,
     ...(p.login === undefined ? {} : { login: p.login }),
+    ...(p.via === undefined ? {} : { via: p.via }),
   };
 }
 
@@ -130,8 +136,9 @@ export const offersCloudflareLogin = (ctx: Pick<AuthRouteContext, "isProduction"
 export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   const methods: string[] = [];
   // Admin keys exist only where someone signed in as an admin, which takes
-  // the env key or a Cloudflare login.
-  if (ctx.apiKey !== undefined || ctx.loginKv !== undefined) methods.push("key");
+  // the env key, a Cloudflare login, or an admin the host app's `authorize`
+  // signed in.
+  if (ctx.apiKey !== undefined || ctx.loginKv !== undefined || ctx.authorize) methods.push("key");
   let cloudflareLogin: BootstrapState | "none" | "unavailable" = "none";
   if (offersCloudflareLogin(ctx)) {
     try {
@@ -142,7 +149,11 @@ export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
     }
   }
   if (cloudflareLogin === "open") methods.push("cloudflare");
+  // The host app's own sign-in, which the dashboard links to.
+  if (ctx.authorize) methods.push("authorize");
   return json({
+    ...(ctx.loginUrl === undefined ? {} : { loginUrl: ctx.loginUrl }),
+    ...(ctx.logoutUrl === undefined ? {} : { logoutUrl: ctx.logoutUrl }),
     environment: ctx.envName,
     isProduction: ctx.isProduction,
     open: ctx.openMode,
@@ -626,7 +637,8 @@ export async function deleteSession(ctx: AuthRouteContext, principal: Principal,
 }
 
 /** Who did something, as the hub stores it: the principal's id and name. */
-const actor = (p: Principal): string => JSON.stringify({ id: p.id, ...(p.name === undefined ? {} : { name: p.name }) });
+/** Who did something, as the hub records it: the principal's id and name, as JSON. */
+export const actor = (p: Principal): string => JSON.stringify({ id: p.id, ...(p.name === undefined ? {} : { name: p.name }) });
 
 /** The session this request came with, when closing or revoking ended it: a browser's cookie is cleared. */
 function clearEndedCookie(ctx: AuthRouteContext, ended: (session: ResolvedSession) => boolean): void {
@@ -712,15 +724,18 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
     return json({ error: 'every key is "admin" for now; keys with lower roles come later' }, 400);
   }
   let created: Awaited<ReturnType<SessionStore["createKey"]>>;
+  const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
   try {
-    const session = ctx.auth !== undefined && !ctx.auth.refused ? ctx.auth.session : undefined;
     const bearer = readAuthorization(ctx.req.headers.get("Authorization"));
     created = await ctx.sessions.createKey({
       name,
       createdBy: actor(principal),
+      // What the caller stands on, which the hub checks in the same write: a
+      // session (whose check covers the key or bootstrap it began with), or
+      // the key it presented.
       caller:
         session !== undefined
-          ? { group: session.group, session: session.hash }
+          ? { session: session.hash }
           : principal.source === "key"
             ? {
                 group: keySessionGroup(principal.id.replace(/^key:/, "")),
@@ -733,8 +748,19 @@ export async function createKey(ctx: AuthRouteContext, principal: Principal): Pr
     throw err;
   }
   // The caller's key or session ended a moment ago, though this isolate's
-  // cache still held it: no key was made.
-  if ("refused" in created) return json({ error: "unauthorized" }, 401);
+  // cache still held it: no key was made. A Cloudflare session ends when the
+  // bootstrap closes, which is answered as a login answers it.
+  if ("refused" in created) {
+    if (created.refused === "closed") return cloudflareClosed();
+    if (session?.basis.kind === "cloudflare") {
+      try {
+        if ((await ctx.sessions.bootstrap({ fresh: true })) === "closed") return cloudflareClosed();
+      } catch (err) {
+        if (!(err instanceof SessionStoreUnavailable)) throw err;
+      }
+    }
+    return json({ error: "unauthorized" }, 401);
+  }
   clearEndedCookie(ctx, (s) => s.basis.kind === "cloudflare");
   return json(
     {

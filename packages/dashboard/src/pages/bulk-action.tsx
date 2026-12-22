@@ -47,6 +47,7 @@ import { useAutoLoad, useVirtualRows } from "@/lib/use-virtual-rows";
 import { ANY, bulkOutcomeFilterParser } from "@/lib/url-state";
 import { cn, formatAbsoluteTime, formatRelativeTime } from "@/lib/utils";
 import { shortBulkId } from "./bulk";
+import { HIDDEN_FOR_ROLE, may, useRole } from "@/lib/role";
 
 /** Targets fetched per page. The route caps a larger ask at 1,000. */
 const PAGE_SIZE = 100;
@@ -149,8 +150,8 @@ function MemberRow({
         ) : member.detail !== undefined ? (
           <span title={member.detail}>{DONE_DETAIL[member.detail] ?? member.detail}</span>
         ) : member.error !== undefined ? (
-          <span className="text-status-error" title={member.error.message}>
-            {member.error.name}: {member.error.message}
+          <span className="text-status-error" title={member.error.message ?? HIDDEN_FOR_ROLE}>
+            {member.error.name}: {member.error.message ?? HIDDEN_FOR_ROLE}
           </span>
         ) : (
           "-"
@@ -177,6 +178,7 @@ function MemberRow({
 export function BulkActionPage() {
   const { bulkId = "" } = useParams<{ bulkId: string }>();
   const navigate = useNavigate();
+  const role = useRole();
   const [outcomeFilter, setOutcomeFilter] = useQueryState("outcome", bulkOutcomeFilterParser);
   // A page window is a scroll position rather than a view worth sharing, so it
   // stays local, the way the runs list keeps its own.
@@ -291,7 +293,7 @@ export function BulkActionPage() {
         {record !== undefined && (
           <Chip style={bulkStatusStyle(record.status)} live={moving} />
         )}
-        {record?.status === "awaiting-confirmation" && (
+        {record?.status === "awaiting-confirmation" && may(role, "POST", `/api/bulk/${bulkId}/confirm`) && (
           <Button
             size="sm"
             className="h-7 px-2 text-xs"
@@ -302,7 +304,7 @@ export function BulkActionPage() {
             Confirm {format(record.matched)}
           </Button>
         )}
-        {record !== undefined && !finished && (
+        {record !== undefined && !finished && may(role, "POST", `/api/bulk/${bulkId}/abort`) && (
           <Button
             variant="destructive"
             size="sm"
@@ -362,7 +364,7 @@ export function BulkActionPage() {
                   >
                     failing since {formatRelativeTime(record.retrying.since)}:
                   </span>
-                  <span className="font-mono text-status-error">{record.retrying.error.message}</span>
+                  <span className="font-mono text-status-error">{record.retrying.error.message ?? HIDDEN_FOR_ROLE}</span>
                   <span className="basis-full text-muted-foreground">
                     The action retries on its own, a second to a minute apart, and records the target failed once it has been failing for four minutes.
                   </span>

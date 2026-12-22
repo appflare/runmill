@@ -107,6 +107,17 @@ import {
 import { ensureFormat, refuseNewerFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT, type Migration } from "../storage/format";
 import { isOverloadedDOError, isRetryableDOError, retryDOCall } from "../retry-call";
 import {
+  DEFAULT_DATA_ROLE,
+  isRole,
+  redactRunFrame,
+  redactRunSnapshot,
+  stricterRole,
+  tagRow,
+  viewOf,
+  type Role,
+  type RunView,
+} from "../redact";
+import {
   alarmDropped,
   alarmFaultEnvName,
   chaosArmed,
@@ -259,6 +270,7 @@ import {
   type WaitPollResult,
   CONNECT_URL_PREFIX,
   SOCKET_REAUTH_CODE,
+  fixedTimeEqual,
   isLiveSessionState,
   type ExecutorMessage,
   type PoolAssignment,
@@ -366,6 +378,12 @@ export interface TaskDefinition<P = never, Env = unknown> {
    * Read when a run settles, from the registry of the code that settles it.
    */
   retention?: TaskRetention;
+  /**
+   * The lowest role that sees this task's run data (payload, output, step
+   * results, errors, logs, metadata, streams). A run is stamped with it when
+   * it is created. Defaults to `RunmillOptions.dataRole`.
+   */
+  dataRole?: Role;
   run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;
 }
 
@@ -429,6 +447,11 @@ export function checkQueueConfig(queue: string, config: QueueConfig | undefined)
 }
 
 export interface RunmillOptions {
+  /**
+   * The lowest role that sees run data for a task that names no `dataRole`
+   * of its own. Default `"operator"`.
+   */
+  dataRole?: Role;
   /**
    * Durable Object namespace binding. Defaults to `RUNMILL`. When `env` has
    * no such binding, the engine reaches its own class through `ctx.exports`
@@ -678,6 +701,13 @@ export interface RunSnapshot {
    * for a run with none.
    */
   interrupted?: RunInterruptedPass[];
+  /**
+   * The lowest role that saw this run's data when it was created: its
+   * task's `dataRole` then. A reader takes the stricter of it and the task's
+   * current setting. Absent for a run created before stamps, and, until its
+   * first pass, for a run of a task an app serves.
+   */
+  dataRole?: Role;
 }
 
 /** Where a `pending-version` run stands, as its snapshot reports it. */
@@ -855,6 +885,13 @@ export interface ReplaySource {
   queue?: string;
   /** The schedule tick the source run was for, which a replay keeps. */
   scheduleTick?: ScheduleTick;
+}
+
+/** What a reader needs to judge a run's data before reading it: see `runHeader()`. */
+export interface RunHeader {
+  taskId: string;
+  /** The `dataRole` stamped on the run when it was created. Absent for a run created before stamps. */
+  dataRole?: Role;
 }
 
 export interface LogLine {
@@ -1565,6 +1602,8 @@ interface BatchNotifySpec {
   ok: boolean;
   outputJson?: string;
   error?: { name: string; message: string };
+  /** The member's `dataRole` stamp, which its outcome row keeps. */
+  dataRole?: Role;
 }
 
 /**
@@ -1854,6 +1893,7 @@ interface BatchStubApi {
     ok: boolean;
     outputJson?: string;
     error?: { name: string; message: string };
+    dataRole?: Role;
     chain?: number;
   }): Promise<void>;
   settleBatchMembers(args: {
@@ -1864,6 +1904,7 @@ interface BatchStubApi {
       ok: boolean;
       outputJson?: string;
       error?: { name: string; message: string };
+      dataRole?: Role;
     }>;
     chain?: number;
   }): Promise<void>;
@@ -4541,6 +4582,19 @@ export function defineRunmill<Env = unknown>(
       brief?: boolean;
       callerFinishes?: boolean;
     }, call: CallerDuties): Promise<StartReply> {
+      // A replay keeps its source's stamp when that is stricter, so the
+      // source is read before anything here is: nothing comes before the
+      // record's write but this read (see `RUN_KEY`). Nothing else is let in
+      // while it is read, so a start is still one step to every other call:
+      // a read, a cancel or a repeated start sees the run, or no run, never
+      // one half made.
+      const replayOf = startOpts.replayOf;
+      let replayStamp: Role | undefined;
+      if (replayOf !== undefined && this.#loadRun() === undefined) {
+        await this.ctx.blockConcurrencyWhile(async () => {
+          replayStamp = await this.#replayStamp(startOpts.env, replayOf);
+        });
+      }
       const existing = this.#loadRun();
       if (existing) {
         // Idempotent: the first start to land wins. A start whose row landed
@@ -4589,6 +4643,19 @@ export function defineRunmill<Env = unknown>(
       if (parentRunId) info.parent_run_id = parentRunId;
       if (startOpts.rootRunId) info.root_run_id = startOpts.rootRunId;
       if (startOpts.batchId) info.batch_id = startOpts.batchId;
+      // Who may see the run's data, stamped on the write that creates it (see
+      // `TaskDefinition.dataRole`). A task this Worker doesn't register is an
+      // app's, whose `dataRole` is in a manifest this object hasn't read yet:
+      // it is stamped `admin` until its first pass reads it (see
+      // `#remotePass`), so a run canceled or parked before then shows its
+      // payload to admins only, whatever the app's setting becomes.
+      const workerRole = this.#workerDataRole(startOpts.taskId);
+      if (workerRole !== undefined) {
+        info.data_role = stricterRole(replayStamp, workerRole)!;
+      } else {
+        info.data_role = "admin";
+        info.data_role_pending = replayStamp ?? "-";
+      }
       // A cancel that arrived before dispatch left a record instead of a run.
       // The first start attempt turns it into a canceled run and executes
       // nothing, and keeps the record's expiry as the run's.
@@ -4801,6 +4868,51 @@ export function defineRunmill<Env = unknown>(
         queue: this.#baseQueue(),
         scheduleTick: parseScheduleTick(this.#fact("schedule_tick")),
       };
+    }
+
+    /**
+     * The run's task and its `dataRole` stamp, without its data: what the
+     * handler reads to decide whether a principal may see the run before it
+     * reads or subscribes to it. Undefined when there is no run here yet,
+     * as `peekState` answers.
+     */
+    async runHeader(): Promise<RunHeader | undefined> {
+      this.#ensure("run");
+      if (!this.#named()) return undefined;
+      this.#assertRole("run", "runHeader");
+      const run = this.#loadRun();
+      if (!run) return undefined;
+      const stamp = run.info.data_role;
+      return isRole(stamp) ? { taskId: run.taskId, dataRole: stamp } : { taskId: run.taskId };
+    }
+
+    /**
+     * The `dataRole` a new run of `taskId` is stamped with: the task's own,
+     * else the engine's default, for a task this Worker registers; undefined
+     * for one an app serves, which is stamped when its app is found.
+     */
+    #workerDataRole(taskId: string): Role | undefined {
+      const task = registry[taskId];
+      if (task === undefined) return undefined;
+      return task.dataRole ?? opts.dataRole ?? DEFAULT_DATA_ROLE;
+    }
+
+    /**
+     * The stamp of the run a new run replays, read from the source before the
+     * new run is written. A source that can't be read, or is gone, gives
+     * `admin`, so a replay whose source can't vouch for a lower role shows
+     * its data to admins only; one created before stamps gives none.
+     */
+    async #replayStamp(env: string, replayOf: RunId): Promise<Role | undefined> {
+      try {
+        const header = await retryDOCall(() =>
+          (this.#stubFor(runDOName(env, replayOf)) as { runHeader(): Promise<RunHeader | undefined> }).runHeader()
+        );
+        return header === undefined ? "admin" : header.dataRole;
+      } catch (err) {
+        console.warn(`[runmill] could not read the stamp of ${replayOf}, which a replay keeps; stamping it admin`, err);
+        return "admin";
+      }
     }
 
     /**
@@ -5201,6 +5313,7 @@ export function defineRunmill<Env = unknown>(
         version: this.#codeVersions(),
         drift: this.#hasDrift() ? this.#driftRecords() : undefined,
         interrupted: this.#interruptedPasses(run),
+        ...(isRole(run.info.data_role) ? { dataRole: run.info.data_role } : {}),
       };
     }
 
@@ -5252,6 +5365,7 @@ export function defineRunmill<Env = unknown>(
           startedAt: run.startedAt,
           finishedAt: run.finishedAt,
           app: this.#sessionRow()?.app,
+          ...(isRole(run.info.data_role) ? { dataRole: run.info.data_role } : {}),
         },
         attempts: this.#attemptRecords(),
         spans,
@@ -5360,7 +5474,7 @@ export function defineRunmill<Env = unknown>(
         if (
           !session ||
           !run ||
-          session.ticket !== ticket ||
+          !fixedTimeEqual(session.ticket, ticket) ||
           !isLiveSessionState(session.state) ||
           session.state === "attached" ||
           isTerminalStatus(run.status)
@@ -5382,17 +5496,19 @@ export function defineRunmill<Env = unknown>(
       // for a principal's socket and the socket keeps in its attachment. A
       // token's socket has none.
       const untilHeader = Number(req.headers.get(HEADERS.until) ?? NaN);
-      const subscriber = Number.isFinite(untilHeader) ? { until: untilHeader } : undefined;
+      const until = Number.isFinite(untilHeader) ? { until: untilHeader } : {};
       if (role === "tag") {
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
         this.ctx.acceptWebSocket(server);
-        if (subscriber !== undefined) server.serializeAttachment(subscriber);
+        if (until.until !== undefined) server.serializeAttachment(until);
+        // Index rows carry no run data, so a tag socket needs no view; they
+        // still go through an allowlist, so a field added later stays out.
         server.send(
           JSON.stringify({
             type: "snapshot",
             seq: this.#tailSeq(),
-            runs: this.#tagRows({ limit: 100 }),
+            runs: this.#tagRows({ limit: 100 }).map((row) => tagRow(row as unknown as Record<string, unknown>)),
           })
         );
         return new Response(null, { status: 101, webSocket: client });
@@ -5400,15 +5516,19 @@ export function defineRunmill<Env = unknown>(
       if (!role || this.#who().role !== "run" || !this.#loadRun()) {
         return new Response("run not started", { status: 409 });
       }
+      // What this socket may be sent, which the handler decides and sets on
+      // the upgrade; without it, the redacted view (see `viewOf`).
+      const view: RunView = viewOf(req.headers.get(HEADERS.view));
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
       this.ctx.acceptWebSocket(server);
-      if (subscriber !== undefined) server.serializeAttachment(subscriber);
+      server.serializeAttachment({ ...until, view });
+      const state = await this.getState();
       server.send(
         JSON.stringify({
           type: "snapshot",
           seq: this.#tailSeq(),
-          run: await this.getState(),
+          run: view === "full" ? state : redactRunSnapshot(state),
         })
       );
       return new Response(null, { status: 101, webSocket: client });
@@ -5498,19 +5618,44 @@ export function defineRunmill<Env = unknown>(
      * next number instead (see `#tailSeq`).
      */
     #broadcast(event: Record<string, unknown>): void {
-      const subscribers = this.ctx.getWebSockets().filter((ws) => {
+      const subscribers: Array<{ ws: WebSocket; view: RunView }> = [];
+      for (const ws of this.ctx.getWebSockets()) {
         // Executor sockets carry frames the other way and want none of this.
-        const attachment = ws.deserializeAttachment() as { role?: string; until?: number } | null;
-        if (attachment?.role === "executor" || attachment?.role === "runner") return false;
+        const attachment = ws.deserializeAttachment() as { role?: string; until?: number; view?: string } | null;
+        if (attachment?.role === "executor" || attachment?.role === "runner") continue;
         // A subscriber past its deadline is closed instead of sent to.
-        return !this.#subscriberExpired(ws, attachment);
-      });
+        if (this.#subscriberExpired(ws, attachment)) continue;
+        subscribers.push({ ws, view: viewOf(attachment?.view) });
+      }
       const seq = this.#currentSeq() + 1;
       this.#eventSeq = seq;
       if (subscribers.length === 0) return;
       this.#setMeta("event_seq", String(seq));
-      const message = JSON.stringify({ seq, ...event });
-      for (const ws of subscribers) {
+      // Serialized once per view that has subscribers. A tag object's rows go
+      // to every socket through the index row allowlist; a run object's
+      // frames go whole to a full socket and redacted, or not at all, to a
+      // redacted one (see `redactRunFrame`).
+      const tag = this.#named() && this.#who().role === "tag";
+      const bodies: Partial<Record<RunView, string | null>> = {};
+      const body = (view: RunView): string | null => {
+        let message = bodies[view];
+        if (message === undefined) {
+          const frame: Record<string, unknown> = { seq, ...event };
+          const shaped = tag
+            ? frame.type === "run" && frame.run !== undefined
+              ? { ...frame, run: tagRow(frame.run as Record<string, unknown>) }
+              : frame
+            : view === "full"
+              ? frame
+              : redactRunFrame(frame);
+          message = shaped === undefined ? null : JSON.stringify(shaped);
+          bodies[view] = message;
+        }
+        return message;
+      };
+      for (const { ws, view } of subscribers) {
+        const message = body(view);
+        if (message === null) continue;
         try {
           ws.send(message);
         } catch {
@@ -5727,6 +5872,7 @@ export function defineRunmill<Env = unknown>(
       const run = this.#loadRun();
       if (!run) return true;
       const env = this.#who().env;
+      const stamp = run.info.data_role;
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(batchDOName(env, batchId)) as BatchStubApi;
@@ -5737,6 +5883,7 @@ export function defineRunmill<Env = unknown>(
             ok: result.ok,
             outputJson: result.ok ? superjson.stringify(result.output) : undefined,
             error: result.error,
+            ...(isRole(stamp) ? { dataRole: stamp } : {}),
             chain: this.#chain + 1,
           });
         });
@@ -6551,6 +6698,7 @@ export function defineRunmill<Env = unknown>(
       const batchId = run.info.batch_id as BatchId | undefined;
       if (batchId === undefined) return undefined;
       const env = this.#who().env;
+      const stamp = isRole(run.info.data_role) ? { dataRole: run.info.data_role } : {};
       if (run.status === "completed") {
         return {
           env,
@@ -6558,6 +6706,7 @@ export function defineRunmill<Env = unknown>(
           runId: run.id,
           ok: true,
           outputJson: run.output === undefined ? undefined : await this.#resolve(run.output),
+          ...stamp,
         };
       }
       const err = run.error ?? CANCEL_ERROR;
@@ -6567,6 +6716,7 @@ export function defineRunmill<Env = unknown>(
         runId: run.id,
         ok: false,
         error: { name: err.name, message: err.message },
+        ...stamp,
       };
     }
 
@@ -7715,15 +7865,21 @@ export function defineRunmill<Env = unknown>(
     #openPass(
       run: RunRow,
       lease: number | undefined,
-      code?: { version: CodeVersion | undefined }
+      code?: { version: CodeVersion | undefined },
+      dataRole?: Role
     ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
       // Read again: the caller's copy can be older than an await.
       const current = this.#loadRun() ?? run;
       const { pass, attempt, fields } = this.#passOpening(current, run.runAttempts, lease, code, this.#now());
       // One write: the pass count, the lease it holds its slot under, the
-      // dispatch it serves, the first start, the attempt, the code, and the
-      // pass log.
-      this.#patchRun(fields);
+      // dispatch it serves, the first start, the attempt, the code, the pass
+      // log, and for an app's task its `dataRole` stamp.
+      let stamped: Partial<RunRow> = {};
+      if (dataRole !== undefined && (current.info.data_role !== dataRole || current.info.data_role_pending !== undefined)) {
+        const { data_role_pending: _pending, ...info } = current.info;
+        stamped = { info: { ...info, data_role: dataRole } };
+      }
+      this.#patchRun({ ...fields, ...stamped });
       this.#spanLog().beginPass(pass);
       const initialMetadata: Record<string, string> = {};
       for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
@@ -8749,7 +8905,17 @@ export function defineRunmill<Env = unknown>(
         }
       }
       const who = this.#who();
-      const { pass, attempt } = this.#openPass(run, lease);
+      // An app's task is stamped here, on the write that opens its first
+      // pass, with the manifest's `dataRole`: the stricter of it and the floor
+      // the run was created with (a replay's source stamp). The `admin` it was
+      // created with stood in until now. Later passes only ever raise it.
+      const manifestRole = isRole(route.task.dataRole) ? route.task.dataRole : (opts.dataRole ?? DEFAULT_DATA_ROLE);
+      const pending = run.info.data_role_pending;
+      const stamp =
+        pending !== undefined
+          ? stricterRole(isRole(pending) ? pending : undefined, manifestRole)!
+          : stricterRole(isRole(run.info.data_role) ? run.info.data_role : undefined, manifestRole)!;
+      const { pass, attempt } = this.#openPass(run, lease, undefined, stamp);
       const ticket = newTicket();
       const now = this.#now();
       this.#need("run_session");
@@ -9237,7 +9403,7 @@ export function defineRunmill<Env = unknown>(
     /** `#checkTicket`, with the pass's session row it read. */
     #checkPass(pass: number, ticket: string): { run: RunRow; session: SessionRow } {
       const session = this.#sessionRow(pass);
-      if (!session || session.ticket !== ticket || !isLiveSessionState(session.state)) {
+      if (!session || !fixedTimeEqual(session.ticket, ticket) || !isLiveSessionState(session.state)) {
         throw new EngineError(
           `stale pass ticket: pass ${pass} is not the run's live session. Stop this pass; the engine has started another.`
         );
@@ -9632,15 +9798,7 @@ export function defineRunmill<Env = unknown>(
         if (args.parent !== undefined && !this.#liveSession(args.parent, args.now, "cli")) return { refused: "ended" };
         if (args.end !== undefined) this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.end);
         const ids = args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
-        // A link the CLI session minted stands on that session, which may be
-        // revoked on its own before the link is spent.
-        const links = args.rows.filter((row) => row.kind === "link");
-        if (args.parent !== undefined && links.length > 0) {
-          this.#need("auth_link");
-          for (const link of links) {
-            this.#sql.exec(`INSERT OR REPLACE INTO auth_link (hash, parent) VALUES (?, ?)`, link.hash, args.parent);
-          }
-        }
+        this.#tieLinks(args.rows, args.parent);
         return { ids };
       });
       if ("ids" in result) await this.#armAuthPrune();
@@ -9809,11 +9967,17 @@ export function defineRunmill<Env = unknown>(
      * and its sessions are gone already. Returns the hashes deleted, so the
      * caller's cache can forget them.
      */
-    async authCloseBootstrap(args: { env: string; now: number; by: string }): Promise<{ closed: boolean; hashes: string[] }> {
+    async authCloseBootstrap(args: {
+      env: string;
+      now: number;
+      by: string;
+      /** `authorize` when the first admin the host app's `authorize` signed in closes it; by hand otherwise. */
+      reason?: "closed" | "authorize";
+    }): Promise<{ closed: boolean; hashes: string[] }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authCloseBootstrap");
-      return this.#tx(() => this.#closeBootstrap(args.now, args.by, "closed"));
+      return this.#tx(() => this.#closeBootstrap(args.now, args.by, args.reason === "authorize" ? "authorize" : "closed"));
     }
 
     /**
@@ -9844,7 +10008,9 @@ export function defineRunmill<Env = unknown>(
         if (spent.length > 0) return { refused: "spent" };
         this.#need("auth_spent");
         this.#sql.exec(`INSERT INTO auth_spent (hash, until) VALUES (?, ?)`, args.verifier, args.spentUntil);
-        return { ids: args.rows.map((row) => this.#insertAuthRow(row, args.now)) };
+        const ids = args.rows.map((row) => this.#insertAuthRow(row, args.now));
+        this.#tieLinks(args.rows);
+        return { ids };
       });
       if ("ids" in result) await this.#armAuthPrune();
       return result;
@@ -10001,6 +10167,22 @@ export function defineRunmill<Env = unknown>(
      * Whether `hash` is a session (of `kind`, when given) that is live at
      * `now`, and still stands on what it began with. A link is never one.
      */
+    /**
+     * Tie each sign-in link among `rows` to the CLI session it stands on, so
+     * the link stops working once that session ends (`runmill logout`, or
+     * an admin ending it): the CLI session that minted it, `parent`, or the
+     * one the same login created beside it.
+     */
+    #tieLinks(rows: AuthRowInput[], parent?: string): void {
+      const links = rows.filter((row) => row.kind === "link");
+      const on = parent ?? rows.find((row) => row.kind === "cli")?.hash;
+      if (on === undefined || links.length === 0) return;
+      this.#need("auth_link");
+      for (const link of links) {
+        this.#sql.exec(`INSERT OR REPLACE INTO auth_link (hash, parent) VALUES (?, ?)`, link.hash, on);
+      }
+    }
+
     #liveSession(hash: string, now: number, kind?: "browser" | "cli"): boolean {
       const row = this.#authRow(hash);
       return (
@@ -12125,6 +12307,7 @@ export function defineRunmill<Env = unknown>(
               ok: boolean;
               outputJson?: string;
               error?: { name: string; message: string };
+              dataRole?: Role;
             }>;
           }
         >();
@@ -12163,6 +12346,7 @@ export function defineRunmill<Env = unknown>(
               ok: bn.ok,
               outputJson: bn.outputJson,
               error: bn.error,
+              ...(bn.dataRole !== undefined ? { dataRole: bn.dataRole } : {}),
             });
           }
         }
@@ -12206,6 +12390,7 @@ export function defineRunmill<Env = unknown>(
                   ok: m.ok,
                   outputJson: m.outputJson,
                   error: m.error,
+                  dataRole: m.dataRole,
                   chain: g.chain,
                 });
               }
@@ -18318,6 +18503,8 @@ export function defineRunmill<Env = unknown>(
       ok: boolean;
       outputJson?: string;
       error?: { name: string; message: string };
+      /** The member's `dataRole` stamp, which its outcome row keeps. */
+      dataRole?: Role;
       /**
        * Engine calls between this one and the head of its call chain. The
        * parent's wake, when this member is the last, continues it (see
@@ -18351,6 +18538,7 @@ export function defineRunmill<Env = unknown>(
           outputJson: args.outputJson,
           error: args.error,
           canceled,
+          dataRole: args.dataRole,
         });
       }
       await this.#settleBatchIfDone(args.chain);
@@ -18366,6 +18554,7 @@ export function defineRunmill<Env = unknown>(
         ok: boolean;
         outputJson?: string;
         error?: { name: string; message: string };
+        dataRole?: Role;
       }>;
       chain?: number;
     }): Promise<void> {
@@ -18386,6 +18575,7 @@ export function defineRunmill<Env = unknown>(
               outputJson: m.outputJson,
               error: m.error,
               canceled,
+              dataRole: m.dataRole,
             });
           }
         }
@@ -18558,6 +18748,8 @@ export function defineRunmill<Env = unknown>(
             ? { name: snapshot.error.name, message: snapshot.error.message }
             : undefined,
           canceled: snapshot.status === "canceled",
+          // The member's stamp, as its own report would have carried it.
+          ...(isRole(snapshot.dataRole) ? { dataRole: snapshot.dataRole } : {}),
         });
         reclaimed += 1;
       }
@@ -19275,18 +19467,25 @@ export function defineRunmill<Env = unknown>(
         outputJson?: string;
         error?: { name: string; message: string };
         canceled?: boolean;
+        dataRole?: Role;
       }
     ): void {
       const now = this.#now();
       const column = outcome.ok ? "succeeded" : outcome.canceled ? "canceled" : "failed";
+      // The member's stamp rides on the same write, in the member's options:
+      // they are read only to create its run, which is done by now.
+      const stamp = isRole(outcome.dataRole) ? outcome.dataRole : null;
       this.#sql.exec(
-        `UPDATE batch_member SET state = ?, ok = ?, output = ?, error = ?, updated_at = ?
+        `UPDATE batch_member SET state = ?, ok = ?, output = ?, error = ?, updated_at = ?,
+             options = CASE WHEN ? IS NULL THEN options ELSE json_set(COALESCE(options, '{}'), '$.dataRole', ?) END
            WHERE ordinal = ? AND state NOT IN ('settled', 'failed-create')`,
         state,
         outcome.ok ? 1 : 0,
         outcome.outputJson ?? null,
         outcome.error ? JSON.stringify(outcome.error) : null,
         now,
+        stamp,
+        stamp,
         ordinal
       );
       if (this.#coupledWriteFault("batch-outcome", ordinal)) {
@@ -19305,6 +19504,7 @@ export function defineRunmill<Env = unknown>(
         outputJson?: string;
         error?: { name: string; message: string };
         canceled?: boolean;
+        dataRole?: Role;
       }
     ): void {
       this.#tx(() => this.#recordBatchOutcomeInTx(ordinal, state, outcome));
@@ -19375,6 +19575,15 @@ export function defineRunmill<Env = unknown>(
 
     #batchOutcomeRow(raw: Record<string, unknown>): BatchOutcomeRow {
       const error = nullableText(raw.error);
+      const options = nullableText(raw.options);
+      let dataRole: unknown;
+      if (options !== undefined) {
+        try {
+          dataRole = (JSON.parse(options) as { dataRole?: unknown }).dataRole;
+        } catch {
+          dataRole = undefined;
+        }
+      }
       return {
         ordinal: Number(raw.ordinal),
         taskId: String(raw.task_id),
@@ -19382,6 +19591,7 @@ export function defineRunmill<Env = unknown>(
         ok: !!raw.ok,
         outputJson: nullableText(raw.output),
         error: error === undefined ? undefined : (JSON.parse(error) as { name: string; message: string }),
+        ...(isRole(dataRole) ? { dataRole } : {}),
       };
     }
 

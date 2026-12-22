@@ -4,6 +4,7 @@
  * which is what makes payload and output panels use the space a wide inspector
  * gives them.
  */
+import { HIDDEN_FOR_ROLE } from "@/lib/role";
 import { Check, Copy, Maximize2, Minimize2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { JsonViewer } from "@/components/shared/json-viewer";
@@ -16,11 +17,14 @@ export function JsonPanel({
   className,
   /** Fill the parent flex column instead of capping at a fixed height. */
   grow = false,
+  /** The server withheld this value from the signed-in role: say so, rather than show it empty. */
+  hidden = false,
 }: {
   title: string;
   data: unknown;
   className?: string;
   grow?: boolean;
+  hidden?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const [full, setFull] = useState(false);
@@ -92,7 +96,11 @@ export function JsonPanel({
         </span>
       </div>
       <div className={cn("overflow-auto", grow || full ? "min-h-0 flex-1" : "max-h-44")}>
-        <JsonViewer data={data} className="[&>div]:p-3 [&>div]:text-xs [&>div]:max-h-none" />
+        {hidden ? (
+          <p className="p-3 text-xs italic text-muted-foreground">{HIDDEN_FOR_ROLE}</p>
+        ) : (
+          <JsonViewer data={data} className="[&>div]:p-3 [&>div]:text-xs [&>div]:max-h-none" />
+        )}
       </div>
     </div>
   );

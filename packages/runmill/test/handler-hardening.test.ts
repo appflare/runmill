@@ -47,7 +47,7 @@ describe("force on the trigger route", () => {
         body: JSON.stringify({ payload: { orderId: "force-scoped", to: "a@b.c" }, force: true }),
       });
       expect(res.status, taskId).toBe(403);
-      expect(((await res.json()) as { error: string }).error).toContain("force requires the API key");
+      expect(((await res.json()) as { error: string }).error).toContain("force requires an admin");
     }
   });
 

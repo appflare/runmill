@@ -253,6 +253,12 @@ describe("a sealed batch whose member reports died", () => {
     const healed = await waitFor(batch, (p) => p !== undefined && p.settled === rows.length);
     expect(healed!.succeeded).toBe(rows.length);
     expect(healed!.failed).toBe(0);
+    // Each member settled through the sweep keeps its run's `dataRole` stamp
+    // on its outcome row, as its own report would have: the engine's default.
+    const page = await stub<{
+      batchOutcomes(a: { env: string; batchId: BatchId }): Promise<{ outcomes: Array<{ dataRole?: string }> }>;
+    }>(batchDOName(testEnv, batchId), ns).batchOutcomes({ env: testEnv, batchId });
+    expect(page.outcomes.map((o) => o.dataRole)).toEqual(rows.map(() => "operator"));
     // The reports really were dying the whole time, so the settle above cannot
     // be one that slipped through.
     const faults = chaosFaults(testEnv);

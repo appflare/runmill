@@ -1,0 +1,160 @@
+---
+title: Roles and redaction
+description: The viewer, operator and admin roles, what each route needs, and how run data is withheld from a role below a task's dataRole.
+---
+
+Every request Runmill authenticates becomes a principal with a role, or a
+scoped public token, which is a capability for one resource. There are three
+roles, lowest first:
+
+| Role | Can |
+|---|---|
+| `viewer` | See runs, schedules, queues, batches, bulk actions, waitpoints, alerts, apps, metrics and errors. Run data is withheld below the run's `dataRole` (below). |
+| `operator` | Everything a viewer can, and trigger, cancel, replay, cancel or replay a selection of runs in bulk, complete waitpoints, pause and resume queues and schedules, kick stuck objects, acknowledge and snooze alerts, and mint public tokens lasting up to 24 hours. |
+| `admin` | Everything an operator can, and bulk actions over a filter, define and delete schedules, register and remove apps, destroy environments, `force` a trigger, mint longer tokens, and manage keys, sessions and sign-in. |
+
+The env key (`RUNMILL_API_KEY`), admin keys, open mode, and every session they
+begin are admins. Lower roles come from the host app's
+[`authorize`](/docs/guides/authorize), which says who a request is and its
+role. Named keys with lower roles come later.
+
+A principal below a route's role gets `403`:
+
+```json
+{ "error": "forbidden", "role": "viewer", "need": "operator" }
+```
+
+The [HTTP API reference](/docs/reference/http-api#roles) lists what each route
+needs. The dashboard reads the same table and hides what the signed-in role
+can't do; the server refuses it regardless. `runmill/client` exports it as
+`requiredRole(method, path)` and `roleMayCall(role, method, path)`, for a UI of
+your own.
+
+A bulk action over a **filter** needs an admin: nothing bounds how many runs a
+filter resolves to, so it is the one action that can cancel or replay an
+environment's whole history at once. Over a **selection** of run ids, it is
+an operator's.
+
+## Who sees run data: `dataRole`
+
+A run's data is its payload, output, error messages and stacks, step results,
+log lines, metadata values and stream chunks. Each task names the lowest role
+that sees it:
+
+```ts
+task({ id: "kyc-check", dataRole: "admin", run });         // only admins see its data
+task({ id: "rebuild-sitemap", dataRole: "viewer", run });  // every role sees it
+createRunmill({ tasks, auth: { dataRole: "operator" } });  // the default for the rest
+```
+
+The default is `operator`. `schedule()` and `runmill/effect`'s `task` and
+`schedule` take `dataRole` too, and an app's manifest carries each task's.
+
+**Each run is stamped** with its task's `dataRole` on the write that creates
+it, so the stamp costs no storage row. A reader judges a run by the stricter
+of its stamp and the task's current setting:
+
+- raising a task's `dataRole` covers its existing runs at once;
+- lowering it applies to runs created after;
+- a task removed from the code keeps its runs at their stamp;
+- a run with neither, created before stamps by a task no longer deployed, is
+  `admin`.
+
+A **replay**, single or in bulk, copies its source's payload, so it is stamped
+with the stricter of the source's stamp and the task's current setting.
+Lowering a `dataRole` never exposes an old payload through a replay. A
+replay whose source can't be read is stamped `admin`.
+
+A run of a task an app serves is stamped `admin` when it is created, since the
+run's object hasn't read the app's manifest yet. Its first pass reads it and
+stamps the run with the stricter of the manifest's `dataRole` and any replay
+floor. A run canceled or parked before its first pass therefore stays
+admin-only. The handler reads the manifests' current settings at most once a
+minute per isolate, and at once in an isolate that just registered or removed
+an app.
+
+**A child's output reaches its parent.** A step or `triggerAndWait` that
+returns a child run's output stores it as the parent's step result, and the
+parent's trace shows it, so the parent's `dataRole` decides who sees it
+there. Give a parent at least the `dataRole` of the children whose results
+it keeps.
+
+## What a redacted view keeps
+
+Redaction is an allowlist the server applies, never fields deleted in the
+browser: a field added to a run later stays hidden until Runmill names it.
+
+| Shape | Kept | Withheld |
+|---|---|---|
+| Run (`GET /api/runs/:id`) | ids, task, status, attempts with their times and error name, tags, queue, concurrency and idempotency keys, parent, root, batch, replay source, retry policy, times, pending-version, app session (without its error), code versions, drift, interrupted passes, steps (key, id, kind, order, status, attempts, times, token), metadata keys, stream names with chunk counts | payload, output, error message and stack, step results and error messages, metadata values, stream chunks |
+| `?logs=1` | `logCount` | the lines |
+| Trace | spans' frame, error name, and a few `meta` keys (`app`, `pass`, `session`, `deploymentId`, `region`, `codeVersion`, `memoKey`, `execution`, `resumeAt`, `tokenId`, `internal`) | span results, error messages, other `meta`, log lines |
+| Batch outcomes | per member, by its own stamp: ordinal, task, run, `ok`, error name | output, error message |
+| Bulk detail, and what `confirm`, `abort` and `kick` return | per member, by its task's `dataRole`: everything but the error message; the action's `retrying.error` name, below admin | members' and `retrying`'s error messages |
+| Dynamic schedule (`GET`, `pause`, `resume`) | everything but the payload | `payload`, `payloadSuperjson` |
+| Alert groups, and what `ack` and `snooze` return | per group, by its event's task: everything but the error message | the last event's error message |
+| Alert activity | everything but `detail`, below admin | `detail`, which can quote the alert |
+| Trigger response | `runId`, `deduplicated` | `token` (below) |
+
+A row with no task (a bulk member not yet read, an alert with no task) is
+redacted below admin. Run lists, tag streams, batch detail and member rows,
+bulk listings, waitpoint rows, queues, metrics and preflight carry no run
+data. Below admin they still go through allowlists, so a field added to one
+later stays out of them until Runmill names it.
+
+A redacted response says what it withheld:
+
+```json
+{
+  "run": {
+    "id": "run_…",
+    "taskId": "kyc-check",
+    "status": "completed",
+    "dataRole": "admin",
+    "metadataKeys": ["progress"],
+    "streamChunks": { "tokens": 42 },
+    "redacted": ["payload", "output", "error.message", "error.stack", "attempts.error.message", "session.error", "steps.result", "steps.error.message", "metadata", "streams"]
+  }
+}
+```
+
+`runmill/client` keeps its types: a field `redacted` names is absent
+(`output` is undefined, `metadata` empty), the way `payloadMissing` works for
+a schedule whose payload copy is gone. The dashboard shows such a field as
+"hidden for your role".
+
+**Live updates.** The run's object sends each socket the view the handler
+decided when it opened it. A socket below the run's `dataRole` gets the
+snapshot redacted and `status` frames without output or error message, and
+no `log`, `stream` or `metadata` frame. A socket that reauthenticates (every
+15 minutes) gets the current view.
+
+**Identifiers stay visible.** Task ids, step ids, queue names, tags,
+concurrency and idempotency keys, and a schedule's `externalId` are shown to
+every role, because support staff look runs up by them. Keep names and emails
+out of identifiers, or give the task a stricter `dataRole`.
+
+## Public tokens
+
+A public token reads its resource whole, payload included, so minting one
+takes the role that may see that data. On `POST /api/tokens` and the trigger
+route's `token` alike:
+
+- An ambient credential (the dashboard's cookie, or an `authorize` answer
+  read from a cookie) never mints one.
+- `run:<id>` and `trigger:<taskId>` need `operator` and the run's or task's
+  effective `dataRole`. Below admin, a run with no object yet, or a task
+  nobody serves, is `404`.
+- `tag:` and `waitpoint:` need `operator`. `runner:<app>` needs the app's
+  grant, which only admins hold for now.
+- Below admin, a token lasts at most 24 hours: an `expiresIn` or
+  `publicTokenExpiresIn` past that is `400`, before anything starts.
+- A trigger returns a `token` below admin only at the task's `dataRole`, and
+  never for a `deduplicated` run, whose idempotency key may have matched
+  someone else's. With no signing secret, the run starts and the response has
+  no `token`.
+
+Public tokens are stateless: revoking a key, or ending a session, doesn't void
+a token it minted, which works until it expires. To void every outstanding
+token at once, rotate `RUNMILL_SIGNING_KEY` (or `RUNMILL_API_KEY` when it is
+the signing secret).

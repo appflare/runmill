@@ -28,12 +28,61 @@ import {
   type AuthRecord,
   type AuthRowInput,
   type DurationInput,
+  type Role,
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
 import { isLoopbackHost } from "./env";
 
+/** A role, lowest first: `viewer` < `operator` < `admin`. */
+export type { Role };
+
+/** Who the host app says a request is, from `authorize`. */
+export interface AuthorizeResult {
+  /** The app's own id for the person. Runmill names the principal `authorize:<id>`. */
+  id: string;
+  /** What the dashboard shows: an email, a display name. */
+  name?: string;
+  role: Role;
+  /**
+   * How the app recognized the request. `"cookie"` (the default) is a
+   * credential the browser sends by itself, so cross-site writes and
+   * upgrades are refused and public tokens can't be minted. `"header"` says
+   * the app read a header the caller set on purpose, such as its own API
+   * token in `Authorization`; only such an answer counts for a request whose
+   * `Authorization: Bearer` no Runmill method recognizes.
+   */
+  via?: "cookie" | "header";
+}
+
+/**
+ * Ask the host app who a request is. It gets a copy of the request with the
+ * same method, URL and headers and no body. Return `null` when the request
+ * is nobody the app knows; a throw answers 500 and lets nobody in. Called
+ * on every request that needs it, with nothing cached, so keep it cheap.
+ */
+export type Authorize<E = unknown> = (
+  request: Request,
+  env: E
+) => AuthorizeResult | null | Promise<AuthorizeResult | null>;
+
 /** Session settings, on `createRunmill({ auth })` or a handler's own `auth`, which wins. */
 export interface AuthOptions {
+  /**
+   * Sign people in with the host app's own sessions: return who the request
+   * is and their role, or `null`. Configuring it ends keyless open mode,
+   * locally too. A handler's own `authorize` wins over `createRunmill`'s.
+   */
+  authorize?: Authorize<any>;
+  /** Where the dashboard sends someone to sign in to the host app. */
+  loginUrl?: string;
+  /** Where the dashboard's **Sign out** sends someone, to end the host app's session. */
+  logoutUrl?: string;
+  /**
+   * The lowest role that sees run data for a task that names no
+   * `dataRole`. Default `"operator"`. Read from `createRunmill`'s `auth`
+   * only: each run is stamped with it when it is created.
+   */
+  dataRole?: Role;
   /**
    * Origins, besides the mount's own, whose pages may send cookie-authenticated
    * writes and open WebSockets, for a mount reached under further hostnames.
@@ -78,12 +127,21 @@ export const CLOUDFLARE_LIFETIMES = {
 export function resolveAuthOptions(own: AuthOptions | undefined): {
   allowedOrigins: string[];
   lifetimes: SessionLifetimes;
+  authorize?: Authorize<any>;
+  loginUrl?: string;
+  logoutUrl?: string;
 } {
   const base = sdkConfig().auth ?? {};
   const sessions = { ...base.sessions, ...own?.sessions };
   const ms = (value: DurationInput | undefined, fallback: number) =>
     value === undefined ? fallback : parseDuration(value);
+  const authorize = own?.authorize ?? base.authorize;
+  const loginUrl = own?.loginUrl ?? base.loginUrl;
+  const logoutUrl = own?.logoutUrl ?? base.logoutUrl;
   return {
+    ...(authorize !== undefined ? { authorize } : {}),
+    ...(loginUrl !== undefined ? { loginUrl } : {}),
+    ...(logoutUrl !== undefined ? { logoutUrl } : {}),
     allowedOrigins: (own?.allowedOrigins ?? base.allowedOrigins ?? []).map(originOf),
     lifetimes: {
       browser: ms(sessions.absolute, DEFAULT_LIFETIMES.browser),
@@ -439,7 +497,12 @@ interface AuthHubStub {
   }>;
   authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]>;
   authBootstrap(args: { env: string }): Promise<AuthBootstrap>;
-  authCloseBootstrap(args: { env: string; now: number; by: string }): Promise<{ closed: boolean; hashes: string[] }>;
+  authCloseBootstrap(args: {
+    env: string;
+    now: number;
+    by: string;
+    reason?: "closed" | "authorize";
+  }): Promise<{ closed: boolean; hashes: string[] }>;
   authCloudflareLogin(args: {
     env: string;
     now: number;
@@ -725,22 +788,26 @@ export class SessionStore {
   /**
    * Whether the bootstrap is open: from the isolate's cache when it is known
    * closed (for good) or was seen open within a minute, else from the hub.
+   * `fresh` asks the hub unless it is known closed.
    * The call that signs someone in checks the hub's row itself.
    */
-  async bootstrap(): Promise<BootstrapState> {
+  async bootstrap(opts: { fresh?: boolean } = {}): Promise<BootstrapState> {
     const cached = bootstraps.get(this.#env);
     const now = clock();
     if (cached?.closed === true) return "closed";
-    if (cached !== undefined && now - cached.at < CACHE_MS && now >= cached.at) return "open";
+    if (opts.fresh !== true && cached !== undefined && now - cached.at < CACHE_MS && now >= cached.at) return "open";
     const state = await this.#call((hub) => hub.authBootstrap({ env: this.#env }));
     if (state.closed) this.#markClosed();
     else this.#remember({ closed: false, at: now });
     return state.closed ? "closed" : "open";
   }
 
-  /** Close the bootstrap by hand, ending every Cloudflare session. */
-  async closeBootstrap(by: string): Promise<{ closed: boolean; ended: number }> {
-    const result = await this.#call((hub) => hub.authCloseBootstrap({ env: this.#env, now: clock(), by }));
+  /**
+   * Close the bootstrap, ending every Cloudflare session: by hand, or because
+   * the host app's `authorize` signed an admin in.
+   */
+  async closeBootstrap(by: string, reason: "closed" | "authorize" = "closed"): Promise<{ closed: boolean; ended: number }> {
+    const result = await this.#call((hub) => hub.authCloseBootstrap({ env: this.#env, now: clock(), by, reason }));
     this.#markClosed();
     this.forget(result.hashes);
     return { closed: result.closed, ended: result.hashes.length };

@@ -145,6 +145,12 @@ export const RUN_INFO_KEYS = [
   "parent_run_id",
   "root_run_id",
   "batch_id",
+  // The run's `dataRole` when it was created (see `TaskDefinition.dataRole`).
+  "data_role",
+  // Set while the stamp of a task an app serves waits for its first pass to
+  // read the manifest: the floor it keeps (a replay's source stamp), or "-"
+  // for none. Until then `data_role` is "admin".
+  "data_role_pending",
 ] as const;
 export type RunInfoKey = (typeof RUN_INFO_KEYS)[number];
 /** The run row's `info`: its start facts. */

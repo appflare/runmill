@@ -1,6 +1,7 @@
 import { defineRunmill, type RunmillClass } from "@runmill/engine/do";
 import {
   EngineError,
+  isRole,
   parseDuration,
   validateAlertRules,
   type DurationInput,
@@ -212,6 +213,11 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
     }
   }
 
+  if (config.auth?.dataRole !== undefined && !isRole(config.auth.dataRole)) {
+    throw new EngineError(
+      `auth.dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(config.auth.dataRole)})`
+    );
+  }
   configureSdk({
     binding,
     className,
@@ -240,11 +246,13 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
       queue: handle.def.queue !== undefined ? queueNameOf(handle.def.queue, handle.id) : undefined,
       retry: handle.def.retry,
       retention: handle.def.retention,
+      dataRole: handle.def.dataRole,
       // Task handles read this context when `triggerAndWait` omits a context argument.
       run: (payload, ctx) => runTaskBody(ctx, payload, run),
     };
   }
   return defineRunmill<Env>(registry, {
+    dataRole: config.auth?.dataRole,
     binding,
     className,
     queues,

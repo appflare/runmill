@@ -37,6 +37,7 @@ import type {
   RunsMetrics,
   WaitpointRow,
 } from "@runmill/engine";
+export { requiredRole, roleMayCall } from "../routes";
 import { decodeRun, type PublicRun } from "./subscriptions";
 
 export type {

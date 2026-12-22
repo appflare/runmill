@@ -124,7 +124,7 @@ export {
   type TriggerError,
 } from "./errors";
 export { Bindings, CurrentRun, layerApp, layerBindings, type BindingsShape, type CurrentRunShape } from "./services";
-export { mount, type RunmillHttpHandler } from "./http";
+export { AuthorizeError, Authorizer, authorizer, mount, type AuthorizeResult, type RunmillHttpHandler } from "./http";
 export {
   batches,
   bulk,

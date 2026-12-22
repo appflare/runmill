@@ -269,6 +269,18 @@ export interface RunDetail {
    * none.
    */
   interrupted?: RunInterruptedPass[];
+  /** The lowest role that sees this run's data, stamped when it was created. */
+  dataRole?: "viewer" | "operator" | "admin";
+  /**
+   * Set when the signed-in role is below the run's `dataRole`: the fields the
+   * server withheld. `payloadJson`, `output`, `metadata` and `streams` are then
+   * absent, and errors carry their name only.
+   */
+  redacted?: string[];
+  /** For a redacted run: the metadata keys, without values. */
+  metadataKeys?: string[];
+  /** For a redacted run: how many chunks each stream holds. */
+  streamChunks?: Record<string, number>;
 }
 
 export interface LogLine {
@@ -699,11 +711,15 @@ export interface AuthMethods {
    * where the deployment doesn't offer it.
    */
   cloudflareLogin?: "open" | "closed" | "none" | "unavailable";
+  /** The host app's sign-in page, when the host app signs people in (`authorize`). */
+  loginUrl?: string;
+  /** Where **Sign out** sends someone, to end the host app's session. */
+  logoutUrl?: string;
 }
 
 /** Who this page is signed in as, from `GET /api/auth/me`. */
 export interface AuthMe {
-  principal?: { id: string; name?: string; role: string; source: string; login?: string };
+  principal?: { id: string; name?: string; role: string; source: string; login?: string; via?: "cookie" | "header" };
   session?: { id: string; kind: string; expiresAt: number };
 }
 

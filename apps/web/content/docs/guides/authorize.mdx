@@ -1,0 +1,118 @@
+---
+title: Sign in with your app
+description: Let the host app's own sessions sign people in to Runmill's dashboard and API, with a role each, through authorize.
+---
+
+An app that already signs its staff in can tell Runmill who a request is.
+`authorize` gets the request and answers with an id, a role, and optionally a
+name, or `null`:
+
+```ts
+import { createRunmill, createRunmillHandler } from "runmill";
+
+createRunmill({
+  tasks,
+  auth: {
+    authorize: async (request, env) => {
+      const user = await sessions.fromRequest(request, env); // your own session lookup
+      if (user === undefined) return null;
+      return { id: user.id, name: user.email, role: user.isAdmin ? "admin" : "viewer" };
+    },
+    loginUrl: "/login",   // where the dashboard sends someone to sign in
+    logoutUrl: "/logout", // where its Sign out goes
+  },
+});
+```
+
+A handler's own `auth` wins over `createRunmill`'s, field by field:
+`createRunmillHandler({ auth: { authorize } })`.
+
+- **`role`** is `viewer`, `operator` or `admin`. See
+  [Roles and redaction](/docs/guides/roles) for what each may do and see.
+- **`null`** is nobody the app knows: the request goes on, and with nothing
+  else it gets `401`. Only `null`: returning nothing (`undefined`) is a
+  missing answer, refused like a malformed one.
+- **A throw** answers `500`, and the error goes to the Worker's log, not the
+  response. An authorizer that fails lets nobody in, and so does an answer
+  that isn't `{ id, role }` with a valid role.
+- **The request** is a copy with the same method, URL and headers and no
+  body, so the route still reads its own.
+- **Nothing is cached.** It is called on every request that needs it, so
+  removing someone in the app removes their access on their next request.
+  The dashboard makes about six calls per 12-second poll per open tab: keep
+  the check cheap, for example a signed-cookie cache in front of the session
+  store.
+
+## Where it sits in the order
+
+Runmill's own credentials come first. `authorize` is asked:
+
+- when a request carries no `Authorization: Bearer`, no `?token=` and no
+  Runmill session cookie (or one that names no session);
+- for a `Bearer` no Runmill method recognizes, such as the app's own API
+  token. Its answer then counts only with `via: "header"`, which says the app
+  read that header. An answer from a cookie beside a `Bearer` is refused with
+  `401`, so a stale key in a script never succeeds as whoever is signed in to
+  the app in that browser.
+
+A Runmill-shaped `Bearer` (`rmk_…`, `rmc_…`, a public token, the env key) is
+decided by Runmill alone: an unknown one is `401`, and `authorize` isn't
+asked.
+
+## Cookies and cross-site requests
+
+By default an answer is ambient (`via: "cookie"`): the browser sends the
+credential by itself, so a page on another site could make a request with it.
+Runmill then refuses every write and WebSocket upgrade whose `Origin` (or,
+without one, `Sec-Fetch-Site`) isn't the mount's own, as it does for its own
+session cookie, and an ambient principal never mints a public token.
+
+Answer `via: "header"` when the app read a header the caller set on purpose,
+such as its own API token. Such a request is explicit: no cross-site check,
+and an operator may mint public tokens.
+
+## Open mode and production
+
+Configuring `authorize` is a way to sign in, so:
+
+- a local dev server is no longer in keyless open mode: you sign in to your
+  own app there too;
+- the production lock lifts without `RUNMILL_API_KEY`. Public tokens,
+  completion URLs and apps then need `RUNMILL_SIGNING_KEY`; without it a
+  trigger still starts its run and returns no `token`.
+
+On a deploy whose Cloudflare sign-in bootstrap is open (a fresh
+`runmill/alchemy` deploy that generated its key), the first request
+`authorize` signs an admin in closes it for good, before it is answered: the
+owner now has a way in that isn't a KV write. A lower role doesn't close it.
+
+## Effect
+
+`runmill/effect` exports an `Authorizer` service and `authorizer`, which builds
+its layer from an effect that may use the app's own services:
+
+```ts
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Runmill from "runmill/effect";
+
+const AuthLive = Runmill.authorizer((request) =>
+  Effect.gen(function* () {
+    const user = yield* Sessions.current(request);
+    return user === undefined ? null : { id: user.id, name: user.email, role: user.role };
+  })
+).pipe(Layer.provide(Sessions.Default));
+```
+
+Provide it to the app that `Runmill.mount` (or `runmill/alchemy`'s
+`runmill.mount`) wraps. The mount reads it on every request and hands the
+handler a per-request `authorize`, so an app that provides one is never in
+open mode. A failure, typed or not, answers `500`.
+
+## The dashboard
+
+The dashboard asks `GET /api/auth/me` who it is and hides what the role can't
+do. Its sign-in screen links to `loginUrl`, and **Settings → Sign out** goes to
+`logoutUrl`, since only the app can end its own session. No Runmill session is
+created for an `authorize` principal: every request is checked against the
+app.

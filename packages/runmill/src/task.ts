@@ -26,6 +26,7 @@ import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./ap
 import { ambientContext, currentTaskContext } from "./context";
 import { missingNamespaceMessage, resolveEnvInfo, runmillNamespace, type EnvInfo } from "./env";
 import { sdkConfig } from "./config";
+import { EngineError, isRole, type Role } from "@runmill/engine";
 import { mintPublicToken, publicToken, signingSecretOrFallback } from "./public-tokens";
 import { QueueHandle, queueNameOf, queueShardsOf, type QueueInput } from "./queue";
 import { runs } from "./runs";
@@ -62,6 +63,13 @@ export interface TaskDef<P, O, Id extends string = string> {
    * minutes. Not supported on a task an app serves.
    */
   retention?: TaskRetention;
+  /**
+   * The lowest role that sees this task's run data: payload, output, step
+   * results, errors, logs, metadata and streams. Below it, a principal sees
+   * the run redacted. Each run is stamped with it when it is created.
+   * Defaults to `createRunmill({ auth: { dataRole } })`, else `"operator"`.
+   */
+  dataRole?: Role;
   /**
    * Standard Schema v1 payload validator, such as Zod, Valibot, or ArkType.
    * Runmill validates every trigger and passes the parsed output to `run`.
@@ -431,7 +439,15 @@ export interface BoundInvocation<P, O> {
 }
 
 export class TaskHandle<P, O, Id extends string = string> {
-  constructor(readonly def: TaskDef<P, O, Id>) {}
+  constructor(readonly def: TaskDef<P, O, Id>) {
+    // Typed, but plain JavaScript can pass anything: a misspelled role would
+    // otherwise stamp nothing and read as admin-only.
+    if (def.dataRole !== undefined && !isRole(def.dataRole)) {
+      throw new EngineError(
+        `task "${def.id}": dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(def.dataRole)})`
+      );
+    }
+  }
 
   get id(): Id {
     return this.def.id;
@@ -525,10 +541,17 @@ export class TaskHandle<P, O, Id extends string = string> {
    * call of that body. `child` is a trigger an app pass recorded, which only
    * the route, for an admin caller naming a valid parent, may pass: the
    * child's id derives from it, so the app's repeat of the call reaches the
-   * same run.
+   * same run. `mint: false` mints no `publicAccessToken`, for a caller who
+   * won't be given one or a deployment with no signing secret, so the run
+   * starts either way.
    */
-  [routeStart](rawPayload: P, opts: TriggerOptions, child?: DerivedChild): Promise<RunHandle<O>> {
-    return this.#start(rawPayload, opts, child);
+  [routeStart](
+    rawPayload: P,
+    opts: TriggerOptions,
+    child?: DerivedChild,
+    route: { mint?: boolean } = {}
+  ): Promise<RunHandle<O>> {
+    return this.#start(rawPayload, opts, child, false, route.mint !== false);
   }
 
   /**
@@ -604,9 +627,13 @@ export class TaskHandle<P, O, Id extends string = string> {
     rawPayload: P,
     opts: TriggerOptions,
     derived?: DerivedChild,
-    inTask = false
+    inTask = false,
+    mint = true
   ): Promise<RunHandle<O>> {
     assertCallerKey(opts.idempotencyKey);
+    // A handle a task body gets mints its token on demand, and the route
+    // asks for none when it won't return one.
+    const mintToken = !inTask && mint;
     const ambient = ambientContext();
     // A trigger from inside a task body names its run as the parent, so the
     // run detail view can list children it never waits for. The engine records
@@ -697,7 +724,7 @@ export class TaskHandle<P, O, Id extends string = string> {
     // When triggering outside a task body without an idempotency key, the
     // minted runId is final, so mint the public token in parallel with enqueue.
     const speculativeToken =
-      !inTask && idempotencyKey === undefined
+      mintToken && idempotencyKey === undefined
         ? mintPublicToken(
             { run: mintedRunId },
             { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
@@ -727,7 +754,7 @@ export class TaskHandle<P, O, Id extends string = string> {
     // Return a string token from every trigger outside a task body. Keyless
     // open mode uses a fallback value that the authenticated handler never
     // accepts.
-    const publicAccessToken = inTask
+    const publicAccessToken = !mintToken
       ? undefined
       : speculativeToken !== undefined && runId === mintedRunId
         ? await speculativeToken
