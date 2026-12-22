@@ -41,8 +41,13 @@ export function stepFailureInjector(): StepFailureInjector | undefined {
  * which the tick makes when it ends (see `#recordBulkOutcome`): a throw writes
  * nothing and leaves the member pending, and a skip writes the member and
  * leaves it uncounted.
+ *
+ * `app-register` sits after the apps hub has written an app's registry row,
+ * claimed and released its queues, and before it records the debt. A throw
+ * there must leave the hub as it was; `"skip"` changes nothing.
  */
 export type CoupledWriteSite =
+  | "app-register"
   | "bulk-outcome"
   | "bulk-abort"
   | "batch-outcome"
