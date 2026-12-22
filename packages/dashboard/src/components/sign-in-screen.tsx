@@ -76,8 +76,10 @@ export function SignInScreen() {
             <p className="text-sm text-muted-foreground">
               {methods.cloudflareLogin === "open" ? (
                 <>
-                  Run this in a terminal signed in to Cloudflare (<code className="font-mono">npx wrangler login</code>,
-                  or <code className="font-mono">CLOUDFLARE_API_TOKEN</code>). It proves you can reach this Worker's
+                  Run this in a terminal signed in to Cloudflare (<code className="font-mono">npx wrangler login</code>,{" "}
+                  <code className="font-mono">cf auth login</code>, or <code className="font-mono">CLOUDFLARE_API_TOKEN</code>;
+                  with several <code className="font-mono">cf</code> profiles, add{" "}
+                  <code className="font-mono">--cf-profile &lt;name&gt;</code>). It proves you can reach this Worker's
                   account and opens this dashboard signed in, until the first admin key is created.
                 </>
               ) : (

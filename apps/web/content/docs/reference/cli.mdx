@@ -491,6 +491,7 @@ fresh deploy whose generated key nobody can read, it proves access with your
 | `--account <id>` | `CLOUDFLARE_ACCOUNT_ID`, else every account the credential reaches | Cloudflare sign-in: the account to look in |
 | `--worker <name>` | the Worker that serves the URL's host | Cloudflare sign-in: name the Worker, for a mount reached through a proxy |
 | `--namespace-id <id>` | the Worker's `RUNMILL_LOGIN_KV` | Cloudflare sign-in: write to this namespace without reading the Worker's settings |
+| `--cf-profile <name>` | see [below](#which-cloudflare-credential) | Cloudflare sign-in: use this `cf` CLI profile's login |
 
 The CLI posts the key (or the Cloudflare proof) to `POST /api/auth/login` and
 gets back:
@@ -518,9 +519,7 @@ it just opens the dashboard signed in.
 
 When no key is configured for the URL and the mount says its Cloudflare
 sign-in is open (`GET /api/auth/methods`), the CLI signs in with your
-Cloudflare credentials: `CLOUDFLARE_API_TOKEN` (with `CLOUDFLARE_ACCOUNT_ID`
-when it reaches several accounts), else the login `npx wrangler login`
-stored. A `cf` CLI login is not read; with `cf`, set `CLOUDFLARE_API_TOKEN`.
+Cloudflare credentials, found as [below](#which-cloudflare-credential).
 
 1. It asks the Cloudflare API which Worker serves the URL's host: a
    `*.workers.dev` name under the account's subdomain, a custom domain, or
@@ -552,9 +551,49 @@ tries Cloudflare sign-in if the mount offers it, and otherwise says how to
 pass a key.
 
 The credential needs to read Workers settings and write Workers KV in the
-Worker's account: `wrangler login` can, and so can a token from the "Edit
-Cloudflare Workers" template. A token that can only write KV passes
-`--namespace-id <id>`.
+Worker's account: `wrangler login` and `cf auth login` can, and so can a
+token from the "Edit Cloudflare Workers" template. A token that can only
+write KV passes `--namespace-id <id>`.
+
+#### Which Cloudflare credential
+
+The CLI takes the first of these it finds:
+
+1. `CLOUDFLARE_API_TOKEN`. When it is set, `--cf-profile` is ignored, and the
+   CLI says so.
+2. The [`cf` CLI](https://github.com/cloudflare/cf) profile `--cf-profile`
+   names, else the one `CLOUDFLARE_AUTH_PROFILE` names, as `cf` itself
+   reads it.
+3. The login `npx wrangler login` stored.
+4. The `cf` profile bound to the current directory or its nearest parent
+   with `cf auth activate <name> [dir]`.
+5. The only `cf` profile, when there is just one.
+
+With several `cf` profiles and none bound to the directory, the CLI stops and
+lists them rather than pick one: pass `--cf-profile <name>`.
+`CLOUDFLARE_ACCOUNT_ID`, when set, narrows any of these to one account, and
+`--account` overrides it.
+
+`cf` keeps its profiles as `cloudflare/config/<name>.json` and its bindings
+in `cloudflare/profiles/directory-bindings.json`, in the same config
+directory Wrangler uses: `$XDG_CONFIG_HOME` when it is set, else
+`~/.config` on Linux, `~/Library/Preferences` on macOS and
+`%APPDATA%\xdg.config` on Windows. The paths come from `cf` 1.3.0's
+source; the CLI has been tried against a real `cf` only on Linux.
+
+Only a plaintext profile can be used. When the system has a keyring `cf` can
+use, its first login turns on encryption and keeps each profile as
+`<name>.enc`, with the key in the keyring. That is always the case on macOS,
+whose Keychain is always there, and on Linux whenever `secret-tool` works.
+The CLI can't read such a profile and says so: set `CLOUDFLARE_API_TOKEN`, or
+use `npx wrangler login`.
+
+A profile is used only while it is fresh and its scopes include Workers read
+and Workers KV write. An expired one is never refreshed: the CLI names the
+command that signs it in again, `cf auth login` for the `default` profile and
+`cf auth create <name>` for the others. Whichever credential it uses, the CLI sends
+it only to the Cloudflare API (`CLOUDFLARE_API_BASE_URL`, else
+`https://api.cloudflare.com/client/v4`), and never prints or stores it.
 
 A Cloudflare login signs in as an admin, named by `--name`. Its CLI session
 ends after 1 day unused or 7 days at most, and the browser session the link

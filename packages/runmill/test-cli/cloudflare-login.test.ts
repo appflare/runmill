@@ -8,11 +8,13 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   accountsOf,
+  cfBoundProfile,
+  cfConfigDir,
   cloudflareApi,
   cloudflareCredential,
   findWorker,
@@ -339,6 +341,189 @@ describe("the Cloudflare credential", () => {
   });
 });
 
+describe("a cf CLI profile", () => {
+  const now = Date.parse("2026-12-22T10:00:00Z");
+  const home = () => mkdtempSync(join(tmpdir(), "runmill-cfprofiles-"));
+  /** A logged-in profile as cf 1.x writes it, with a token named for the profile. */
+  const profile = (name: string, over: Record<string, unknown> = {}) => ({
+    oauth_token: `oauth-${name}-secret`,
+    expiration_time: "2026-12-22T11:00:00.000Z",
+    refresh_token: `refresh-${name}-secret`,
+    scopes: ["account:read", "workers:read", "workers:write", "workers_kv:write", "workers-kv-storage.write", "zone:read"],
+    ...over,
+  });
+  /** A fixture config directory: profiles in cloudflare/config, bindings in cloudflare/profiles. */
+  function fixture(profiles: Record<string, unknown>, bindings?: Record<string, string>) {
+    const h = home();
+    const dir = join(h, ".config", "cloudflare");
+    mkdirSync(join(dir, "config"), { recursive: true });
+    for (const [name, p] of Object.entries(profiles)) {
+      writeFileSync(join(dir, "config", `${name}.json`), typeof p === "string" ? p : JSON.stringify(p));
+    }
+    if (bindings !== undefined) {
+      mkdirSync(join(dir, "profiles"), { recursive: true });
+      writeFileSync(join(dir, "profiles", "directory-bindings.json"), JSON.stringify(bindings, null, "\t"));
+    }
+    const project = join(h, "project");
+    mkdirSync(join(project, "a", "b"), { recursive: true });
+    return { h, dir, project };
+  }
+  const credential = (h: string, opts: { cwd?: string; cfProfile?: string; env?: Record<string, string> } = {}) =>
+    cloudflareCredential({ env: { HOME: h, ...opts.env }, platform: "linux", now, cwd: opts.cwd ?? h, cfProfile: opts.cfProfile });
+  const wrangler = (h: string) => {
+    const path = wranglerConfigPath({ HOME: h }, "linux");
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, `oauth_token = "wrangler-secret"\nexpiration_time = "2026-12-22T11:00:00.000Z"\n`);
+  };
+
+  it("lives in cloudflare under the config directory cf's xdg-app-paths picks on each platform", () => {
+    const h = home();
+    expect(cfConfigDir({ HOME: h }, "linux")).toBe(join(h, ".config", "cloudflare"));
+    expect(cfConfigDir({ HOME: h, XDG_CONFIG_HOME: "/x" }, "linux")).toBe(join("/x", "cloudflare"));
+    expect(cfConfigDir({ HOME: h, XDG_CONFIG_HOME: "/x" }, "darwin")).toBe(join("/x", "cloudflare"));
+    expect(cfConfigDir({ HOME: h }, "darwin")).toBe(join(h, "Library", "Preferences", "cloudflare"));
+    expect(cfConfigDir({ HOME: h, APPDATA: "C:\\A" }, "win32")).toBe(join("C:\\A", "xdg.config", "cloudflare"));
+    expect(cfConfigDir({ HOME: h }, "win32")).toBe(join(h, "AppData", "Roaming", "xdg.config", "cloudflare"));
+    // Unlike Wrangler's, an older ~/.cloudflare is never used.
+    mkdirSync(join(h, ".cloudflare"));
+    expect(cfConfigDir({ HOME: h }, "linux")).toBe(join(h, ".config", "cloudflare"));
+  });
+
+  it("honours XDG_CONFIG_HOME", () => {
+    const { h } = fixture({ work: profile("work") });
+    const xdg = join(h, ".config");
+    const elsewhere = home();
+    expect(cloudflareCredential({ env: { HOME: elsewhere, XDG_CONFIG_HOME: xdg }, platform: "linux", now, cwd: elsewhere })).toMatchObject({
+      token: "oauth-work-secret",
+    });
+  });
+
+  it("comes after CLOUDFLARE_API_TOKEN, --cf-profile and CLOUDFLARE_AUTH_PROFILE before Wrangler, and a bound one after Wrangler", () => {
+    const { h, project } = fixture({ work: profile("work"), home: profile("home") }, {});
+    writeFileSync(join(h, ".config", "cloudflare", "profiles", "directory-bindings.json"), JSON.stringify({ [project]: "home" }));
+    wrangler(h);
+    // 1. The environment's token wins over everything.
+    expect(credential(h, { cwd: project, cfProfile: "work", env: { CLOUDFLARE_API_TOKEN: "env-t" } })).toMatchObject({
+      token: "env-t",
+      source: "CLOUDFLARE_API_TOKEN",
+    });
+    // 2. --cf-profile wins over Wrangler and the binding, and over CLOUDFLARE_AUTH_PROFILE.
+    expect(credential(h, { cwd: project, cfProfile: "work", env: { CLOUDFLARE_AUTH_PROFILE: "home" } })).toMatchObject({
+      token: "oauth-work-secret",
+      source: "cf profile work",
+    });
+    expect(credential(h, { cwd: project, env: { CLOUDFLARE_AUTH_PROFILE: "work" } })).toMatchObject({ token: "oauth-work-secret" });
+    // 3. Wrangler's login wins over the binding.
+    expect(credential(h, { cwd: project })).toMatchObject({ token: "wrangler-secret", source: "wrangler login" });
+    // 4. With no Wrangler login, the bound profile.
+    rmSync(join(h, ".config", ".wrangler"), { recursive: true });
+    expect(credential(h, { cwd: project })).toMatchObject({ token: "oauth-home-secret", source: "cf profile home" });
+    // CLOUDFLARE_ACCOUNT_ID narrows a cf profile too.
+    expect(credential(h, { cwd: project, env: { CLOUDFLARE_ACCOUNT_ID: "acc" } })).toMatchObject({ accountId: "acc" });
+  });
+
+  it("finds the profile bound to a parent of a nested directory, the nearest binding winning", () => {
+    const { h, dir, project } = fixture({ outer: profile("outer"), inner: profile("inner"), other: profile("other") }, {});
+    const bindings = { [h]: "outer", [join(project, "a")]: "inner", [`${project}-other`]: "other" };
+    writeFileSync(join(dir, "profiles", "directory-bindings.json"), JSON.stringify(bindings));
+    expect(cfBoundProfile(dir, join(project, "a", "b"))).toEqual({ profile: "inner", dir: join(project, "a") });
+    expect(credential(h, { cwd: join(project, "a", "b") })).toMatchObject({ token: "oauth-inner-secret" });
+    expect(credential(h, { cwd: join(project, "a") })).toMatchObject({ token: "oauth-inner-secret" });
+    // A sibling whose name merely starts the same is not a parent.
+    expect(credential(h, { cwd: project })).toMatchObject({ token: "oauth-outer-secret" });
+    expect(cfBoundProfile(dir, home())).toBeUndefined();
+  });
+
+  it("uses a lone profile with no binding", () => {
+    const { h } = fixture({ default: profile("default") });
+    expect(credential(h)).toMatchObject({ token: "oauth-default-secret", source: "cf profile default" });
+  });
+
+  it("stops and names the profiles when there are several and none is bound here", () => {
+    const { h, dir, project } = fixture({ work: profile("work"), home: profile("home") }, {});
+    writeFileSync(join(dir, "profiles", "directory-bindings.json"), JSON.stringify({ [join(h, "elsewhere")]: "work" }));
+    const out = credential(h, { cwd: project });
+    expect(out.token).toBeUndefined();
+    expect(out.error).toContain("several cf profiles (home, work)");
+    expect(out.error).toContain("--cf-profile <name>");
+  });
+
+  it("names the command that renews an expired token, and doesn't refresh it", () => {
+    const expired = { expiration_time: "2026-12-22T09:00:00.000Z" };
+    const { h, dir } = fixture({ work: profile("work", expired), default: profile("default", expired) });
+    const before = readFileSync(join(dir, "config", "work.json"), "utf8");
+    const out = credential(h, { cfProfile: "work" });
+    expect(out.token).toBeUndefined();
+    expect(out.error).toContain("has expired");
+    expect(out.error).toContain("`cf auth create work`");
+    expect(credential(h, { cfProfile: "default" }).error).toContain("`cf auth login`");
+    expect(readFileSync(join(dir, "config", "work.json"), "utf8")).toBe(before);
+  });
+
+  it("refuses a profile whose scopes lack Workers read or KV write", () => {
+    const { h } = fixture({
+      nokv: profile("nokv", { scopes: ["account:read", "workers:read"] }),
+      noworkers: profile("noworkers", { scopes: ["workers-kv-storage.write"] }),
+      none: profile("none", { scopes: undefined }),
+      newstyle: profile("newstyle", { scopes: ["workers-scripts.read", "workers-kv-storage.write"] }),
+    });
+    expect(credential(h, { cfProfile: "nokv" }).error).toContain("doesn't grant Workers KV write");
+    expect(credential(h, { cfProfile: "noworkers" }).error).toContain("doesn't grant Workers read");
+    expect(credential(h, { cfProfile: "none" }).error).toContain("Workers read or Workers KV write");
+    expect(credential(h, { cfProfile: "newstyle" })).toMatchObject({ token: "oauth-newstyle-secret" });
+  });
+
+  it("says which profiles exist for an unknown --cf-profile, and refuses a name that isn't one", () => {
+    const { h, dir } = fixture({ work: profile("work"), home: profile("home") });
+    const out = credential(h, { cfProfile: "nope" });
+    expect(out.error).toContain("no cf profile named nope (--cf-profile)");
+    expect(out.error).toContain("cf has: home, work");
+    expect(credential(h, { cfProfile: "../work" }).error).toContain("is not a cf profile name");
+    // A binding naming a profile that's gone is an error, not a fallback.
+    mkdirSync(join(dir, "profiles"));
+    writeFileSync(join(dir, "profiles", "directory-bindings.json"), JSON.stringify({ [h]: "gone" }));
+    expect(credential(h).error).toContain("no cf profile named gone");
+  });
+
+  it("says an encrypted profile can't be read, and that unreadable JSON isn't JSON", () => {
+    const { h, dir } = fixture({ broken: '{"oauth_token": "oauth-broken-secret",' });
+    writeFileSync(join(dir, "config", "locked.enc"), JSON.stringify({ v: 1, ciphertext: "x" }));
+    expect(credential(h, { cfProfile: "locked" }).error).toContain("encrypted with your system keyring");
+    const broken = credential(h, { cfProfile: "broken" }).error;
+    expect(broken).toContain("not JSON");
+    expect(broken).not.toContain("secret");
+  });
+
+  it("never puts a token in what it says", () => {
+    const expired = { expiration_time: "2026-12-22T09:00:00.000Z" };
+    const { h, dir } = fixture({
+      work: profile("work", expired),
+      home: profile("home", { scopes: [] }),
+      empty: profile("empty", { oauth_token: "" }),
+    });
+    writeFileSync(join(dir, "config", "locked.enc"), "oauth-locked-secret");
+    const said = [
+      credential(h),
+      credential(h, { cfProfile: "work" }),
+      credential(h, { cfProfile: "home" }),
+      credential(h, { cfProfile: "empty" }),
+      credential(h, { cfProfile: "locked" }),
+      credential(h, { cfProfile: "nope" }),
+    ].map((c) => JSON.stringify({ error: c.error, source: c.source }));
+    for (const text of said) {
+      expect(text).not.toContain("secret");
+    }
+  });
+
+  it("mentions the cf route when Wrangler's login has expired", () => {
+    const h = home();
+    const path = wranglerConfigPath({ HOME: h }, "linux");
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, `oauth_token = "oauth-t"\nexpiration_time = "2026-12-22T09:00:00.000Z"\n`);
+    expect(credential(h).error).toContain("runmill login --cf-profile <name>");
+  });
+});
+
 // End to end, as child processes against one server that is both the
 // Cloudflare API and the mount.
 
@@ -500,6 +685,37 @@ describe("runmill login with Cloudflare credentials", () => {
     expect(out.stderr).toContain("Cloudflare sign-in is closed");
     expect(cloudflare.seen).toHaveLength(0);
   });
+
+  it("signs in with --cf-profile, and the token appears nowhere in what it prints", async () => {
+    const dir = join(config, "cloudflare", "config");
+    mkdirSync(dir, { recursive: true });
+    const scopes = ["account:read", "workers:read", "workers_kv:write"];
+    writeFileSync(join(dir, "work.json"), JSON.stringify({ oauth_token: "cf-token", expiration_time: "2999-01-01T00:00:00.000Z", refresh_token: "cf-refresh", scopes }));
+    writeFileSync(join(dir, "old.json"), JSON.stringify({ oauth_token: "cf-token", expiration_time: "2000-01-01T00:00:00.000Z", refresh_token: "cf-refresh", scopes }));
+    const out = await cli(["login", "--url", mount, "--worker", "jobs", "--cf-profile", "work", "--no-open"], { CLOUDFLARE_API_TOKEN: "" });
+    expect(out.stderr).toBe("");
+    expect(out.code).toBe(0);
+    expect(out.stdout).toContain("Signing in with your Cloudflare login (cf profile work), through the Worker jobs.");
+    expect(cloudflare.seen.find((r) => r.method === "PUT")?.auth).toBe("Bearer cf-token");
+    // The cf token goes to the Cloudflare API only, never to the mount.
+    expect(mountSeen.every((r) => r.authorization !== "Bearer cf-token" && !JSON.stringify(r.body ?? "").includes("cf-token"))).toBe(true);
+    expect(readFileSync(join(config, "runmill", "credentials.json"), "utf8")).not.toContain("cf-token");
+    // Without the CLI session that login stored, so the next ones prove with Cloudflare again.
+    const signOut = () => rmSync(join(config, "runmill"), { recursive: true, force: true });
+    signOut();
+    const expired = await cli(["login", "--url", mount, "--worker", "jobs", "--cf-profile", "old", "--no-open"], { CLOUDFLARE_API_TOKEN: "" });
+    expect(expired.code).toBe(1);
+    expect(expired.stderr).toContain("cf auth create old");
+    for (const text of [out.stdout, out.stderr, expired.stdout, expired.stderr]) {
+      expect(text).not.toContain("cf-token");
+      expect(text).not.toContain("cf-refresh");
+    }
+    // CLOUDFLARE_API_TOKEN still comes first, and says the flag went unused.
+    signOut();
+    const env = await cli(["login", "--url", mount, "--worker", "jobs", "--cf-profile", "old", "--no-open"]);
+    expect(env.code).toBe(0);
+    expect(env.stdout).toContain("--cf-profile is ignored");
+  }, 30_000);
 
   it("names the permissions a refused Cloudflare credential lacks", async () => {
     const out = await cli(["login", "--url", mount, "--worker", "jobs", "--no-open"], { CLOUDFLARE_API_TOKEN: "wrong" });

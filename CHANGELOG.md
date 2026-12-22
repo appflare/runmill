@@ -109,6 +109,15 @@ credential is. What changes:
   what it sends: the key, or the CLI's stored session (#73).
 - **Pass tickets are compared in time that doesn't depend on the guess**
   (#60).
+- **`runmill login` signs in with a `cf` CLI login** (#79). The new
+  `--cf-profile <name>` flag picks a profile. Without it, the CLI tries
+  `CLOUDFLARE_API_TOKEN`, then `CLOUDFLARE_AUTH_PROFILE`, then Wrangler's
+  login, then the profile `cf auth activate` bound to the directory or a
+  parent, then a lone profile. With several profiles and none bound, it lists
+  them and stops. A profile must be fresh and grant Workers read and Workers
+  KV write. The CLI doesn't refresh an expired one: it names the `cf` command
+  that signs it in again. Profiles `cf` encrypts with the system keyring,
+  which it does by default on macOS, can't be read, and the CLI says so.
 
 ### Alchemy
 
