@@ -3,14 +3,16 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
-## Unreleased
+## 0.1.0-alpha.4
+
+A fifth preview under the `next` tag.
 
 ### Upgrading
 
 - **`destroy.tickCalls` must be at least 2.** `defineRunmill` now throws
   `EngineError` for `1`, which it used to accept: a destroy paced to one call
   a tick could never both read an index page and destroy a run it lists, or
-  deactivate and wipe a schedule, so it ran forever. See the `defineRunmill`
+  deactivate and wipe a schedule, so it ran forever. See the `createRunmill`
   reference.
 
 - **The CLI sends a configured key only to the URL configured beside it**
