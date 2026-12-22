@@ -14,8 +14,9 @@
  * rather wait than poll.
  *
  * Every Durable Object name is built from the environment passed in, not from
- * the caller's own environment, so one deployment can retire any environment
- * that shares its namespace binding.
+ * the caller's own environment. Production may retire any environment that
+ * shares its namespace binding; every other deployment may retire only its
+ * own, as the HTTP route allows.
  */
 import {
   destroyerDOName,
@@ -31,7 +32,8 @@ import {
   type SinceInput,
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
-import { resolveTarget } from "./env";
+import { ambientContext } from "./context";
+import { resolveEnvInfo, resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
 import { allRegisteredSchedules } from "./schedule";
@@ -152,6 +154,11 @@ async function queueKeysOf(ns: DurableObjectNamespace, envName: string): Promise
  * the alert hub goes last because it holds the only enumeration of the
  * environment's schedules.
  *
+ * Only the production deployment may destroy another environment: a branch
+ * or preview deployment shares the namespace with production and may destroy
+ * only its own, as `POST /api/environments/:name/destroy` allows. Anything
+ * else throws before the first object is touched.
+ *
  * Three things are worth stating plainly:
  *
  * - Runs whose index rows fall outside `since`, and the token directories of
@@ -175,6 +182,17 @@ export async function destroyEnvironment(
 ): Promise<DestroyHandle> {
   assertConfirmed(envName, opts.confirm);
   const { ns, envName: own } = resolveTarget(opts.env, "destroyEnvironment");
+  // The same rule as the HTTP route: a deployment that isn't production
+  // shares the namespace with production, and destroying production from it
+  // would wipe production's runs and its sign-in hub, the Cloudflare-login
+  // closure included, which nothing outside production may reach.
+  const vars = (opts.env ?? ambientContext()?.env) as Record<string, unknown>;
+  if (envName !== own && !resolveEnvInfo(vars).isProduction) {
+    throw new EngineError(
+      `destroyEnvironment("${envName}"): this deployment serves "${own}" and may destroy only that environment. ` +
+        `Destroy "${envName}" from the production deployment. Nothing was destroyed.`
+    );
+  }
   const now = Date.now();
   // Runs on a virtual clock write index rows ahead of real time.
   const until = now + (sdkConfig().index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS);

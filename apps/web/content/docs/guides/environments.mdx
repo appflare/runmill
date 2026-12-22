@@ -56,9 +56,13 @@ const final = await awaitEnvironmentDestroy("feature-checkout", {
 ```
 
 The environment named in the first argument is the one that is destroyed. The
-bindings in `env` (or the ambient `withRunmill` context) only supply the
-Durable Object namespace, so a Worker in any environment can retire any other
-environment in the same namespace.
+bindings in `env` (or the ambient `withRunmill` context) supply the Durable
+Object namespace and say which environment the caller serves. The production
+deployment may retire any environment in the namespace; any other deployment
+may retire only its own, and `destroyEnvironment` throws for another before it
+touches anything, as `POST /api/environments/:name/destroy` refuses it. A
+branch or preview deployment shares the namespace with production, and
+destroying production from one would wipe its runs and its sign-in store.
 
 ### One walk at a time
 
