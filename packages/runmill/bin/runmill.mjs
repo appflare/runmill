@@ -951,8 +951,11 @@ async function cloudflareLogin(conn, flags, name, known) {
 
   const credential = cloudflareCredential({ cfProfile: flags["cf-profile"] });
   if (credential.error !== undefined) fail(credential.error);
-  if (flags["cf-profile"] !== undefined && process.env.CLOUDFLARE_ACCOUNT_ID && flags.account === undefined) {
-    console.log("CLOUDFLARE_ACCOUNT_ID is ignored with --cf-profile, as it goes with CLOUDFLARE_API_TOKEN; pass --account <id> to pick one.");
+  if (credential.ignoredAccountId && flags.account === undefined) {
+    console.log(
+      `CLOUDFLARE_ACCOUNT_ID is ignored with a cf profile (${credential.source}), as it goes with CLOUDFLARE_API_TOKEN or Wrangler's login; ` +
+        "pass --account <id> to pick one."
+    );
   }
   const cf = cloudflareApi({ token: credential.token, base: process.env.CLOUDFLARE_API_BASE_URL || DEFAULT_API_BASE });
   try {

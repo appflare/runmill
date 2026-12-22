@@ -210,14 +210,15 @@ const WRANGLER_EXPIRED =
  * 3. the `cf` profile `CLOUDFLARE_AUTH_PROFILE` names, as cf reads it;
  * 4. the OAuth token of `wrangler login`, while it is fresh;
  * 5. the `cf` profile bound to `cwd` or a parent;
- * 6. the only `cf` profile, or else the one named `default`, as plain cf
- *    picks it.
+ * 6. the only `cf` profile, a convenience of runmill's (plain cf falls back
+ *    to `default` alone), or else the one named `default`, as plain cf does.
  *
  * Several `cf` profiles with none bound and no `default` is an error naming
  * them, never a guess. An expired Wrangler login is reported only when no
- * `cf` profile could be used instead. `CLOUDFLARE_ACCOUNT_ID` narrows any
- * credential but `--cf-profile`'s to one account: it belongs to whatever the
- * environment's token was for. A token found is never refreshed here.
+ * `cf` profile could be used instead. `CLOUDFLARE_ACCOUNT_ID` narrows the
+ * environment's token or Wrangler's login, whose account it names, and never
+ * a `cf` profile, which may be another account's: then the credential says
+ * `ignoredAccountId`. A token found is never refreshed here.
  */
 export function cloudflareCredential({
   env = process.env,
@@ -227,14 +228,15 @@ export function cloudflareCredential({
   cfProfile,
 } = {}) {
   const cf = cfConfigDir(env, platform);
-  if (cfProfile !== undefined) return cfProfileToken(cf, cfProfile, now, "--cf-profile");
   const accountId = env.CLOUDFLARE_ACCOUNT_ID || undefined;
-  const withAccount = (found) => (found.error === undefined ? { ...found, accountId } : found);
+  // A cf profile's account is its own, not the one the environment names.
+  const fromCf = (found) => (found.error === undefined && accountId !== undefined ? { ...found, ignoredAccountId: true } : found);
+  if (cfProfile !== undefined) return fromCf(cfProfileToken(cf, cfProfile, now, "--cf-profile"));
   if (env.CLOUDFLARE_API_TOKEN) {
     return { token: env.CLOUDFLARE_API_TOKEN, accountId, source: "CLOUDFLARE_API_TOKEN" };
   }
   if (env.CLOUDFLARE_AUTH_PROFILE) {
-    return withAccount(cfProfileToken(cf, env.CLOUDFLARE_AUTH_PROFILE, now, "CLOUDFLARE_AUTH_PROFILE"));
+    return fromCf(cfProfileToken(cf, env.CLOUDFLARE_AUTH_PROFILE, now, "CLOUDFLARE_AUTH_PROFILE"));
   }
   let wranglerExpired = false;
   const path = wranglerConfigPath(env, platform);
@@ -259,8 +261,17 @@ export function cloudflareCredential({
     }
   }
   const found = cfFallback(cf, cwd, now);
-  if (found.error === undefined) return withAccount(found);
+  if (found.error === undefined) return fromCf(found);
   if (!wranglerExpired) return { error: found.error };
+  if (found.bound) {
+    // Renewing Wrangler's login first would make it outrank the bound
+    // profile from then on, perhaps on another account.
+    return {
+      error:
+        `${found.error}\nWrangler's Cloudflare login has expired too; renewing it (\`npx wrangler whoami\`) ` +
+        "would make runmill use it here instead of the bound profile.",
+    };
+  }
   return {
     error: found.none
       ? `${WRANGLER_EXPIRED} Or sign in with the cf CLI: \`cf auth login\`.`
@@ -268,10 +279,16 @@ export function cloudflareCredential({
   };
 }
 
-/** The bound, lone or `default` `cf` profile. `{ error, none: true }` when cf has no profile at all. */
+/**
+ * The bound, lone or `default` `cf` profile. A failure says `bound` when a
+ * profile is bound here, and `none` when cf has no profile at all.
+ */
 function cfFallback(cf, cwd, now) {
   const bound = cfBoundProfile(cf, cwd);
-  if (bound !== undefined) return cfProfileToken(cf, bound.profile, now, `bound to ${bound.dir} by cf auth activate`);
+  if (bound !== undefined) {
+    const found = cfProfileToken(cf, bound.profile, now, `bound to ${bound.dir} by cf auth activate`);
+    return found.error === undefined ? found : { ...found, bound: true };
+  }
   const names = cfProfiles(cf);
   if (names.length === 1) return cfProfileToken(cf, names[0], now, "the only cf profile");
   if (names.includes("default")) return cfProfileToken(cf, "default", now, "cf's default profile");

@@ -566,8 +566,8 @@ The CLI takes the first of these it finds:
 4. The login `npx wrangler login` stored, while it hasn't expired.
 5. The `cf` profile bound to the current directory or its nearest parent
    with `cf auth activate <name> [dir]`.
-6. The only `cf` profile, or else the one named `default`, as plain `cf`
-   picks it.
+6. The only `cf` profile, as a convenience (plain `cf` falls back to
+   `default` alone), or else the one named `default`, as plain `cf` does.
 
 With several `cf` profiles, none bound to the directory and none named
 `default`, the CLI stops and lists them rather than pick one: pass
@@ -575,9 +575,15 @@ With several `cf` profiles, none bound to the directory and none named
 `cf` profile, and reported, with how to renew it, only when no profile can be
 used either.
 
-`CLOUDFLARE_ACCOUNT_ID`, when set, narrows any of these to one account except
-`--cf-profile`'s, because it goes with `CLOUDFLARE_API_TOKEN`; the CLI says
-when it ignores it. `--account` narrows any of them.
+`CLOUDFLARE_ACCOUNT_ID`, when set, narrows `CLOUDFLARE_API_TOKEN` or
+Wrangler's login to one account. It is ignored for a `cf` profile, however
+the profile was found, because it names the account of that token or login,
+and each profile may be another account's; the CLI says when it ignores it.
+`--account` narrows any of them.
+
+When a bound profile and Wrangler's login have both expired, the CLI says to
+renew the profile first: a renewed Wrangler login would outrank the bound
+profile from then on.
 
 `cf` keeps its profiles as `cloudflare/config/<name>.json` and its bindings
 in `cloudflare/profiles/directory-bindings.json`, in the same config
@@ -591,7 +597,10 @@ use, its first login turns on encryption and keeps each profile as
 `<name>.enc`, with the key in the keyring. That is always the case on macOS,
 whose Keychain is always there, and on Linux whenever `secret-tool` works.
 The CLI can't read such a profile and says so: set `CLOUDFLARE_API_TOKEN`, or
-use `npx wrangler login`.
+use `npx wrangler login`. A `<name>.enc` counts even beside a `<name>.json`,
+because `cf` reads the encrypted file first. So an `.enc` left behind after
+turning `cf`'s keyring off blocks the profile; delete it to use the
+plaintext one.
 
 A profile is used only while its token is fresh: one with a missing or
 unreadable `expiration_time`, or within 30 seconds of it, counts as expired.

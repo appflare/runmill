@@ -406,20 +406,39 @@ describe("a cf CLI profile", () => {
     // 1. The flag outranks everything ambient, and the environment's account,
     // which goes with the environment's token, doesn't narrow it.
     const flagged = credential(h, { cwd: project, cfProfile: "work", env });
-    expect(flagged).toMatchObject({ token: "oauth-work-secret", source: "cf profile work" });
+    expect(flagged).toMatchObject({ token: "oauth-work-secret", source: "cf profile work", ignoredAccountId: true });
     expect(flagged.accountId).toBeUndefined();
     // 2. The environment's token beats CLOUDFLARE_AUTH_PROFILE.
     expect(credential(h, { cwd: project, env })).toMatchObject({ token: "env-t", source: "CLOUDFLARE_API_TOKEN", accountId: "acc" });
-    // 3. CLOUDFLARE_AUTH_PROFILE beats Wrangler and the binding, and keeps the account.
-    expect(credential(h, { cwd: project, env: { CLOUDFLARE_AUTH_PROFILE: "work", CLOUDFLARE_ACCOUNT_ID: "acc" } })).toMatchObject({
-      token: "oauth-work-secret",
+    // 3. CLOUDFLARE_AUTH_PROFILE beats Wrangler and the binding.
+    expect(credential(h, { cwd: project, env: { CLOUDFLARE_AUTH_PROFILE: "work" } })).toMatchObject({ token: "oauth-work-secret" });
+    // 4. Wrangler's fresh login beats the binding, and takes the account.
+    expect(credential(h, { cwd: project, env: { CLOUDFLARE_ACCOUNT_ID: "acc" } })).toMatchObject({
+      token: "wrangler-secret",
+      source: "wrangler login",
       accountId: "acc",
     });
-    // 4. Wrangler's fresh login beats the binding.
-    expect(credential(h, { cwd: project })).toMatchObject({ token: "wrangler-secret", source: "wrangler login" });
     // 5. With no Wrangler login, the bound profile.
     rmSync(join(h, ".config", ".wrangler"), { recursive: true });
     expect(credential(h, { cwd: project })).toMatchObject({ token: "oauth-home-secret", source: "cf profile home" });
+  });
+
+  it("never narrows a cf profile, however it was found, to the environment's CLOUDFLARE_ACCOUNT_ID", () => {
+    const { h, dir, project } = fixture({ work: profile("work"), home: profile("home") }, {});
+    writeFileSync(join(dir, "profiles", "directory-bindings.json"), JSON.stringify({ [project]: "home" }));
+    const env = { CLOUDFLARE_ACCOUNT_ID: "acc" };
+    for (const found of [
+      credential(h, { cwd: project, env }),
+      credential(h, { cwd: project, env: { ...env, CLOUDFLARE_AUTH_PROFILE: "work" } }),
+      credential(fixture({ only: profile("only") }).h, { env }),
+      credential(fixture({ default: profile("default"), x: profile("x") }).h, { env }),
+    ]) {
+      expect(found.token).toMatch(/^oauth-/);
+      expect(found.accountId).toBeUndefined();
+      expect(found.ignoredAccountId).toBe(true);
+    }
+    // Without the variable, there's nothing to say.
+    expect(credential(h, { cwd: project }).ignoredAccountId).toBeUndefined();
   });
 
   it("falls through an expired Wrangler login to a cf profile, and reports it only when none can be used", () => {
@@ -432,6 +451,15 @@ describe("a cf CLI profile", () => {
     expect(neither).toContain("Wrangler's Cloudflare login has expired");
     expect(neither).toContain("npx wrangler whoami");
     expect(neither).toContain("several cf profiles");
+    // A bound profile that has expired too: its renew comes first, since
+    // renewing Wrangler's would make Wrangler outrank it from then on.
+    writeFileSync(join(dir, "config", "home.json"), JSON.stringify(profile("home", { expiration_time: "2026-12-22T09:00:00.000Z" })));
+    const bound = credential(h, { cwd: project }).error!;
+    expect(bound.startsWith("the cf profile home's Cloudflare login has expired")).toBe(true);
+    expect(bound.indexOf("cf auth whoami --profile home")).toBeLessThan(bound.indexOf("npx wrangler whoami"));
+    expect(bound).toContain("instead of the bound profile");
+    // With no bound profile, Wrangler's renew stays first.
+    expect(neither.indexOf("npx wrangler whoami")).toBeLessThan(neither.indexOf("several cf profiles"));
     // No cf profile at all.
     const bare = home();
     wrangler(bare, "2026-12-22T09:00:00.000Z");
@@ -776,7 +804,7 @@ describe("runmill login with Cloudflare credentials", () => {
     });
     expect(env.stderr).toBe("");
     expect(env.code).toBe(0);
-    expect(env.stdout).toContain("CLOUDFLARE_ACCOUNT_ID is ignored with --cf-profile");
+    expect(env.stdout).toContain("CLOUDFLARE_ACCOUNT_ID is ignored with a cf profile (cf profile work)");
     expect(env.stdout).toContain("(cf profile work)");
   }, 30_000);
 

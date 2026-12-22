@@ -110,8 +110,9 @@ credential is. What changes:
 - **Pass tickets are compared in time that doesn't depend on the guess**
   (#60).
 - **`runmill login` signs in with a `cf` CLI login** (#79). The new
-  `--cf-profile <name>` flag picks a profile, ahead of `CLOUDFLARE_API_TOKEN`,
-  and with it `CLOUDFLARE_ACCOUNT_ID` is ignored. Without the flag, the CLI
+  `--cf-profile <name>` flag picks a profile, ahead of `CLOUDFLARE_API_TOKEN`.
+  `CLOUDFLARE_ACCOUNT_ID` is ignored for any `cf` profile, since it names the
+  environment token's or Wrangler's account. Without the flag, the CLI
   tries `CLOUDFLARE_API_TOKEN`, then `CLOUDFLARE_AUTH_PROFILE`, then a fresh
   Wrangler login, then the profile `cf auth activate` bound to the directory
   or a parent, then a lone profile or the one named `default`. With several
