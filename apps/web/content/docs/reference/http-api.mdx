@@ -98,9 +98,9 @@ with another scheme, such as `Basic`, is left alone, so the routes still read
 
 ### Roles
 
-Every principal has a role: `viewer`, `operator` or `admin`. The env key, admin
-keys, open mode and every session they begin are admins; `authorize` names its
-own. Each route below names the lowest role that passes it, or the public
+Every principal has a role: `viewer`, `operator` or `admin`. The env key, open
+mode and every session they begin are admins; a named key has its own role,
+and so do its sessions; `authorize` names its own. Each route below names the lowest role that passes it, or the public
 token scope that does. A principal below it gets `403`:
 
 ```json
@@ -113,10 +113,18 @@ A token that doesn't cover the route keeps getting `401`. Reads are
 completing waitpoints, pausing and resuming queues and schedules, kicks,
 acknowledging and snoozing alerts, a test alert, and minting public tokens.
 `admin`: bulk actions over a filter and confirming them, creating, replacing
-and deleting schedules, registering and removing apps, destroying
-environments, `force` on a trigger, runner connections, and keys, sessions of
-others and closing Cloudflare sign-in. See
-[Roles and redaction](/docs/guides/roles).
+and deleting schedules, removing apps, destroying environments, `force` on a
+trigger, and keys, sessions of others and closing Cloudflare sign-in.
+Registering an app, connecting its runners, minting its `runner:` tokens and
+attaching runs to its runs (`parentRunId`) need an admin, or an `operator`
+key granted that app; without the grant they are `403` with `"why": "app"`:
+
+```json
+{ "error": "forbidden", "role": "operator", "app": "billing", "why": "app", "hint": "…" }
+```
+
+See [Roles and redaction](/docs/guides/roles) and
+[Apps and isolation](/docs/guides/roles#apps-and-isolation).
 
 A principal below a run's `dataRole` gets that run's data withheld from every
 response that carries it, writes included. The response names what it
@@ -171,15 +179,21 @@ data, and the dashboard signs in to the API with a session.
 Every API response carries `Cache-Control: no-store`. The dashboard's HTML
 (`private, no-cache`) and assets keep their own caching.
 
-### Admin keys
+### Named keys
 
 `rmk_` followed by 30 random letters and digits and a 6-character CRC32
 checksum. The handler refuses a key whose checksum doesn't match without a
 lookup; a well-formed key is looked up in the environment's sign-in store and
 cached in the isolate for a minute (unknown keys too). Runmill stores only its
-SHA-256. Keys belong to one environment, as public tokens do, and every key is
-an admin for now. Create them with [`POST /api/keys`](#post-apikeys),
+SHA-256. Keys belong to one environment, as public tokens do. Each has a role,
+an `operator` key may hold app grants, and any key may expire; an expired or
+revoked key is `401`. Create them with [`POST /api/keys`](#post-apikeys),
 `runmill keys create`, or **Settings → API keys**.
+
+With `createRunmill({ auth: { envKey: false } })`, `RUNMILL_API_KEY` stops
+authenticating and signing: a request presenting it is `401`, and its
+sessions end. `RUNMILL_SIGNING_KEY` must then be set, and differ from it;
+otherwise every `/api` request answers `500` saying so.
 
 ### Cloudflare sign-in
 
@@ -384,33 +398,44 @@ is cleared). Closing one that is closed already changes nothing.
 
 ### GET /api/keys
 
-Admin. The environment's admin keys, newest first, after `RUNMILL_API_KEY`
-when the Worker has one, which can't be revoked here. Keys are never listed.
+Admin. The environment's keys, newest first, after `RUNMILL_API_KEY` when it
+authenticates, which can't be revoked here. Secrets are never listed. An
+expired key is listed, with `"expired": true`, until it is revoked.
+`lastUsedAt` is when the key last authenticated a request, moved at most once
+an hour.
 
 ```json
 {
   "keys": [
-    { "id": "env-key", "name": "RUNMILL_API_KEY", "role": "admin", "revocable": false },
+    { "id": "env-key", "name": "RUNMILL_API_KEY", "role": "admin", "apps": "*", "revocable": false },
     {
       "id": "k_7d2e…",
-      "name": "laptop",
-      "role": "admin",
+      "name": "billing-app",
+      "role": "operator",
+      "apps": ["billing"],
+      "expiresAt": 1774915200000,
+      "expired": false,
+      "lastUsedAt": 1767142800000,
       "createdAt": 1767139200000,
-      "createdBy": { "id": "cloudflare", "name": "owner@laptop" },
+      "createdBy": { "id": "key:k_19ab…", "name": "laptop" },
       "revocable": true
     }
   ]
 }
 ```
 
+An admin key lists `"apps": "*"`; a key with no grants lists no `apps`.
+
 ### POST /api/keys
 
-Admin. Creates an admin key and returns it, this once.
+Admin. Creates a key and returns it, this once.
 
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | Yes | A label, 1 to 100 printable characters. Two keys may share one |
-| `role` | string | No | `"admin"`, the only role for now; anything else is a `400` |
+| `role` | string | No | `"viewer"`, `"operator"` or `"admin"` (the default) |
+| `apps` | string[] \| `"*"` | No | App grants, on an `operator` key only: up to 100 distinct app names, or `"*"`. On an admin or a viewer key it is a `400` |
+| `expiresIn` | string | No | A positive duration such as `"90d"`; without it the key doesn't expire |
 
 Response `201`: the key's row as `GET /api/keys` lists it, plus:
 
@@ -420,14 +445,26 @@ Response `201`: the key's row as `GET /api/keys` lists it, plus:
 
 The first admin key closes Cloudflare sign-in in the same write, and ends
 every session it began, the caller's own included: `closedCloudflareLogin`
-says whether this one did, and `ended` how many sessions ended. If this
-response is lost, sign-in is closed regardless; recover with a key of your own
-set in the Worker's secrets.
+says whether this one did, and `ended` how many sessions ended. A key below
+admin closes nothing. If this response is lost, sign-in is closed regardless;
+recover with a key of your own set in the Worker's secrets.
 
 A Cloudflare session whose bootstrap closed elsewhere (another admin created
 the first key, or closed it) gets the `403` a Cloudflare login gets, with
 `"cloudflareLogin": "closed"`. A key or session that ended a moment ago, but
 that this isolate still held, gets `401`.
+
+### PATCH /api/keys/:id
+
+Admin. Renames a key or sets when it expires: `{ "name"?: string, "expiresIn"?:
+string | null }`, a duration from now, or `null` for no expiry. Rotating a key
+is creating one with the same role and grants, moving its users to it, then
+`{ "expiresIn": "24h" }` here on the old one. A key's role and grants never
+change (`role` or `apps` here is a `400`). Answers the key's row as
+`GET /api/keys` lists it; `404` for an unknown or revoked key, `400` for
+`env-key`. A key past its new expiry is refused at once by the isolate that
+answered and within a minute everywhere, and the sessions it began end at
+their next check.
 
 ### DELETE /api/keys/:id
 
@@ -441,7 +478,7 @@ A login, a new admin key, a sign-in link or a session that stands on a key
 revoked, a session ended (a link stands on the CLI session that minted it),
 or a Cloudflare sign-in closed, a moment before is refused by the sign-in
 store itself, however long an isolate's cache still held the credential: nothing
-created from it outlives the revocation. A live tail opened with an admin
+created from it outlives the revocation. A live tail opened with a named
 key must authenticate again within 15 minutes, as one opened with a session
 does: it closes with `4001`, and opening it again with a revoked key is a
 `401`.
@@ -1359,7 +1396,8 @@ Apps are processes that serve task code over HTTP. See
 
 ### PUT /api/apps
 
-Registers an app from its manifest. Admin key. The body is
+Registers an app from its manifest: an admin, or an `operator` key granted
+`manifest.app` (`403` otherwise). The body is
 `{ "manifest": <manifest>, "bypassSecret"?: string }`, where the manifest is
 what the app's route answers to `GET`. Queue limits and schedules in the
 manifest take effect. When the manifest changed, runs of its tasks that parked
@@ -1369,28 +1407,62 @@ another queue through a queue override at trigger time, are picked up by their
 shard's own check instead, within the hour. If pushing the queue limits or
 arming the schedules fails, the request errors and the next registration of
 the app does those again, even with the same manifest. Responds
-`{ registered: true, changed, app, tasks }`, or `409` when a task id belongs to
-another app or to the Worker.
+`{ registered: true, changed, app, tasks }`; `400` for a manifest the engine
+won't register (below); or `409` when a task id belongs to another app or to
+the Worker, or the manifest declares settings for a queue another app owns,
+or other settings than the Worker's for a queue the Worker declares.
+
+In production the manifest's `url` must be `https:`, with no user name or
+password, to a host that is neither loopback (`localhost`, `*.localhost`, a
+trailing dot included) nor an IP address in a private or special-use range,
+IPv4 or IPv6, an IPv6 form that carries or reaches IPv4 included. Outside
+production any `http:` or `https:` URL without credentials is accepted.
+Anywhere, `connect:<app>` must name the manifest's own app. Its `queues`, when
+present, must be an object; its task ids may not contain `::`; and each
+task's `dataRole`, when given, must be `viewer`, `operator` or `admin`. A
+task's `queueConfig` counts as settings for its queue, as `queues` does.
+
+Any `/api` request from an app may carry `x-runmill-app` and
+`x-runmill-app-url` instead: when the caller holds the app's grant, an
+unknown deployment has its manifest fetched from the URL and registered. The
+URL must be an http(s) URL by the rules above, never `connect:`; the fetch
+follows no redirects, gives up after 5 seconds and reads at most 1 MB; and the
+manifest must name the app in `x-runmill-app`, or it is not registered. A
+request with `x-runmill-app-url` and no `x-runmill-app` is `400`. A
+registration refused this way is a warning in the Worker's log, and the
+request is answered as usual; the stored manifest keeps serving.
 
 ### GET /api/apps
 
 Lists registered apps: name, route URL, deployment, tasks, and whether a
-protection bypass secret is on file. Admin key.
+protection bypass secret is on file. Viewer; below admin through an
+allowlist of those fields.
 
 ### DELETE /api/apps/:name
 
-Forgets an app. Runs of its tasks park as `pending-version` until something
+Admin. Forgets an app, and frees the queues it declared settings for. Runs of its tasks park as `pending-version` until something
 serves them again: registering the app again wakes them, and the queue shard
 each one is parked on also checks on a timer, at most an hour apart. See
 [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### GET /api/connect
 
-WebSocket upgrade for a connected runner, authenticated with a `runner:<app>`
-scoped token from `POST /api/tokens`, or the API key. The session cookie is
-refused with `403`: a runner is a process, never a browser tab. The runner
-sends a `register` message naming its instance, capacity, and tasks, and
-receives `assign` messages.
+`?app=<app>`. WebSocket upgrade for a connected runner of that app,
+authenticated with a `runner:<app>` scoped token from `POST /api/tokens`, or a
+key that holds the app's grant (an admin, or an `operator` key granted it;
+`403` otherwise). The session cookie is refused with `403`: a runner is a
+process, never a browser tab. The runner sends a `register` message naming
+its app, instance, capacity, and tasks, and receives `assign` messages.
+
+The socket is bound to `<app>`: a `register` that names another app gets an
+`error` message and the socket closes with `1008`. Runners are keyed by app
+and instance, so a runner of another app can't replace one by reusing its
+instance id, and a pass is offered only to runners of the app that serves its
+task. The socket closes with `4001` when the credential it was opened with
+expires: a token at its `exp`, a key 15 minutes after connecting, to be
+checked again; the env key's socket has no deadline. `runmill/node`'s
+`connect()` reconnects and mints a fresh token. A pass already running keeps
+its executor socket.
 
 ### GET /api/runs/:id/execute
 
@@ -1401,7 +1473,7 @@ pass, the runner streams frames back, and a stale ticket answers `409`.
 ### GET /api/runners
 
 Lists connected runners: instance, app, capacity, passes in flight, and
-tasks. Admin key.
+tasks. Viewer; below admin through an allowlist of those fields.
 
 ### Pass routes
 
@@ -2720,11 +2792,16 @@ headers listed in [Security headers](/docs/guides/dashboard#security-headers).
 
 A stream opened with a session (the dashboard's cookie, or a CLI session) must
 authenticate again by the earlier of the session's expiry and 15 minutes after
-it opened. Past that, the server closes it with code `4001` at the next frame
-it would send or message it receives, and sends nothing more; reconnecting
-authenticates again and starts with a fresh snapshot. `runmill/client` reports
-the close as a `SubscriptionClosedError` with `code` `4001`. A stream opened
-with a public token, the API key, or in open mode has no deadline.
+it opened; one opened with a named key, 15 minutes after it opened. Past that,
+the server closes it with code `4001` at the next frame it would send or
+message it receives, and sends nothing more; reconnecting authenticates again
+and starts with a fresh snapshot. `runmill/client`'s `RunSubscription` and
+`TagSubscription` reconnect on a `4001` by themselves, calling `connect`
+again, so a tail authenticated with a key in a header keeps going. They report
+a `SubscriptionClosedError` with `code` `4001` only when reconnecting fails
+(the new socket closes with `4001` before its snapshot, or can't open), or with
+`reconnect: false`. A stream opened with a public token, the API key, or in
+open mode has no deadline.
 
 Both streams are read-only and ignore client messages. Every server frame has
 a `seq`, and a connection's `seq` only increases: the initial snapshot carries

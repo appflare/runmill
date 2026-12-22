@@ -653,18 +653,42 @@ beforeAll(() => {
           cli: { token, id: `s_${cliSessions.size}`, expiresAt: Date.now() + 86_400_000 },
         });
       }
+      const signedIn = cliSessions.has(auth ?? "") || auth === `Bearer ${FAKE_KEY}`;
       if (route === "/api/keys" && req.method === "POST") {
-        if (!cliSessions.has(auth ?? "")) return Response.json({ error: "unauthorized" }, { status: 401 });
+        if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
+        const asked = JSON.parse(text) as { name: string; role?: string; apps?: string[] | "*"; expiresIn?: string };
+        const role = asked.role ?? "admin";
         // The first admin key closes the bootstrap and ends Cloudflare sessions.
-        for (const [k, v] of cliSessions) if (v.login === "cloudflare") cliSessions.delete(k);
-        const closed = bootstrap === "open";
-        bootstrap = "closed";
+        const closed = role === "admin" && bootstrap === "open";
+        if (role === "admin") {
+          for (const [k, v] of cliSessions) if (v.login === "cloudflare") cliSessions.delete(k);
+          bootstrap = "closed";
+        }
         return Response.json(
-          { id: "k_1", name: (JSON.parse(text) as { name: string }).name, role: "admin", key: FAKE_KEY, closedCloudflareLogin: closed, ended: 1 },
+          {
+            id: "k_1",
+            name: asked.name,
+            role,
+            ...(asked.apps === undefined ? {} : { apps: asked.apps }),
+            ...(asked.expiresIn === undefined ? {} : { expiresAt: Date.UTC(2027, 0, 1), expired: false }),
+            key: FAKE_KEY,
+            closedCloudflareLogin: closed,
+            ended: closed ? 1 : 0,
+          },
           { status: 201 }
         );
       }
-      const signedIn = cliSessions.has(auth ?? "") || auth === `Bearer ${FAKE_KEY}`;
+      if (route.startsWith("/api/keys/") && req.method === "PATCH") {
+        if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
+        const asked = JSON.parse(text) as { name?: string; expiresIn?: string | null };
+        return Response.json({
+          id: route.slice("/api/keys/".length),
+          name: asked.name ?? "laptop",
+          role: "operator",
+          ...(asked.expiresIn === null || asked.expiresIn === undefined ? {} : { expiresAt: Date.UTC(2027, 0, 1), expired: false }),
+          revocable: true,
+        });
+      }
       if (route.startsWith("/api/keys/") && req.method === "DELETE") {
         if (!signedIn) return Response.json({ error: "unauthorized" }, { status: 401 });
         return Response.json({ revoked: true, ended: 0 });
@@ -674,7 +698,11 @@ beforeAll(() => {
         return Response.json({
           keys: [
             { id: "env-key", name: "RUNMILL_API_KEY", role: "admin", revocable: false },
-            { id: "k_1", name: "laptop", role: "admin", createdAt: 0, createdBy: { id: "cloudflare", name: "me@box" }, revocable: true },
+            { id: "k_1", name: "laptop", role: "admin", apps: "*", createdAt: 0, createdBy: { id: "cloudflare", name: "me@box" }, revocable: true },
+            {
+              id: "k_2", name: "billing-app", role: "operator", apps: ["billing"], expiresAt: Date.UTC(2026, 0, 1), expired: true,
+              lastUsedAt: Date.UTC(2025, 11, 31), createdAt: 0, createdBy: { id: "key:k_1", name: "laptop" }, revocable: true,
+            },
           ],
         });
       }
@@ -836,7 +864,7 @@ describe("review round 1: the CLI", () => {
   it("warns before creating a key over plain http to another machine, where the key travels back unencrypted", async () => {
     const plain = mount.replace("127.0.0.1", "0.0.0.0");
     const out = await cli(["keys", "create", "laptop", "--url", plain, "--key", FAKE_KEY]);
-    expect(out.stderr).toContain("the new admin key travels back unencrypted");
+    expect(out.stderr).toContain("the new key travels back unencrypted");
   });
 
   it("tries Cloudflare sign-in instead of stopping on a key configured for another URL, and never sends it", async () => {
@@ -873,4 +901,48 @@ describe("review round 1: the CLI", () => {
     bootstrap = "open";
     expect((await cli(["keys", "revoke", "k_1", "--url", mount, "--key", FAKE_KEY])).code).toBe(0);
   });
+});
+
+describe("runmill keys with roles, grants and expiry", () => {
+  const sent = (path: string, method = "POST") =>
+    mountSeen.filter((r) => r.path.endsWith(path)).map((r) => r.body).filter(Boolean).at(-1);
+
+  it("creates a key with --role, --apps and --expires, below admin closing nothing", async () => {
+    const out = await cli(["keys", "create", "billing-app", "--url", mount, "--key", FAKE_KEY, "--role", "operator", "--apps", "billing,reports", "--expires", "90d"]);
+    expect(out.stderr).toBe("");
+    expect(out.code).toBe(0);
+    expect(sent("/api/keys")).toEqual({ name: "billing-app", role: "operator", apps: ["billing", "reports"], expiresIn: "90d" });
+    expect(out.stdout).toContain('Created the operator key "billing-app" (k_1, granted billing, reports, expiring 2027-01-01');
+    expect(out.stdout).not.toContain("closes it for good");
+    expect(bootstrap).toBe("open");
+    const every = await cli(["keys", "create", "ops", "--url", mount, "--key", FAKE_KEY, "--role", "operator", "--apps", "*"]);
+    expect(every.code).toBe(0);
+    expect(sent("/api/keys")).toMatchObject({ apps: "*" });
+  }, 30_000);
+
+  it("refuses --apps on an admin or a viewer key, and a role that isn't one, before calling the mount", async () => {
+    for (const args of [["--apps", "billing"], ["--role", "viewer", "--apps", "billing"], ["--role", "root"], ["--role", "operator", "--apps", ","]]) {
+      const before = mountSeen.length;
+      const out = await cli(["keys", "create", "x", "--url", mount, "--key", FAKE_KEY, ...args]);
+      expect(out.code, args.join(" ")).toBe(1);
+      expect(mountSeen.slice(before).some((r) => r.path.endsWith("/api/keys")), args.join(" ")).toBe(false);
+    }
+  });
+
+  it("updates a key's expiry or name with PATCH, and lists role, apps, expiry and last use", async () => {
+    const out = await cli(["keys", "update", "k_2", "--url", mount, "--key", FAKE_KEY, "--expires", "24h"]);
+    expect(out.code).toBe(0);
+    const patch = mountSeen.filter((r) => r.path.endsWith("/api/keys/k_2")).at(-1);
+    expect(patch?.body).toEqual({ expiresIn: "24h" });
+    expect(out.stdout).toContain("it expires 2027-01-01");
+    await cli(["keys", "update", "k_2", "--url", mount, "--key", FAKE_KEY, "--expires", "never", "--name", "old"]);
+    expect(mountSeen.filter((r) => r.path.endsWith("/api/keys/k_2")).at(-1)?.body).toEqual({ name: "old", expiresIn: null });
+    expect((await cli(["keys", "update", "k_2", "--url", mount, "--key", FAKE_KEY])).code).toBe(1);
+
+    const list = await cli(["keys", "list", "--url", mount, "--key", FAKE_KEY]);
+    expect(list.code).toBe(0);
+    expect(list.stdout).toMatch(/ROLE\s+APPS\s+EXPIRES\s+LAST USED/);
+    expect(list.stdout).toMatch(/k_2\s+billing-app\s+operator\s+billing\s+2026-01-01T00:00:00.000Z \(expired\)\s+2025-12-31/);
+    expect(list.stdout).toMatch(/k_1\s+laptop\s+admin\s+\*\s+never/);
+  }, 30_000);
 });

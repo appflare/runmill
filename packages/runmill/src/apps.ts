@@ -5,7 +5,9 @@
  */
 import {
   appsDOName,
+  CONNECT_URL_PREFIX,
   HEADERS,
+  isRole,
   poolDOName,
   queueShardDOName,
   queueShardKey,
@@ -21,7 +23,8 @@ import {
 } from "@runmill/engine";
 import { forgetAppRoles } from "./app-roles-cache";
 import { configureSdk, sdkConfig } from "./config";
-import { resolveTarget } from "./env";
+import { ambientContext } from "./context";
+import { isLoopbackHost, resolveEnvInfo, resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { TaskHandle } from "./task";
 
@@ -59,10 +62,19 @@ const hub = (ns: DurableObjectNamespace, envName: string): AppsHubStub =>
   ns.get(ns.idFromName(appsDOName(envName))) as unknown as AppsHubStub;
 
 /**
- * Deployments this isolate has already seen register, by app URL, so an
- * app-originated trigger costs no registry read while nothing changed.
+ * Deployments this isolate has already seen register, by environment, app
+ * and URL, so an app-originated trigger costs no registry read while nothing
+ * changed. Bounded: a stream of made-up app names or URLs can't grow it; a
+ * deployment it forgot costs one registry read.
  */
 const seenDeployments = new Map<string, string>();
+const SEEN_DEPLOYMENTS_MAX = 256;
+const seenKey = (envName: string, app: string, url: string) => `${envName}\0${app}\0${url}`;
+function markSeen(envName: string, app: string, url: string, deployment: string): void {
+  const key = seenKey(envName, app, url);
+  if (!seenDeployments.has(key) && seenDeployments.size >= SEEN_DEPLOYMENTS_MAX) seenDeployments.clear();
+  seenDeployments.set(key, deployment);
+}
 
 /** Make the app's queues known to trigger-time overrides and shard routing. */
 function adoptQueues(queues: Record<string, QueueConfig>): void {
@@ -73,6 +85,176 @@ function adoptQueues(queues: Record<string, QueueConfig>): void {
     queues: [...names],
     queueConfigs: { ...queues, ...current.queueConfigs },
   });
+}
+
+/**
+ * An app registration refused for what it asks, not for the state it meets:
+ * a URL the engine won't send passes to, or a manifest of the wrong shape.
+ * The handler answers 400.
+ */
+export class AppRegistrationError extends Error {
+  override readonly name = "AppRegistrationError";
+}
+
+/** How long a manifest fetch may take, and how large its answer may be. */
+export const MANIFEST_FETCH_MS = 5_000;
+export const MANIFEST_MAX_BYTES = 1_000_000;
+
+/** An IPv6 address as eight 16-bit groups, or undefined for anything that isn't one. */
+function ipv6Groups(text: string): number[] | undefined {
+  let h = text;
+  // A trailing dotted IPv4 part counts as the last two groups.
+  const dotted = /^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (dotted !== null) {
+    const [a, b, c, d] = dotted.slice(2).map(Number) as [number, number, number, number];
+    if ([a, b, c, d].some((n) => n > 255)) return undefined;
+    h = `${dotted[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = h.split("::");
+  if (halves.length > 2) return undefined;
+  const parse = (part: string) => (part === "" ? [] : part.split(":"));
+  const head = parse(halves[0]!);
+  const tail = halves.length === 2 ? parse(halves[1]!) : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return undefined;
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  if (groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  return groups.map((g) => parseInt(g, 16));
+}
+
+/**
+ * Whether a dotted IPv4 address is private, loopback, link-local, shared,
+ * documentation, benchmarking, multicast, reserved or unspecified.
+ */
+function privateIpv4(a: number, b: number, c: number): boolean {
+  return (
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    // Multicast (224/4), reserved (240/4) and the broadcast address.
+    a >= 224
+  );
+}
+
+/**
+ * Whether `host` (a URL's hostname) is an IP address the engine sends no
+ * pass to in production: private, loopback, link-local, shared,
+ * documentation, benchmarking, multicast, reserved or unspecified, in IPv4
+ * or IPv6, and any IPv6 form that embeds or
+ * reaches an IPv4 address (IPv4-mapped, -compatible and -translated, NAT64,
+ * 6to4), plus IPv6 site-local and unique local addresses.
+ */
+export function isPrivateAddress(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (v4 !== null) return privateIpv4(Number(v4[1]), Number(v4[2]), Number(v4[3]));
+  if (!h.includes(":")) return false;
+  const g = ipv6Groups(h);
+  // Something that looks like IPv6 and doesn't parse is no public address.
+  if (g === undefined) return true;
+  const zeroTo = (n: number) => g.slice(0, n).every((x) => x === 0);
+  // ::, ::1, IPv4-compatible ::a.b.c.d, IPv4-mapped ::ffff:a.b.c.d and
+  // IPv4-translated ::ffff:0:a.b.c.d all carry IPv4, or nothing.
+  if (zeroTo(5) && (g[5] === 0 || g[5] === 0xffff)) return true;
+  if (zeroTo(4) && g[4] === 0xffff && g[5] === 0) return true;
+  // NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48) and 6to4 (2002::/16) reach IPv4.
+  if (g[0] === 0x64 && g[1] === 0xff9b) return true;
+  if (g[0] === 0x2002) return true;
+  // Documentation (2001:db8::/32).
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  const first = g[0]!;
+  return (
+    (first & 0xfe00) === 0xfc00 || // unique local fc00::/7
+    (first & 0xffc0) === 0xfe80 || // link-local fe80::/10
+    (first & 0xffc0) === 0xfec0 || // site-local fec0::/10
+    (first & 0xff00) === 0xff00 // multicast ff00::/8
+  );
+}
+
+/**
+ * Check an app URL: what the engine will send every pass of the app's tasks
+ * to, payloads included, or fetch a manifest from.
+ *
+ * - `connect:<app>`, exactly, for a manifest whose passes go to the app's
+ *   connected runners, when `connect` allows it (a manifest's own `url`,
+ *   never the URL header, which the engine fetches from).
+ * - In production, `https:`, with no user name or password, and a host that
+ *   is neither loopback (`localhost`, `*.localhost`, with or without a
+ *   trailing dot) nor an IP address in a private or special-use range.
+ * - Outside production, `http:` or `https:` with no user name or password, to
+ *   any host: a Docker service name, a LAN address, a devcontainer or a
+ *   preview stack's private network are how apps are reached there.
+ *
+ * Throws an `AppRegistrationError` that says which rule the URL breaks.
+ */
+export function checkAppUrl(
+  value: string,
+  opts: { app: string; isProduction: boolean; connect: boolean; what: string }
+): void {
+  const refuse = (why: string): never => {
+    throw new AppRegistrationError(`${opts.what} ${JSON.stringify(value)} is refused: ${why}`);
+  };
+  if (value.startsWith(CONNECT_URL_PREFIX)) {
+    if (!opts.connect) refuse("the engine fetches a manifest from it, so it must be an http(s) URL");
+    if (value !== `${CONNECT_URL_PREFIX}${opts.app}`) refuse(`a connect: URL names its own app: "${CONNECT_URL_PREFIX}${opts.app}"`);
+    return;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return refuse("it is not a URL");
+  }
+  if (url.username !== "" || url.password !== "") refuse("it carries a user name or password");
+  if (!opts.isProduction) {
+    if (url.protocol !== "https:" && url.protocol !== "http:") refuse("it must be an http(s) URL");
+    return;
+  }
+  if (url.protocol !== "https:") refuse("a production engine sends passes over https: only");
+  // A trailing dot names the same host: `localhost.` is loopback too.
+  const host = url.hostname.replace(/\.+$/, "");
+  if (isLoopbackHost(host)) refuse("a production engine sends passes only to a public host, not a loopback one");
+  if (isPrivateAddress(host)) refuse("its host is a private or special-use address, which a production engine sends no pass to");
+}
+
+/** The engine's environment for `env`, or the ambient one. */
+function envInfoOf(env: unknown): { isProduction: boolean } {
+  const vars = (env ?? ambientContext()?.env) as Record<string, unknown> | undefined;
+  return resolveEnvInfo(vars ?? {});
+}
+
+/**
+ * Check a manifest's shape before the hub sees it: its URL (`checkAppUrl`),
+ * task ids without `::`, and each task's `dataRole`.
+ */
+export function checkManifest(manifest: AppManifest, opts: { isProduction: boolean }): void {
+  if (typeof manifest.app !== "string" || manifest.app === "") throw new AppRegistrationError("the manifest names no app");
+  const queues = manifest.queues as unknown;
+  if (queues !== undefined && (queues === null || typeof queues !== "object" || Array.isArray(queues))) {
+    throw new AppRegistrationError("the manifest's queues must be an object of queue settings");
+  }
+  if (typeof manifest.url !== "string") throw new AppRegistrationError("the manifest has no url");
+  checkAppUrl(manifest.url, { app: manifest.app, isProduction: opts.isProduction, connect: true, what: "the manifest's url" });
+  for (const task of manifest.tasks) {
+    if (typeof task?.id !== "string" || task.id === "") throw new AppRegistrationError("every task in the manifest needs an id");
+    // `::` separates a dynamic schedule's task id from its own id.
+    if (task.id.includes("::")) {
+      throw new AppRegistrationError(`task id "${task.id}" holds "::", which separates a task id from a dynamic schedule's id`);
+    }
+    if (task.dataRole !== undefined && !isRole(task.dataRole)) {
+      throw new AppRegistrationError(
+        `task "${task.id}": dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(task.dataRole)})`
+      );
+    }
+  }
 }
 
 /**
@@ -102,15 +284,16 @@ export async function registerApp(
   bypass?: string
 ): Promise<{ changed: boolean }> {
   const { envName, ns } = resolveTarget(env, "registerApp");
+  checkManifest(manifest, envInfoOf(env));
   const result = await retryDOCall(() => hub(ns, envName).registerApp({ env: envName, manifest, bypass }));
   // This isolate reads the new `dataRole`s at once; others within a minute.
   forgetAppRoles(envName);
-  adoptQueues(manifest.queues);
+  adoptQueues(manifest.queues ?? {});
   if (!result.owed) {
-    if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+    if (manifest.deploymentId) markSeen(envName, manifest.app, manifest.url, manifest.deploymentId);
     return { changed: result.changed };
   }
-  for (const [name, config] of Object.entries(manifest.queues)) {
+  for (const [name, config] of Object.entries(manifest.queues ?? {})) {
     const shards = config.shards ?? 1;
     for (let shard = 0; shard < shards; shard++) {
       await retryDOCall(() => {
@@ -148,7 +331,7 @@ export async function registerApp(
   }
   const owed = result.owed;
   await retryDOCall(() => hub(ns, envName).settleApp({ env: envName, app: manifest.app, owed }));
-  if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+  if (manifest.deploymentId) markSeen(envName, manifest.app, manifest.url, manifest.deploymentId);
   await wakeServedTasks(ns, envName, manifest).catch((err) =>
     console.warn(
       `[runmill] app "${manifest.app}": waking its parked runs failed; ` +
@@ -236,32 +419,100 @@ export async function removeApp(env: unknown, app: string): Promise<boolean> {
  * Fetch an app's manifest from its route and register it. The request names
  * this environment, which the app evaluates its schedules' `enabled`
  * predicates against.
+ *
+ * `app` is the app the caller is granted and named in `x-runmill-app`: the
+ * manifest must name the same one, so what a URL answers can't register an
+ * app the caller wasn't granted. The URL must be one the engine sends passes
+ * to (`checkAppUrl`, never `connect:`), and the fetch follows no redirects,
+ * gives up after 5 seconds and reads at most 1 MB.
  */
 export async function refreshApp(
   env: unknown,
   appUrl: string,
-  bypass?: string
+  bypass?: string,
+  app?: string
 ): Promise<{ changed: boolean } | undefined> {
   const { envName } = resolveTarget(env, "refreshApp");
+  const info = envInfoOf(env);
+  try {
+    checkAppUrl(appUrl, { app: app ?? "", isProduction: info.isProduction, connect: false, what: "the app URL" });
+  } catch (err) {
+    console.warn(`[runmill] ${err instanceof Error ? err.message : err}`);
+    return undefined;
+  }
   const headers: Record<string, string> = { accept: "application/json", [HEADERS.env]: envName };
   if (bypass) headers[VERCEL_BYPASS_HEADER] = bypass;
   let res: Response;
   try {
-    res = await (sdkConfig().appsFetch ?? fetch)(appUrl, { method: "GET", headers });
+    res = await (sdkConfig().appsFetch ?? fetch)(appUrl, {
+      method: "GET",
+      headers,
+      redirect: "manual",
+      signal: AbortSignal.timeout(MANIFEST_FETCH_MS),
+    });
   } catch (err) {
-    console.warn(`[runmill] could not reach app at ${appUrl}`, err);
+    console.warn(`[runmill] could not reach app at ${appUrl} within ${MANIFEST_FETCH_MS / 1000} s`, err);
+    return undefined;
+  }
+  if (res.status >= 300 && res.status < 400) {
+    console.warn(`[runmill] app at ${appUrl} answered a manifest request with a redirect, which is not followed`);
+    await res.body?.cancel().catch(() => {});
     return undefined;
   }
   if (!res.ok) {
     console.warn(`[runmill] app at ${appUrl} answered ${res.status} to a manifest request`);
+    await res.body?.cancel().catch(() => {});
     return undefined;
   }
-  const manifest = (await res.json()) as AppManifest;
-  if (manifest.version !== 1 || !Array.isArray(manifest.tasks)) {
+  let manifest: AppManifest;
+  try {
+    manifest = JSON.parse(await readCapped(res, MANIFEST_MAX_BYTES)) as AppManifest;
+  } catch (err) {
+    console.warn(`[runmill] app at ${appUrl} did not return a manifest: ${err instanceof Error ? err.message : err}`);
+    return undefined;
+  }
+  if (manifest === null || typeof manifest !== "object" || manifest.version !== 1 || !Array.isArray(manifest.tasks)) {
     console.warn(`[runmill] app at ${appUrl} did not return a manifest`);
     return undefined;
   }
+  if (app !== undefined && manifest.app !== app) {
+    console.warn(
+      `[runmill] app at ${appUrl} answered with a manifest for app ${JSON.stringify(manifest.app)}, ` +
+        `not ${JSON.stringify(app)} as the request named; it is not registered`
+    );
+    return undefined;
+  }
   return registerApp(env, manifest, bypass);
+}
+
+/** A response body as text, refusing one longer than `max` bytes without reading past it. */
+async function readCapped(res: Response, max: number): Promise<string> {
+  const declared = Number(res.headers.get("content-length") ?? NaN);
+  if (Number.isFinite(declared) && declared > max) {
+    await res.body?.cancel().catch(() => {});
+    throw new Error(`the manifest is larger than ${max} bytes`);
+  }
+  if (res.body === null) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > max) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`the manifest is larger than ${max} bytes`);
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
 }
 
 /** What an app-originated request says about the app it came from. */
@@ -279,21 +530,22 @@ export interface AppIdentity {
  * without a step of its own.
  */
 export async function noticeApp(env: unknown, identity: AppIdentity): Promise<void> {
-  if (!identity.appUrl) return;
+  // The handler notices an app only for a caller granted it, which names it.
+  if (!identity.appUrl || !identity.app) return;
   const deployment = identity.deploymentId ?? "";
-  if (seenDeployments.get(identity.appUrl) === deployment) return;
   const { envName, ns } = resolveTarget(env, "noticeApp");
+  if (seenDeployments.get(seenKey(envName, identity.app, identity.appUrl)) === deployment) return;
   const apps = await retryDOCall(() => hub(ns, envName).listApps({ env: envName }));
-  const known = apps.find((a) => a.url === identity.appUrl);
+  const known = apps.find((a) => a.url === identity.appUrl && a.app === identity.app);
   // A registration still settling is redone below, so a step that failed on
   // the first try is not skipped because the deployment looks familiar.
   if (known && (known.deploymentId ?? "") === deployment && !known.settling) {
-    seenDeployments.set(identity.appUrl, deployment);
+    markSeen(envName, identity.app, identity.appUrl, deployment);
     adoptQueues(Object.fromEntries(known.tasks.filter((t) => t.queueConfig).map((t) => [t.queue, t.queueConfig!])));
     return;
   }
-  const result = await refreshApp(env, identity.appUrl, identity.bypass);
-  if (result) seenDeployments.set(identity.appUrl, deployment);
+  const result = await refreshApp(env, identity.appUrl, identity.bypass, identity.app);
+  if (result) markSeen(envName, identity.app, identity.appUrl, deployment);
 }
 
 /**
@@ -308,9 +560,13 @@ export async function appTaskHandle(
 ): Promise<TaskHandle<unknown, unknown> | undefined> {
   const { envName, ns } = resolveTarget(env, "appTaskHandle");
   let route = await retryDOCall(() => hub(ns, envName).resolveAppTask({ env: envName, taskId }));
-  if (!route && identity.appUrl) {
-    // The app that asked may be newer than what the registry holds.
-    await refreshApp(env, identity.appUrl, identity.bypass);
+  if (!route && identity.appUrl && identity.app) {
+    // The app that asked may be newer than what the registry holds. A
+    // registration refused (its URL, its queues) leaves the task unknown,
+    // which the trigger answers as such, and is logged.
+    await refreshApp(env, identity.appUrl, identity.bypass, identity.app).catch((err) =>
+      console.warn(`[runmill] app "${identity.app}": registering it from its trigger failed`, err)
+    );
     route = await retryDOCall(() => hub(ns, envName).resolveAppTask({ env: envName, taskId }));
   }
   if (!route) return undefined;

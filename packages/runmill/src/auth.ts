@@ -7,10 +7,11 @@
  * handler serves, the lowest role that passes it or the grant that does, and
  * `authorizeRoute()` is the one place the handler checks it.
  *
- * Today's credentials are the env key (`RUNMILL_API_KEY`), admin keys
- * (`rmk_`), public tokens, keyless open mode, the browser and CLI sessions a
- * login with a key or a Cloudflare proof creates, and the host app's
- * `authorize`. Every principal but one `authorize` returns is an admin.
+ * Today's credentials are the env key (`RUNMILL_API_KEY`, unless
+ * `auth.envKey` is `false`), keys (`rmk_`) with a role, app grants and an
+ * optional expiry, public tokens, keyless open mode, the browser and CLI
+ * sessions a login with a key or a Cloudflare proof creates, and the host
+ * app's `authorize`.
  */
 import { isRole, roleMeets, type Role } from "@runmill/engine";
 import { isPublicTokenShaped, verifyPublicToken } from "./public-tokens";
@@ -45,6 +46,28 @@ export interface Principal {
   login?: LoginKind;
   /** For `authorize`: whether the app read a cookie (the default) or a header the caller set. */
   via?: "cookie" | "header";
+  /**
+   * The apps this principal may register, take passes for and read whole,
+   * or `"*"` for every app: a key's grants, and every app for the env key
+   * and open mode. An admin holds every grant whatever this says (see
+   * {@link holdsApp}).
+   */
+  apps?: readonly string[] | "*";
+  /** For a key: when it expires, which caps how long a socket opened with it stays open. */
+  expiresAt?: number;
+}
+
+/**
+ * Whether a principal holds the grant for `app`: an admin always, and a
+ * principal of at least `operator` whose grants name it. A grant on a
+ * viewer counts for nothing: registering an app is the most powerful write
+ * in the API.
+ */
+export function holdsApp(p: Principal | undefined, app: string): boolean {
+  if (p === undefined || app === "") return false;
+  if (roleMeets(p.role, "admin")) return true;
+  if (!roleMeets(p.role, "operator")) return false;
+  return p.apps === "*" || (p.apps?.includes(app) ?? false);
 }
 
 /**
@@ -87,8 +110,8 @@ export type Authentication =
     };
 
 const REFUSED: Authentication = { refused: true };
-const ENV_KEY: Principal = { id: "env-key", role: "admin", source: "env-key" };
-const OPEN: Principal = { id: "open", name: "open mode", role: "admin", source: "open" };
+const ENV_KEY: Principal = { id: "env-key", role: "admin", source: "env-key", apps: "*" };
+const OPEN: Principal = { id: "open", name: "open mode", role: "admin", source: "open", apps: "*" };
 
 export interface AuthenticateInput {
   req: Request;
@@ -97,6 +120,7 @@ export interface AuthenticateInput {
   envName: string;
   /** Whether keyless open mode applies to this request (configuration and its host). */
   open: boolean;
+  /** The env key, when it authenticates: undefined with `auth.envKey: false`. */
   apiKey: string | undefined;
   /** The secret public tokens are verified with, if there is one. */
   signingSecret: string | undefined;
@@ -220,13 +244,23 @@ async function authorizeOf(input: AuthenticateInput): Promise<Authentication> {
 }
 
 
-/** The principal an admin key is: unknown, revoked or mistyped keys are refused. */
+/** The principal a key is: unknown, revoked, expired or mistyped keys are refused. */
 async function keyOf(secret: string, input: AuthenticateInput): Promise<Authentication> {
   if (input.sessions === undefined) return REFUSED;
   try {
     const key = await input.sessions.resolveKey(secret);
     if (key === undefined) return REFUSED;
-    return { principal: { id: `key:${key.id}`, name: key.name, role: key.role, source: "key" } };
+    const apps = keyApps(key.role, key.apps);
+    return {
+      principal: {
+        id: `key:${key.id}`,
+        name: key.name,
+        role: key.role,
+        source: "key",
+        ...(apps === undefined ? {} : { apps }),
+        ...(key.expiresAt === undefined ? {} : { expiresAt: key.expiresAt }),
+      },
+    };
   } catch (err) {
     if (err instanceof SessionStoreUnavailable) return { unavailable: true };
     throw err;
@@ -246,10 +280,25 @@ async function sessionOf(secret: string, kind: "browser" | "cli", input: Authent
   }
   if (session === undefined) return REFUSED;
   const { id, name, role, login } = session.principal;
+  const apps = keyApps(role, session.principal.apps);
   return {
-    principal: { id, ...(name === undefined ? {} : { name }), role, source: kind === "browser" ? "session" : "cli-session", login },
+    principal: {
+      id,
+      ...(name === undefined ? {} : { name }),
+      role,
+      source: kind === "browser" ? "session" : "cli-session",
+      login,
+      ...(apps === undefined ? {} : { apps }),
+    },
     session,
   };
+}
+
+/** The grants a key's principal holds: every app for an admin, its own for an operator, none for a viewer. */
+export function keyApps(role: Role, apps: readonly string[] | "*" | undefined): readonly string[] | "*" | undefined {
+  if (roleMeets(role, "admin")) return "*";
+  if (!roleMeets(role, "operator")) return undefined;
+  return apps;
 }
 
 async function grantOf(token: string, input: AuthenticateInput): Promise<Authentication> {

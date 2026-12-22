@@ -634,7 +634,7 @@ npx runmill logout [--url <mount>] [--all]
 
 Ends the CLI session on the server and forgets it. `--all` ends every
 session that began the same way: for the env key or a Cloudflare login,
-every browser and CLI session anyone opened that way; for an admin key,
+every browser and CLI session anyone opened that way; for a named key,
 every session of that key. A session Runmill answers `401` for has ended
 already and is forgotten; on any other failure, a proxy's `401` included, it
 stays stored.
@@ -650,29 +650,47 @@ Prints who the CLI is to the mount, and with which credential.
 ## runmill keys
 
 ```bash
-npx runmill keys create <name>
+npx runmill keys create <name> [--role viewer|operator|admin] [--apps <a,b>|'*'] [--expires <duration>]
 npx runmill keys list
-npx runmill keys revoke <id>
+npx runmill keys update <id> [--expires <duration>|never] [--name <name>]
+npx runmill keys revoke <id> [--yes]
 ```
 
-Admin keys, with an admin credential (a key, or the CLI session from
-`runmill login`). `create` prints the new key once: `rmk_` and 36 letters
-and digits, the last six a checksum. Runmill keeps only its SHA-256, so keep
-the key in a password manager or a secret store. Names are labels, and two
-keys may share one, which is how you rotate a key: create the new one, move
-to it, revoke the old one.
+Keys, with an admin credential (a key, or the CLI session from `runmill
+login`). `create` prints the new key once: `rmk_` and 36 letters and digits,
+the last six a checksum. Runmill keeps only its SHA-256, so keep the key in a
+password manager or a secret store.
+
+- `--role` is the key's role, `admin` unless given. It never changes.
+- `--apps` grants an `operator` key those apps, by name and separated by
+  commas, or every app with `'*'`: the key may register them, connect their
+  runners and read their runs whole (see
+  [Apps and isolation](/docs/guides/roles#apps-and-isolation)). An admin key
+  holds every grant already, and a viewer key may hold none, so either refuses
+  `--apps`.
+- `--expires` is how long the key lasts, such as `90d` or `24h`. Without it
+  the key doesn't expire.
+
+Names are labels, and two keys may share one, which is how you rotate a key:
+create the new one with the same role and grants, move to it, then expire the
+old one with `update <id> --expires 24h`. `update` sets when a key expires,
+from now (`never` for no expiry), or renames it; it never changes a role or
+grants.
 
 Creating the first admin key closes [Cloudflare
 sign-in](#signing-in-with-cloudflare) for good and ends every session it
-began. When the CLI's own session was one of them, the CLI signs in again
-with the new key, so the next command still works.
+began. A key below admin closes nothing. When the CLI's own session was one
+of those ended, the CLI signs in again with the new key, so the next command
+still works.
 
 `list` shows the keys, `RUNMILL_API_KEY` first, which you rotate in the
-Worker's secrets rather than revoke here. `revoke` takes the `k_…` id from
-the list; the key and every session it began stop working at once on the
-Worker isolate that answered, and everywhere within a minute. Once
-Cloudflare sign-in is closed, revoking the last admin key asks for `--yes`:
-it may be the only way in for an owner who can't read `RUNMILL_API_KEY`.
+Worker's secrets rather than revoke here, with each key's role, apps, expiry
+(an expired key is marked until it is revoked) and when it was last used, to
+within an hour. `revoke` takes the `k_…` id from the list; the key and every
+session it began stop working at once on the Worker isolate that answered,
+and everywhere within a minute, as an expiry does. Once Cloudflare sign-in is
+closed, revoking the last admin key asks for `--yes`: it may be the only way
+in for an owner who can't read `RUNMILL_API_KEY`.
 
 ## Connection resolution
 

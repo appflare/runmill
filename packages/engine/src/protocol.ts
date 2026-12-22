@@ -45,6 +45,12 @@ export const HEADERS = {
    * or unknown value is `redacted`.
    */
   view: "x-runmill-view",
+  /**
+   * On a runner's control socket the handler forwards: the app it authorized
+   * the socket for, which is the only app the runner may register as. Set by
+   * the handler only, never passed through from a client.
+   */
+  authorizedApp: "x-runmill-authorized-app",
 } as const;
 
 /**
@@ -273,9 +279,21 @@ export async function* readFrames(
  * what open mode means; anywhere else that would be no secret at all, so it
  * throws {@link MissingProtocolSecretError}.
  */
-export function protocolSecret(vars: Record<string, unknown>, opts: { open: boolean }): string {
+export function protocolSecret(vars: Record<string, unknown>, opts: { open: boolean; envKey?: boolean }): string {
   const explicit = vars.RUNMILL_SIGNING_KEY;
+  // `auth.envKey: false` takes the env key out of signing as well as out of
+  // signing in (design §3.5): a signing key equal to it is the env key.
+  if (opts.envKey === false && typeof explicit === "string" && explicit.length > 0 && explicit === vars.RUNMILL_API_KEY) {
+    throw new MissingProtocolSecretError(
+      "Set RUNMILL_SIGNING_KEY to a secret of its own: with auth.envKey false, it may not equal RUNMILL_API_KEY."
+    );
+  }
   if (typeof explicit === "string" && explicit.length > 0) return explicit;
+  if (opts.envKey === false) {
+    throw new MissingProtocolSecretError(
+      "Set RUNMILL_SIGNING_KEY: with auth.envKey false, RUNMILL_API_KEY no longer signs requests between the engine and an app."
+    );
+  }
   const apiKey = vars.RUNMILL_API_KEY;
   if (typeof apiKey === "string" && apiKey.length > 0) return apiKey;
   if (opts.open) return OPEN_MODE_SECRET;
@@ -287,10 +305,11 @@ export const OPEN_MODE_SECRET = "runmill-open-mode";
 
 /** Neither `RUNMILL_SIGNING_KEY` nor `RUNMILL_API_KEY` is set outside open mode. */
 export class MissingProtocolSecretError extends Error {
-  constructor() {
+  constructor(message?: string) {
     super(
-      "Set RUNMILL_SIGNING_KEY or RUNMILL_API_KEY: requests between the engine and an app are signed " +
-        "with one of them, and only a keyless local setup may go without."
+      message ??
+        "Set RUNMILL_SIGNING_KEY or RUNMILL_API_KEY: requests between the engine and an app are signed " +
+          "with one of them, and only a keyless local setup may go without."
     );
     this.name = "MissingProtocolSecretError";
   }

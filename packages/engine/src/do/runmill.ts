@@ -217,10 +217,12 @@ import {
   AUTH_TOUCH_MS,
   CLOUDFLARE_SESSION_GROUP,
   KEY_SESSION_GROUP_PREFIX,
+  KEY_TOUCH_MS,
   keySessionGroup,
   type AuthBootstrap,
   type AuthClosureReason,
   type AuthKeyInput,
+  type AuthKeyPatch,
   type AuthKeyRecord,
   type AuthRecord,
   type AuthRowInput,
@@ -452,6 +454,11 @@ export interface RunmillOptions {
    * of its own. Default `"operator"`.
    */
   dataRole?: Role;
+  /**
+   * `false`: `RUNMILL_API_KEY` no longer signs the protocol, so passes are
+   * signed with `RUNMILL_SIGNING_KEY` alone (`createRunmill({ auth: { envKey } })`).
+   */
+  envKey?: boolean;
   /**
    * Durable Object namespace binding. Defaults to `RUNMILL`. When `env` has
    * no such binding, the engine reaches its own class through `ctx.exports`
@@ -776,12 +783,40 @@ function authRecordOf(r: Record<string, SqlStorageValue>): AuthRecord {
   };
 }
 
-/** A stored key, as the hub hands it out: without its hash. */
-function authKeyOf(r: Record<string, SqlStorageValue>): AuthKeyRecord {
+/** Whether two queue configurations set the same limits. */
+function sameQueueSettings(a: QueueConfig, b: QueueConfig): boolean {
+  return (
+    a.concurrency === b.concurrency &&
+    (a.shards ?? 1) === (b.shards ?? 1) &&
+    a.rateLimit?.max === b.rateLimit?.max &&
+    a.rateLimit?.per === b.rateLimit?.per
+  );
+}
+
+/**
+ * A stored key, as the hub hands it out: without its hash. `scope` is its
+ * `auth_key_scope` row, which a key created before keys below admin lacks.
+ * A role that isn't one is read as `viewer`, the least a key can do.
+ */
+function authKeyOf(r: Record<string, SqlStorageValue>, scope?: Record<string, SqlStorageValue>): AuthKeyRecord {
+  const role = String(r.role);
+  let apps: readonly string[] | "*" | undefined;
+  if (scope?.apps !== null && scope?.apps !== undefined) {
+    try {
+      const parsed = JSON.parse(String(scope.apps)) as unknown;
+      if (parsed === "*") apps = "*";
+      else if (Array.isArray(parsed)) apps = parsed.filter((a): a is string => typeof a === "string");
+    } catch {
+      // A grant that can't be read grants nothing.
+    }
+  }
   return {
     id: String(r.id),
     name: String(r.name),
-    role: "admin",
+    role: isRole(role) ? role : "viewer",
+    ...(apps === undefined ? {} : { apps }),
+    ...(scope?.expires_at === null || scope?.expires_at === undefined ? {} : { expiresAt: Number(scope.expires_at) }),
+    ...(scope?.last_used_at === null || scope?.last_used_at === undefined ? {} : { lastUsedAt: Number(scope.last_used_at) }),
     createdBy: String(r.created_by),
     createdAt: Number(r.created_at),
   };
@@ -892,6 +927,17 @@ export interface RunHeader {
   taskId: string;
   /** The `dataRole` stamped on the run when it was created. Absent for a run created before stamps. */
   dataRole?: Role;
+  /**
+   * The app that served the run's latest pass, from the session row that pass
+   * wrote: who an app grant is judged by for this run, whatever app serves
+   * its task id now. `null` for a run of an app's task that no pass has
+   * reached yet and that hasn't ended (it is still stamped pending); absent
+   * for a run no app ever served, such as a Worker task's or an app task's
+   * run that ended before any pass.
+   */
+  servedBy?: string | null;
+  /** The top of the run's parent chain, as its children are stamped with it. */
+  rootRunId?: RunId;
 }
 
 export interface LogLine {
@@ -1797,12 +1843,57 @@ interface PoolStubApi {
     pass: number;
     ticket: string;
     taskId: string;
+    /** The app that serves the task: only its runners are offered the pass. */
+    app: string;
   }): Promise<PoolAssignment>;
   poolRelease(args: { env: string; runId: RunId }): Promise<void>;
 }
 
 interface RunnerGoneStubApi {
-  runnerGone(args: { pass: number; instance: string }): Promise<void>;
+  runnerGone(args: { pass: number; instance: string; keepAttached?: boolean }): Promise<void>;
+}
+
+/**
+ * A runner as the pool keys it: by its app and the instance id it chose, so
+ * one app's runner can't replace another's by reusing its id. Runs and
+ * listings see the instance id alone; a run belongs to one app.
+ */
+const runnerKey = (app: string, instance: string): string => JSON.stringify([app, instance]);
+
+/** The app and instance id a runner key names, or undefined for a row keyed some other way. */
+function runnerOfKey(key: string): { app: string; instance: string } | undefined {
+  try {
+    const parsed = JSON.parse(key) as unknown;
+    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+      return { app: parsed[0], instance: parsed[1] };
+    }
+  } catch {
+    // A row from before runners were keyed by app.
+  }
+  return undefined;
+}
+
+/**
+ * A waiting pass's task as `pool_waiting.task_id` keeps it: with the app that
+ * serves it, so placement needs no other read.
+ */
+const waitingTaskKey = (app: string, taskId: string): string => JSON.stringify([app, taskId]);
+
+/** The app and task a waiting pass's `task_id` names, or undefined for a row from before passes waited by app. */
+function waitingTaskOf(value: string): { app: string; taskId: string } | undefined {
+  const pair = runnerOfKey(value);
+  return pair === undefined ? undefined : { app: pair.app, taskId: pair.instance };
+}
+
+/** What a runner's control socket keeps in its attachment. */
+interface RunnerAttachment {
+  role: "runner";
+  /** The app the handler authorized this socket for. */
+  app?: string;
+  /** When the credential it was opened with expires (epoch ms), if it does. */
+  until?: number;
+  /** The runner's key (`runnerKey`), once it registered. */
+  instance?: string;
 }
 
 interface IndexStubApi {
@@ -4883,7 +4974,18 @@ export function defineRunmill<Env = unknown>(
       const run = this.#loadRun();
       if (!run) return undefined;
       const stamp = run.info.data_role;
-      return isRole(stamp) ? { taskId: run.taskId, dataRole: stamp } : { taskId: run.taskId };
+      // `null` only while a pass may still come: a run that ended before any
+      // pass has no app it belongs to, and no grant reaches it.
+      const servedBy =
+        this.#sessionRow()?.app ??
+        (run.info.data_role_pending !== undefined && !isTerminalStatus(run.status) ? null : undefined);
+      const rootRunId = this.#rootRunId(run.id);
+      return {
+        taskId: run.taskId,
+        ...(isRole(stamp) ? { dataRole: stamp } : {}),
+        ...(servedBy === undefined ? {} : { servedBy }),
+        ...(rootRunId === undefined ? {} : { rootRunId }),
+      };
     }
 
     /**
@@ -5456,11 +5558,24 @@ export function defineRunmill<Env = unknown>(
       // A runner's control socket. The pool learns of the runner from its
       // first message; until then the socket is an unregistered guest.
       if (wsEnv && url.searchParams.get("pool") === "1") {
+        // The handler names the app it authorized the socket for, and when
+        // the credential behind it expires. A socket without an app was not
+        // authorized for one, and is refused.
+        const app = req.headers.get(HEADERS.authorizedApp);
+        if (app === null || app === "") {
+          return new Response("a runner socket must be authorized for an app", { status: 403 });
+        }
         this.#adopt({ env: wsEnv, role: "pool", key: "hub" });
+        const untilHeader = Number(req.headers.get(HEADERS.until) ?? NaN);
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
         this.ctx.acceptWebSocket(server, ["runner"]);
-        server.serializeAttachment({ role: "runner" });
+        const attachment: RunnerAttachment = {
+          role: "runner",
+          app,
+          ...(Number.isFinite(untilHeader) ? { until: untilHeader } : {}),
+        };
+        server.serializeAttachment(attachment);
         return new Response(null, { status: 101, webSocket: client });
       }
       const role = this.#named() ? this.#who().role : undefined;
@@ -8991,6 +9106,7 @@ export function defineRunmill<Env = unknown>(
             pass,
             ticket,
             taskId: run.taskId,
+            app: this.#sessionRow(pass)!.app,
           })
         );
       } catch (err) {
@@ -9008,12 +9124,18 @@ export function defineRunmill<Env = unknown>(
       );
     }
 
-    /** The pool reports that the runner holding this pass disconnected. */
-    async runnerGone(args: { pass: number; instance: string }): Promise<void> {
+    /**
+     * The pool reports that the runner holding this pass disconnected.
+     * `keepAttached` is a control socket the pool closed because its grant
+     * expired: a pass already running over its own executor socket goes on,
+     * and only one the runner had not yet taken is given up.
+     */
+    async runnerGone(args: { pass: number; instance: string; keepAttached?: boolean }): Promise<void> {
       this.#assertRole("run", "runnerGone");
       this.#ensure();
       const session = this.#sessionRow(args.pass);
       if (!session || session.instance !== args.instance) return;
+      if (args.keepAttached === true && session.state === "attached") return;
       await this.#sessionFailed(args.pass, `runner ${args.instance} disconnected`);
     }
 
@@ -9033,7 +9155,10 @@ export function defineRunmill<Env = unknown>(
       // the open-mode placeholder, which any app would accept.
       let secret: string;
       try {
-        secret = protocolSecret(this.env as Record<string, unknown>, { open: who.env !== "production" });
+        secret = protocolSecret(this.env as Record<string, unknown>, {
+          open: who.env !== "production",
+          envKey: opts.envKey,
+        });
       } catch (err) {
         if (this.#passAbort === abort) this.#passAbort = undefined;
         await this.#sessionFailed(pass, err instanceof Error ? err.message : String(err));
@@ -9050,7 +9175,15 @@ export function defineRunmill<Env = unknown>(
       if (route.bypass) headers[VERCEL_BYPASS_HEADER] = route.bypass;
       let outcomeSeen = false;
       try {
-        const res = await appFetch(route.url, { method: "POST", headers, body, signal: abort.signal });
+        // No redirect is followed: the pass, its signature, the bypass header
+        // and the ticket go to the registered URL only, which registration
+        // checked, never to wherever an answer points.
+        const res = await appFetch(route.url, { method: "POST", headers, body, signal: abort.signal, redirect: "manual" });
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => {});
+          await this.#sessionFailed(pass, `the app answered a pass with a redirect (${res.status}), which is not followed`);
+          return;
+        }
         if (!res.ok || !res.body) {
           const text = res.body ? (await res.text().catch(() => "")).slice(0, 300) : "";
           await this.#sessionFailed(pass, `the app answered ${res.status}${text ? `: ${text}` : ""}`);
@@ -9515,29 +9648,33 @@ export function defineRunmill<Env = unknown>(
     // loaded runner with room, and keeps the passes nobody had room for until
     // capacity frees or a runner connects.
 
-    #poolInstances(): RunnerInstance[] {
+    #poolInstances(): Array<RunnerInstance & { key: string }> {
       // A row whose socket is gone belongs to a runner that died while this
-      // object was away. Drop it, and its assignments with it.
+      // object was away. Drop it, and its assignments with it. So does a row
+      // keyed the way the pool keyed runners before it keyed them by app.
       const live = new Set<string>();
       for (const ws of this.ctx.getWebSockets("runner")) {
-        const attachment = ws.deserializeAttachment() as { instance?: string } | null;
-        if (attachment?.instance) live.add(attachment.instance);
+        const attachment = ws.deserializeAttachment() as RunnerAttachment | null;
+        // A socket whose grant expired is closed, not offered anything.
+        if (attachment?.instance && !this.#runnerExpired(ws, attachment)) live.add(attachment.instance);
       }
       const rows = this.#sql.exec(`SELECT * FROM pool_instance`).toArray() as Array<Record<string, unknown>>;
-      const instances: RunnerInstance[] = [];
+      const instances: Array<RunnerInstance & { key: string }> = [];
       const now = this.#now();
       for (const r of rows) {
-        const instance = String(r.instance);
-        if (!live.has(instance) || Number(r.last_seen_at) + scaledMs(RUNNER_SILENCE_MS) < now) {
-          this.#forgetRunner(instance);
+        const key = String(r.instance);
+        const named = runnerOfKey(key);
+        if (named === undefined || !live.has(key) || Number(r.last_seen_at) + scaledMs(RUNNER_SILENCE_MS) < now) {
+          this.#forgetRunner(key);
           continue;
         }
         const inFlight = Number(
-          this.#sql.exec(`SELECT COUNT(*) AS n FROM pool_assignment WHERE instance = ?`, instance).toArray()[0]?.n ?? 0
+          this.#sql.exec(`SELECT COUNT(*) AS n FROM pool_assignment WHERE instance = ?`, key).toArray()[0]?.n ?? 0
         );
         instances.push({
-          instance,
-          app: String(r.app),
+          key,
+          instance: named.instance,
+          app: named.app,
           capacity: Number(r.capacity),
           inFlight,
           tasks: JSON.parse(String(r.tasks)) as string[],
@@ -9548,57 +9685,118 @@ export function defineRunmill<Env = unknown>(
       return instances;
     }
 
-    /** Drop a runner and everything it held. Its runs learn through their watchdogs. */
-    #forgetRunner(instance: string): void {
-      this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, instance);
-      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, instance);
-      const socket = this.#runnerSocket(instance);
+    /** Drop a runner (by its key) and everything it held. Its runs learn through their watchdogs. */
+    #forgetRunner(key: string): void {
+      this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, key);
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, key);
+      const socket = this.#runnerSocket(key);
       if (socket) this.#closeSocket(socket, 1011, "forgotten");
     }
 
-    #runnerSocket(instance: string): WebSocket | undefined {
+    #runnerSocket(key: string): WebSocket | undefined {
       return this.ctx.getWebSockets("runner").find((ws) => {
-        const attachment = ws.deserializeAttachment() as { instance?: string } | null;
-        return attachment?.instance === instance;
+        const attachment = ws.deserializeAttachment() as RunnerAttachment | null;
+        return attachment?.instance === key;
       });
     }
 
-    /** Place a pass on a runner, or record it as waiting. */
+    /**
+     * Whether a runner's control socket is past the expiry of the credential
+     * it was opened with, in which case it is closed with
+     * `SOCKET_REAUTH_CODE` and its row dropped. The runner reconnects, which
+     * mints a fresh grant with its key, so a revoked key's runners are
+     * disconnected within a grant's lifetime. Passes it is running keep
+     * their executor sockets; one it was handed and had not taken yet goes
+     * back to its run. Real time, as the handler stamps it.
+     */
+    #runnerExpired(ws: WebSocket, attachment: RunnerAttachment): boolean {
+      if (attachment.until === undefined || attachment.until > Date.now()) return false;
+      const key = attachment.instance;
+      // Detached first, so the close that follows finds nothing left to report.
+      if (key !== undefined) ws.serializeAttachment({ ...attachment, instance: undefined } satisfies RunnerAttachment);
+      this.#closeSocket(ws, SOCKET_REAUTH_CODE, "authenticate again");
+      if (key !== undefined) {
+        const held = this.#sql
+          .exec(`SELECT run_id, pass FROM pool_assignment WHERE instance = ?`, key)
+          .toArray() as Array<{ run_id: string; pass: number }>;
+        // The passes it runs are no longer counted against the runner that
+        // reconnects: it may be offered up to its capacity again while they
+        // finish, once a grant's lifetime (a day). The runner takes what it
+        // is offered, so that is a brief overshoot of its capacity, never a
+        // pass lost or run twice; counting them would need the run objects'
+        // executor sockets, which the pool doesn't see.
+        this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, key);
+        this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, key);
+        this.#tellRunsRunnerGone(key, held, { keepAttached: true });
+      }
+      return true;
+    }
+
+    /** Tell the runs a runner held that it is gone. */
+    #tellRunsRunnerGone(
+      key: string,
+      held: Array<{ run_id: string; pass: number }>,
+      opts: { keepAttached?: boolean } = {}
+    ): void {
+      const who = this.#who();
+      const instance = runnerOfKey(key)?.instance ?? key;
+      for (const row of held) {
+        this.ctx.waitUntil(
+          retryDOCall(() =>
+            (this.#stubFor(runDOName(who.env, String(row.run_id) as RunId)) as RunnerGoneStubApi).runnerGone({
+              pass: Number(row.pass),
+              instance,
+              ...(opts.keepAttached === true ? { keepAttached: true } : {}),
+            })
+          ).catch(() => {})
+        );
+      }
+    }
+
+    /**
+     * Place a pass on a runner of `app`, the app that serves the task, or
+     * record it as waiting. A runner of another app that lists the task is
+     * never offered it.
+     */
     #place(
       runId: RunId,
       pass: number,
       ticket: string,
       taskId: string,
-      instances: RunnerInstance[]
+      app: string,
+      instances: Array<RunnerInstance & { key: string }>
     ): PoolAssignment {
       const who = this.#who();
-      const able = instances.filter((i) => i.tasks.includes(taskId));
+      const able = instances.filter((i) => i.app === app && i.tasks.includes(taskId));
       if (able.length === 0) {
-        return { assigned: false, queued: true, reason: `no connected runner serves task "${taskId}"` };
+        return { assigned: false, queued: true, reason: `no connected runner of app "${app}" serves task "${taskId}"` };
       }
       const room = able
         .filter((i) => i.inFlight < i.capacity)
         .sort((a, b) => a.inFlight / a.capacity - b.inFlight / b.capacity || a.inFlight - b.inFlight);
       const message: PoolMessage = { t: "assign", runId, pass, ticket, taskId, env: who.env };
       for (const pick of room) {
-        const socket = this.#runnerSocket(pick.instance);
+        const socket = this.#runnerSocket(pick.key);
         if (socket === undefined) {
-          this.#forgetRunner(pick.instance);
+          this.#forgetRunner(pick.key);
           continue;
         }
+        // Checked again before every offer: the grant may have expired since
+        // the instances were read.
+        if (this.#runnerExpired(socket, socket.deserializeAttachment() as RunnerAttachment)) continue;
         try {
           socket.send(JSON.stringify(message));
         } catch {
           // The socket died between the look and the send. Forget the runner
           // and give the pass to the next one.
-          this.#forgetRunner(pick.instance);
+          this.#forgetRunner(pick.key);
           continue;
         }
         this.#sql.exec(
           `INSERT INTO pool_assignment (run_id, instance, pass, assigned_at) VALUES (?, ?, ?, ?)
            ON CONFLICT(run_id) DO UPDATE SET instance = excluded.instance, pass = excluded.pass, assigned_at = excluded.assigned_at`,
           runId,
-          pick.instance,
+          pick.key,
           pass,
           this.#now()
         );
@@ -9619,14 +9817,16 @@ export function defineRunmill<Env = unknown>(
       pass: number;
       ticket: string;
       taskId: string;
+      app: string;
     }): Promise<PoolAssignment> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "pool", key: "hub" });
       this.#assertRole("pool", "poolAssign");
+      if (typeof args.app !== "string" || args.app === "") throw new EngineError("poolAssign needs the task's app");
       // A run asking again replaces whatever it asked for before.
       this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, args.runId);
       this.#sql.exec(`DELETE FROM pool_assignment WHERE run_id = ?`, args.runId);
-      const result = this.#place(args.runId, args.pass, args.ticket, args.taskId, this.#poolInstances());
+      const result = this.#place(args.runId, args.pass, args.ticket, args.taskId, args.app, this.#poolInstances());
       if (!result.assigned) {
         this.#sql.exec(
           `INSERT INTO pool_waiting (run_id, pass, ticket, task_id, queued_at) VALUES (?, ?, ?, ?, ?)
@@ -9634,7 +9834,8 @@ export function defineRunmill<Env = unknown>(
           args.runId,
           args.pass,
           args.ticket,
-          args.taskId,
+          // The task's app rides with its id (see `waitingTaskKey`).
+          waitingTaskKey(args.app, args.taskId),
           this.#now()
         );
       }
@@ -9658,7 +9859,7 @@ export function defineRunmill<Env = unknown>(
       if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "pool", key: "hub" });
       this.#assertRole("pool", "listRunners");
-      return this.#poolInstances();
+      return this.#poolInstances().map(({ key: _key, ...instance }) => instance);
     }
 
     /** Hand waiting passes to runners with room, oldest first. */
@@ -9668,11 +9869,20 @@ export function defineRunmill<Env = unknown>(
         .exec(`SELECT * FROM pool_waiting ORDER BY queued_at, run_id`)
         .toArray() as Array<Record<string, unknown>>;
       for (const w of waiting) {
+        // `task_id` holds the task's app and id (`runnerKey`). A row from
+        // before passes waited by app names no app: it is dropped, and its
+        // run's session watchdog asks again.
+        const task = waitingTaskOf(String(w.task_id));
+        if (task === undefined) {
+          this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, String(w.run_id));
+          continue;
+        }
         const result = this.#place(
           String(w.run_id) as RunId,
           Number(w.pass),
           String(w.ticket),
-          String(w.task_id),
+          task.taskId,
+          task.app,
           instances
         );
         if (result.assigned) this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, String(w.run_id));
@@ -9688,8 +9898,10 @@ export function defineRunmill<Env = unknown>(
       } catch {
         return;
       }
+      const attachment = ws.deserializeAttachment() as RunnerAttachment | null;
+      // Checked on every message: runners send a heartbeat every 15 seconds.
+      if (attachment !== null && this.#runnerExpired(ws, attachment)) return;
       if (parsed.t === "heartbeat") {
-        const attachment = ws.deserializeAttachment() as { instance?: string } | null;
         if (attachment?.instance) {
           this.#sql.exec(
             `UPDATE pool_instance SET last_seen_at = ? WHERE instance = ?`,
@@ -9705,52 +9917,59 @@ export function defineRunmill<Env = unknown>(
         ws.send(JSON.stringify(error));
         return;
       }
+      // The socket was authorized for one app, and registers as that app
+      // only: a runner can't take another app's passes by naming it.
+      if (attachment?.app === undefined || parsed.app !== attachment.app) {
+        const error: PoolMessage = {
+          t: "error",
+          message: `this connection is authorized for app "${attachment?.app ?? ""}", not "${parsed.app}"`,
+        };
+        try {
+          ws.send(JSON.stringify(error));
+        } catch {
+          // Closed already.
+        }
+        this.#closeSocket(ws, 1008, "registered as another app");
+        return;
+      }
       const capacity = Math.max(1, Math.floor(Number(parsed.capacity) || 1));
+      const key = runnerKey(attachment.app, parsed.instance);
       // A reconnecting runner with the same instance id replaces its old row
       // and drops whatever the old socket was assigned: those passes died
-      // with the old process, and their runs are finding that out.
-      const previous = this.#runnerSocket(parsed.instance);
+      // with the old process, and their runs are finding that out. Runners
+      // are keyed by app, so only a runner of the same app replaces one.
+      const previous = this.#runnerSocket(key);
       if (previous && previous !== ws) this.#closeSocket(previous, 1000, "replaced by a new connection");
-      ws.serializeAttachment({ role: "runner", instance: parsed.instance });
+      ws.serializeAttachment({ ...attachment, instance: key } satisfies RunnerAttachment);
       this.#sql.exec(
         `INSERT INTO pool_instance (instance, app, capacity, tasks, sdk, connected_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(instance) DO UPDATE SET app = excluded.app, capacity = excluded.capacity, tasks = excluded.tasks, sdk = excluded.sdk, connected_at = excluded.connected_at, last_seen_at = excluded.last_seen_at`,
-        parsed.instance,
-        parsed.app,
+        key,
+        attachment.app,
         capacity,
         JSON.stringify(parsed.tasks),
         parsed.sdk ?? null,
         this.#now(),
         this.#now()
       );
-      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, parsed.instance);
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, key);
       const registered: PoolMessage = { t: "registered", instance: parsed.instance };
       ws.send(JSON.stringify(registered));
       this.#dispatchWaiting();
     }
 
     /** A runner's control socket closed. Its passes are lost; tell their runs. */
-    async #runnerClosed(instance: string | undefined): Promise<void> {
-      if (this.#who().role !== "pool" || !instance) return;
-      // Another socket may already carry this instance id: a reconnect that
+    async #runnerClosed(key: string | undefined): Promise<void> {
+      if (this.#who().role !== "pool" || !key) return;
+      // Another socket may already carry this runner's key: a reconnect that
       // registered before the old socket's close arrived.
-      if (this.#runnerSocket(instance)) return;
-      const who = this.#who();
+      if (this.#runnerSocket(key)) return;
       const held = this.#sql
-        .exec(`SELECT run_id, pass FROM pool_assignment WHERE instance = ?`, instance)
+        .exec(`SELECT run_id, pass FROM pool_assignment WHERE instance = ?`, key)
         .toArray() as Array<{ run_id: string; pass: number }>;
-      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, instance);
-      this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, instance);
-      for (const row of held) {
-        this.ctx.waitUntil(
-          retryDOCall(() =>
-            (this.#stubFor(runDOName(who.env, String(row.run_id) as RunId)) as RunnerGoneStubApi).runnerGone({
-              pass: Number(row.pass),
-              instance,
-            })
-          ).catch(() => {})
-        );
-      }
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, key);
+      this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, key);
+      this.#tellRunsRunnerGone(key, held);
       this.#dispatchWaiting();
     }
 
@@ -9791,7 +10010,7 @@ export function defineRunmill<Env = unknown>(
         // The group first, so a closed bootstrap answers as closed, though
         // closing it ended the parent session too.
         for (const row of args.rows) {
-          if (!this.#groupHolds(row.group)) {
+          if (!this.#groupHolds(row.group, args.now)) {
             return { refused: row.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
           }
         }
@@ -9839,7 +10058,7 @@ export function defineRunmill<Env = unknown>(
         if (!args.bases.includes(link.basis)) return undefined;
         // A link of a key revoked, or of a bootstrap closed, since it was
         // made, or of a CLI session ended since.
-        if (!this.#groupHolds(link.group)) return undefined;
+        if (!this.#groupHolds(link.group, args.now)) return undefined;
         const parent = this.#read("auth_link", `SELECT parent FROM auth_link WHERE hash = ?`, args.link)[0];
         if (parent !== undefined) {
           this.#sql.exec(`DELETE FROM auth_link WHERE hash = ?`, args.link);
@@ -9882,7 +10101,7 @@ export function defineRunmill<Env = unknown>(
       if (
         row.expiresAt <= args.now ||
         (row.idleUntil !== undefined && row.idleUntil <= args.now) ||
-        !this.#groupHolds(row.group)
+        !this.#groupHolds(row.group, args.now)
       ) {
         this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, args.hash);
         return undefined;
@@ -9932,21 +10151,37 @@ export function defineRunmill<Env = unknown>(
       return { hashes: rows };
     }
 
-    /** Live sessions, newest first, without their hashes; sign-in links are not listed. */
+    /**
+     * Live sessions, newest first, without their hashes; sign-in links are not
+     * listed. A session whose key expired or was revoked is not live: it is
+     * deleted here, as a lookup deletes it, so lifting the key's expiry later
+     * doesn't bring it back.
+     */
     async authList(args: { env: string; now: number; principal?: string }): Promise<AuthRecord[]> {
       if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authList");
-      return this.#sql
+      const rows = this.#sql
         .exec(
           `SELECT * FROM auth_session WHERE kind != 'link' AND expires_at > ?
              AND (idle_until IS NULL OR idle_until > ?) ORDER BY created_at DESC, id`,
           args.now,
           args.now
         )
-        .toArray()
-        .map((r) => authRecordOf(r))
-        .filter((r) => args.principal === undefined || principalIdOf(r.principal) === args.principal);
+        .toArray();
+      const live: AuthRecord[] = [];
+      const holds = new Map<string, boolean>();
+      for (const raw of rows) {
+        const record = authRecordOf(raw);
+        let ok = holds.get(record.group);
+        if (ok === undefined) holds.set(record.group, (ok = this.#groupHolds(record.group, args.now)));
+        if (!ok) {
+          this.#sql.exec(`DELETE FROM auth_session WHERE hash = ?`, String(raw.hash));
+          continue;
+        }
+        if (args.principal === undefined || principalIdOf(record.principal) === args.principal) live.push(record);
+      }
+      return live;
     }
 
     /**
@@ -10017,10 +10252,13 @@ export function defineRunmill<Env = unknown>(
     }
 
     /**
-     * Create a key. Creating an admin key closes the Cloudflare-login
-     * bootstrap and deletes every session a Cloudflare login began, in the
-     * same write; `closed` says whether this call closed it, and `hashes` are
-     * the sessions it deleted.
+     * Create a key: its role, its app grants and its expiry. Creating an
+     * admin key closes the Cloudflare-login bootstrap and deletes every
+     * session a Cloudflare login began, in the same write; `closed` says
+     * whether this call closed it, and `hashes` are the sessions it deleted.
+     * A key below admin closes nothing: it isn't a way back in for the owner.
+     * The handler checks the rules for grants (at least `operator`; none on
+     * an admin, which holds every grant); the hub checks them again.
      *
      * A retry of a call that already committed returns the key it created:
      * the hash is of a key the handler just generated.
@@ -10036,16 +10274,19 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("auth", "authKeyCreate");
       return this.#tx((): { key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" } => {
         const existing = this.#keyRow(args.key.hash);
-        if (existing !== undefined) return { key: authKeyOf(existing), closed: false, hashes: [] };
+        if (existing !== undefined) return { key: this.#keyRecord(existing), closed: false, hashes: [] };
+        if (!isRole(args.key.role)) throw new EngineError(`a key's role must be viewer, operator or admin`);
+        if (args.key.apps !== undefined && (args.key.role === "viewer" || args.key.role === "admin")) {
+          throw new EngineError(
+            args.key.role === "admin" ? "an admin key holds every app grant" : "a key with app grants needs at least operator"
+          );
+        }
         // Who is creating it must still stand, as for any login: the handler
         // may hold a revoked key or an ended session in its cache. Checked
         // before this key closes the bootstrap, so a live Cloudflare session
         // still creates the first key.
-        const caller = args.caller;
-        if (caller?.group !== undefined && !this.#groupHolds(caller.group)) {
-          return { refused: caller.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked" };
-        }
-        if (caller?.session !== undefined && !this.#liveSession(caller.session, args.now)) return { refused: "ended" };
+        const refused = this.#callerRefused(args.caller, args.now);
+        if (refused !== undefined) return { refused };
         this.#need("auth_key");
         const id = `k_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
         this.#sql.exec(
@@ -10057,24 +10298,55 @@ export function defineRunmill<Env = unknown>(
           args.key.createdBy,
           args.now
         );
+        if (args.key.apps !== undefined || args.key.expiresAt !== undefined) {
+          this.#need("auth_key_scope");
+          this.#sql.exec(
+            `INSERT INTO auth_key_scope (hash, apps, expires_at, last_used_at) VALUES (?, ?, ?, NULL)`,
+            args.key.hash,
+            args.key.apps === undefined ? null : JSON.stringify(args.key.apps),
+            args.key.expiresAt ?? null
+          );
+        }
         const closure =
           args.key.role === "admin"
             ? this.#closeBootstrap(args.now, args.key.createdBy, "admin-key")
             : { closed: false, hashes: [] };
-        return { key: authKeyOf(this.#keyRow(args.key.hash)!), ...closure };
+        return { key: this.#keyRecord(this.#keyRow(args.key.hash)!), ...closure };
       });
     }
 
-    /** The key stored under `hash`, or undefined when there is none or it is revoked. */
-    async authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined> {
+    /**
+     * The key stored under `hash`, or undefined when there is none, it is
+     * revoked, or it expired by `now`. Moves `lastUsedAt` when it is more
+     * than `KEY_TOUCH_MS` old, so a key in use costs a write an hour at most.
+     * `now` is the handler's clock; an older handler that sends none gets the
+     * hub's.
+     */
+    async authKeyLookup(args: { env: string; hash: string; now?: number }): Promise<AuthKeyRecord | undefined> {
       if (!this.#hasStorage()) return undefined;
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authKeyLookup");
+      const now = args.now ?? Date.now();
       const row = this.#keyRow(args.hash);
-      return row === undefined || row.revoked_at !== null ? undefined : authKeyOf(row);
+      if (row === undefined || row.revoked_at !== null) return undefined;
+      const key = this.#keyRecord(row);
+      if (key.expiresAt !== undefined && key.expiresAt <= now) return undefined;
+      if (key.lastUsedAt !== undefined && now - key.lastUsedAt <= KEY_TOUCH_MS) return key;
+      this.#need("auth_key_scope");
+      this.#sql.exec(
+        `INSERT INTO auth_key_scope (hash, apps, expires_at, last_used_at) VALUES (?, NULL, NULL, ?)
+         ON CONFLICT(hash) DO UPDATE SET last_used_at = excluded.last_used_at`,
+        args.hash,
+        now
+      );
+      return { ...key, lastUsedAt: now };
     }
 
-    /** Keys that are not revoked, newest first, without their hashes. */
+    /**
+     * Keys that are not revoked, newest first, without their hashes. An
+     * expired key is listed, with its `expiresAt`, until it is revoked: a
+     * rotation shows the old key beside the new one.
+     */
     async authKeyList(args: { env: string }): Promise<AuthKeyRecord[]> {
       if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
@@ -10082,7 +10354,52 @@ export function defineRunmill<Env = unknown>(
       return this.#read(
         "auth_key",
         `SELECT * FROM auth_key WHERE revoked_at IS NULL ORDER BY created_at DESC, id`
-      ).map(authKeyOf);
+      ).map((row) => this.#keyRecord(row));
+    }
+
+    /**
+     * Rename a key, or change its expiry (`null` for none): what a rotation
+     * does to the old key. A key past its new expiry stops working, and its
+     * sessions end at their next lookup. `hash` is the key's, so the caller's
+     * cache can forget it. Undefined for a key that doesn't exist or is
+     * revoked.
+     */
+    async authKeyUpdate(args: {
+      env: string;
+      now: number;
+      id: string;
+      patch: AuthKeyPatch;
+      caller?: { group?: string; session?: string };
+    }): Promise<{ key: AuthKeyRecord; hash: string } | { refused: "revoked" | "closed" | "ended" } | undefined> {
+      if (!this.#hasStorage()) return undefined;
+      this.#adopt({ env: args.env, role: "auth", key: "hub" });
+      this.#assertRole("auth", "authKeyUpdate");
+      return this.#tx(() => {
+        const refused = this.#callerRefused(args.caller, args.now);
+        if (refused !== undefined) return { refused };
+        const row = this.#read("auth_key", `SELECT * FROM auth_key WHERE id = ?`, args.id)[0];
+        if (row === undefined || row.revoked_at !== null) return undefined;
+        const hash = String(row.hash);
+        // A key that has expired already ended its sessions: they are gone
+        // for good, so lifting or moving the expiry can't bring them back.
+        const expiredAt = this.#keyScope(hash)?.expires_at;
+        if (expiredAt !== null && expiredAt !== undefined && Number(expiredAt) <= args.now) {
+          this.#sql.exec(`DELETE FROM auth_session WHERE grp = ?`, keySessionGroup(String(row.id)));
+        }
+        if (args.patch.name !== undefined) {
+          this.#sql.exec(`UPDATE auth_key SET name = ? WHERE hash = ?`, args.patch.name, hash);
+        }
+        if (args.patch.expiresAt !== undefined) {
+          this.#need("auth_key_scope");
+          this.#sql.exec(
+            `INSERT INTO auth_key_scope (hash, apps, expires_at, last_used_at) VALUES (?, NULL, ?, NULL)
+             ON CONFLICT(hash) DO UPDATE SET expires_at = excluded.expires_at`,
+            hash,
+            args.patch.expiresAt
+          );
+        }
+        return { key: this.#keyRecord(this.#keyRow(hash)!), hash };
+      });
     }
 
     /**
@@ -10093,15 +10410,19 @@ export function defineRunmill<Env = unknown>(
      * revoked already (a retry of a call that committed) answers as the first
      * call did, with its hash, so the caller still forgets it.
      */
-    async authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
-      revoked: boolean;
-      hash?: string;
-      hashes: string[];
-    }> {
+    async authKeyRevoke(args: {
+      env: string;
+      now: number;
+      id: string;
+      by: string;
+      caller?: { group?: string; session?: string };
+    }): Promise<{ revoked: boolean; hash?: string; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }> {
       if (!this.#hasStorage()) return { revoked: false, hashes: [] };
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
       this.#assertRole("auth", "authKeyRevoke");
       return this.#tx(() => {
+        const refused = this.#callerRefused(args.caller, args.now);
+        if (refused !== undefined) return { refused };
         const row = this.#read("auth_key", `SELECT * FROM auth_key WHERE id = ?`, args.id)[0];
         if (row === undefined) return { revoked: false, hashes: [] };
         if (row.revoked_at === null) {
@@ -10115,6 +10436,19 @@ export function defineRunmill<Env = unknown>(
         this.#sql.exec(`DELETE FROM auth_session WHERE grp = ?`, group);
         return { revoked: true, hash: String(row.hash), hashes };
       });
+    }
+
+    /**
+     * Why the caller of a key write no longer stands, checked inside its
+     * write: the handler may hold a revoked or expired key, or an ended
+     * session, in its cache for up to a minute. Undefined when it stands.
+     */
+    #callerRefused(caller: { group?: string; session?: string } | undefined, now: number): "revoked" | "closed" | "ended" | undefined {
+      if (caller?.group !== undefined && !this.#groupHolds(caller.group, now)) {
+        return caller.group === CLOUDFLARE_SESSION_GROUP ? "closed" : "revoked";
+      }
+      if (caller?.session !== undefined && !this.#liveSession(caller.session, now)) return "ended";
+      return undefined;
     }
 
     #bootstrapState(): AuthBootstrap {
@@ -10150,17 +10484,29 @@ export function defineRunmill<Env = unknown>(
     }
 
     /**
-     * Whether what a session group stands on still holds: an admin key's
-     * group (`key:<id>`) needs the key, unrevoked; a Cloudflare login's needs
-     * the bootstrap open. Every other group (the env key's) is the handler's
-     * to recheck.
+     * Whether what a session group stands on still holds at `now`: a key's
+     * group (`key:<id>`) needs the key, unrevoked and unexpired; a Cloudflare
+     * login's needs the bootstrap open. Every other group (the env key's) is
+     * the handler's to recheck.
      */
-    #groupHolds(group: string): boolean {
+    #groupHolds(group: string, now: number): boolean {
       if (group === CLOUDFLARE_SESSION_GROUP) return !this.#bootstrapState().closed;
       if (!group.startsWith(KEY_SESSION_GROUP_PREFIX)) return true;
       const id = group.slice(KEY_SESSION_GROUP_PREFIX.length);
-      const key = this.#read("auth_key", `SELECT revoked_at FROM auth_key WHERE id = ?`, id)[0];
-      return key !== undefined && key.revoked_at === null;
+      const key = this.#read("auth_key", `SELECT hash, revoked_at FROM auth_key WHERE id = ?`, id)[0];
+      if (key === undefined || key.revoked_at !== null) return false;
+      const expires = this.#keyScope(String(key.hash))?.expires_at;
+      return expires === null || expires === undefined || Number(expires) > now;
+    }
+
+    /** A key's `auth_key_scope` row, when it has one. */
+    #keyScope(hash: string): Record<string, SqlStorageValue> | undefined {
+      return this.#read("auth_key_scope", `SELECT * FROM auth_key_scope WHERE hash = ?`, hash)[0];
+    }
+
+    /** A key's record, with its scope. */
+    #keyRecord(row: Record<string, SqlStorageValue>): AuthKeyRecord {
+      return authKeyOf(row, this.#keyScope(String(row.hash)));
     }
 
     /**
@@ -10191,7 +10537,7 @@ export function defineRunmill<Env = unknown>(
         (kind === undefined || row.kind === kind) &&
         row.expiresAt > now &&
         (row.idleUntil === undefined || row.idleUntil > now) &&
-        this.#groupHolds(row.group)
+        this.#groupHolds(row.group, now)
       );
     }
 
@@ -10275,15 +10621,82 @@ export function defineRunmill<Env = unknown>(
       this.#assertRole("apps", "registerApp");
       const manifest = args.manifest;
       if (!manifest.app || !manifest.url) throw new EngineError("app manifest needs a name and a url");
+      // A connected runner's URL names its own app and no other: the pool
+      // hands that app's passes only to runners authorized for it.
+      if (manifest.url.startsWith(CONNECT_URL_PREFIX) && manifest.url !== `${CONNECT_URL_PREFIX}${manifest.app}`) {
+        throw new EngineError(`app "${manifest.app}" may name only "${CONNECT_URL_PREFIX}${manifest.app}" as a connect: URL`);
+      }
+      for (const task of manifest.tasks) {
+        // `::` separates a dynamic schedule's task id from its own id, so a
+        // task id holding it could reach another task's schedule object.
+        if (typeof task.id !== "string" || task.id === "" || task.id.includes("::")) {
+          throw new EngineError(
+            `task id ${JSON.stringify(task.id)} is not allowed in an app manifest: it must be non-empty and hold no "::"`
+          );
+        }
+        if (task.dataRole !== undefined && !isRole(task.dataRole)) {
+          throw new EngineError(
+            `task "${task.id}": dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(task.dataRole)})`
+          );
+        }
+      }
+      // `queues` is a plain object when present: anything else would be
+      // stored, then fail the steps owed after it and leave the app unsettled.
+      if (manifest.queues !== undefined && (manifest.queues === null || typeof manifest.queues !== "object" || Array.isArray(manifest.queues))) {
+        throw new EngineError(`app "${manifest.app}": the manifest's queues must be an object of queue settings`);
+      }
+      // Every queue the manifest declares settings for: its `queues`, and
+      // each task's own `queueConfig`, which reaches the queue's shards too.
+      const declared: Array<[string, QueueConfig]> = [
+        ...Object.entries(manifest.queues ?? {}),
+        ...manifest.tasks.filter((t) => t.queueConfig !== undefined).map((t): [string, QueueConfig] => [t.queue, t.queueConfig!]),
+      ];
       // Refused before anything is stored, so the queues are not configured
       // with a limit their shards would then refuse one by one.
-      for (const [queue, config] of Object.entries(manifest.queues ?? {})) checkQueueConfig(queue, config);
-      for (const row of this.#appRows()) {
-        if (row.app === manifest.app) continue;
-        for (const task of row.tasks) {
+      for (const [queue, config] of declared) checkQueueConfig(queue, config);
+      // One read of every other app's manifest serves the checks below.
+      const others: AppManifest[] = [];
+      let existing: { manifest: string; bypass: string | null } | undefined;
+      for (const raw of this.#sql.exec(`SELECT name, manifest, bypass FROM app_registry`).toArray()) {
+        const r = raw as { name: string; manifest: string; bypass: string | null };
+        if (r.name === manifest.app) existing = { manifest: r.manifest, bypass: r.bypass };
+        else others.push(JSON.parse(String(r.manifest)) as AppManifest);
+      }
+      // A queue's settings are declared in one place. The Worker owns every
+      // queue its configuration names or one of its tasks runs on (a task's
+      // default queue is its id), and a manifest may only repeat the Worker's
+      // own declared settings for it exactly, which changes nothing. Every
+      // other queue is owned by the app recorded for it in `app_queue_owner`:
+      // the first app whose registration used or declared it while nobody
+      // owned it. Another app may use it but not declare its settings, so one
+      // app's registration can't change another app's limits, or the
+      // Worker's. An app keeps its queues while it uses or declares them, and
+      // releases them when a registration drops them or the app is removed;
+      // a released queue goes to the next app that registers with it.
+      const workerQueues = this.#workerQueues();
+      const owners = this.#queueOwners(workerQueues);
+      for (const [queue, config] of declared) {
+        if (workerQueues.has(queue)) {
+          const worker = opts.queues?.[queue];
+          if (worker !== undefined && sameQueueSettings(worker, config)) continue;
+          throw new EngineError(
+            `queue "${queue}" belongs to the Worker; app "${manifest.app}" can't declare ${worker === undefined ? "settings" : "other settings"} for it (queue owned)`
+          );
+        }
+        const owner = owners.get(queue);
+        if (owner !== undefined && owner !== manifest.app) {
+          throw new EngineError(
+            `queue "${queue}" belongs to app "${owner}"; app "${manifest.app}" can't declare its settings (queue owned)`
+          );
+        }
+      }
+      // The queues this registration holds a stake in, outside the Worker's.
+      const staked = new Set<string>([...manifest.tasks.map((t) => t.queue ?? t.id), ...declared.map(([q]) => q)]);
+      for (const other of others) {
+        for (const task of other.tasks) {
           if (manifest.tasks.some((t) => t.id === task.id)) {
             throw new EngineError(
-              `task "${task.id}" is already served by app "${row.app}"; a task id belongs to one app`
+              `task "${task.id}" is already served by app "${other.app}"; a task id belongs to one app`
             );
           }
         }
@@ -10295,9 +10708,6 @@ export function defineRunmill<Env = unknown>(
         );
       }
       const stored = JSON.stringify(manifest);
-      const existing = this.#sql
-        .exec(`SELECT manifest, bypass FROM app_registry WHERE name = ?`, manifest.app)
-        .toArray()[0] as { manifest: string; bypass: string | null } | undefined;
       const changed = existing === undefined || existing.manifest !== stored;
       const now = this.#now();
       this.#sql.exec(
@@ -10321,6 +10731,24 @@ export function defineRunmill<Env = unknown>(
         now,
         now
       );
+      // Claimed in the same write as the registration, with no await since
+      // the check above, so two registrations racing for a queue have one
+      // winner. A queue this app no longer uses or declares is released, and
+      // a row for a queue the Worker now owns is stale and goes.
+      this.#need("app_queue_owner");
+      for (const queue of staked) {
+        if (workerQueues.has(queue)) {
+          this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
+          continue;
+        }
+        if (!owners.has(queue)) {
+          this.#sql.exec(`INSERT INTO app_queue_owner (queue, app, since) VALUES (?, ?, ?)`, queue, manifest.app, now);
+        }
+      }
+      for (const raw of this.#sql.exec(`SELECT queue FROM app_queue_owner WHERE app = ?`, manifest.app).toArray()) {
+        const queue = String(raw.queue);
+        if (!staked.has(queue)) this.#sql.exec(`DELETE FROM app_queue_owner WHERE queue = ?`, queue);
+      }
       // A changed manifest owes the steps the Worker takes after this call:
       // queue limits and schedules. (Waking the runs parked for its tasks is
       // not owed: the queue shards' own checks find a missed wake.)
@@ -10404,7 +10832,50 @@ export function defineRunmill<Env = unknown>(
       const before = this.#sql.exec(`SELECT COUNT(*) AS n FROM app_registry WHERE name = ?`, args.app).toArray()[0];
       this.#sql.exec(`DELETE FROM app_registry WHERE name = ?`, args.app);
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, `app_owed:${args.app}`);
+      // Its queues are free for the next app that registers with them.
+      if (this.#has("app_queue_owner")) this.#sql.exec(`DELETE FROM app_queue_owner WHERE app = ?`, args.app);
       return Number(before?.n ?? 0) > 0;
+    }
+
+    /** The queues the Worker owns: those its configuration names, and those its tasks run on. */
+    #workerQueues(): Set<string> {
+      const queues = new Set<string>(Object.keys(opts.queues ?? {}));
+      for (const [id, def] of Object.entries(registry)) queues.add(def.queue ?? id);
+      return queues;
+    }
+
+    /**
+     * Each app-owned queue's owner, from `app_queue_owner`. A hub that has
+     * apps but no table yet (one from before ownership was recorded) fills
+     * it first from its registry, deterministically: apps that declare a
+     * queue's settings claim it before apps that only use it, each group in
+     * order of first registration, then by name. That keeps the owners a
+     * hub had in practice, and gives one winner where two apps both declared
+     * a queue. Rows for queues the Worker owns are ignored.
+     */
+    #queueOwners(workerQueues: Set<string>): Map<string, string> {
+      if (!this.#has("app_queue_owner")) {
+        this.#need("app_queue_owner");
+        const apps = this.#sql
+          .exec(`SELECT name, manifest, registered_at FROM app_registry ORDER BY registered_at, name`)
+          .toArray()
+          .map((r) => ({ manifest: JSON.parse(String(r.manifest)) as AppManifest, at: Number(r.registered_at) }));
+        const claim = (queue: string, app: string, at: number) => {
+          if (workerQueues.has(queue)) return;
+          this.#sql.exec(`INSERT OR IGNORE INTO app_queue_owner (queue, app, since) VALUES (?, ?, ?)`, queue, app, at);
+        };
+        for (const { manifest, at } of apps) {
+          for (const queue of Object.keys(manifest.queues ?? {})) claim(queue, manifest.app, at);
+          for (const t of manifest.tasks) if (t.queueConfig !== undefined) claim(t.queue, manifest.app, at);
+        }
+        for (const { manifest, at } of apps) for (const t of manifest.tasks) claim(t.queue ?? t.id, manifest.app, at);
+      }
+      const owners = new Map<string, string>();
+      for (const raw of this.#sql.exec(`SELECT queue, app FROM app_queue_owner`).toArray()) {
+        const queue = String(raw.queue);
+        if (!workerQueues.has(queue)) owners.set(queue, String(raw.app));
+      }
+      return owners;
     }
 
     #appRows(): AppRecord[] {

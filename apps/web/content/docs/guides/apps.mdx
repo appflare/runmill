@@ -202,6 +202,54 @@ this process, and `capacity`. It reconnects on its own with backoff, and
 instance that ran it.
 
 The runner needs `RUNMILL_URL` and `RUNMILL_API_KEY`, and nothing inbound.
+Its socket is bound to the app it was authorized for: it registers as that
+app, and the engine hands it only that app's passes. The socket closes with
+`4001` when the credential it connected with expires (its `runner:` token
+after 24 hours), and the runner reconnects with a fresh token, which is how a
+revoked key's runners are disconnected. A pass already running is unaffected.
+
+## A key per app
+
+`RUNMILL_API_KEY` on the app is any key the engine accepts. The env key works,
+but it is an admin and the same for every app. An `operator` key granted the
+app alone is the least the app needs, and can be revoked for that app alone:
+
+```sh
+runmill keys create billing-app --role operator --apps billing
+```
+
+With it, the app may register itself, connect its runners, attach the runs it
+triggers from a pass to their parents, and read its own runs; it may not
+register as, or take the passes of, another app. See
+[Apps and isolation](/docs/guides/roles#apps-and-isolation) for what a grant
+covers and what it doesn't. The app also needs `RUNMILL_SIGNING_KEY`, equal to
+the engine's, for the protocol, since a named key is not the engine's signing
+secret.
+
+Whatever key it uses, registration follows these rules:
+
+- in production, the manifest's `url` is `https:` to a public host, with no
+  user name or password, and no loopback host or private or special-use IP
+  address; outside production any `http:` or `https:` URL without credentials
+  (a Docker service name, a LAN address); or, anywhere, exactly
+  `connect:<app>` for connected runners;
+- a manifest fetched from the URL an app sends must name the app it sends
+  beside it;
+- a queue's settings are declared once: by the Worker, for the queues its
+  configuration names or its tasks run on, or by the app that owns the queue,
+  which is the first app whose registration used or declared it while
+  nobody owned it. Another app declaring them, or an app declaring other
+  settings than the Worker's, is refused with `409`; using the queue is
+  fine. An app keeps a queue while its registrations use or declare it, and
+  releases it when it drops it or is removed, after which the next app to
+  register with it takes it. Changing settings an app repeats from the
+  Worker depends on deploy order: the Worker first;
+- task ids hold no `::`.
+
+A registration refused through the identity headers the app sends on its
+calls is logged by the engine Worker; the call is answered as usual and the
+stored manifest keeps serving, so check the Worker's logs after changing an
+app's URL or queues, or `PUT` the route, which says why.
 
 ## Resident waits
 
@@ -399,7 +447,8 @@ from running a step twice.
 | Variable | Where | Purpose |
 | --- | --- | --- |
 | `RUNMILL_URL` | app | Engine mount. Required. |
-| `RUNMILL_API_KEY` | app and Worker | Authenticates the app to the engine and signs pass requests. |
+| `RUNMILL_API_KEY` | app and Worker | Authenticates the app to the engine, as the env key or a named key; signs pass requests when `RUNMILL_SIGNING_KEY` isn't set. |
+| `RUNMILL_SIGNING_KEY` | app and Worker | Signs pass requests and public tokens. Needed when the app's key is a named key, or the engine sets `auth.envKey: false`. |
 | `RUNMILL_APP` | app | App name. Defaults to the Vercel project name, then `app`. |
 | `RUNMILL_APP_URL` | app | Absolute route URL. Defaults to Vercel's deployment URL plus `/api/runmill`, then the first request's URL. |
 | `RUNMILL_ENV` | app | Environment name, matching the engine. |

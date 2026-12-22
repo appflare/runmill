@@ -218,6 +218,9 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
       `auth.dataRole must be "viewer", "operator" or "admin" (got ${JSON.stringify(config.auth.dataRole)})`
     );
   }
+  if (config.auth?.envKey !== undefined && typeof config.auth.envKey !== "boolean") {
+    throw new EngineError(`auth.envKey must be true or false (got ${JSON.stringify(config.auth.envKey)})`);
+  }
   configureSdk({
     binding,
     className,
@@ -253,6 +256,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig): RunmillClas
   }
   return defineRunmill<Env>(registry, {
     dataRole: config.auth?.dataRole,
+    envKey: config.auth?.envKey,
     binding,
     className,
     queues,

@@ -14,8 +14,9 @@
  * rather wait than poll.
  *
  * Every Durable Object name is built from the environment passed in, not from
- * the caller's own environment, so one deployment can retire any environment
- * that shares its namespace binding.
+ * the caller's own environment. Production may retire any environment that
+ * shares its namespace binding; every other deployment may retire only its
+ * own, as the HTTP route allows.
  */
 import {
   destroyerDOName,
@@ -31,7 +32,8 @@ import {
   type SinceInput,
 } from "@runmill/engine";
 import { sdkConfig } from "./config";
-import { resolveTarget } from "./env";
+import { ambientContext } from "./context";
+import { resolveEnvInfo, resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
 import { allRegisteredSchedules } from "./schedule";
@@ -88,6 +90,29 @@ interface DestroyerStub {
   }): Promise<DestroyHandle>;
   destroyProgress(args: { env: string }): Promise<DestroyProgress | undefined>;
   kickDestroy(args: { env: string }): Promise<DestroyProgress | undefined>;
+}
+
+/**
+ * The environment the handler serves, which `POST /api/environments/:name/destroy`
+ * hands `destroyEnvironment` after checking the request: the handler read it
+ * from the Worker's bindings. Not part of the public options.
+ */
+export const DESTROY_CALLER = Symbol("runmill.destroyCaller");
+
+/**
+ * The environment the caller serves: the handler's, when it passed one;
+ * otherwise read from the Worker's own bindings (the ambient context's) in
+ * preference to `{ env }`, which may hold only the namespace. `named` is
+ * whether a binding named it; an unnamed one reads as production.
+ */
+function callerEnvironment(opts: DestroyEnvironmentOptions): { name: string; named: boolean } {
+  const handed = (opts as { [DESTROY_CALLER]?: string })[DESTROY_CALLER];
+  if (typeof handed === "string") return { name: handed, named: true };
+  const vars = (ambientContext()?.env ?? opts.env ?? {}) as Record<string, unknown>;
+  const named =
+    (typeof vars.RUNMILL_ENV === "string" && vars.RUNMILL_ENV !== "") ||
+    (typeof vars.WORKERS_CI_BRANCH === "string" && vars.WORKERS_CI_BRANCH !== "");
+  return { name: resolveEnvInfo(vars).name, named };
 }
 
 function assertConfirmed(envName: string, confirm: string): void {
@@ -152,6 +177,11 @@ async function queueKeysOf(ns: DurableObjectNamespace, envName: string): Promise
  * the alert hub goes last because it holds the only enumeration of the
  * environment's schedules.
  *
+ * Only the production deployment may destroy another environment: a branch
+ * or preview deployment shares the namespace with production and may destroy
+ * only its own, as `POST /api/environments/:name/destroy` allows. Anything
+ * else throws before the first object is touched.
+ *
  * Three things are worth stating plainly:
  *
  * - Runs whose index rows fall outside `since`, and the token directories of
@@ -174,7 +204,29 @@ export async function destroyEnvironment(
   opts: DestroyEnvironmentOptions
 ): Promise<DestroyHandle> {
   assertConfirmed(envName, opts.confirm);
-  const { ns, envName: own } = resolveTarget(opts.env, "destroyEnvironment");
+  const { ns } = resolveTarget(opts.env, "destroyEnvironment");
+  // The same rule as the HTTP route: a deployment that isn't production
+  // shares the namespace with production, and destroying production from it
+  // would wipe production's runs and its sign-in hub, the Cloudflare-login
+  // closure included, which nothing outside production may reach.
+  const caller = callerEnvironment(opts);
+  if (envName !== caller.name && caller.name !== "production") {
+    throw new EngineError(
+      `destroyEnvironment("${envName}"): this deployment serves "${caller.name}" and may destroy only that environment. ` +
+        `Destroy "${envName}" from the production deployment. Nothing was destroyed.`
+    );
+  }
+  // An environment named by no binding reads as production, which a `{ env }`
+  // holding only the namespace would be too: production is destroyed only
+  // by a deployment that says it serves production.
+  if (envName === "production" && !caller.named) {
+    throw new EngineError(
+      'destroyEnvironment("production"): this deployment\'s environment is not named, so it can\'t be told apart ' +
+        "from one that left RUNMILL_ENV out of { env }. Call it inside withRunmill with the Worker's bindings, " +
+        "and set RUNMILL_ENV=production on the production Worker. Nothing was destroyed."
+    );
+  }
+  const own = caller.name;
   const now = Date.now();
   // Runs on a virtual clock write index rows ahead of real time.
   const until = now + (sdkConfig().index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS);

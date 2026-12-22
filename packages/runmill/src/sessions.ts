@@ -11,7 +11,7 @@
  * 60 seconds. When the hub can't be reached, a lookup that needs it fails
  * (the handler answers 503) rather than reuse an answer older than a minute.
  *
- * Admin keys (`rmk_`) live in the same hub, behind a cache of their own, and
+ * Keys (`rmk_`) live in the same hub, behind a cache of their own, and
  * so does the Cloudflare-login bootstrap's closure, which the isolate caches
  * for good once it is closed.
  *
@@ -24,6 +24,7 @@ import {
   retryDOCall,
   type AuthBootstrap,
   type AuthKeyInput,
+  type AuthKeyPatch,
   type AuthKeyRecord,
   type AuthRecord,
   type AuthRowInput,
@@ -83,6 +84,15 @@ export interface AuthOptions {
    * only: each run is stamped with it when it is created.
    */
   dataRole?: Role;
+  /**
+   * `false` stops `RUNMILL_API_KEY` signing anyone in and signing anything,
+   * for a deployment that has moved its people and apps to named keys.
+   * `RUNMILL_SIGNING_KEY` must then be set, and differ from it: public
+   * tokens, completion URLs and the app protocol are signed with it alone.
+   * Sessions that began with the env key end at their next recheck. Read
+   * from `createRunmill`'s `auth` only, since the engine signs passes too.
+   */
+  envKey?: boolean;
   /**
    * Origins, besides the mount's own, whose pages may send cookie-authenticated
    * writes and open WebSockets, for a mount reached under further hostnames.
@@ -248,7 +258,7 @@ export function cliChecksumOk(value: string): boolean {
 }
 
 /**
- * A new admin key: `rmk_`, 30 random base62 digits (about 178 bits), and a
+ * A new key: `rmk_`, 30 random base62 digits (about 178 bits), and a
  * 6-digit base62 CRC32 of those digits, the layout GitHub uses for its
  * tokens, so a secret scanner can recognize one and a mistyped key is refused
  * without a lookup. Each digit is drawn by rejection sampling, so every one
@@ -265,7 +275,7 @@ export function newKeySecret(): string {
   return `${KEY_PREFIX}${body}${base62(BigInt(crc32(body)), 6)}`;
 }
 
-/** Whether an admin key's checksum matches. A wrong one is refused without I/O. */
+/** Whether a key's checksum matches. A wrong one is refused without I/O. */
 export function keyChecksumOk(value: string): boolean {
   if (!/^rmk_[0-9A-Za-z]{36}$/.test(value)) return false;
   const body = value.slice(4, 34);
@@ -390,8 +400,10 @@ export type LoginKind = "env-key" | "key" | "cloudflare";
 export interface StoredPrincipal {
   id: string;
   name?: string;
-  role: "viewer" | "operator" | "admin";
+  role: Role;
   login: LoginKind;
+  /** The apps the principal holds grants for, as the key it began with did. A key's grants never change. */
+  apps?: readonly string[] | "*";
 }
 
 /** A session that resolved, as the handler uses it. */
@@ -516,13 +528,33 @@ interface AuthHubStub {
     key: AuthKeyInput;
     caller?: { group?: string; session?: string };
   }): Promise<{ key: AuthKeyRecord; closed: boolean; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }>;
-  authKeyLookup(args: { env: string; hash: string }): Promise<AuthKeyRecord | undefined>;
+  authKeyLookup(args: { env: string; hash: string; now: number }): Promise<AuthKeyRecord | undefined>;
   authKeyList(args: { env: string }): Promise<AuthKeyRecord[]>;
-  authKeyRevoke(args: { env: string; now: number; id: string; by: string }): Promise<{
-    revoked: boolean;
-    hash?: string;
-    hashes: string[];
-  }>;
+  authKeyUpdate(args: {
+    env: string;
+    now: number;
+    id: string;
+    patch: AuthKeyPatch;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ key: AuthKeyRecord; hash: string } | { refused: "revoked" | "closed" | "ended" } | undefined>;
+  authKeyRevoke(args: {
+    env: string;
+    now: number;
+    id: string;
+    by: string;
+    caller?: { group?: string; session?: string };
+  }): Promise<{ revoked: boolean; hash?: string; hashes: string[] } | { refused: "revoked" | "closed" | "ended" }>;
+}
+
+/**
+ * What the caller of a key write stands on, which the hub checks in the same
+ * write: its key's or session's group, and its session's hash. `keyHash` is
+ * the hash of the key it presented, evicted from this isolate on a refusal.
+ */
+export interface KeyWriteCaller {
+  group?: string;
+  session?: string;
+  keyHash?: string;
 }
 
 const knownKeys = new Lru<AuthKeyRecord>(CACHE_MAX);
@@ -709,12 +741,13 @@ export class SessionStore {
     return this.#call((hub) => hub.authList({ env: this.#env, now: clock(), principal }));
   }
 
-  // Admin keys
+  // Keys
 
   /**
    * The key a secret is, from the cache when it was checked within a minute,
-   * else from the hub. Undefined for an unknown or revoked key; a value whose
-   * checksum is wrong never reaches the hub.
+   * else from the hub. Undefined for an unknown, revoked or expired key; a
+   * value whose checksum is wrong never reaches the hub. A cached key past
+   * its expiry is refused at once, not within the minute.
    */
   async resolveKey(secret: string): Promise<AuthKeyRecord | undefined> {
     if (!keyChecksumOk(secret)) return undefined;
@@ -722,21 +755,28 @@ export class SessionStore {
     const now = clock();
     const cacheKey = `${this.#env}\0${hash}`;
     const hit = knownKeys.get(cacheKey, now);
-    if (hit !== undefined) return hit;
+    if (hit !== undefined) {
+      if (hit.expiresAt === undefined || hit.expiresAt > now) return hit;
+      knownKeys.delete(cacheKey);
+      return undefined;
+    }
     if (unknownKeys.get(cacheKey, now) !== undefined) return undefined;
-    const record = await this.#call((hub) => hub.authKeyLookup({ env: this.#env, hash }));
+    const record = await this.#call((hub) => hub.authKeyLookup({ env: this.#env, hash, now }));
     if (record === undefined) unknownKeys.set(cacheKey, true, now);
     else knownKeys.set(cacheKey, record, now);
     return record;
   }
 
   /**
-   * Create an admin key, which closes the Cloudflare-login bootstrap in the
+   * Create a key. An admin key closes the Cloudflare-login bootstrap in the
    * same write. Returns the key, once, with the record and how many
    * Cloudflare sessions closing the bootstrap ended.
    */
   async createKey(args: {
     name: string;
+    role: Role;
+    apps?: readonly string[] | "*";
+    expiresAt?: number;
     createdBy: string;
     /**
      * What the caller stands on, which the hub checks in the same write:
@@ -752,7 +792,14 @@ export class SessionStore {
       hub.authKeyCreate({
         env: this.#env,
         now: clock(),
-        key: { hash, name: args.name, role: "admin", createdBy: args.createdBy },
+        key: {
+          hash,
+          name: args.name,
+          role: args.role,
+          ...(args.apps === undefined ? {} : { apps: args.apps }),
+          ...(args.expiresAt === undefined ? {} : { expiresAt: args.expiresAt }),
+          createdBy: args.createdBy,
+        },
         caller,
       })
     );
@@ -762,7 +809,7 @@ export class SessionStore {
       if (caller.session !== undefined) this.forget([caller.session]);
       return result;
     }
-    this.#markClosed();
+    if (args.role === "admin") this.#markClosed();
     this.forget(result.hashes);
     unknownKeys.delete(`${this.#env}\0${hash}`);
     return { secret, key: result.key, closed: result.closed, ended: result.hashes.length };
@@ -773,14 +820,48 @@ export class SessionStore {
   }
 
   /**
+   * Rename a key or change its expiry. This isolate forgets the key at once,
+   * so a shortened expiry applies here now; other isolates within a minute.
+   */
+  async updateKey(
+    id: string,
+    patch: AuthKeyPatch,
+    who: KeyWriteCaller = {}
+  ): Promise<AuthKeyRecord | { refused: "revoked" | "closed" | "ended" } | undefined> {
+    const { keyHash: _keyHash, ...caller } = who;
+    const result = await this.#call((hub) => hub.authKeyUpdate({ env: this.#env, now: clock(), id, patch, caller }));
+    if (result === undefined) return undefined;
+    if ("refused" in result) return this.#refusedCaller(result, who);
+    // Both ways: an expiry taken off must not stay refused here from the
+    // negative cache, nor a shortened one stay accepted.
+    knownKeys.delete(`${this.#env}\0${result.hash}`);
+    unknownKeys.delete(`${this.#env}\0${result.hash}`);
+    return result.key;
+  }
+
+  /**
    * Revoke a key and end its sessions. This isolate forgets both at once;
    * others stop accepting them within a minute.
    */
-  async revokeKey(id: string, by: string): Promise<{ revoked: boolean; ended: number }> {
-    const result = await this.#call((hub) => hub.authKeyRevoke({ env: this.#env, now: clock(), id, by }));
+  async revokeKey(
+    id: string,
+    by: string,
+    who: KeyWriteCaller = {}
+  ): Promise<{ revoked: boolean; ended: number } | { refused: "revoked" | "closed" | "ended" }> {
+    const { keyHash: _keyHash, ...caller } = who;
+    const result = await this.#call((hub) => hub.authKeyRevoke({ env: this.#env, now: clock(), id, by, caller }));
+    if ("refused" in result) return this.#refusedCaller(result, who);
     if (result.hash !== undefined) knownKeys.delete(`${this.#env}\0${result.hash}`);
     this.forget(result.hashes);
     return { revoked: result.revoked, ended: result.hashes.length };
+  }
+
+  /** A key write refused for its caller: this isolate forgets what it held of the caller, so the next request asks the hub. */
+  #refusedCaller<R extends { refused: "revoked" | "closed" | "ended" }>(result: R, who: KeyWriteCaller): R {
+    if (result.refused === "closed") this.#markClosed();
+    if (who.keyHash !== undefined) knownKeys.delete(`${this.#env}\0${who.keyHash}`);
+    if (who.session !== undefined) this.forget([who.session]);
+    return result;
   }
 
   // The Cloudflare-login bootstrap

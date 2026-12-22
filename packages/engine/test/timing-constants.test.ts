@@ -36,6 +36,8 @@ const EXEMPT: Record<string, string> = {
   ALERT_SEEN_MAX_MS: "alert deduplication window, user-facing",
   AUTH_TOUCH_MS:
     "a write throttle on a session's last-seen time, compared with the handler's clock, which compression does not move",
+  KEY_TOUCH_MS:
+    "a write throttle on a key's last-used time, compared with the handler's clock, which compression does not move",
   SCHEDULE_LEASE_MS: "schedules follow wall-clock cron, which compression does not compress",
   SCHEDULE_LEASE_JITTER_MS: "schedules follow wall-clock cron",
   SCHEDULE_GRACE_MS: "schedules follow wall-clock cron",

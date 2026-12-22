@@ -1,7 +1,8 @@
 /**
- * Admin keys and the Cloudflare-login bootstrap, as Settings and the banner
- * use them: creating a key (shown once), revoking one, closing Cloudflare
- * sign-in, and what to tell an admin first.
+ * Keys and the Cloudflare-login bootstrap, as Settings and the banner use
+ * them: creating a key with a role, app grants and an expiry (shown once),
+ * expiring or revoking one, closing Cloudflare sign-in, and what to tell an
+ * admin first.
  *
  * Creating the first admin key closes Cloudflare sign-in for good and ends
  * every session a Cloudflare login began. When this page's own session is
@@ -20,11 +21,22 @@ export interface KeyDeps {
   signIn: (key: string) => Promise<{ ok: true } | { ok: false; error: string }>;
 }
 
+/** A role a key can have, lowest first. */
+export type KeyRole = "viewer" | "operator" | "admin";
+
 /** One row of `GET /api/keys`. */
 export interface KeyRow {
   id: string;
   name: string;
   role: string;
+  /** The apps the key may register, run and read whole, or `"*"`. An admin holds every grant. */
+  apps?: readonly string[] | "*";
+  /** When the key stops working, if it does. */
+  expiresAt?: number;
+  /** Whether `expiresAt` has passed. An expired key is listed until it is revoked. */
+  expired?: boolean;
+  /** When the key last authenticated a request, to within an hour. */
+  lastUsedAt?: number;
   createdAt?: number;
   createdBy?: { id?: string; name?: string };
   /** `false` for `RUNMILL_API_KEY`, which is rotated in the Worker's secrets instead. */
@@ -80,7 +92,8 @@ export function closingWarning(me: Signed | undefined, action: "create" | "close
  * It is a warning, not a refusal.
  */
 export function lastKeyWarning(keys: readonly KeyRow[] | undefined, id: string, methods: MethodsState | undefined): string | undefined {
-  const live = (keys ?? []).filter((k) => k.revocable);
+  // Only an admin key is a way back in; one that expired is no longer one.
+  const live = (keys ?? []).filter((k) => k.revocable && k.role === "admin" && k.expired !== true);
   if (methods?.cloudflareLogin !== "closed" || live.length !== 1 || live[0]!.id !== id) return undefined;
   return (
     "This is the last admin key, and Cloudflare sign-in is closed for good. Revoking it leaves only the " +
@@ -88,6 +101,38 @@ export function lastKeyWarning(keys: readonly KeyRow[] | undefined, id: string, 
     "own and deploying. Create another key first."
   );
 }
+
+/** What a new key is: its role, its app grants (an operator's only) and how long it lasts. */
+export interface KeyInput {
+  name: string;
+  role?: KeyRole;
+  /** App names, or `"*"`. Only an operator key takes them: an admin holds every grant, a viewer none. */
+  apps?: readonly string[] | "*";
+  /** A duration such as `"90d"`; none for a key that doesn't expire. */
+  expiresIn?: string;
+}
+
+/**
+ * App grants as a person types them: names separated by commas, or `*` for
+ * every app. Undefined for nothing typed.
+ */
+export function parseAppsInput(text: string): readonly string[] | "*" | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  if (trimmed === "*") return "*";
+  const apps = [...new Set(trimmed.split(",").map((a) => a.trim()).filter((a) => a !== ""))];
+  return apps.length === 0 ? undefined : apps;
+}
+
+/** A key's grants as the list shows them. */
+export function describeApps(row: Pick<KeyRow, "role" | "apps">): string {
+  if (row.role === "admin") return "every app";
+  if (row.apps === undefined) return "none";
+  return row.apps === "*" ? "every app" : row.apps.join(", ");
+}
+
+/** Whether a role takes app grants: an operator's alone. */
+export const roleTakesApps = (role: KeyRole): boolean => role === "operator";
 
 /**
  * Create an admin key named `name`. When this page signed in with
@@ -101,11 +146,37 @@ export async function createAdminKey(
   name: string,
   me: Signed | undefined
 ): Promise<{ ok: true; key: CreatedKey; signedIn: boolean; signInError?: string } | { ok: false; error: string }> {
-  const trimmed = name.trim();
+  return createKey(deps, { name, role: "admin" }, me);
+}
+
+/**
+ * Create a key. Only an admin key closes Cloudflare sign-in, so only then is
+ * this page signed in again when its own session began with Cloudflare.
+ */
+export async function createKey(
+  deps: KeyDeps,
+  input: KeyInput,
+  me: Signed | undefined
+): Promise<{ ok: true; key: CreatedKey; signedIn: boolean; signInError?: string } | { ok: false; error: string }> {
+  const trimmed = input.name.trim();
   if (trimmed === "") return { ok: false, error: "Give the key a name, such as the device or person it is for." };
+  const role = input.role ?? "admin";
+  if (input.apps !== undefined && !roleTakesApps(role)) {
+    return {
+      ok: false,
+      error: role === "admin" ? "An admin key holds every app already; choose operator to grant only some." : "A viewer key can't hold app grants; choose operator.",
+    };
+  }
+  const expiresIn = input.expiresIn?.trim();
+  const body = {
+    name: trimmed,
+    role,
+    ...(input.apps === undefined ? {} : { apps: input.apps }),
+    ...(expiresIn === undefined || expiresIn === "" ? {} : { expiresIn }),
+  };
   let res: Response;
   try {
-    res = await deps.request("/api/keys", { method: "POST", body: JSON.stringify({ name: trimmed }) });
+    res = await deps.request("/api/keys", { method: "POST", body: JSON.stringify(body) });
   } catch {
     return { ok: false, error: "Could not reach the server; no key was created." };
   }
@@ -113,9 +184,28 @@ export async function createAdminKey(
   const key = (await res.json()) as CreatedKey;
   // Decided by how this page signed in alone: a retried create reports
   // `closedCloudflareLogin: false` though it was the call that closed it.
-  if (!signedInWithCloudflare(me)) return { ok: true, key, signedIn: false };
+  if (role !== "admin" || !signedInWithCloudflare(me)) return { ok: true, key, signedIn: false };
   const again = await deps.signIn(key.key);
   return again.ok ? { ok: true, key, signedIn: true } : { ok: true, key, signedIn: false, signInError: again.error };
+}
+
+/**
+ * Set when a key expires, from now (`null` for never): how a rotation retires
+ * the old key once the new one works. Its sessions end with it.
+ */
+export async function expireKey(
+  deps: KeyDeps,
+  id: string,
+  expiresIn: string | null
+): Promise<{ ok: true; key: KeyRow } | { ok: false; error: string }> {
+  let res: Response;
+  try {
+    res = await deps.request(`/api/keys/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ expiresIn }) });
+  } catch {
+    return { ok: false, error: "Could not reach the server; the key was not changed." };
+  }
+  if (!res.ok) return { ok: false, error: await errorOf(res) };
+  return { ok: true, key: (await res.json()) as KeyRow };
 }
 
 /** Revoke a key. Its sessions end with it, everywhere within a minute. */

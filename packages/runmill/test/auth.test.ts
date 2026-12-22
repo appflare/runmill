@@ -136,10 +136,10 @@ describe("the order credentials are read in", () => {
       signingSecret: KEY,
     });
     expect(await authenticate(input({}, "", true))).toEqual({
-      principal: { id: "open", name: "open mode", role: "admin", source: "open" },
+      principal: { id: "open", name: "open mode", role: "admin", source: "open", apps: "*" },
     });
     expect(await authenticate(input({ Authorization: `Bearer ${KEY}` }))).toEqual({
-      principal: { id: "env-key", role: "admin", source: "env-key" },
+      principal: { id: "env-key", role: "admin", source: "env-key", apps: "*" },
     });
     const token = await mintPublicToken({ tag: "t" }, { secret: KEY, env: "sdktest" });
     const fromQuery = await authenticate(input({}, `?token=${token}`));
@@ -316,6 +316,7 @@ const SAMPLES: Record<RouteId, [method: string, path: string]> = {
   "POST /api/auth/cloudflare/close": ["POST", "/api/auth/cloudflare/close"],
   "GET /api/keys": ["GET", "/api/keys"],
   "POST /api/keys": ["POST", "/api/keys"],
+  "PATCH /api/keys/:id": ["PATCH", "/api/keys/k_1"],
   "DELETE /api/keys/:id": ["DELETE", "/api/keys/k_1"],
   "GET {mount}/login": ["GET", "/login"],
   "GET {mount}/*": ["GET", "/"],
@@ -441,9 +442,15 @@ describe("forwarded upgrades", () => {
     await send(vars, `/api/connect?app=bots&${injected}`);
     expect(seen.map((s) => new URL(s.req.url).search)).toEqual(["?env=fwd&tag=t1", "", "?env=fwd&pool=1"]);
     // The run stream carries the view the handler decided, never the
-    // client's: an admin's is full.
-    expect(seen.map(({ req }) => forwardedHeaders(req))).toEqual([["upgrade"], ["upgrade", "x-runmill-view"], ["upgrade"]]);
+    // client's: an admin's is full. The runner socket carries the app the
+    // handler authorized, never the client's copy of it.
+    expect(seen.map(({ req }) => forwardedHeaders(req))).toEqual([
+      ["upgrade"],
+      ["upgrade", "x-runmill-view"],
+      ["upgrade", "x-runmill-authorized-app"],
+    ]);
     expect(seen[1]!.req.headers.get("x-runmill-view")).toBe("full");
+    expect(seen[2]!.req.headers.get("x-runmill-authorized-app")).toBe("bots");
     for (const { req } of seen) expect(req.headers.get("Upgrade")).toBe("websocket");
   });
 
