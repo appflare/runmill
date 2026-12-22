@@ -559,20 +559,25 @@ write KV passes `--namespace-id <id>`.
 
 The CLI takes the first of these it finds:
 
-1. `CLOUDFLARE_API_TOKEN`. When it is set, `--cf-profile` is ignored, and the
-   CLI says so.
-2. The [`cf` CLI](https://github.com/cloudflare/cf) profile `--cf-profile`
-   names, else the one `CLOUDFLARE_AUTH_PROFILE` names, as `cf` itself
-   reads it.
-3. The login `npx wrangler login` stored.
-4. The `cf` profile bound to the current directory or its nearest parent
+1. The [`cf` CLI](https://github.com/cloudflare/cf) profile `--cf-profile`
+   names.
+2. `CLOUDFLARE_API_TOKEN`.
+3. The `cf` profile `CLOUDFLARE_AUTH_PROFILE` names, as `cf` itself reads it.
+4. The login `npx wrangler login` stored, while it hasn't expired.
+5. The `cf` profile bound to the current directory or its nearest parent
    with `cf auth activate <name> [dir]`.
-5. The only `cf` profile, when there is just one.
+6. The only `cf` profile, or else the one named `default`, as plain `cf`
+   picks it.
 
-With several `cf` profiles and none bound to the directory, the CLI stops and
-lists them rather than pick one: pass `--cf-profile <name>`.
-`CLOUDFLARE_ACCOUNT_ID`, when set, narrows any of these to one account, and
-`--account` overrides it.
+With several `cf` profiles, none bound to the directory and none named
+`default`, the CLI stops and lists them rather than pick one: pass
+`--cf-profile <name>`. An expired Wrangler login is skipped in favour of a
+`cf` profile, and reported, with how to renew it, only when no profile can be
+used either.
+
+`CLOUDFLARE_ACCOUNT_ID`, when set, narrows any of these to one account except
+`--cf-profile`'s, because it goes with `CLOUDFLARE_API_TOKEN`; the CLI says
+when it ignores it. `--account` narrows any of them.
 
 `cf` keeps its profiles as `cloudflare/config/<name>.json` and its bindings
 in `cloudflare/profiles/directory-bindings.json`, in the same config
@@ -588,10 +593,16 @@ whose Keychain is always there, and on Linux whenever `secret-tool` works.
 The CLI can't read such a profile and says so: set `CLOUDFLARE_API_TOKEN`, or
 use `npx wrangler login`.
 
-A profile is used only while it is fresh and its scopes include Workers read
-and Workers KV write. An expired one is never refreshed: the CLI names the
-command that signs it in again, `cf auth login` for the `default` profile and
-`cf auth create <name>` for the others. Whichever credential it uses, the CLI sends
+A profile is used only while its token is fresh: one with a missing or
+unreadable `expiration_time`, or within 30 seconds of it, counts as expired.
+`cf` refreshes a token only when a command needs it, so an expired one is
+common. The CLI never refreshes it itself. It names
+`cf auth whoami --profile <name>`, run with `CLOUDFLARE_API_TOKEN` unset,
+which renews the token from the profile's refresh token, and, as a fallback,
+the command that signs it in again: `cf auth login` for the `default` profile
+and `cf auth create <name>` for the others. Scopes aren't checked
+beforehand: a login that lacks one gets the Cloudflare API's refusal and the
+hint above. Whichever credential it uses, the CLI sends
 it only to the Cloudflare API (`CLOUDFLARE_API_BASE_URL`, else
 `https://api.cloudflare.com/client/v4`), and never prints or stores it.
 
