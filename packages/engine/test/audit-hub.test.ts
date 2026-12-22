@@ -225,6 +225,80 @@ describe("the audit log", () => {
       100,
     ]);
   });
+
+  it("never folds a key's entry into a session's that shares its actor id", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const at = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 10;
+    // A CLI session that began with the env key carries its id.
+    const cliSession: AuditActor = { id: "env-key", source: "cli-session", role: "admin", login: "env-key", session: "s_cli" };
+    const envKey: AuditActor = { id: "env-key", source: "env-key", role: "admin" };
+    for (const [action, target] of [
+      ["run.replay", "run:run_a"],
+      ["token.mint", "token:trigger:send-receipt"],
+      ["token.mint", "token:runner:billing"],
+    ] as const) {
+      // Asked to fold or not, a session's entry is never one to fold into.
+      await append(stub, e, [{ ...entry(action, target, at, cliSession), detail: { by: "person" }, fold: true }]);
+      await append(stub, e, [{ ...entry(action, target, at + 1, envKey), detail: { by: "key" }, fold: true }]);
+      await append(stub, e, [{ ...entry(action, target, at + 2, envKey), detail: { by: "key" }, fold: true }]);
+      const rows = (await stub.auditList({ env: e, query: { target } })).entries;
+      expect(rows.map((x) => [x.actor.source, x.count, x.detail?.by])).toEqual([
+        ["env-key", 2, "key"],
+        ["cli-session", undefined, "person"],
+      ]);
+    }
+  });
+
+  it("keeps a folded entry's longest lifetime, its first ray, and folds per IP address", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const at = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 10;
+    const mint = (i: number, expiresInMs: number, ip?: string): AuditEntryInput => ({
+      ...entry("token.mint", "token:run:", at + i, ci),
+      detail: { expiresInMs, i },
+      ray: `ray-${i}`,
+      ...(ip === undefined ? {} : { ip }),
+      fold: true,
+    });
+    await append(stub, e, [mint(0, 7_200_000, "203.0.113.1"), mint(1, 86_400_000, "203.0.113.1"), mint(2, 3_600_001, "203.0.113.1")]);
+    await append(stub, e, [mint(3, 7_200_000, "198.51.100.2")]);
+    const rows = (await stub.auditList({ env: e, query: {} })).entries;
+    expect(rows.map((x) => [x.ip, x.count, x.detail, x.ray])).toEqual([
+      ["198.51.100.2", undefined, { expiresInMs: 7_200_000, i: 3 }, "ray-3"],
+      ["203.0.113.1", 3, { expiresInMs: 86_400_000, i: 2 }, "ray-0"],
+    ]);
+    // The key a row matches on is the hub's, never listed.
+    expect(JSON.stringify(rows)).not.toContain('"fold"');
+  });
+
+  it("stays full after an append that only folded, and alerts once", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL_ALERT, e);
+    const at = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 10;
+    const mint: AuditEntryInput = { ...entry("token.mint", "token:run:", at, ci), fold: true };
+    const full = () => alertDeliveries.filter((d) => d.delivery.env === e && d.delivery.event.type === "audit.full");
+    await append(stub, e, [mint, entry("two", "x:2", at)], 2);
+    expect((await append(stub, e, [entry("three", "x:3", at)], 2)).full).toBe(true);
+    await waitFor(full, (d) => d.length === 1);
+    // A fold takes no room, so it says nothing of room either.
+    expect(await append(stub, e, [{ ...mint, at: at + 1 }], 2)).toEqual({ seqs: [1] });
+    expect((await append(stub, e, [entry("four", "x:4", at)], 2)).full).toBe(true);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(full()).toHaveLength(1);
+  });
+
+  it("lists a folded entry from before since when its latest action is inside it", async () => {
+    const e = freshEnv();
+    const stub = hub(env.RUNMILL, e);
+    const hourStart = Math.floor(Date.now() / 3_600_000) * 3_600_000 - 3_600_000;
+    const mint = (offset: number): AuditEntryInput => ({ ...entry("token.mint", "token:run:", hourStart + offset, ci), fold: true });
+    await append(stub, e, [entry("early", "x:1", hourStart + 1)]);
+    await append(stub, e, [mint(60_000), mint(50 * 60_000)]);
+    const since = hourStart + 30 * 60_000;
+    expect((await stub.auditList({ env: e, query: { since } })).entries.map((x) => [x.action, x.count])).toEqual([["token.mint", 2]]);
+    expect((await stub.auditList({ env: e, query: { since: hourStart + 55 * 60_000 } })).entries).toEqual([]);
+  });
 });
 
 interface QueueStub {
@@ -476,7 +550,8 @@ describe("what the run-side fields cost", () => {
 
   /**
    * Rows written in `e` by `act` on the objects these fields ride on (the
-   * queue, the run, the token), once everything there has been quiet for a
+   * queue, the run, the token), alarms and depth samples left out as the
+   * ledger leaves them out, once everything there has been quiet for a
    * while. Index objects are left out: which one a run lists in depends on
    * its random id, so a run may be the first in its shard and create it.
    */
@@ -491,6 +566,15 @@ describe("what the run-side fields cost", () => {
     const by: Record<string, number> = {};
     for (const row of meter.rows(e)) {
       if (row.role === "index" || row.role === "indexdir" || row.written === 0) continue;
+      // Rows as the ledger counts them: no alarms, no depth samples. A
+      // queue arms its alarm for duties that come due on a clock (a lane
+      // check, a depth sample) whichever run's enqueue is in flight then, and
+      // the meter counts each `setAlarm` as a row. Measured, that was the
+      // one difference this test ever saw: about one run in ten, a single
+      // `enqueue` `setAlarm` in the last measurement of the completion phase,
+      // where neither side's enqueue carries an initiator and the code the
+      // queue runs is the same on both.
+      if (row.kind === "setAlarm" || row.table === "queue_depth") continue;
       by[row.role] = (by[row.role] ?? 0) + row.written;
     }
     return by;

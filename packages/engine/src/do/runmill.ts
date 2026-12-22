@@ -237,6 +237,7 @@ import {
   AUDIT_PRUNE_BATCH,
   AUDIT_PRUNE_MS,
   AUDIT_SCAN_MAX,
+  auditFoldKey,
   parseStoredInitiator,
   runCancelerOf,
   runInitiatorOf,
@@ -10778,12 +10779,14 @@ export function defineRunmill<Env = unknown>(
         let nextSeq = lastSeq;
         const seqs: number[] = [];
         let refused = false;
+        let inserted = 0;
         for (const { fold, ...entry } of entries) {
           const target = `${entry.target.kind}:${entry.target.id}`;
           // A machine's repeat folds into its entry from this hour: one row
           // rewritten, its indexes untouched, and nothing added to the count.
-          if (fold === true) {
-            const folded = this.#foldAuditEntry(entry, target);
+          const foldKey = fold === true ? auditFoldKey(entry) : undefined;
+          if (foldKey !== undefined) {
+            const folded = this.#foldAuditEntry(entry, target, foldKey);
             if (folded !== undefined) {
               seqs.push(folded);
               continue;
@@ -10803,8 +10806,10 @@ export function defineRunmill<Env = unknown>(
             entry.actor.id,
             entry.action,
             target,
-            JSON.stringify({ ...entry, at: lastAt })
+            // A row later entries may fold into carries the key they match.
+            JSON.stringify({ ...entry, at: lastAt, ...(foldKey === undefined ? {} : { fold: foldKey }) })
           );
+          inserted += 1;
           seqs.push(seq);
         }
         if (this.#meta("audit_retention_ms") !== String(args.retentionMs)) {
@@ -10812,8 +10817,10 @@ export function defineRunmill<Env = unknown>(
         }
         const full = this.#meta("audit_full") !== undefined;
         if (!refused) {
-          // Room again: the next fill raises `audit.full` again.
-          if (full) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'audit_full'`);
+          // Room again, shown by a row stored: the next fill raises
+          // `audit.full` again. An append that only folded says nothing of
+          // room, since a fold takes none.
+          if (full && inserted > 0) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'audit_full'`);
           return { seqs };
         }
         // Refused for space. The alert goes out once each time the log
@@ -10834,7 +10841,7 @@ export function defineRunmill<Env = unknown>(
      * target from the same clock hour, among the target's last few, and
      * return its seq; undefined when there is none to fold into.
      */
-    #foldAuditEntry(entry: Omit<AuditEntryInput, "fold">, target: string): number | undefined {
+    #foldAuditEntry(entry: Omit<AuditEntryInput, "fold">, target: string, foldKey: string): number | undefined {
       const hour = Math.floor(entry.at / AUDIT_FOLD_MS);
       const rows = this.#sql
         .exec(
@@ -10846,12 +10853,20 @@ export function defineRunmill<Env = unknown>(
       for (const row of rows) {
         if (String(row.actor) !== entry.actor.id || String(row.action) !== entry.action) continue;
         if (Math.floor(Number(row.at) / AUDIT_FOLD_MS) !== hour) continue;
-        const stored = JSON.parse(String(row.entry)) as Omit<AuditEntry, "seq">;
-        const next: Omit<AuditEntry, "seq"> = {
+        const stored = JSON.parse(String(row.entry)) as Omit<AuditEntry, "seq"> & { fold?: string };
+        // Only a row stored to be folded into, by the same kind of actor:
+        // never a person's entry that shares a key's id.
+        if (stored.fold !== foldKey) continue;
+        // The latest detail, but the longest lifetime any of them asked for.
+        // `ray` stays the first one's.
+        const expires = [stored.detail?.expiresInMs, entry.detail?.expiresInMs].filter((v): v is number => typeof v === "number");
+        const next: Omit<AuditEntry, "seq"> & { fold?: string } = {
           ...stored,
           count: (stored.count ?? 1) + 1,
           last: Math.max(stored.last ?? stored.at, Math.floor(entry.at)),
-          ...(entry.detail === undefined ? {} : { detail: entry.detail }),
+          ...(entry.detail === undefined
+            ? {}
+            : { detail: { ...entry.detail, ...(expires.length === 0 ? {} : { expiresInMs: Math.max(...expires) }) } }),
         };
         this.#sql.exec(`UPDATE audit_entry SET entry = ? WHERE seq = ?`, JSON.stringify(next), Number(row.seq));
         return Number(row.seq);
@@ -10915,15 +10930,19 @@ export function defineRunmill<Env = unknown>(
         scanned++;
         lowest = Number(row.seq);
         const at = Number(row.at);
-        // `at` never decreases with `seq`, so everything past here is older.
-        if (q.since !== undefined && at < q.since) break;
+        // `at` never decreases with `seq`, so everything an hour before
+        // `since` is older still. A folded entry within that hour is in the
+        // window when its latest action is (`last`, else `at`).
+        if (q.since !== undefined && at < q.since - AUDIT_FOLD_MS) break;
         if (q.until !== undefined && at >= q.until) continue;
         if (q.target !== undefined && q.actor !== undefined && String(row.actor) !== q.actor) continue;
         if (q.action !== undefined) {
           const action = String(row.action);
           if (family ? !action.startsWith(q.action) : action !== q.action) continue;
         }
-        entries.push({ ...(JSON.parse(String(row.entry)) as AuditEntryInput), seq: lowest });
+        const { fold: _fold, ...stored } = JSON.parse(String(row.entry)) as AuditEntry & { fold?: string };
+        if (q.since !== undefined && (stored.last ?? at) < q.since) continue;
+        entries.push({ ...stored, seq: lowest });
         if (entries.length === limit) {
           exhausted = false;
           break;

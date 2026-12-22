@@ -999,16 +999,25 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
 
     /**
      * The entry for a public token mint. A person's names the scope whole.
-     * A machine's (a key, the env key) names only its kind, and the task or
-     * app it is for, and folds into the same actor's entry from this hour:
-     * a backend that mints a token per user session writes one entry an hour
-     * per scope kind, not one per token, and never the run, tag or waitpoint
-     * id the scope names.
+     * A machine's (a key, the env key) names only its kind, and the task,
+     * app or tag it is for, and folds into the same actor's entry from this
+     * hour: a backend that mints a token per user session writes one entry
+     * an hour per scope, not one per token, and never the run or waitpoint id
+     * the scope names.
      */
     const mintNote = (scope: PublicScope, text: string, detail: Record<string, string | number>) => {
       if (isPerson(audit.actor)) return { action: "token.mint", target: { kind: "token", id: text }, detail };
       const kind = text.slice(0, text.indexOf(":"));
-      const id = "trigger" in scope ? `trigger:${scope.trigger}` : "runner" in scope ? `runner:${scope.runner}` : `${kind}:`;
+      // A tag token reads many runs, so which tag matters, and a tag names
+      // no single run; a run's or a waitpoint's id is per action, and goes.
+      const id =
+        "trigger" in scope
+          ? `trigger:${scope.trigger}`
+          : "runner" in scope
+            ? `runner:${scope.runner}`
+            : "tag" in scope
+              ? `tag:${scope.tag}`
+              : `${kind}:`;
       return { action: "token.mint", target: { kind: "token", id }, detail: { ...detail, scope: kind }, fold: true as const };
     };
 

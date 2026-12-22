@@ -304,6 +304,11 @@ describe("one entry per audited route", () => {
       "audit" in r && Array.isArray(r.audit) ? (r.audit as readonly string[]).map((a) => `${r.id} ${a}`) : []
     );
     expect(listed.filter((pair) => !covered.has(pair) && !elsewhere.has(pair))).toEqual([]);
+    // A read that records something is the Access login path's, which a
+    // test of its own below exercises (it needs an Access assertion).
+    expect(
+      ROUTES.filter((r) => !(r.methods as readonly string[]).some((m) => m !== "GET") && "audit" in r).map((r) => r.id)
+    ).toEqual(["GET {mount}/auth/access"]);
     // Every write declares what it records, or why it records nothing.
     const undeclared = ROUTES.filter((r) => (r.methods as readonly string[]).some((m) => m !== "GET") && !("audit" in r));
     expect(undeclared.map((r) => r.id)).toEqual([]);
@@ -478,6 +483,45 @@ describe("public token mints", () => {
       ["authorize:u-operator", undefined],
       ["authorize:u-operator", undefined],
       ["env-key", 3],
+    ]);
+  });
+
+  it("never folds a key's actions into a session that began with the key", async () => {
+    const run = await trigger("rd-open", { marker: "s" }, { key: true });
+    await runOf(run, (r) => r.status === "completed");
+    // A CLI session that began with the env key carries the env key's id.
+    const cli = (await (await call("/api/auth/login", { key: true, body: { want: ["cli"] } })).json()) as { cli: { token: string } };
+    const asCli = { headers: { Authorization: `Bearer ${cli.cli.token}` } };
+    await ok(await call(`/api/runs/${run}/replay`, { ...asCli, body: {} }), "cli replay");
+    for (let i = 0; i < 2; i++) await ok(await call(`/api/runs/${run}/replay`, { key: true, body: {} }), "key replay");
+    const replays = await log(`?target=run:${run}&action=run.replay`);
+    expect(replays.map((e) => [e.actor.id, e.actor.source, e.count])).toEqual([
+      ["env-key", "env-key", 2],
+      ["env-key", "cli-session", undefined],
+    ]);
+    // Mints too, of a trigger and a runner scope.
+    for (const scope of ["trigger:rd-open", "runner:billing"]) {
+      await ok(await call("/api/tokens", { ...asCli, body: { scope, expiresIn: "2h" } }), `cli mint ${scope}`);
+      for (let i = 0; i < 2; i++) await ok(await call("/api/tokens", { key: true, body: { scope, expiresIn: "2h" } }), `key mint ${scope}`);
+      const mints = await log(`?target=${encodeURIComponent(`token:${scope}`)}`);
+      expect(mints.map((e) => [e.actor.source, e.count]), scope).toEqual([
+        ["env-key", 2],
+        ["cli-session", undefined],
+      ]);
+    }
+  });
+
+  it("folds a key's tag mints by the tag, which names no single run", async () => {
+    for (const tag of ["user:1", "user:1", "user:2"]) {
+      await ok(await call("/api/tokens", { key: true, body: { scope: `tag:${tag}`, expiresIn: "2h" } }), `mint ${tag}`);
+    }
+    await ok(await call("/api/tokens", { key: true, body: { scope: "waitpoint:approve-1", expiresIn: "2h" } }), "mint wp");
+    await ok(await call("/api/tokens", { key: true, body: { scope: "waitpoint:approve-2", expiresIn: "2h" } }), "mint wp");
+    const mints = await log("?action=token.mint");
+    expect(mints.map((e) => [e.target.id, e.count])).toEqual([
+      ["waitpoint:", 2],
+      ["tag:user:2", undefined],
+      ["tag:user:1", 2],
     ]);
   });
 });

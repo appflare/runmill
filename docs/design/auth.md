@@ -1997,11 +1997,17 @@ There is no route that deletes an entry. Pruning by age is the only removal.
   completions and its owed offers, and on the wait's memo write in the run.
 - **`ip`** is shown by `GET /api/audit` to admins only. Addresses recorded
   while it was on stay until retention removes their entries.
-- **Machine-rate actions fold** (review round 1). A key's or the env key's
-  `token.mint` entries for one scope kind (`run:`, `tag:`, `waitpoint:`,
-  `trigger:<task>`, `runner:<app>`; never a run id), and its `run.replay`
-  entries for one run, within one clock hour fold into one entry with a
-  `count` and a `last` time: one row rewritten, nothing added to the count.
+- **Machine-rate actions fold** (review rounds 1 and 2). A key's or the env
+  key's `token.mint` entries for one scope (`run:` and `waitpoint:` by kind,
+  `tag:<tag>`, `trigger:<task>`, `runner:<app>`; never a run id), and its
+  `run.replay` entries for one run, within one clock hour fold into one entry
+  with a `count` and a `last` time: one row rewritten, nothing added to the
+  count. A folding row is stored with its fold key (the action, the actor's
+  source and id, and the IP address when recorded), and only a row with the
+  same key takes a fold: a session that began with a key carries the key's
+  id, and must never take a key's actions. A folded entry keeps the longest
+  `expiresInMs` and the first `ray`, and `since` matches it by `last`. An
+  append that only folded doesn't clear `audit.full`.
   A backend minting an hour-long token per user session would otherwise
   fill the cap in about three months. A person's actions never fold. A
   trigger token's follow token records no mint, since it adds nothing the
