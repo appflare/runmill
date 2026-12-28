@@ -205,8 +205,8 @@ binds them and creates nothing in Access: an application id is looked up for
 its audience tag, and the role table is looked up by id or title, so no
 instance's deploy or destroy can remove what the others read. See
 [`SharedAccessOptions`](/docs/reference/sdk/alchemy#sharedaccessoptions).
-In code, `auth.cloudflareAccess` takes `instance`, `roleClaims` and
-`roleTable` (a binding name) over the variables.
+In code, `auth.cloudflareAccess` takes `instance` and `roleClaims` over the
+variables, and `roleTable: false` ignores a bound table.
 
 ### Where roles come from
 
@@ -217,18 +217,29 @@ An instance reads roles from any of these, and the highest one wins:
   `runmill:*:viewer` makes them viewers everywhere. Runmill reads them from
   Access's `get-identity` endpoint, with the person's application token, at
   sign-in and at every recheck, never from the token's `custom` claim, which
-  Access trims past about 1 KB. Values are compared in lower case; a group
-  object's `name` and `email` both count. `claim` is a claim name or a dot
-  path into what `get-identity` returns (default `groups`), and `prefix`
-  defaults to `runmill:`. Cloudflare's one-time PIN login carries no groups,
-  and Cloudflare's own Access groups are never passed to the application:
-  use the role table for those.
+  Access trims past about 1 KB. Values are compared in lower case, and a
+  group object counts by its `name`. `claim` is a claim name or a dot path
+  into what `get-identity` returns (default `groups`), and `prefix` defaults
+  to `runmill:`. Cloudflare's one-time PIN login carries no groups, and
+  Cloudflare's own Access groups are never passed to the application: use
+  the role table for those.
 - **The account's role table.** One entry per email or `*@domain`, mapping
   instance names (or `*`) to roles, in the shared KV namespace. A
   super-admin edits it under **Settings → Team** on any instance's
   dashboard.
 - **The instance's own email lists** (`RUNMILL_ACCESS_ROLES`), as before,
   which give roles on that instance only.
+
+<Callout type="warn">
+With `RUNMILL_ACCESS_ROLE_CLAIMS`, **whoever can name a group in your
+identity provider can grant Runmill roles**: a group named `runmill:*:admin`
+makes its members super-admins on every instance. Turn it on only where
+creating and renaming groups (and editing the attribute you read) is your
+administrators' alone. In Google Workspace that means users can't create
+groups; in Entra ID, that users can't create Microsoft 365 groups, or that
+you read an attribute only admins set. Otherwise use the role table, which
+only super-admins edit.
+</Callout>
 
 Someone who passes Access but has no role on an instance gets `403` there,
 naming their email. Setting `RUNMILL_ACCESS_ROLE_CLAIMS` or binding the
@@ -276,8 +287,18 @@ or the env key administers that instance only, and can't edit the table.
 A change goes into the audit log of the instance it was made from
 (`access.role-set`, `access.role-remove`), and into a log kept with the
 table, shown on the page. KV keeps the last write to an entry: two
-super-admins editing the same entry at once keep whichever wrote last. A
-super-admin can't remove their own `*:admin`; another super-admin can.
+super-admins editing the same entry at once keep whichever wrote last.
+
+KV may serve a read up to about a minute old in a given location, and a
+group change reaches Runmill when Access refreshes the identity. So someone
+removed as a super-admin can still edit the table for up to about a minute
+from where the removal isn't seen yet. Every change is logged, so check the
+log after removing one.
+
+A super-admin can remove their own entry. If the last one does,
+`npx runmill access setup --shared --url <a mount> --allow <the team> --super-admins you@example.com`
+finds the same application and table and gives `*:admin` back, keeping the
+entry's other roles.
 
 ### One audience for every instance
 
@@ -285,6 +306,14 @@ Every instance accepts the same audience tag, so an assertion minted for one
 instance verifies on all of them. That is by design: the assertion only says
 who the person is, and each instance decides their role itself. An identity
 with no role on an instance gets `403` there.
+
+It also means per-instance roles are not isolation between the people who
+deploy the instances. Every instance's Worker sees the assertions of whoever
+visits its login path, and an assertion is valid on every instance until it
+expires. Whoever can change or tail one instance's code can therefore act on
+any other instance as the people who visit theirs, with those people's roles
+there. Give an instance its own Access application when its deployers
+shouldn't be trusted with the others.
 
 The first admin who signs in on an instance through the shared application
 closes that instance's [Cloudflare sign-in](#the-first-admin), as with an

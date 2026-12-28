@@ -854,16 +854,22 @@ authorization happens per instance, at Runmill.
   returns for the identity's application token (sent as the
   `CF_Authorization` cookie, with redirects off and a 5-second timeout). A
   value `<prefix><instance>:<role>` or `<prefix>*:<role>` gives that role,
-  compared in lower case, and a group object counts by its `name` and
-  `email`. A 3xx, 400, 401 or 403 means Access no longer accepts the token,
+  compared in lower case, and a group object counts by its `name`. Whoever
+  may name a group in the identity provider may therefore grant roles, up to
+  `*:admin`: the guide says to read groups only where that is the admins'
+  alone, and to use the table otherwise. A 3xx, 400, 401 or 403 means Access
+  no longer accepts the token,
   so the identity has no role at all; any other failure is a 503. The
   answer's email must be the session's email.
-- **The table** (`roleTable`, default binding `RUNMILL_ACCESS_ROLES_KV`). KV
+- **The table** (the binding `RUNMILL_ACCESS_ROLES_KV`; `roleTable: false` ignores it). KV
   keys `role:<email or *@domain>` hold `{ roles: { <instance or *>: role },
   updatedAt, updatedBy }`. A lookup reads the email's own entry and its
-  domain's. A change is also logged under `log:<inverted ms>:<random>`, for
-  400 days. A read that throws is a 503. Writes are last-writer-wins per
-  entry (KV has no compare-and-set), and both writes are logged.
+  domain's. The Team page writes each value as the key's metadata too, so a
+  listing makes no read per entry. A change is also logged under
+  `log:<inverted ms>:<random>`, for 400 days. A read that throws is a 503. A
+  log line that can't be written goes to the Worker's log, since the change
+  is made either way. Writes are last-writer-wins per entry (KV has no
+  compare-and-set), and both writes are logged.
 - **Rechecks.** The email lists are read on every request. The shared
   sources are read at sign-in, at each hub lookup (once a minute per
   isolate), when a sign-in link is exchanged, and afresh on every Team
@@ -881,11 +887,17 @@ authorization happens per instance, at Runmill.
 - **Super-admins.** `*:admin` from groups or the table (never from an email
   list, which is per instance) reads and edits the table through
   `/api/access/team`. Those routes need admin first, and they check
-  super-admin afresh, so being removed from the group or the table stops
-  the next edit at once. A super-admin can't remove their own `*:admin`.
+  super-admin on every request, not from the session's cache. KV may still
+  serve a read up to about a minute old in a location, and Access refreshes
+  groups on its own schedule, so a removal can take that long to stop
+  edits. A super-admin may remove their own entry; `runmill access setup
+  --shared --super-admins` gives it back.
 - **The audience.** Every instance accepts the same `aud`, so an assertion
   for one instance verifies on all of them. Roles are decided per instance,
-  so an identity with no role on an instance gets `403` there.
+  so an identity with no role on an instance gets `403` there. Each
+  instance's Worker sees the raw assertions of whoever visits it, so
+  per-instance roles don't isolate instances from each other's deployers
+  (B5, §2.5). The guide says to give such an instance its own application.
 - **Bootstrap.** The first admin who signs in on an instance through the
   shared application closes that instance's Cloudflare-login bootstrap, as
   with an application of its own.

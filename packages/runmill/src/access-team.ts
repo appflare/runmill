@@ -8,8 +8,11 @@
  * - `DELETE /api/access/team/:entry`: remove an entry.
  *
  * A super-admin is a Cloudflare Access identity whose shared sources (its
- * identity-provider groups, or the table itself) give it `*:admin`, asked
- * afresh on every one of these requests, not from a cache. An instance admin
+ * identity-provider groups, or the table itself) give it `*:admin`, asked on
+ * every one of these requests rather than from the session's minute-long
+ * cache. KV itself may serve a read up to about a minute old in a location,
+ * and Access's identity changes when Access refreshes it, so a removal can
+ * take that long to stop edits made from where it isn't seen yet. An instance admin
  * (an email list, a key, the env key) is an admin of this instance only, and
  * can't change who may do what on the others. Each change is logged with the
  * table and in this instance's audit log.
@@ -117,11 +120,6 @@ export async function setTeamEntry(ctx: TeamRouteContext, rawEntry: string, remo
       );
     }
     roles = parsed;
-  }
-  // A super-admin doesn't remove their own *:admin here: another one does,
-  // so the table always keeps someone who can edit it.
-  if (entry === who.email && roles?.["*"] !== "admin") {
-    return json({ error: "you can't take away your own *:admin: ask another super-admin to make this change" }, 409);
   }
   const instance = who.roles.access.instance!;
   try {

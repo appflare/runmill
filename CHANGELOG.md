@@ -17,9 +17,14 @@ dashboard would notice. Internal fixes that change no answer are left out.
     every one-minute recheck, with `RUNMILL_ACCESS_ROLE_CLAIMS` (`true`, or
     `{ "claim", "prefix" }`), or `cloudflareAccess.roleClaims`;
   - **an account-wide role table** in a shared KV namespace bound as
-    `RUNMILL_ACCESS_ROLES_KV` (or `cloudflareAccess.roleTable`), one entry
-    per email or `*@domain` mapping instance names or `*` to roles;
+    `RUNMILL_ACCESS_ROLES_KV` (`cloudflareAccess.roleTable: false` ignores
+    it), one entry per email or `*@domain` mapping instance names or `*` to
+    roles;
   - each instance's existing email lists.
+
+  Reading groups trusts whoever can name a group in the identity provider:
+  turn it on only where that is your administrators' alone. The guide says
+  how, and when to use the table instead.
 
   Both new sources fail closed. When one can't be read, the request answers
   `503`. When Access no longer accepts the person's token, the sign-in
@@ -37,8 +42,7 @@ dashboard would notice. Internal fixes that change no answer are left out.
   admin, a key or the env key can't edit it. A change is recorded in the
   audit log of the instance it was made from (`access.role-set`,
   `access.role-remove`) and in a log kept with the table, and reaches every
-  instance within about a minute. A super-admin can't take away their own
-  `*:admin`.
+  instance within about a minute.
 - **`npx runmill access setup --shared`** creates the shared application,
   with a policy that says only who is on the team (`--allow`), and the role
   table namespace `runmill-access-roles`, and gives `--super-admins`

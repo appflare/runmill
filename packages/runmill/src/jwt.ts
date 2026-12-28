@@ -155,12 +155,12 @@ export interface AccessConfig {
    */
   roleClaims?: { claim?: string; prefix?: string } | boolean;
   /**
-   * The account's role table: the name of a Workers KV binding every
-   * instance on the account shares, which super-admins edit under
-   * Settings → Team. Default `"RUNMILL_ACCESS_ROLES_KV"`, when that is
-   * bound; `false` ignores it.
+   * The account's role table is read from the Workers KV binding
+   * `RUNMILL_ACCESS_ROLES_KV`, which every instance on the account shares and
+   * super-admins edit under Settings → Team, whenever it is bound. `false`
+   * ignores it.
    */
-  roleTable?: string | false;
+  roleTable?: false;
 }
 
 /** A `jwt` method, checked and ready to verify with. */
@@ -472,25 +472,20 @@ export function resolveAccess(config: AccessConfig | false | undefined, vars: Re
   if (config === undefined && teamRaw === undefined && audRaw === undefined && rolesRaw === undefined) return { off: true };
   const instanceRaw = config?.instance ?? str(vars.RUNMILL_INSTANCE);
   const claimsRaw = config?.roleClaims ?? str(vars.RUNMILL_ACCESS_ROLE_CLAIMS);
-  const tableName = config?.roleTable === false ? undefined : config?.roleTable ?? DEFAULT_ROLE_TABLE;
-  const tableBound = tableName !== undefined && isKvBinding(vars[tableName]);
-  const key = JSON.stringify([teamRaw, audRaw, rolesRaw, config?.defaultRole, instanceRaw, claimsRaw, tableName, tableBound, config?.roleTable]);
+  const tableBound = config?.roleTable !== false && isKvBinding(vars[ROLE_TABLE_BINDING]);
+  const key = JSON.stringify([teamRaw, audRaw, rolesRaw, config?.defaultRole, instanceRaw, claimsRaw, tableBound]);
   if (accessMemo?.key === key) return accessMemo.value;
-  // A table named in code that isn't bound is a mistake, not "no table".
-  const value: AccessResolution =
-    config?.roleTable !== undefined && config.roleTable !== false && !tableBound
-      ? { error: `cloudflareAccess.roleTable names ${JSON.stringify(config.roleTable)}, which is not a Workers KV binding on this Worker` }
-      : compileAccess(teamRaw, audRaw, rolesRaw, config?.defaultRole, {
-          instanceRaw,
-          claimsRaw,
-          table: tableBound ? tableName : undefined,
-        });
+  const value = compileAccess(teamRaw, audRaw, rolesRaw, config?.defaultRole, {
+    instanceRaw,
+    claimsRaw,
+    table: tableBound ? ROLE_TABLE_BINDING : undefined,
+  });
   accessMemo = { key, value };
   return value;
 }
 
-/** The binding the account's role table is read from, unless `roleTable` names another. */
-export const DEFAULT_ROLE_TABLE = "RUNMILL_ACCESS_ROLES_KV";
+/** The binding the account's role table is read from. */
+export const ROLE_TABLE_BINDING = "RUNMILL_ACCESS_ROLES_KV";
 
 const isKvBinding = (v: unknown): boolean =>
   v !== null && typeof v === "object" && typeof (v as { get?: unknown }).get === "function" && typeof (v as { list?: unknown }).list === "function";

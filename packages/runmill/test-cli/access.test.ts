@@ -258,7 +258,8 @@ describe("runmill access setup --shared", () => {
 
   it("finds the role table by title, keeps a super-admin's other roles, and reuses an application that covers the mount", async () => {
     namespaces = [{ id: "ns-old", title: "something-else" }, { id: "ns-1", title: "runmill-access-roles" }];
-    kvValues.set("ns-1/role:lead@example.com", JSON.stringify({ roles: { billing: "viewer" } }));
+    // A role the Worker can't read is dropped, or the whole entry would give nothing.
+    kvValues.set("ns-1/role:lead@example.com", JSON.stringify({ roles: { billing: "viewer", "Bad Name": "admin", other: "owner" } }));
     apps = [{ id: APP_ID, aud: AUD, domain: "samarkand.example.com/admin/runmill/auth/access" }];
     const out = await cli(["access", "setup", "--shared", "--url", MOUNT, "--allow", "*@example.com", "--super-admins", "lead@example.com"]);
     expect(out.stderr).toBe("");
@@ -347,6 +348,14 @@ describe("runmill access join", () => {
     const out = await cli(["access", "join", "--application", APP_ID, "--url", MOUNT]);
     expect(out.code).toBe(1);
     expect(out.stderr).toContain("policies changed");
+  });
+
+  it("leaves an application with SCIM provisioning alone, whose credentials a write-back could lose", async () => {
+    sharedApp = { ...live(), scim_config: { enabled: true, idp_uid: "idp-1", remote_uri: "https://scim.example.com" } };
+    const out = await cli(["access", "join", "--application", APP_ID, "--url", MOUNT]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("SCIM");
+    expect(seen.some((r) => r.method === "PUT")).toBe(false);
   });
 
   it("refuses a missing or malformed --application, an unknown application, a bad instance name and plain http", async () => {

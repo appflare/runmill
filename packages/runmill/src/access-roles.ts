@@ -112,13 +112,18 @@ export async function getIdentity(team: string, token: string): Promise<{ identi
   return { identity: identity as Record<string, unknown> };
 }
 
-/** A group's values: a string, or the `name` and `email` of a group object (Access lists groups as `{ id, name, email }`). */
+/**
+ * A group's values: a string, or the `name` of a group object (Access lists
+ * groups as `{ id, name, email }`). Whoever may name a group in the identity
+ * provider may grant these roles, so only a provider where that is the
+ * admins' alone should be read this way (see the guide).
+ */
 function groupValues(value: unknown): string[] {
   const one = (v: unknown): string[] => {
     if (typeof v === "string") return [v];
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-      const o = v as Record<string, unknown>;
-      return [o.name, o.email].filter((x): x is string => typeof x === "string");
+      const name = (v as Record<string, unknown>).name;
+      return typeof name === "string" ? [name] : [];
     }
     return [];
   };
@@ -185,20 +190,31 @@ const LOG_TTL_SEC = 400 * 86_400;
 /** The KV namespace the table lives in, as Runmill uses it. */
 export interface RoleTableKv {
   get(key: string, type: "text"): Promise<string | null>;
-  put(key: string, value: string, opts?: { expirationTtl?: number }): Promise<void>;
+  put(key: string, value: string, opts?: { expirationTtl?: number; metadata?: unknown }): Promise<void>;
   delete(key: string): Promise<void>;
   list(opts: { prefix: string; cursor?: string; limit?: number }): Promise<{
-    keys: { name: string }[];
+    keys: { name: string; metadata?: unknown }[];
     list_complete: boolean;
     cursor?: string;
   }>;
 }
 
+/** KV's limit on a key, in bytes, less the `role:` prefix. */
+const MAX_ENTRY_BYTES = 512 - "role:".length;
+/** KV's limit on a key's metadata, in bytes. */
+const MAX_METADATA_BYTES = 1024;
+
 /** An entry name as the table keys it, or undefined when it is neither an email nor `*@domain`. */
 export function tableEntryName(raw: string): string | undefined {
   const e = String(raw).trim().toLowerCase();
-  return e.length <= 320 && ACCESS_EMAIL_ENTRY.test(e) ? e : undefined;
+  return new TextEncoder().encode(e).length <= MAX_ENTRY_BYTES && ACCESS_EMAIL_ENTRY.test(e) ? e : undefined;
 }
+
+/** `value` as KV metadata, when it fits: listing then reads it without a read per key. */
+const asMetadata = (value: unknown): { metadata?: unknown } => {
+  const text = JSON.stringify(value);
+  return new TextEncoder().encode(text).length <= MAX_METADATA_BYTES ? { metadata: value } : {};
+};
 
 /** An entry's roles, checked: instance names or `*`, mapped to roles. Undefined when any of it isn't. */
 export function tableRoles(raw: unknown): Record<string, Role> | undefined {
@@ -215,10 +231,10 @@ export function tableRoles(raw: unknown): Record<string, Role> | undefined {
   return out;
 }
 
-function parseEntry(entry: string, text: string | null): RoleTableEntry | undefined {
+function parseEntry(entry: string, text: string | null | { value: unknown }): RoleTableEntry | undefined {
   if (text === null) return undefined;
   try {
-    const v = JSON.parse(text) as { roles?: unknown; updatedAt?: unknown; updatedBy?: unknown };
+    const v = (typeof text === "string" ? JSON.parse(text) : text.value) as { roles?: unknown; updatedAt?: unknown; updatedBy?: unknown };
     const roles = tableRoles(v?.roles);
     if (roles === undefined) return undefined;
     return {
@@ -236,8 +252,8 @@ async function kvCall<T>(fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } catch (err) {
-    console.warn("[runmill] the account's Access role table could not be read", err);
-    throw new AccessRolesUnavailable("could not read the account's Access role table; try again shortly");
+    console.warn("[runmill] the account's Access role table could not be reached", err);
+    throw new AccessRolesUnavailable("could not reach the account's Access role table; try again shortly");
   }
 }
 
@@ -259,26 +275,37 @@ export async function rolesFromTable(kv: RoleTableKv, email: string, instance: s
   return out;
 }
 
+/**
+ * The value of each listed key: its metadata, which the Team page writes
+ * beside the value, else a read of its own (an entry written another way,
+ * such as by `runmill access setup --shared`, or too large for metadata).
+ */
+async function listedValues(kv: RoleTableKv, keys: { name: string; metadata?: unknown }[]): Promise<(string | null | { value: unknown })[]> {
+  return kvCall(() =>
+    Promise.all(keys.map((k) => (k.metadata !== undefined && k.metadata !== null ? { value: k.metadata } : kv.get(k.name, "text"))))
+  );
+}
+
 /** Every entry in the table, at most {@link MAX_TABLE_ENTRIES}, by name. */
 export async function listTable(kv: RoleTableKv): Promise<{ entries: RoleTableEntry[]; truncated: boolean }> {
-  const names: string[] = [];
+  const keys: { name: string; metadata?: unknown }[] = [];
   let cursor: string | undefined;
   let truncated = false;
   for (;;) {
     const page = await kvCall(() => kv.list({ prefix: "role:", ...(cursor === undefined ? {} : { cursor }), limit: 1000 }));
-    for (const k of page.keys) names.push(k.name.slice("role:".length));
-    if (names.length >= MAX_TABLE_ENTRIES) {
-      truncated = !page.list_complete || names.length > MAX_TABLE_ENTRIES;
-      names.length = Math.min(names.length, MAX_TABLE_ENTRIES);
+    keys.push(...page.keys);
+    if (keys.length >= MAX_TABLE_ENTRIES) {
+      truncated = !page.list_complete || keys.length > MAX_TABLE_ENTRIES;
+      keys.length = Math.min(keys.length, MAX_TABLE_ENTRIES);
       break;
     }
     if (page.list_complete || page.cursor === undefined) break;
     cursor = page.cursor;
   }
-  const texts = await kvCall(() => Promise.all(names.map((n) => kv.get(entryKey(n), "text"))));
+  const values = await listedValues(kv, keys);
   const entries: RoleTableEntry[] = [];
-  names.forEach((n, i) => {
-    const e = parseEntry(n, texts[i] ?? null);
+  keys.forEach((k, i) => {
+    const e = parseEntry(k.name.slice("role:".length), values[i] ?? null);
     if (e !== undefined) entries.push(e);
   });
   entries.sort((a, b) => (a.entry < b.entry ? -1 : a.entry > b.entry ? 1 : 0));
@@ -289,12 +316,12 @@ export async function listTable(kv: RoleTableKv): Promise<{ entries: RoleTableEn
 export async function tableLog(kv: RoleTableKv, limit = 50): Promise<RoleTableLogEntry[]> {
   // Keys sort by an inverted time, so the newest come first.
   const page = await kvCall(() => kv.list({ prefix: "log:", limit }));
-  const texts = await kvCall(() => Promise.all(page.keys.map((k) => kv.get(k.name, "text"))));
+  const values = await listedValues(kv, page.keys);
   const out: RoleTableLogEntry[] = [];
-  for (const t of texts) {
-    if (t === null) continue;
+  for (const v of values) {
+    if (v === null) continue;
     try {
-      out.push(JSON.parse(t) as RoleTableLogEntry);
+      out.push((typeof v === "string" ? JSON.parse(v) : v.value) as RoleTableLogEntry);
     } catch {
       // A log line that can't be read is skipped.
     }
@@ -303,22 +330,36 @@ export async function tableLog(kv: RoleTableKv, limit = 50): Promise<RoleTableLo
 }
 
 /**
- * Set an entry's roles, or remove it with `null`, and log the change with
+ * Set an entry's roles, or remove it with `null`, then log the change with
  * the table. KV keeps the last write to an entry: two super-admins editing
  * the same entry at once keep whichever wrote last, and both are logged.
+ * Throws {@link AccessRolesUnavailable} when the entry can't be written;
+ * a log line that can't be written after it goes to the Worker's log
+ * instead, since the change is made either way.
  */
 export async function writeTableEntry(
   kv: RoleTableKv,
   change: { entry: string; roles: Record<string, Role> | null; by: string; from: string; now: number }
 ): Promise<void> {
-  const { entry, roles, by, from, now } = change;
+  const { entry, by, from, now } = change;
+  const roles = change.roles === null || Object.keys(change.roles).length === 0 ? null : change.roles;
   await kvCall(async () => {
-    if (roles === null || Object.keys(roles).length === 0) await kv.delete(entryKey(entry));
-    else await kv.put(entryKey(entry), JSON.stringify({ roles, updatedAt: now, updatedBy: by }));
-    const inverted = String(9_999_999_999_999 - now).padStart(13, "0");
-    const log: RoleTableLogEntry = { at: now, by, from, entry, roles: roles === null || Object.keys(roles).length === 0 ? null : roles };
-    await kv.put(`log:${inverted}:${crypto.randomUUID().slice(0, 8)}`, JSON.stringify(log), { expirationTtl: LOG_TTL_SEC });
+    if (roles === null) await kv.delete(entryKey(entry));
+    else {
+      const value = { roles, updatedAt: now, updatedBy: by };
+      await kv.put(entryKey(entry), JSON.stringify(value), asMetadata(value));
+    }
   });
+  const log: RoleTableLogEntry = { at: now, by, from, entry, roles };
+  const inverted = String(9_999_999_999_999 - now).padStart(13, "0");
+  try {
+    await kv.put(`log:${inverted}:${crypto.randomUUID().slice(0, 8)}`, JSON.stringify(log), {
+      expirationTtl: LOG_TTL_SEC,
+      ...asMetadata(log),
+    });
+  } catch (err) {
+    console.warn("[runmill] the role table's log could not take this change", JSON.stringify(log), err);
+  }
 }
 
 // Sealing the token a session keeps

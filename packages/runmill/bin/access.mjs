@@ -165,7 +165,15 @@ export async function seedSuperAdmins(api, acct, namespaceId, emails, now = Date
     if (existing !== undefined) {
       try {
         const parsed = JSON.parse(existing);
-        if (parsed?.roles !== null && typeof parsed?.roles === "object" && !Array.isArray(parsed.roles)) roles = parsed.roles;
+        if (parsed?.roles !== null && typeof parsed?.roles === "object" && !Array.isArray(parsed.roles)) {
+          // Only what the Worker can read is kept: one role it can't would
+          // make the whole entry, the new *:admin included, give nothing.
+          roles = Object.fromEntries(
+            Object.entries(parsed.roles).filter(
+              ([name, role]) => (name === "*" || INSTANCE_NAME.test(name)) && ["viewer", "operator", "admin"].includes(role)
+            )
+          );
+        }
       } catch {
         // An entry the Worker can't read gives nothing: it is replaced.
       }
@@ -218,8 +226,8 @@ const policyIds = (app) =>
 /**
  * The fields `access join` leaves out of the PUT that adds a destination:
  * what the API sets itself (`id`, `aud`, the timestamps), `policies`, and
- * `scim_config`, whose credentials the API doesn't echo back, so sending what
- * a GET returned would overwrite them. `self_hosted_domains` is the older
+ * `scim_config` (an application that has one is refused before this, since
+ * its credentials don't come back with a GET). `self_hosted_domains` is the older
  * name for the destinations, which the PUT sends instead.
  *
  * Cloudflare's update is PUT-style: a field missing from the body may be
@@ -245,6 +253,14 @@ export async function joinSharedAccess({ api, accountId, applicationId, mountUrl
   const app = await api.get(path, { optional: true });
   if (app === undefined || typeof app?.aud !== "string") throw new Error(`no Access application ${applicationId} on this account`);
   if (app.type !== "self_hosted") throw new Error(`the Access application ${applicationId} is ${app.type ?? "of no type"}, not self_hosted`);
+  // SCIM settings come back without their credentials, so writing the
+  // application back could drop them: such an application is left alone.
+  if (app.scim_config !== undefined && app.scim_config !== null && app.scim_config.enabled !== false) {
+    throw new Error(
+      `the Access application ${applicationId} has SCIM provisioning, which writing it back could lose: add ${loginPathDomain(mountUrl)} ` +
+        "to its destinations in the Zero Trust dashboard instead"
+    );
+  }
   const uri = loginPathDomain(mountUrl);
   const destinations = Array.isArray(app.destinations) ? app.destinations : [];
   const already = app.domain === uri || destinations.some((d) => d?.type === "public" && d?.uri === uri);

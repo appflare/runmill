@@ -111,21 +111,34 @@ function memoryKv() {
   const map = new Map<string, string>();
   const kv = {
     map,
+    metadata: new Map<string, unknown>(),
     down: false,
+    /** Writes fail (all of them, or only the log's), reads don't. */
+    writesDown: false as boolean | "log",
+    gets: 0,
     async get(key: string) {
       if (kv.down) throw new Error("KV GET failed: 503");
+      kv.gets++;
       return map.get(key) ?? null;
     },
-    async put(key: string, value: string) {
-      if (kv.down) throw new Error("KV PUT failed: 503");
+    async put(key: string, value: string, opts?: { metadata?: unknown }) {
+      if (kv.down || kv.writesDown === true || (kv.writesDown === "log" && key.startsWith("log:"))) throw new Error("KV PUT failed: 503");
       map.set(key, value);
+      if (opts?.metadata === undefined) kv.metadata.delete(key);
+      else kv.metadata.set(key, opts.metadata);
     },
     async delete(key: string) {
+      if (kv.down || kv.writesDown === true) throw new Error("KV DELETE failed: 503");
       map.delete(key);
+      kv.metadata.delete(key);
     },
     async list({ prefix, limit = 1000 }: { prefix: string; limit?: number }) {
       if (kv.down) throw new Error("KV LIST failed: 503");
-      const keys = [...map.keys()].filter((k) => k.startsWith(prefix)).sort().slice(0, limit).map((name) => ({ name }));
+      const keys = [...map.keys()]
+        .filter((k) => k.startsWith(prefix))
+        .sort()
+        .slice(0, limit)
+        .map((name) => (kv.metadata.has(name) ? { name, metadata: kv.metadata.get(name) } : { name }));
       return { keys, list_complete: true };
     },
     /** Set an entry as `runmill access setup --shared` or the Team page would. */
@@ -220,17 +233,18 @@ describe("configuration", () => {
     expect(await res.json()).toMatchObject({ error: expect.stringContaining("RUNMILL_SIGNING_KEY") });
   });
 
-  it("refuses a roleTable binding name that isn't bound, and takes a table with no email lists", async () => {
-    const named = createRunmillHandler({ auth: { cloudflareAccess: { roleTable: "TEAM_ROLES" } } });
-    const res = await named(
-      new Request(`${BASE}/auth/access`, { headers: { ...navigate, "Cf-Access-Jwt-Assertion": await assertion("lead@example.com") } }),
-      instanceVars("samarkand")
-    );
-    expect(res!.status).toBe(500);
-    expect(await res!.json()).toMatchObject({ error: expect.stringContaining("TEAM_ROLES") });
+  it("takes a table with no email lists, and ignores a bound table with roleTable: false", async () => {
     const kv = memoryKv();
     kv.entry("lead@example.com", { "*": "admin" });
     expect(await roleOnSignIn("lead@example.com", instanceVars("samarkand", { RUNMILL_ACCESS_ROLES_KV: kv }))).toBe("admin");
+    const off = createRunmillHandler({ auth: { cloudflareAccess: { roleTable: false } } });
+    const res = await off(
+      new Request(`${BASE}/auth/access`, { headers: { ...navigate, "Cf-Access-Jwt-Assertion": await assertion("lead@example.com") } }),
+      instanceVars("samarkand", { RUNMILL_ACCESS_ROLES_KV: kv })
+    );
+    // With the table ignored, nothing gives anyone a role: a configuration error.
+    expect(res!.status).toBe(500);
+    expect(await res!.json()).toMatchObject({ error: expect.stringContaining("gives nobody a role") });
   });
 });
 
@@ -238,7 +252,7 @@ describe("roles from identity-provider groups", () => {
   // The example from the issue: the lead is an admin everywhere, dev 2 an
   // admin on samarkand only, dev 3 a viewer on samarkand only.
   beforeEach(() => {
-    identities.set("lead@example.com", identity("lead@example.com", [{ id: "g1", name: "runmill:*:admin", email: "runmill-all-admin@example.com" }]));
+    identities.set("lead@example.com", identity("lead@example.com", [{ id: "g1", name: "runmill:*:admin", email: "all-admins@example.com" }]));
     identities.set("dev2@example.com", identity("dev2@example.com", [{ id: "g2", name: "runmill:samarkand:admin" }, { id: "g3", name: "engineering" }]));
     identities.set("dev3@example.com", identity("dev3@example.com", ["RUNMILL:Samarkand:Viewer"]));
   });
@@ -268,7 +282,10 @@ describe("roles from identity-provider groups", () => {
     expect(await roleOnSignIn("ops@example.com", v)).toBe("viewer");
   });
 
-  it("ignores values that aren't roles, and reads a configured claim and prefix", () => {
+  it("ignores values that aren't roles, and a group's email", async () => {
+    // Only a group's name counts: its email can't carry a role.
+    identities.set("ada@example.com", identity("ada@example.com", [{ id: "g9", name: "Engineering", email: "runmill:*:admin@example.com" }]));
+    expect(await roleOnSignIn("ada@example.com", instanceVars("samarkand", GROUPS))).toBe(403);
     expect(rolesFromGroups(["runmill:samarkand:owner", "runmill::admin", "runmill:samarkandx:admin", "xrunmill:samarkand:admin", "runmill:samarkand"], "runmill:", "samarkand")).toEqual({});
     expect(rolesFromGroups(["runmill:*:viewer", "runmill:samarkand:operator"], "runmill:", "samarkand")).toEqual({ star: "viewer", here: "operator" });
   });
@@ -355,6 +372,56 @@ describe("roles from identity-provider groups", () => {
     const rotated = instanceVars("samarkand", { ...GROUPS, RUNMILL_SIGNING_KEY: "a new signing secret" });
     now += 61_000;
     expect(await roleNow(cookie, rotated)).toBe(401);
+  });
+
+  it("gives a session begun before groups were read only its other roles", async () => {
+    const kv = memoryKv();
+    kv.entry("dev3@example.com", { samarkand: "viewer" });
+    const before = instanceVars("samarkand", { RUNMILL_ACCESS_ROLES_KV: kv });
+    const got = await signIn("dev3@example.com", before);
+    if (!("cookie" in got)) throw new Error(`signed in with ${got.status}`);
+    // Groups turned on later, naming dev 3 an admin: the session has no token to ask with.
+    identities.set("dev3@example.com", identity("dev3@example.com", ["runmill:samarkand:admin"]));
+    const after = instanceVars("samarkand", { RUNMILL_ACCESS_ROLES_KV: kv, ...GROUPS });
+    now += 61_000;
+    expect(await roleNow(got.cookie, after)).toBe("viewer");
+    expect(asked).toEqual([]);
+    // Signing in again reads them.
+    expect(await roleOnSignIn("dev3@example.com", after)).toBe("admin");
+  });
+
+  it("signs a sign-in link from a CLI session in with the groups the identity has when it is spent", async () => {
+    const v = instanceVars("samarkand", GROUPS);
+    const cli = await call("/auth/access/cli", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": await assertion("dev2@example.com") }, vars: v });
+    const cliToken = ((await cli.json()) as { cli: { token: string } }).cli.token;
+    const mint = async () => {
+      const res = await call("/api/auth/login", { headers: { Authorization: `Bearer ${cliToken}` }, body: { want: ["link"] }, vars: v });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { link: string }).link.split("#")[1]!;
+    };
+    const exchange = (link: string) => call("/api/auth/login", { headers: { Origin: ORIGIN }, body: { link }, vars: v });
+    // Demoted since the link was minted: the browser session has the new role.
+    let link = await mint();
+    identities.set("dev2@example.com", identity("dev2@example.com", ["runmill:samarkand:viewer"]));
+    const viewer = await exchange(link);
+    expect(viewer.status).toBe(200);
+    expect(await roleNow(viewer.headers.get("Set-Cookie")!.split(";")[0]!, v)).toBe("viewer");
+    // Out of every group: refused, and no cookie.
+    link = await mint();
+    identities.set("dev2@example.com", identity("dev2@example.com", []));
+    const refused = await exchange(link);
+    expect(refused.status).toBe(401);
+    expect(refused.headers.get("Set-Cookie")).toBeNull();
+    // get-identity down when it is spent: the session's first use asks again, and answers 503 until it can.
+    identities.set("dev2@example.com", identity("dev2@example.com", ["runmill:samarkand:admin"]));
+    link = await mint();
+    identities.set("dev2@example.com", "down");
+    const outage = await exchange(link);
+    expect(outage.status).toBe(200);
+    const cookie = outage.headers.get("Set-Cookie")!.split(";")[0]!;
+    expect(await roleNow(cookie, v)).toBe(503);
+    identities.set("dev2@example.com", identity("dev2@example.com", []));
+    expect(await roleNow(cookie, v)).toBe(401);
   });
 
   it("gives the CLI route the same roles", async () => {
@@ -513,9 +580,7 @@ describe("Settings → Team: editing the table", () => {
     for (const entry of ["not-an-email", "a@b@c", "*@", "dev3@example.com,x@y"]) {
       expect((await team(v, lead.cookie, "PUT", entry, { roles: { samarkand: "viewer" } })).status, entry).toBe(400);
     }
-    expect((await team(v, lead.cookie, "PUT", "lead@example.com", { roles: { "*": "operator" } })).status).toBe(409);
-    expect((await team(v, lead.cookie, "DELETE", "lead@example.com")).status).toBe(409);
-    expect((await team(v, lead.cookie, "PUT", "lead@example.com", { roles: { "*": "admin", samarkand: "admin" } })).status).toBe(200);
+    expect((await team(v, lead.cookie, "PUT", `${"a".repeat(300)}@${"b".repeat(250)}.example`, { roles: { samarkand: "viewer" } })).status).toBe(400);
     // A page on another site can't edit it with the cookie.
     const cross = await call("/api/access/team/dev3%40example.com", {
       method: "PUT",
@@ -525,8 +590,36 @@ describe("Settings → Team: editing the table", () => {
     });
     expect(cross.status).toBe(403);
     expect(kv.map.has("role:dev3@example.com")).toBe(false);
-    // The table can't be written: 503, and nothing is recorded as done.
-    kv.down = true;
+    // The entry can't be written: 503, and nothing is recorded as done.
+    kv.writesDown = true;
     expect((await team(v, lead.cookie, "PUT", "dev3@example.com", { roles: { samarkand: "viewer" } })).status).toBe(503);
+    expect((await team(v, lead.cookie, "DELETE", "lead@example.com")).status).toBe(503);
+    expect(kv.map.has("role:dev3@example.com")).toBe(false);
+    // Only the table's log can't be written: the change is made, and this instance's audit log records it.
+    kv.writesDown = "log";
+    expect((await team(v, lead.cookie, "PUT", "dev3@example.com", { roles: { samarkand: "viewer" } })).status).toBe(200);
+    expect(JSON.parse(kv.map.get("role:dev3@example.com")!).roles).toEqual({ samarkand: "viewer" });
+    const audit = await call("/api/audit?action=access.role-set", { headers: { Authorization: `Bearer ${ENV_KEY}` }, vars: v });
+    expect(((await audit.json()) as { entries: { target: { id: string } }[] }).entries.map((e) => e.target.id)).toContain("dev3@example.com");
+    // A super-admin can remove their own entry; the CLI's setup --shared --super-admins gives it back.
+    kv.writesDown = false;
+    expect((await team(v, lead.cookie, "DELETE", "lead@example.com")).status).toBe(200);
+  });
+
+  it("lists the table from its keys' metadata, reading only entries written another way", async () => {
+    const kv = memoryKv();
+    kv.entry("lead@example.com", { "*": "admin" });
+    const v = instanceVars("samarkand", { RUNMILL_ACCESS_ROLES_KV: kv });
+    const lead = await signIn("lead@example.com", v);
+    if (!("cookie" in lead)) throw new Error(`signed in with ${lead.status}`);
+    for (let i = 0; i < 30; i++) {
+      expect((await team(v, lead.cookie, "PUT", `dev${i}@example.com`, { roles: { samarkand: "viewer" } })).status).toBe(200);
+    }
+    kv.gets = 0;
+    const listed = (await (await team(v, lead.cookie)).json()) as { entries: unknown[]; log: unknown[] };
+    expect(listed.entries).toHaveLength(31);
+    expect(listed.log).toHaveLength(30);
+    // The super-admin check reads two entries, and the CLI-written entry one more: not one per entry.
+    expect(kv.gets).toBe(3);
   });
 });

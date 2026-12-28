@@ -774,7 +774,9 @@ function Team() {
                   {removing === row.entry ? (
                     <span className="inline-flex flex-wrap items-center justify-end gap-1">
                       <span className="max-w-xs text-left text-xs text-muted-foreground">
-                        Their sessions end on every instance within a minute, unless another role remains.
+                        {row.entry === table.you
+                          ? "This is your own entry: if it is what makes you a super-admin, you lose this page and your roles here."
+                          : "Their sessions end on every instance within a minute, unless another role remains."}
                       </span>
                       <Button variant="outline" size="sm" className="h-7" onClick={() => void remove(row.entry)}>
                         Remove

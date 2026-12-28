@@ -635,8 +635,7 @@ As `GET /api/access/team`. Sets the roles of `:entry`, an email or
 
 Each key is an instance name (lower case letters, digits, `.`, `_`, `-`, at
 most 63) or `*` for every instance, and each value `viewer`, `operator` or
-`admin`; at most 100. Anything else is `400`. A super-admin can't take away
-their own `*:admin`: `409`. Recorded as `access.role-set` in this instance's
+`admin`; at most 100. Anything else is `400`. Recorded as `access.role-set` in this instance's
 audit log, and in the table's own log. It reaches every instance within
 about a minute.
 

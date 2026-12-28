@@ -115,12 +115,9 @@ async function assertion(req: Request, access: CompiledAccess, roles: AccessRole
   // Only an identity with an email has a role: an Access service token has none.
   const email = verdict.claims.email;
   if (typeof email !== "string" || email === "") return { response: noRole("noRole" in verdict ? verdict.name : verdict.id) };
-  if (!roles.shared) {
-    if ("noRole" in verdict) return { response: noRole(verdict.name) };
-    return { ok: true, sub: verdict.id, email, role: verdict.role, exp: verdict.exp };
-  }
-  // Groups and the role table name instances: asked now, with the token
-  // that just verified, and again at every recheck.
+  // The email lists, and the shared sources (groups and the role table,
+  // which name instances): asked now, with the token that just verified,
+  // and again at every recheck.
   const id = `access:${verdict.id}`;
   let external;
   try {
