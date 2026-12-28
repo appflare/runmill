@@ -133,6 +133,8 @@ export function actionLabel(action: string): string {
     "key.update": "changed a key",
     "key.revoke": "revoked a key",
     "auth.bootstrap-close": "closed Cloudflare sign-in",
+    "access.role-set": "changed someone's Access roles",
+    "access.role-remove": "removed someone's Access roles",
   };
   return words[action] ?? action;
 }
