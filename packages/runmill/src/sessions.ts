@@ -35,6 +35,7 @@ import { sdkConfig } from "./config";
 import type { AuditOptions } from "./audit";
 import { isLoopbackHost } from "./env";
 import { compileJwt, type AccessConfig, type CompiledJwt, type JwtConfig } from "./jwt";
+import { AccessRolesUnavailable, type AccessRoles, type ExternalRoles } from "./access-roles";
 
 /** A role, lowest first: `viewer` < `operator` < `admin`. */
 export type { Role };
@@ -451,6 +452,12 @@ export interface StoredPrincipal {
   login: LoginKind;
   /** For an Access login: the email it signed in with, which each recheck maps to a role. */
   email?: string;
+  /**
+   * For an Access login whose roles come from identity-provider groups: the
+   * application token, sealed under the signing secret, which each recheck
+   * asks `get-identity` with. Never shown.
+   */
+  accessToken?: string;
   /** The apps the principal holds grants for, as the key it began with did. A key's grants never change. */
   apps?: readonly string[] | "*";
 }
@@ -464,6 +471,8 @@ export interface ResolvedSession {
   basis: SessionBasis;
   group: string;
   expiresAt: number;
+  /** For an Access session: what the shared role sources gave it at its last recheck. */
+  accessExternal?: ExternalRoles;
 }
 
 /**
@@ -633,27 +642,28 @@ export class SessionStoreUnavailable extends Error {
  * key the deployment has now, which an env-key session is rechecked against;
  * `cloudflareLogin` is whether this deployment offers Cloudflare login at all
  * (production, with `RUNMILL_LOGIN_KV` bound), which a Cloudflare session
- * needs; `accessRole` maps an Access session's email to the role it has now,
- * undefined while Access isn't configured, which ends every Access session.
+ * needs; `access` decides the role an Access session's identity has now,
+ * from its email lists and the shared sources, undefined while Access isn't
+ * configured, which ends every Access session.
  */
 export class SessionStore {
   readonly #ns: DurableObjectNamespace;
   readonly #env: string;
   readonly #apiKey: string | undefined;
   readonly #cloudflareLogin: boolean;
-  readonly #accessRole: ((email: string) => Role | undefined) | undefined;
+  readonly #access: AccessRoles | undefined;
 
   constructor(
     ns: DurableObjectNamespace,
     env: string,
     apiKey: string | undefined,
-    opts: { cloudflareLogin?: boolean; accessRole?: (email: string) => Role | undefined } = {}
+    opts: { cloudflareLogin?: boolean; access?: AccessRoles } = {}
   ) {
     this.#ns = ns;
     this.#env = env;
     this.#apiKey = apiKey;
     this.#cloudflareLogin = opts.cloudflareLogin === true;
-    this.#accessRole = opts.accessRole;
+    this.#access = opts.access;
   }
 
   #hub(): AuthHubStub {
@@ -682,7 +692,7 @@ export class SessionStore {
     const key = `${this.#env}\0${hash}`;
     const hit = known.get(key, now);
     if (hit !== undefined) {
-      const current = await this.#current(hit);
+      const current = await this.#current(hit, false);
       if (current === undefined) {
         known.delete(key);
         return undefined;
@@ -708,22 +718,47 @@ export class SessionStore {
     } catch {
       return undefined;
     }
-    return this.#current({ id: record.id, kind: record.kind, hash, principal, basis, group: record.group, expiresAt: record.expiresAt });
+    return this.#current({ id: record.id, kind: record.kind, hash, principal, basis, group: record.group, expiresAt: record.expiresAt }, true);
   }
 
   /**
    * A session as it stands now: undefined when its basis no longer holds,
-   * and an Access session with the role its email maps to now, so a role
-   * change applies at the next recheck, and an email that no longer maps to
-   * any role ends the session.
+   * and an Access session with the role its identity has now, so a role
+   * change applies at the next recheck, and an identity that no longer has
+   * any role ends the session. The email lists are read every time; the
+   * shared sources (identity-provider groups, the account's role table) at
+   * a `fresh` recheck, once a minute per isolate, and a source that can't
+   * be read answers 503 rather than reuse an older answer.
    */
-  async #current(session: ResolvedSession): Promise<ResolvedSession | undefined> {
+  async #current(session: ResolvedSession, fresh: boolean): Promise<ResolvedSession | undefined> {
     if (!(await this.#basisHolds(session.basis))) return undefined;
     if (session.basis.kind !== "access") return session;
+    const access = this.#access!;
     const email = session.principal.email;
-    const role = email === undefined ? undefined : this.#accessRole?.(email);
+    if (email === undefined) return undefined;
+    let external = session.accessExternal;
+    if (fresh || external === undefined) {
+      const answer = await this.#external(session.principal, email);
+      if ("gone" in answer) return undefined;
+      external = answer;
+    }
+    const role = access.combine(email, external);
     if (role === undefined) return undefined;
-    return role === session.principal.role ? session : { ...session, principal: { ...session.principal, role } };
+    return { ...session, accessExternal: external, principal: { ...session.principal, role } };
+  }
+
+  /** The shared sources' roles for an Access principal now. Throws {@link SessionStoreUnavailable} when one can't be read. */
+  async #external(principal: StoredPrincipal, email: string) {
+    try {
+      return await this.#access!.external({
+        id: principal.id,
+        email,
+        ...(principal.accessToken === undefined ? {} : { accessToken: principal.accessToken }),
+      });
+    } catch (err) {
+      if (err instanceof AccessRolesUnavailable) throw new SessionStoreUnavailable(err.message);
+      throw err;
+    }
   }
 
   /**
@@ -749,7 +784,7 @@ export class SessionStore {
       case "cloudflare":
         return this.#cloudflareLogin && bootstraps.get(this.#env)?.closed !== true;
       case "access":
-        return this.#accessRole !== undefined;
+        return this.#access !== undefined;
       default:
         return false;
     }
@@ -764,7 +799,7 @@ export class SessionStore {
     const bases = this.#apiKey === undefined ? [] : [await envKeyBasis(this.#apiKey)];
     bases.push(KEY_BASIS);
     if (await this.#basisHolds({ kind: "cloudflare" })) bases.push(CLOUDFLARE_BASIS);
-    if (this.#accessRole !== undefined) bases.push(ACCESS_BASIS);
+    if (this.#access !== undefined) bases.push(ACCESS_BASIS);
     return bases;
   }
 
@@ -825,7 +860,19 @@ export class SessionStore {
     } catch {
       principal = undefined as unknown as StoredPrincipal;
     }
-    const role = principal?.email === undefined ? undefined : this.#accessRole?.(principal.email);
+    let role: Role | undefined;
+    if (principal?.email !== undefined && this.#access !== undefined) {
+      try {
+        const answer = await this.#external(principal, principal.email);
+        role = "gone" in answer ? undefined : this.#access.combine(principal.email, answer);
+      } catch (err) {
+        if (!(err instanceof SessionStoreUnavailable)) throw err;
+        // The shared sources can't be read now: the session keeps the role
+        // the link was minted with, and its first use rechecks every source
+        // (it isn't cached here), answering 503 until they can be read.
+        return record;
+      }
+    }
     if (role === undefined) {
       try {
         await this.revoke({ hash: session.hash });

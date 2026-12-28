@@ -299,6 +299,9 @@ describe("one entry per audited route", () => {
       "GET {mount}/auth/access auth.bootstrap-close",
       "POST {mount}/auth/access/cli session.login",
       "POST {mount}/auth/access/cli auth.bootstrap-close",
+      // The account's role table needs an Access super-admin: test/access-shared.test.ts.
+      "PUT /api/access/team/:entry access.role-set",
+      "DELETE /api/access/team/:entry access.role-remove",
     ]);
     const listed = ROUTES.flatMap((r) =>
       "audit" in r && Array.isArray(r.audit) ? (r.audit as readonly string[]).map((a) => `${r.id} ${a}`) : []

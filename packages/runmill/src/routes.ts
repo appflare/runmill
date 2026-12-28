@@ -355,6 +355,24 @@ export const ROUTES = [
     need: { role: "admin" },
     audit: ["key.revoke"],
   },
+  // The account's Access role table, which every instance reads: only a
+  // super-admin (`*:admin` from Access groups or the table) reads or edits
+  // it, which the routes check themselves, afresh, on top of admin here.
+  { id: "GET /api/access/team", methods: ["GET"], path: "/api/access/team", need: { role: "admin" } },
+  {
+    id: "PUT /api/access/team/:entry",
+    methods: ["PUT"],
+    path: /^\/api\/access\/team\/([^/]+)$/,
+    need: { role: "admin" },
+    audit: ["access.role-set"],
+  },
+  {
+    id: "DELETE /api/access/team/:entry",
+    methods: ["DELETE"],
+    path: /^\/api\/access\/team\/([^/]+)$/,
+    need: { role: "admin" },
+    audit: ["access.role-remove"],
+  },
   // Cloudflare Access's login paths, which an Access application covers:
   // each checks the assertion Access attaches itself, so neither is
   // authenticated beforehand. The page load signs a browser in; the CLI

@@ -18,6 +18,7 @@
 import { sessionActor, type AuditTrail } from "./audit";
 import type { AuthRowInput, Role } from "@runmill/engine";
 import { jwtKeysUnavailable, sessionsUnavailable } from "./auth";
+import { AccessRoles, AccessRolesUnavailable } from "./access-roles";
 import { verifyJwt, type AccessResolution, type CompiledAccess } from "./jwt";
 import {
   ACCESS_BASIS,
@@ -39,6 +40,8 @@ export interface AccessRouteContext {
   req: Request;
   url: URL;
   access: AccessResolution;
+  /** The roles Access identities have here, from every configured source; set when Access is configured. */
+  roles?: AccessRoles;
   /** The mount's public URL (§3.6), which `return` must stay under. */
   publicMountUrl: string;
   lifetimes: SessionLifetimes;
@@ -79,15 +82,18 @@ function notConfigured(access: AccessResolution): Response | undefined {
 }
 
 type AssertionOutcome =
-  | { ok: true; sub: string; email: string; role: Role; exp: number }
+  | { ok: true; sub: string; email: string; role: Role; exp: number; accessToken?: string }
   | { response: Response };
+
+const noRole = (name: string) =>
+  json({ error: "forbidden", why: "no-role", hint: `signed in as ${name}, who has no Runmill role` }, 403);
 
 /**
  * The identity the request's Access assertion is, with its role. A missing
  * or invalid assertion is a 401, an identity with no role a 403 that names
- * its email, and keys that can't be fetched a 503.
+ * its email, and keys or a shared role source that can't be read a 503.
  */
-async function assertion(req: Request, access: CompiledAccess): Promise<AssertionOutcome> {
+async function assertion(req: Request, access: CompiledAccess, roles: AccessRoles): Promise<AssertionOutcome> {
   const token = req.headers.get(ASSERTION_HEADER);
   if (token === null || token === "") {
     return {
@@ -106,23 +112,40 @@ async function assertion(req: Request, access: CompiledAccess): Promise<Assertio
   if ("refused" in verdict || "failed" in verdict) {
     return { response: json({ error: "the Cloudflare Access assertion is not valid for this application" }, 401) };
   }
-  if ("noRole" in verdict) {
-    return {
-      response: json({ error: "forbidden", why: "no-role", hint: `signed in as ${verdict.name}, who has no Runmill role` }, 403),
-    };
+  // Only an identity with an email has a role: an Access service token has none.
+  const email = verdict.claims.email;
+  if (typeof email !== "string" || email === "") return { response: noRole("noRole" in verdict ? verdict.name : verdict.id) };
+  if (!roles.shared) {
+    if ("noRole" in verdict) return { response: noRole(verdict.name) };
+    return { ok: true, sub: verdict.id, email, role: verdict.role, exp: verdict.exp };
   }
-  // The preset maps only an email to a role, so an identity without one
-  // (an Access service token) is `noRole` above.
-  return { ok: true, sub: verdict.id, email: verdict.claims.email as string, role: verdict.role, exp: verdict.exp };
+  // Groups and the role table name instances: asked now, with the token
+  // that just verified, and again at every recheck.
+  const id = `access:${verdict.id}`;
+  let external;
+  try {
+    external = await roles.external({ id, email }, token);
+  } catch (err) {
+    if (err instanceof AccessRolesUnavailable) return { response: json({ error: err.message }, 503) };
+    throw err;
+  }
+  if ("gone" in external) {
+    return { response: json({ error: "Cloudflare Access no longer accepts this sign-in; sign in again" }, 401) };
+  }
+  const role = roles.combine(email, external);
+  if (role === undefined) return { response: noRole(email) };
+  const accessToken = await roles.seal({ id }, token);
+  return { ok: true, sub: verdict.id, email, role, exp: verdict.exp, ...(accessToken === undefined ? {} : { accessToken }) };
 }
 
 /** What an Access login stores as its principal. */
-const accessPrincipal = (a: { sub: string; email: string; role: Role }): StoredPrincipal => ({
+const accessPrincipal = (a: { sub: string; email: string; role: Role; accessToken?: string }): StoredPrincipal => ({
   id: `access:${a.sub}`,
   name: a.email,
   role: a.role,
   login: "access",
   email: a.email,
+  ...(a.accessToken === undefined ? {} : { accessToken: a.accessToken }),
 });
 
 /** Whether this login closes the Cloudflare-login bootstrap: an admin, where one may be open. */
@@ -200,7 +223,7 @@ export async function accessLogin(ctx: AccessRouteContext): Promise<Response> {
       403
     );
   }
-  const who = await assertion(ctx.req, access);
+  const who = await assertion(ctx.req, access, ctx.roles ?? new AccessRoles(access));
   if ("response" in who) return who.response;
   const now = sessionNow();
   const expiresAt = Math.min(now + ctx.lifetimes.browser, who.exp);
@@ -282,7 +305,7 @@ export async function accessCli(ctx: AccessRouteContext): Promise<Response> {
       403
     );
   }
-  const who = await assertion(ctx.req, access);
+  const who = await assertion(ctx.req, access, ctx.roles ?? new AccessRoles(access));
   if ("response" in who) return who.response;
   const now = sessionNow();
   // However long CLI sessions otherwise last, this one ends with the

@@ -133,6 +133,8 @@ import {
 import { appOfTask, currentDataRole, roleSeesData } from "./data-roles";
 import { accessCli, accessLogin } from "./access";
 import { compileJwt, resolveAccess } from "./jwt";
+import { AccessRoles, type RoleTableKv } from "./access-roles";
+import { getTeam, setTeamEntry } from "./access-team";
 import {
   actor,
   authLogin,
@@ -658,7 +660,7 @@ function buildHandler(opts: HandlerOptions) {
     // code or by the variables the deploy integrations set): ways to sign in
     // too, so either ends open mode and lifts the production lock. A
     // half-configured Access counts as configured, which only ever locks.
-    const access = resolveAccess(authOptions.cloudflareAccess, vars);
+    let access = resolveAccess(authOptions.cloudflareAccess, vars);
     const accessOn = !("off" in access);
     const jwtOn = authOptions.jwt.length > 0;
     // Keyless non-production environments use open mode, on a loopback host
@@ -672,6 +674,22 @@ function buildHandler(opts: HandlerOptions) {
     // the production lock and the loopback rule are about HTTP callers.
     const openMode = internal === undefined && keyless === "open";
     const jwtSecret = signingSecret(vars);
+    // Groups are read again at every recheck, with the identity's token,
+    // which a session keeps sealed under the signing secret.
+    if ("access" in access && access.access.claims !== undefined && jwtSecret === undefined) {
+      access = {
+        error:
+          "Cloudflare Access reads roles from identity-provider groups, and a session keeps the identity's token sealed " +
+          "under the signing secret to read them again: set RUNMILL_SIGNING_KEY (or RUNMILL_API_KEY)",
+      };
+    }
+    const accessRoles =
+      "access" in access
+        ? new AccessRoles(access.access, {
+            ...(access.access.table === undefined ? {} : { kv: vars[access.access.table] as RoleTableKv }),
+            ...(jwtSecret === undefined ? {} : { secret: jwtSecret }),
+          })
+        : undefined;
 
     const rest = url.pathname.slice(basePath.length);
 
@@ -775,9 +793,9 @@ function buildHandler(opts: HandlerOptions) {
     // cookie, so a request with a key or a token pays nothing for sessions.
     const sessions = new SessionStore(ns, envInfo.name, apiKey, {
       cloudflareLogin: envInfo.isProduction && loginKv !== undefined,
-      // An Access session's email is mapped through the current roles at
+      // An Access session's identity is mapped through the current roles at
       // every recheck; with Access gone, or misconfigured, they end.
-      ...("access" in access ? { accessRole: access.access.roleOf } : {}),
+      ...(accessRoles === undefined ? {} : { access: accessRoles }),
     });
     // The sign-in routes read a key, a cookie or an Access assertion from
     // the request, and a call through RunmillInternal reads no credential:
@@ -921,6 +939,7 @@ function buildHandler(opts: HandlerOptions) {
         req,
         url,
         access,
+        ...(accessRoles === undefined ? {} : { roles: accessRoles }),
         publicMountUrl: mountUrl,
         lifetimes: authOptions.lifetimes,
         sessions,
@@ -945,6 +964,17 @@ function buildHandler(opts: HandlerOptions) {
     if (routeId === "POST /api/keys") return createKey(authContext(), principal!);
     if (routeId === "PATCH /api/keys/:id") return updateKey(authContext(), principal!, decodeURIComponent(m[1]!));
     if (routeId === "DELETE /api/keys/:id") return revokeKey(authContext(), principal!, decodeURIComponent(m[1]!));
+    if (routeId === "GET /api/access/team" || routeId === "PUT /api/access/team/:entry" || routeId === "DELETE /api/access/team/:entry") {
+      const team = { req, roles: accessRoles, auth, audit };
+      if (routeId === "GET /api/access/team") return getTeam(team);
+      let entry: string;
+      try {
+        entry = decodeURIComponent(m[1]!);
+      } catch {
+        return json({ error: 'the entry must be an email, or "*@domain"' }, 400);
+      }
+      return setTeamEntry(team, entry, routeId === "DELETE /api/access/team/:entry");
+    }
 
     /**
      * When a live tail, or a runner's control socket, must authenticate

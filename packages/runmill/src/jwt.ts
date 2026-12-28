@@ -138,6 +138,29 @@ export interface AccessConfig {
   roles?: Partial<Record<Role, string[]>>;
   /** The role of a signed-in identity that matches nothing. Default: none, a 403 that names the email. */
   defaultRole?: Role;
+  /**
+   * This instance's name in role assignments that name instances: identity
+   * provider groups (`runmill:<instance>:<role>`) and the account's role
+   * table. Default `RUNMILL_INSTANCE`. Lower case letters, digits, `.`, `_`
+   * and `-`, at most 63. Required with `roleClaims` or a role table.
+   */
+  instance?: string;
+  /**
+   * Roles from the identity provider's groups or attributes, read from
+   * Access's `get-identity` at sign-in and at every recheck: each value of
+   * `claim` (default `"groups"`, or a dot path) of the form
+   * `<prefix><instance>:<role>` or `<prefix>*:<role>` (default prefix
+   * `"runmill:"`). `true` takes the defaults. Default
+   * `RUNMILL_ACCESS_ROLE_CLAIMS`: `true`, or the same object as JSON.
+   */
+  roleClaims?: { claim?: string; prefix?: string } | boolean;
+  /**
+   * The account's role table: the name of a Workers KV binding every
+   * instance on the account shares, which super-admins edit under
+   * Settings → Team. Default `"RUNMILL_ACCESS_ROLES_KV"`, when that is
+   * bound; `false` ignores it.
+   */
+  roleTable?: string | false;
 }
 
 /** A `jwt` method, checked and ready to verify with. */
@@ -411,8 +434,17 @@ export interface CompiledAccess {
   /** `https://<team>.cloudflareaccess.com`, the assertions' issuer. */
   issuer: string;
   jwt: CompiledJwt;
-  /** The role an email has now, or undefined for none. Compared in lower case. */
+  /** The role an email's lists give it, then `defaultRole`, or undefined for none. Compared in lower case. */
   roleOf(email: string): Role | undefined;
+  /** The role an email's lists give it, without `defaultRole`. */
+  listRole(email: string): Role | undefined;
+  defaultRole?: Role;
+  /** This instance's name in role assignments, lower case. */
+  instance?: string;
+  /** Roles from the identity provider, through `get-identity`. */
+  claims?: { claim: string; prefix: string };
+  /** The binding name of the account's role table. */
+  table?: string;
 }
 
 /** The result of resolving Access: nothing configured, an error that names what is wrong, or the preset. */
@@ -438,18 +470,75 @@ export function resolveAccess(config: AccessConfig | false | undefined, vars: Re
   const rolesRaw = config?.roles ?? str(vars.RUNMILL_ACCESS_ROLES);
   // Roles alone are a half-done configuration, reported as one, not Access off.
   if (config === undefined && teamRaw === undefined && audRaw === undefined && rolesRaw === undefined) return { off: true };
-  const key = JSON.stringify([teamRaw, audRaw, rolesRaw, config?.defaultRole]);
+  const instanceRaw = config?.instance ?? str(vars.RUNMILL_INSTANCE);
+  const claimsRaw = config?.roleClaims ?? str(vars.RUNMILL_ACCESS_ROLE_CLAIMS);
+  const tableName = config?.roleTable === false ? undefined : config?.roleTable ?? DEFAULT_ROLE_TABLE;
+  const tableBound = tableName !== undefined && isKvBinding(vars[tableName]);
+  const key = JSON.stringify([teamRaw, audRaw, rolesRaw, config?.defaultRole, instanceRaw, claimsRaw, tableName, tableBound, config?.roleTable]);
   if (accessMemo?.key === key) return accessMemo.value;
-  const value = compileAccess(teamRaw, audRaw, rolesRaw, config?.defaultRole);
+  // A table named in code that isn't bound is a mistake, not "no table".
+  const value: AccessResolution =
+    config?.roleTable !== undefined && config.roleTable !== false && !tableBound
+      ? { error: `cloudflareAccess.roleTable names ${JSON.stringify(config.roleTable)}, which is not a Workers KV binding on this Worker` }
+      : compileAccess(teamRaw, audRaw, rolesRaw, config?.defaultRole, {
+          instanceRaw,
+          claimsRaw,
+          table: tableBound ? tableName : undefined,
+        });
   accessMemo = { key, value };
   return value;
+}
+
+/** The binding the account's role table is read from, unless `roleTable` names another. */
+export const DEFAULT_ROLE_TABLE = "RUNMILL_ACCESS_ROLES_KV";
+
+const isKvBinding = (v: unknown): boolean =>
+  v !== null && typeof v === "object" && typeof (v as { get?: unknown }).get === "function" && typeof (v as { list?: unknown }).list === "function";
+
+/** An instance name: lower case letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 63. */
+export const INSTANCE_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+
+/** The default prefix of a role in an identity provider's groups: `runmill:<instance>:<role>`. */
+export const ROLE_CLAIM_PREFIX = "runmill:";
+
+function compileClaims(raw: unknown): { claims?: { claim: string; prefix: string } } | { error: string } {
+  const bad = {
+    error:
+      'Cloudflare Access roleClaims must be true or { claim?, prefix? } (RUNMILL_ACCESS_ROLE_CLAIMS: "true", or that object as JSON), ' +
+      "with claim a claim name or dot path and prefix a non-empty string",
+  };
+  let value = raw;
+  if (typeof value === "string") {
+    const t = value.trim();
+    if (t === "true") value = true;
+    else if (t === "false") value = false;
+    else {
+      try {
+        value = JSON.parse(t);
+      } catch {
+        return bad;
+      }
+    }
+  }
+  if (value === undefined || value === false) return {};
+  if (value === true) value = {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return bad;
+  const { claim = "groups", prefix = ROLE_CLAIM_PREFIX, ...rest } = value as { claim?: unknown; prefix?: unknown };
+  if (Object.keys(rest).length > 0) return bad;
+  if (typeof claim !== "string" || claim.trim() === "" || typeof prefix !== "string" || prefix.trim() === "") return bad;
+  return { claims: { claim: claim.trim(), prefix: prefix.trim().toLowerCase() } };
 }
 
 function compileAccess(
   teamRaw: string | undefined,
   audRaw: string | string[] | undefined,
   rolesRaw: string | Partial<Record<Role, string[]>> | undefined,
-  defaultRole: Role | undefined
+  defaultRole: Role | undefined,
+  shared: { instanceRaw: string | undefined; claimsRaw: unknown; table: string | undefined } = {
+    instanceRaw: undefined,
+    claimsRaw: undefined,
+    table: undefined,
+  }
 ): AccessResolution {
   if (teamRaw === undefined) return { error: "Cloudflare Access needs its team domain: set RUNMILL_ACCESS_TEAM_DOMAIN, such as \"acme\"" };
   if (audRaw === undefined) return { error: "Cloudflare Access needs the application's audience tag: set RUNMILL_ACCESS_AUD" };
@@ -483,12 +572,37 @@ function compileAccess(
     table.push([role, entries.map((e) => e.trim().toLowerCase())]);
   }
   if (defaultRole !== undefined && !isRole(defaultRole)) return { error: 'cloudflareAccess.defaultRole must be "viewer", "operator" or "admin"' };
-  if (table.every(([, entries]) => entries.length === 0) && defaultRole === undefined) {
-    return { error: "Cloudflare Access gives nobody a role: list emails in RUNMILL_ACCESS_ROLES, or set cloudflareAccess.defaultRole" };
+  const claimed = compileClaims(shared.claimsRaw);
+  if ("error" in claimed) return claimed;
+  let instance: string | undefined;
+  if (shared.instanceRaw !== undefined) {
+    if (typeof shared.instanceRaw !== "string" || !INSTANCE_NAME.test(shared.instanceRaw.trim().toLowerCase())) {
+      return {
+        error:
+          `RUNMILL_INSTANCE ${JSON.stringify(shared.instanceRaw)} is not an instance name: lower case letters, digits, ".", "_" and "-", ` +
+          "starting with a letter or digit, at most 63",
+      };
+    }
+    instance = shared.instanceRaw.trim().toLowerCase();
+  }
+  const external = claimed.claims !== undefined || shared.table !== undefined;
+  if (external && instance === undefined) {
+    return {
+      error:
+        `Cloudflare Access reads roles from ${claimed.claims !== undefined ? "identity-provider groups" : "the account's role table"}, ` +
+        "which name instances: set RUNMILL_INSTANCE (or cloudflareAccess.instance) to this instance's name, such as \"billing\"",
+    };
+  }
+  if (table.every(([, entries]) => entries.length === 0) && defaultRole === undefined && !external) {
+    return {
+      error:
+        "Cloudflare Access gives nobody a role: list emails in RUNMILL_ACCESS_ROLES, read roles from the identity provider " +
+        "(RUNMILL_ACCESS_ROLE_CLAIMS) or the account's role table (RUNMILL_ACCESS_ROLES_KV), or set cloudflareAccess.defaultRole",
+    };
   }
   table.sort((a, b) => ROLE_ORDER.indexOf(a[0]) - ROLE_ORDER.indexOf(b[0]));
   const issuer = `https://${team}.cloudflareaccess.com`;
-  const roleOf = (email: string): Role | undefined => {
+  const listRole = (email: string): Role | undefined => {
     const lower = email.trim().toLowerCase();
     const at = lower.lastIndexOf("@");
     if (at <= 0) return undefined;
@@ -496,7 +610,11 @@ function compileAccess(
     for (const [role, entries] of table) {
       if (entries.some((e) => e === lower || (e.startsWith("*@") && e.slice(2) === domain))) return role;
     }
-    return defaultRole;
+    return undefined;
+  };
+  const roleOf = (email: string): Role | undefined => {
+    if (email.trim().lastIndexOf("@") <= 0) return undefined;
+    return listRole(email) ?? defaultRole;
   };
   const jwt: CompiledJwt = {
     issuer,
@@ -511,7 +629,19 @@ function compileAccess(
     idClaim: "sub",
     nameClaims: ["email"],
   };
-  return { access: { team, issuer, jwt, roleOf } };
+  return {
+    access: {
+      team,
+      issuer,
+      jwt,
+      roleOf,
+      listRole,
+      ...(defaultRole === undefined ? {} : { defaultRole }),
+      ...(instance === undefined ? {} : { instance }),
+      ...(claimed.claims === undefined ? {} : { claims: claimed.claims }),
+      ...(shared.table === undefined ? {} : { table: shared.table }),
+    },
+  };
 }
 
 // Verifying
@@ -520,8 +650,8 @@ function compileAccess(
 export type JwtVerdict =
   /** Valid, and mapped to a role. `exp` is in milliseconds. */
   | { ok: true; id: string; name?: string; role: Role; exp: number; claims: JWTPayload }
-  /** Valid, but the identity has no Runmill role: a 403 that names it. */
-  | { noRole: true; name: string }
+  /** Valid, but the identity has no Runmill role: a 403 that names it. `claims` and `exp` (milliseconds) are the verified token's. */
+  | { noRole: true; name: string; id: string; exp: number; claims: JWTPayload }
   /** Not accepted: bad signature, wrong issuer or audience, expired, or not a JWT. */
   | { refused: true; reason: string }
   /** The issuer's keys could not be fetched and none are held: a 503, never a fall-through. */
@@ -645,7 +775,7 @@ export async function verifyJwt(token: string, config: CompiledJwt): Promise<Jwt
     console.error("[runmill] auth.jwt role() threw; the request is refused", err);
     return { failed: true };
   }
-  if (role === null || !isRole(role)) return { noRole: true, name: name ?? id };
+  if (role === null || !isRole(role)) return { noRole: true, name: name ?? id, id, exp: (claims.exp as number) * 1000, claims };
   return { ok: true, id, ...(name === undefined ? {} : { name }), role, exp: (claims.exp as number) * 1000, claims };
 }
 
