@@ -838,6 +838,66 @@ on every request to a gate-mode mount, beside its CLI session or key.
 **The second login.** With Access configured, nobody pastes a key: the Access
 identity is the principal. That closes the problem the issue describes.
 
+#### Roles shared across instances (#93)
+
+Several instances on one account can share **one** Access application, whose
+policy says only who is on the team, and each instance decides roles from
+attributes of the identity. Authentication happens once, at Access, and
+authorization happens per instance, at Runmill.
+
+- **The instance's name.** `RUNMILL_INSTANCE` (`cloudflareAccess.instance`)
+  is lower case letters, digits, `.`, `_` and `-`, at most 63, and never `*`.
+  A Worker can't read its own script name at runtime, so there is no default.
+  Reading groups or the table without one is a configuration error.
+- **Groups** (`roleClaims`). Values of `claim` (default `groups`, a dot path)
+  in what `https://<team>.cloudflareaccess.com/cdn-cgi/access/get-identity`
+  returns for the identity's application token (sent as the
+  `CF_Authorization` cookie, with redirects off and a 5-second timeout). A
+  value `<prefix><instance>:<role>` or `<prefix>*:<role>` gives that role,
+  compared in lower case, and a group object counts by its `name` and
+  `email`. A 3xx, 400, 401 or 403 means Access no longer accepts the token,
+  so the identity has no role at all; any other failure is a 503. The
+  answer's email must be the session's email.
+- **The table** (`roleTable`, default binding `RUNMILL_ACCESS_ROLES_KV`). KV
+  keys `role:<email or *@domain>` hold `{ roles: { <instance or *>: role },
+  updatedAt, updatedBy }`. A lookup reads the email's own entry and its
+  domain's. A change is also logged under `log:<inverted ms>:<random>`, for
+  400 days. A read that throws is a 503. Writes are last-writer-wins per
+  entry (KV has no compare-and-set), and both writes are logged.
+- **Rechecks.** The email lists are read on every request. The shared
+  sources are read at sign-in, at each hub lookup (once a minute per
+  isolate), when a sign-in link is exchanged, and afresh on every Team
+  request. `ResolvedSession.accessExternal` carries the last answer for the
+  rest of the minute. A source that can't be read makes the session lookup
+  throw `SessionStoreUnavailable` (a 503) instead of ending the session.
+- **The token a session keeps.** Asking `get-identity` again needs the
+  application token. The principal stores it as `accessToken`: AES-256-GCM
+  under HKDF-SHA-256(signing secret, salt `runmill`, info
+  `access-identity-token/v1`), with the principal id as additional data. The
+  hub's storage alone therefore can't replay it against the shared
+  application. Every instance accepts that application's audience, so a
+  replayed token would sign in elsewhere. No view returns it. Groups without
+  a signing secret are a configuration error.
+- **Super-admins.** `*:admin` from groups or the table (never from an email
+  list, which is per instance) reads and edits the table through
+  `/api/access/team`. Those routes need admin first, and they check
+  super-admin afresh, so being removed from the group or the table stops
+  the next edit at once. A super-admin can't remove their own `*:admin`.
+- **The audience.** Every instance accepts the same `aud`, so an assertion
+  for one instance verifies on all of them. Roles are decided per instance,
+  so an identity with no role on an instance gets `403` there.
+- **Bootstrap.** The first admin who signs in on an instance through the
+  shared application closes that instance's Cloudflare-login bootstrap, as
+  with an application of its own.
+- **Deploys can't remove the table.** `runmill/alchemy` only looks up the
+  shared application (`Access.Application.lookup`) and the namespace
+  (`KV.Namespace.lookup`). It never creates them, so no instance's destroy
+  deletes them. `runmill access setup --shared` creates both once.
+  `runmill access join` adds a destination with a PUT of the fields it read,
+  less `policies`. It then reads the application back and refuses to go on
+  if the policies changed, because Cloudflare's reference doesn't say that a
+  PUT without `policies` keeps them.
+
 ### 4.4 Service bindings and same-Worker RPC
 
 `runmill/worker` exports a named entrypoint:

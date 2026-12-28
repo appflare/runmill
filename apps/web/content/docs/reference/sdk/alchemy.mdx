@@ -34,7 +34,7 @@ Worker's `env`.
 | `signingKey` | `RUNMILL_SIGNING_KEY`, for public tokens and callback signatures. `true` generates one and keeps it in state. Without it they are signed with the API key |
 | `bucket` | an R2 bucket bound as `RUNMILL_BUCKET`. Pass `payloads: { spillTo: "RUNMILL_BUCKET" }` to `createRunmill` or `engine` to use it |
 | `login` | whether a deploy that generates the key binds a `RUNMILL_LOGIN_KV` namespace for Cloudflare sign-in. Default `true` |
-| `access` | [`AccessOptions`](#accessoptions): on a deploy, a Cloudflare Access application for the login path, and `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and `RUNMILL_ACCESS_ROLES`. Nothing under `alchemy dev` |
+| `access` | [`AccessOptions`](#accessoptions): on a deploy, a Cloudflare Access application for the login path, and `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and `RUNMILL_ACCESS_ROLES`. Or [`SharedAccessOptions`](#sharedaccessoptions): join the one application every instance on the account shares. Nothing under `alchemy dev` |
 
 When no key is bound, the entries also set `RUNMILL_OPEN=loopback`, so the
 keyless API answers only requests to `localhost`. See
@@ -58,6 +58,42 @@ token must be allowed to edit Access applications, and the account needs a
 Zero Trust organization. A team, hostname or role entry it can't use fails
 the plan before anything is created. See
 [Sign in with Cloudflare Access](/docs/guides/cloudflare-access).
+
+### SharedAccessOptions
+
+`access` with `application` joins the one Access application every instance
+on the account shares, which `npx runmill access setup --shared` creates. A
+deploy never creates, changes or deletes the application, its policy or the
+role table: it only looks them up.
+
+```ts
+env: { ...(yield* RunmillAlchemy.env({
+  access: {
+    teamDomain: "acme",
+    application: "4f8e3c1a-5b2d-4e6f-9a7b-1c2d3e4f5a6b", // or its audience tag
+    instance: "samarkand",
+    roleTable: { title: "runmill-access-roles" },      // or the namespace id
+    roleClaims: true,
+  },
+})) }
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `teamDomain` | required | The Zero Trust team |
+| `application` | required | The shared application's audience tag (64 hexadecimal digits), bound as it is, or its id (a UUID), looked up with `Cloudflare.Access.Application.lookup` for its `aud` |
+| `instance` | required | This instance's name, bound as `RUNMILL_INSTANCE` |
+| `roleTable` | none | The role table's KV namespace id, or `{ title }`, looked up with `Cloudflare.KV.Namespace.lookup` and bound as `RUNMILL_ACCESS_ROLES_KV` |
+| `roleClaims` | none | `true`, or `{ claim?, prefix? }`: read roles from the identity provider's groups, bound as `RUNMILL_ACCESS_ROLE_CLAIMS` |
+| `admins`, `operators`, `viewers` | none | Emails, or `"*@domain"`, with a role on this instance only, bound as `RUNMILL_ACCESS_ROLES` |
+| `basePath` | the engine's, else `/admin/runmill` | For the hint below |
+
+One of `roleTable`, `roleClaims` or a list must give someone a role.
+`hostnames` and `sessionDuration` belong to the shared application, and are
+refused here. At plan and deploy time it prints the command that adds this
+Worker's login path to the application's destinations, once per instance:
+`npx runmill access join --application <id> --url <mount> --instance <name>`.
+See [One application for every instance](/docs/guides/cloudflare-access#one-application-for-every-instance).
 
 ## variables
 

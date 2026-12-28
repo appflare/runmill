@@ -689,6 +689,37 @@ It needs a Zero Trust organization on the account, and a credential that may
 edit Access applications ("Access: Apps and Policies Edit"); a Wrangler login
 doesn't include that, so use an API token.
 
+### One application for every instance
+
+```bash
+npx runmill access setup --shared --url https://samarkand.example.com/admin/runmill \
+  --allow '*@example.com' --super-admins lead@example.com [--instance samarkand]
+```
+
+Creates one Access application for every instance on the account
+("Runmill sign-in (shared)"), whose policy lets in only who `--allow` names
+(emails or `*@domain`), with the mount's login path as its first
+destination; an application that already covers that path is reused and left
+as it is. Finds or creates the account's role table, a KV namespace titled
+`runmill-access-roles`, and gives each `--super-admins` email `*:admin` in it,
+keeping any other roles the entry has. Prints the application's id and
+audience tag, the namespace id, and the variables each instance sets. It
+also needs "Workers KV Storage Edit". `--admins`, `--operators` and
+`--viewers` are refused here: roles come from the table, the identity
+provider's groups, or each instance's own lists.
+
+```bash
+npx runmill access join --application <id> --url https://billing.example.com/admin/runmill \
+  [--instance billing]
+```
+
+Adds `<host><mount>/auth/access` to the shared application's destinations,
+and nothing else: it writes back every field it read except the policies,
+then reads the application again and stops with an error if its policies
+changed. Does nothing when the path is a destination already. Prints the
+instance's variables. See
+[One application for every instance](/docs/guides/cloudflare-access#one-application-for-every-instance).
+
 ## runmill logout
 
 ```bash

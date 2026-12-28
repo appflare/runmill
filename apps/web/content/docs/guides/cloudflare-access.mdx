@@ -1,6 +1,6 @@
 ---
 title: Sign in with Cloudflare Access
-description: Sign people in to the dashboard and the CLI with your Zero Trust identity provider, with roles mapped from their emails.
+description: Sign people in to the dashboard and the CLI with your Zero Trust identity provider, with roles from their emails, their groups, or an account-wide role table.
 ---
 
 With Cloudflare Access, nobody pastes a key: people sign in with the identity
@@ -148,8 +148,150 @@ stays open until the owner has another way in. The first admin who signs in
 through Access closes it for good, in the same write that creates their
 session, and ends every Cloudflare session.
 
+## One application for every instance
+
+A team that runs several Runmill instances on one account (one per app, say)
+can put them all behind **one** Access application, and decide each person's
+role per instance without listing anyone in any instance's config:
+
+| Person | samarkand | billing | everything else |
+| --- | --- | --- | --- |
+| Lead | admin | admin | admin |
+| Dev 2 | admin | none | none |
+| Dev 3 | viewer | none | none |
+
+Access answers "is this person on our team", once, for every instance. Each
+instance answers "what may they do here" from roles that name it. Someone
+joining, moving or leaving is one change in one place, with no deploy.
+
+**1. Create the shared application once**, with a policy that says who is on
+the team, and the account's role table:
+
+```sh
+npx runmill access setup --shared \
+  --url https://samarkand.example.com/admin/runmill \
+  --allow '*@example.com' --super-admins lead@example.com
+```
+
+It creates a self-hosted application ("Runmill sign-in (shared)") whose
+first destination is that mount's login path, a KV namespace
+`runmill-access-roles` (found by title when it exists), and gives each
+`--super-admins` email `*:admin` in it. It prints the application's id and
+audience tag, the namespace id, and each instance's variables.
+
+**2. Add each further instance** to the application's destinations:
+
+```sh
+npx runmill access join --application <id> \
+  --url https://billing.example.com/admin/runmill --instance billing
+```
+
+It adds `<host><mount>/auth/access` and changes nothing else; it reads the
+application back afterwards and stops if its policies changed. The policy
+stays yours to manage in the Zero Trust dashboard.
+
+**3. Configure each instance.** Only `RUNMILL_INSTANCE` differs:
+
+| Variable | Value |
+| --- | --- |
+| `RUNMILL_ACCESS_TEAM_DOMAIN` | the team |
+| `RUNMILL_ACCESS_AUD` | the shared application's audience tag |
+| `RUNMILL_INSTANCE` | this instance's name, such as `samarkand`: lower case letters, digits, `.`, `_` and `-`, at most 63 |
+| `RUNMILL_ACCESS_ROLES_KV` | a KV binding of the role table namespace |
+| `RUNMILL_ACCESS_ROLE_CLAIMS` | `true` to read roles from the identity provider's groups, or `{ "claim": "groups", "prefix": "runmill:" }` |
+
+With Alchemy, `access: { teamDomain, application, instance, roleTable, roleClaims }`
+binds them and creates nothing in Access: an application id is looked up for
+its audience tag, and the role table is looked up by id or title, so no
+instance's deploy or destroy can remove what the others read. See
+[`SharedAccessOptions`](/docs/reference/sdk/alchemy#sharedaccessoptions).
+In code, `auth.cloudflareAccess` takes `instance`, `roleClaims` and
+`roleTable` (a binding name) over the variables.
+
+### Where roles come from
+
+An instance reads roles from any of these, and the highest one wins:
+
+- **The identity provider's groups or attributes.** A group named
+  `runmill:samarkand:admin` makes its members admins of `samarkand`;
+  `runmill:*:viewer` makes them viewers everywhere. Runmill reads them from
+  Access's `get-identity` endpoint, with the person's application token, at
+  sign-in and at every recheck, never from the token's `custom` claim, which
+  Access trims past about 1 KB. Values are compared in lower case; a group
+  object's `name` and `email` both count. `claim` is a claim name or a dot
+  path into what `get-identity` returns (default `groups`), and `prefix`
+  defaults to `runmill:`. Cloudflare's one-time PIN login carries no groups,
+  and Cloudflare's own Access groups are never passed to the application:
+  use the role table for those.
+- **The account's role table.** One entry per email or `*@domain`, mapping
+  instance names (or `*`) to roles, in the shared KV namespace. A
+  super-admin edits it under **Settings → Team** on any instance's
+  dashboard.
+- **The instance's own email lists** (`RUNMILL_ACCESS_ROLES`), as before,
+  which give roles on that instance only.
+
+Someone who passes Access but has no role on an instance gets `403` there,
+naming their email. Setting `RUNMILL_ACCESS_ROLE_CLAIMS` or binding the
+table without `RUNMILL_INSTANCE` is a configuration error, answered `500` on
+the Access paths only.
+
+### Changes, removals and outages
+
+Each session rechecks its role once a minute per isolate, against every
+source:
+
+- a change in the table, or in what `get-identity` returns, applies within a
+  minute (KV may take up to a minute more to reach every location);
+- losing every role ends the session at its next recheck, not when the Access
+  session expires;
+- when Access no longer accepts the person's token (their Access session was
+  revoked), the session ends, whatever the other sources say;
+- when `get-identity` or the table can't be read, the request is answered
+  `503`, and nobody is given a role on a guess; the session isn't ended for
+  it, and works again once the source answers.
+
+Removing someone from the Access policy stops any new sign-in at once.
+Access computes the identity `get-identity` returns when the person signs in
+to Access, so a group change in the identity provider reaches Runmill when
+Access next refreshes that identity (their next Access login, or SCIM
+provisioning where you use it); revoke their Access session to make it
+immediate.
+
+To ask `get-identity` again, a session keeps the person's application token,
+sealed with AES-GCM under a key derived from the signing secret
+(`RUNMILL_SIGNING_KEY`, else `RUNMILL_API_KEY`) and bound to the session's
+principal, so the sign-in hub's storage alone can't replay it. Rotating that
+secret drops the groups of every existing session: people whose role came
+only from groups sign in again.
+
+### Settings → Team
+
+A **super-admin** is an Access identity that its groups or the table make
+`*:admin`. Only a super-admin sees **Settings → Team**, and the API behind it
+(`GET /api/access/team`, `PUT` and `DELETE /api/access/team/:entry`, each
+also needing admin on the instance). Being a super-admin is checked afresh
+on every one of these requests. An instance admin from an email list, a key
+or the env key administers that instance only, and can't edit the table.
+
+A change goes into the audit log of the instance it was made from
+(`access.role-set`, `access.role-remove`), and into a log kept with the
+table, shown on the page. KV keeps the last write to an entry: two
+super-admins editing the same entry at once keep whichever wrote last. A
+super-admin can't remove their own `*:admin`; another super-admin can.
+
+### One audience for every instance
+
+Every instance accepts the same audience tag, so an assertion minted for one
+instance verifies on all of them. That is by design: the assertion only says
+who the person is, and each instance decides their role itself. An identity
+with no role on an instance gets `403` there.
+
+The first admin who signs in on an instance through the shared application
+closes that instance's [Cloudflare sign-in](#the-first-admin), as with an
+application of its own.
+
 ## Not yet
 
-Access as a gate over the whole mount, Access service tokens, and roles from
-Access groups are not supported yet. An Access identity with no email (a
-service token) gets `403`.
+Access as a gate over the whole mount and Access service tokens are not
+supported yet. An Access identity with no email (a service token) gets
+`403`.

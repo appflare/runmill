@@ -252,6 +252,15 @@ production lock. A half-done configuration fails those two routes with `500`
 and a message, and nothing else. See
 [Sign in with Cloudflare Access](/docs/guides/cloudflare-access).
 
+With one application shared by every instance (`RUNMILL_INSTANCE`, and
+`RUNMILL_ACCESS_ROLE_CLAIMS` or `RUNMILL_ACCESS_ROLES_KV`), the role also
+comes from the identity provider's groups, read from Access's
+`get-identity`, and from the account's role table, at sign-in and at every
+recheck. When either can't be read, a sign-in or a request with an Access
+session answers `503`; when Access no longer accepts the person's token,
+the sign-in answers `401` and the session ends. See
+[One application for every instance](/docs/guides/cloudflare-access#one-application-for-every-instance).
+
 ### Scoped public tokens
 
 Scoped public tokens are short-lived HS256 JWTs. Mint them with
@@ -588,6 +597,53 @@ created from it outlives the revocation. A live tail opened with a named
 key must authenticate again within 15 minutes, as one opened with a session
 does: it closes with `4001`, and opening it again with a revoked key is a
 `401`.
+
+### GET /api/access/team
+
+Admin here, and a super-admin: a Cloudflare Access session whose groups or
+the table make it `*:admin`, checked afresh on each request. Anyone else gets
+`403` `{ "why": "not-super-admin" }`; an instance without a role table,
+`404`; a table or `get-identity` that can't be read, `503`. Answers the
+account's role table and its recent changes:
+
+```json
+{
+  "instance": "billing",
+  "you": "lead@example.com",
+  "entries": [
+    { "entry": "dev2@example.com", "roles": { "samarkand": "admin" }, "updatedAt": 1767139200000, "updatedBy": "lead@example.com" },
+    { "entry": "lead@example.com", "roles": { "*": "admin" } }
+  ],
+  "truncated": false,
+  "log": [
+    { "at": 1767139200000, "by": "lead@example.com", "from": "billing", "entry": "dev2@example.com", "roles": { "samarkand": "admin" } }
+  ]
+}
+```
+
+At most 1,000 entries are listed (`truncated` says when there are more), and
+the 50 latest changes, which the table keeps for 400 days.
+
+### PUT /api/access/team/:entry
+
+As `GET /api/access/team`. Sets the roles of `:entry`, an email or
+`*@domain` (URL-encoded, stored in lower case), replacing what it had:
+
+```json
+{ "roles": { "samarkand": "admin", "*": "viewer" } }
+```
+
+Each key is an instance name (lower case letters, digits, `.`, `_`, `-`, at
+most 63) or `*` for every instance, and each value `viewer`, `operator` or
+`admin`; at most 100. Anything else is `400`. A super-admin can't take away
+their own `*:admin`: `409`. Recorded as `access.role-set` in this instance's
+audit log, and in the table's own log. It reaches every instance within
+about a minute.
+
+### DELETE /api/access/team/:entry
+
+As `PUT`. Removes the entry: `{ "entry": "...", "removed": true }`. Recorded
+as `access.role-remove`.
 
 ### GET /api/sessions
 

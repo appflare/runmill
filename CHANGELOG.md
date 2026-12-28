@@ -3,6 +3,56 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Cloudflare Access
+
+- **One Access application for every instance, with roles per instance**
+  (#93). Instances on one account can share a single Access application:
+  each names itself with `RUNMILL_INSTANCE` (or `cloudflareAccess.instance`)
+  and decides each person's role from attributes of their identity, without
+  listing anyone in its own config. The highest role from any source wins:
+  - **identity-provider groups**, `runmill:<instance>:<role>` and
+    `runmill:*:<role>`, read from Access's `get-identity` at sign-in and at
+    every one-minute recheck, with `RUNMILL_ACCESS_ROLE_CLAIMS` (`true`, or
+    `{ "claim", "prefix" }`), or `cloudflareAccess.roleClaims`;
+  - **an account-wide role table** in a shared KV namespace bound as
+    `RUNMILL_ACCESS_ROLES_KV` (or `cloudflareAccess.roleTable`), one entry
+    per email or `*@domain` mapping instance names or `*` to roles;
+  - each instance's existing email lists.
+
+  Both new sources fail closed. When one can't be read, the request answers
+  `503`. When Access no longer accepts the person's token, the sign-in
+  answers `401` and the session ends. Losing every role ends the session at
+  its next recheck. A session keeps the person's Access token so that it can
+  ask `get-identity` again. The token is sealed with AES-GCM under a key
+  derived from the signing secret, and bound to the session's principal.
+  Rotating the secret drops the groups of existing sessions. Reading groups
+  without a signing secret, or reading groups or the table without an
+  instance name, fails Access alone with `500`.
+- **Settings → Team**, `GET /api/access/team`, and `PUT` and `DELETE
+  /api/access/team/:entry` (#93). A super-admin edits the table from any
+  instance's dashboard; a super-admin is an Access identity that its groups
+  or the table make `*:admin`, checked afresh on each request. An instance
+  admin, a key or the env key can't edit it. A change is recorded in the
+  audit log of the instance it was made from (`access.role-set`,
+  `access.role-remove`) and in a log kept with the table, and reaches every
+  instance within about a minute. A super-admin can't take away their own
+  `*:admin`.
+- **`npx runmill access setup --shared`** creates the shared application,
+  with a policy that says only who is on the team (`--allow`), and the role
+  table namespace `runmill-access-roles`, and gives `--super-admins`
+  `*:admin` in it. **`npx runmill access join`** adds another instance's
+  login path to the application's destinations and changes nothing else. It
+  never sends the application's policies, and it stops with an error if
+  they changed.
+- **`runmill/alchemy`'s `access: { application, instance, roleTable,
+  roleClaims }`** joins the shared application. It looks up the application
+  and the role table and never creates or changes either, so one instance's
+  deploy or destroy can't remove what the others read. At plan time it
+  prints the `access join` command. **`runmill/cf`'s `access`** takes
+  `instance`, `roleClaims` and `roleTable` too.
+
 ## 0.1.0-alpha.5
 
 A sixth preview under the `next` tag.
