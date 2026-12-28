@@ -50,6 +50,32 @@ describe("runmill/cf", () => {
     expect(() => runmill({ access: { teamDomain: "acme", aud: "", roles: {} } })).toThrow("aud");
   });
 
+  it("declares an instance of a shared application: its name, groups and the account's role table", () => {
+    const aud = "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2";
+    const ns = "0f2ac74b498b48028cb68387c421e279";
+    const jobs = runmill({ access: { teamDomain: "acme", aud, instance: "samarkand", roleClaims: true, roleTable: ns } });
+    expect(jobs.env).toMatchObject({
+      RUNMILL_ACCESS_AUD: bindings.text(aud),
+      RUNMILL_INSTANCE: bindings.text("samarkand"),
+      RUNMILL_ACCESS_ROLE_CLAIMS: bindings.text("true"),
+      RUNMILL_ACCESS_ROLES_KV: bindings.kv({ id: ns }),
+    });
+    expect(jobs.env).not.toHaveProperty("RUNMILL_ACCESS_ROLES");
+    const custom = runmill({ access: { teamDomain: "acme", aud, instance: "billing", roleClaims: { claim: "custom.roles" }, roles: { admin: ["a@example.com"] } } });
+    expect(custom.env).toMatchObject({
+      RUNMILL_ACCESS_ROLE_CLAIMS: bindings.text('{"claim":"custom.roles"}'),
+      RUNMILL_ACCESS_ROLES: bindings.text('{"admin":["a@example.com"]}'),
+    });
+    expect(() => runmill({ access: { teamDomain: "acme", aud, instance: "Bad Name" } })).toThrow("instance");
+    expect(() => runmill({ access: { teamDomain: "acme", aud, instance: "x", roleTable: "runmill-access-roles" } })).toThrow("roleTable");
+  });
+
+  it("names instances by the rule the Worker reads them with", async () => {
+    const { INSTANCE_NAME: worker } = await import("../src/jwt");
+    const { INSTANCE_NAME: cf } = await import("../src/cf");
+    expect(cf.source).toBe(worker.source);
+  });
+
   it("loads in plain Node.js", () => {
     const source = join(import.meta.dir, "../src/cf.ts");
     const out = execFileSync(

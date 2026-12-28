@@ -31,6 +31,13 @@ let apps: Array<Record<string, unknown>> = [];
 let config = "";
 let mount = "";
 let methods: Record<string, unknown> = {};
+/** KV namespaces the stand-in account has, and their values. */
+let namespaces: Array<{ id: string; title: string }> = [];
+let kvValues = new Map<string, string>();
+/** The application `access join` reads, by id; `policiesAfterPut` stands in for an API that drops them. */
+let sharedApp: Record<string, unknown> | undefined;
+let policiesAfterPut: unknown[] | undefined;
+const APP_ID = "0f8e3c1a-5b2d-4e6f-9a7b-1c2d3e4f5a6b";
 
 beforeAll(() => {
   server = Bun.serve({
@@ -48,6 +55,30 @@ beforeAll(() => {
       if (url.pathname === "/client/v4/accounts/acc1/access/apps" && req.method === "GET") return ok(apps);
       if (url.pathname === "/client/v4/accounts/acc1/access/apps" && req.method === "POST") {
         return ok({ id: "app1", aud: AUD, ...JSON.parse(body!) });
+      }
+      if (url.pathname === `/client/v4/accounts/acc1/access/apps/${APP_ID}`) {
+        if (sharedApp === undefined) return Response.json({ success: false, errors: [{ message: "not found" }] }, { status: 404 });
+        if (req.method === "PUT") {
+          const sent = JSON.parse(body!);
+          sharedApp = { ...sent, id: APP_ID, aud: AUD, policies: policiesAfterPut ?? sharedApp.policies };
+        }
+        return ok(sharedApp);
+      }
+      if (url.pathname === "/client/v4/accounts/acc1/storage/kv/namespaces" && req.method === "GET") return ok(namespaces);
+      if (url.pathname === "/client/v4/accounts/acc1/storage/kv/namespaces" && req.method === "POST") {
+        const created = { id: "ns-new", title: JSON.parse(body!).title };
+        namespaces.push(created);
+        return ok(created);
+      }
+      const value = /^\/client\/v4\/accounts\/acc1\/storage\/kv\/namespaces\/([^/]+)\/values\/(.+)$/.exec(url.pathname);
+      if (value !== null) {
+        const key = `${value[1]}/${decodeURIComponent(value[2]!)}`;
+        if (req.method === "PUT") {
+          kvValues.set(key, body!);
+          return ok(null);
+        }
+        const v = kvValues.get(key);
+        return v === undefined ? Response.json({ success: false, errors: [{ message: "key not found" }] }, { status: 404 }) : new Response(v);
       }
       // The mount.
       if (url.pathname === "/admin/runmill/api/auth/methods") return Response.json(methods);
@@ -74,6 +105,10 @@ beforeEach(() => {
   apps = [];
   methods = { methods: ["key", "access"], cloudflareLogin: "none", access: { login: `${mount}/auth/access` } };
   config = mkdtempSync(join(tmpdir(), "runmill-access-"));
+  namespaces = [];
+  kvValues = new Map();
+  sharedApp = undefined;
+  policiesAfterPut = undefined;
 });
 
 /** A stand-in cloudflared: prints a token for `access token`, and logs each call. */
@@ -183,6 +218,146 @@ describe("runmill access setup", () => {
     expect(noRole.stderr).toContain("--admins");
     const http = await cli(["access", "setup", "--url", "http://jobs.example.com/admin/runmill", "--admins", "a@example.com"]);
     expect(http.stderr).toContain("https");
+  });
+});
+
+describe("runmill access setup --shared", () => {
+  const MOUNT = "https://samarkand.example.com/admin/runmill";
+
+  it("creates one application that lets the team in, the role table, and its super-admins", async () => {
+    const out = await cli([
+      "access", "setup", "--shared", "--url", MOUNT, "--allow", "*@Example.com,guest@else.example",
+      "--super-admins", "Lead@example.com", "--instance", "samarkand",
+    ]);
+    expect(out.stderr).toBe("");
+    expect(out.code).toBe(0);
+    const post = seen.find((r) => r.method === "POST" && r.path === "/client/v4/accounts/acc1/access/apps")!;
+    expect(JSON.parse(post.body!)).toEqual({
+      name: "Runmill sign-in (shared)",
+      type: "self_hosted",
+      domain: "samarkand.example.com/admin/runmill/auth/access",
+      destinations: [{ type: "public", uri: "samarkand.example.com/admin/runmill/auth/access" }],
+      session_duration: "24h",
+      app_launcher_visible: false,
+      policies: [
+        { name: "Runmill team", decision: "allow", include: [{ email_domain: { domain: "example.com" } }, { email: { email: "guest@else.example" } }] },
+      ],
+    });
+    const ns = seen.find((r) => r.method === "POST" && r.path === "/client/v4/accounts/acc1/storage/kv/namespaces")!;
+    expect(JSON.parse(ns.body!)).toEqual({ title: "runmill-access-roles" });
+    const put = seen.find((r) => r.method === "PUT")!;
+    expect(put.path).toBe("/client/v4/accounts/acc1/storage/kv/namespaces/ns-new/values/role%3Alead%40example.com");
+    expect(JSON.parse(kvValues.get("ns-new/role:lead@example.com")!)).toMatchObject({ roles: { "*": "admin" }, updatedBy: "runmill access setup" });
+    expect(out.stdout).toContain("RUNMILL_ACCESS_TEAM_DOMAIN=acme");
+    expect(out.stdout).toContain(`RUNMILL_ACCESS_AUD=${AUD}`);
+    expect(out.stdout).toContain("RUNMILL_INSTANCE=samarkand");
+    expect(out.stdout).toContain('"kv_namespaces": [{ "binding": "RUNMILL_ACCESS_ROLES_KV", "id": "ns-new" }]');
+    expect(out.stdout).toContain('application: "app1", instance: "samarkand", roleTable: "ns-new"');
+    expect(out.stdout).toContain("npx runmill access join --application app1");
+  });
+
+  it("finds the role table by title, keeps a super-admin's other roles, and reuses an application that covers the mount", async () => {
+    namespaces = [{ id: "ns-old", title: "something-else" }, { id: "ns-1", title: "runmill-access-roles" }];
+    kvValues.set("ns-1/role:lead@example.com", JSON.stringify({ roles: { billing: "viewer" } }));
+    apps = [{ id: APP_ID, aud: AUD, domain: "samarkand.example.com/admin/runmill/auth/access" }];
+    const out = await cli(["access", "setup", "--shared", "--url", MOUNT, "--allow", "*@example.com", "--super-admins", "lead@example.com"]);
+    expect(out.stderr).toBe("");
+    expect(out.code).toBe(0);
+    expect(seen.some((r) => r.method === "POST")).toBe(false);
+    expect(JSON.parse(kvValues.get("ns-1/role:lead@example.com")!).roles).toEqual({ billing: "viewer", "*": "admin" });
+    expect(out.stdout).toContain("already covers");
+    expect(out.stdout).toContain("RUNMILL_INSTANCE=<this instance's name>");
+  });
+
+  it("refuses role lists, a missing or bad --allow, a domain super-admin, a bad instance name and plain http", async () => {
+    for (const [argv, message] of [
+      [["--allow", "*@example.com", "--admins", "a@example.com"], "--super-admins"],
+      [[], "--allow"],
+      [["--allow", "not-an-email"], "--allow"],
+      [["--allow", "*@example.com", "--super-admins", "*@example.com"], "not *@domain"],
+      [["--allow", "*@example.com", "--instance", "Bad Name!"], "--instance"],
+      [["--allow", "*@example.com", "--instance", "*"], "--instance"],
+    ] as const) {
+      const out = await cli(["access", "setup", "--shared", "--url", MOUNT, ...argv]);
+      expect(out.code, argv.join(" ")).toBe(1);
+      expect(out.stderr, argv.join(" ")).toContain(message);
+    }
+    const http = await cli(["access", "setup", "--shared", "--url", "http://samarkand.example.com/admin/runmill", "--allow", "*@example.com"]);
+    expect(http.stderr).toContain("https");
+    expect(seen.some((r) => r.method !== "GET")).toBe(false);
+  });
+});
+
+describe("runmill access join", () => {
+  const MOUNT = "https://billing.example.com/admin/runmill";
+  const live = () => ({
+    id: APP_ID,
+    aud: AUD,
+    type: "self_hosted",
+    name: "Runmill sign-in (shared)",
+    domain: "samarkand.example.com/admin/runmill/auth/access",
+    destinations: [{ type: "public", uri: "samarkand.example.com/admin/runmill/auth/access" }],
+    self_hosted_domains: ["samarkand.example.com/admin/runmill/auth/access"],
+    session_duration: "24h",
+    app_launcher_visible: false,
+    allowed_idps: ["idp-1"],
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    scim_config: { enabled: false },
+    policies: [{ id: "pol-1", name: "Runmill team", decision: "allow", precedence: 1 }],
+  });
+
+  it("adds the mount's login path to the destinations, sends back every other field, and never the policies", async () => {
+    sharedApp = live();
+    const out = await cli(["access", "join", "--application", APP_ID, "--url", MOUNT, "--instance", "billing"]);
+    expect(out.stderr).toBe("");
+    expect(out.code).toBe(0);
+    const put = seen.find((r) => r.method === "PUT")!;
+    expect(put.path).toBe(`/client/v4/accounts/acc1/access/apps/${APP_ID}`);
+    const sent = JSON.parse(put.body!);
+    expect(sent).toEqual({
+      type: "self_hosted",
+      name: "Runmill sign-in (shared)",
+      domain: "samarkand.example.com/admin/runmill/auth/access",
+      destinations: [
+        { type: "public", uri: "samarkand.example.com/admin/runmill/auth/access" },
+        { type: "public", uri: "billing.example.com/admin/runmill/auth/access" },
+      ],
+      session_duration: "24h",
+      app_launcher_visible: false,
+      allowed_idps: ["idp-1"],
+    });
+    expect("policies" in sent).toBe(false);
+    expect(out.stdout).toContain("its policies are unchanged");
+    expect(out.stdout).toContain("RUNMILL_INSTANCE=billing");
+    expect(out.stdout).toContain(`RUNMILL_ACCESS_AUD=${AUD}`);
+  });
+
+  it("changes nothing when the login path is a destination already", async () => {
+    sharedApp = { ...live(), destinations: [...live().destinations, { type: "public", uri: "billing.example.com/admin/runmill/auth/access" }] };
+    const out = await cli(["access", "join", "--application", APP_ID, "--url", MOUNT]);
+    expect(out.code).toBe(0);
+    expect(seen.some((r) => r.method === "PUT")).toBe(false);
+    expect(out.stdout).toContain("nothing changed");
+  });
+
+  it("stops loudly when the update changed the application's policies", async () => {
+    sharedApp = live();
+    policiesAfterPut = [];
+    const out = await cli(["access", "join", "--application", APP_ID, "--url", MOUNT]);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("policies changed");
+  });
+
+  it("refuses a missing or malformed --application, an unknown application, a bad instance name and plain http", async () => {
+    expect((await cli(["access", "join", "--url", MOUNT])).stderr).toContain("--application");
+    expect((await cli(["access", "join", "--url", MOUNT, "--application", "app1"])).stderr).toContain("UUID");
+    expect((await cli(["access", "join", "--url", MOUNT, "--application", APP_ID, "--instance", "-x"])).stderr).toContain("--instance");
+    expect((await cli(["access", "join", "--url", "http://billing.example.com/admin/runmill", "--application", APP_ID])).stderr).toContain("https");
+    const unknown = await cli(["access", "join", "--url", MOUNT, "--application", APP_ID]);
+    expect(unknown.code).toBe(1);
+    expect(unknown.stderr).toContain(`no Access application ${APP_ID}`);
+    expect(seen.some((r) => r.method === "PUT")).toBe(false);
   });
 });
 

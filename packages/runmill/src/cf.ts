@@ -44,7 +44,11 @@
  *   `RUNMILL_ACCESS_ROLES`, as text, with `access`: Cloudflare Access on the
  *   mount's login path. `cf` can't create Access applications, so
  *   `npx runmill access setup --url <mount> --admins you@example.com` creates
- *   one and prints this block.
+ *   one and prints this block. With one application shared by every
+ *   instance on the account (`runmill access setup --shared`), `instance`
+ *   sets `RUNMILL_INSTANCE`, `roleClaims` sets `RUNMILL_ACCESS_ROLE_CLAIMS`,
+ *   and `roleTable` binds the account's role table as
+ *   `RUNMILL_ACCESS_ROLES_KV`, by namespace id.
  *
  * For an R2 bucket that holds large payloads, add one line beside these,
  * `RUNMILL_BUCKET: bindings.r2({ name: "my-bucket" })`, and pass
@@ -58,6 +62,12 @@
  * `compatibilityFlags` is an array the project owns: add `"nodejs_compat"`
  * to it yourself. Runmill needs it.
  */
+
+/**
+ * An instance name, as the Worker reads `RUNMILL_INSTANCE`. The same rule as
+ * `access-names.ts`, written out so this module imports nothing.
+ */
+export const INSTANCE_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 
 export interface RunmillCfOptions {
   /**
@@ -78,8 +88,14 @@ export interface RunmillCfAccess {
   teamDomain: string;
   /** The Access application's audience tag, or several. */
   aud: string | string[];
-  /** Emails, or `"*@domain"`, per role. */
-  roles: { admin?: string[]; operator?: string[]; viewer?: string[] };
+  /** Emails, or `"*@domain"`, per role. Optional with `roleClaims` or `roleTable`. */
+  roles?: { admin?: string[]; operator?: string[]; viewer?: string[] };
+  /** This instance's name in role assignments, with an application every instance shares: `RUNMILL_INSTANCE`. */
+  instance?: string;
+  /** Read roles from identity-provider groups (`runmill:<instance>:<role>`): `RUNMILL_ACCESS_ROLE_CLAIMS`. */
+  roleClaims?: true | { claim?: string; prefix?: string };
+  /** The account's role table, the KV namespace's id (`runmill access setup --shared` prints it): bound as `RUNMILL_ACCESS_ROLES_KV`. */
+  roleTable?: string;
 }
 
 /** What {@link runmill} returns: spread each part into the matching `worker` field. */
@@ -93,6 +109,9 @@ export interface RunmillCf<E extends string | undefined = undefined, S extends b
       RUNMILL_ACCESS_TEAM_DOMAIN?: { type: "text"; value: string };
       RUNMILL_ACCESS_AUD?: { type: "text"; value: string };
       RUNMILL_ACCESS_ROLES?: { type: "text"; value: string };
+      RUNMILL_INSTANCE?: { type: "text"; value: string };
+      RUNMILL_ACCESS_ROLE_CLAIMS?: { type: "text"; value: string };
+      RUNMILL_ACCESS_ROLES_KV?: { type: "kv"; id: string };
     };
 }
 
@@ -107,7 +126,7 @@ export function runmill<const E extends string | undefined = undefined, const S 
   if (options.signingKey === true) env.RUNMILL_SIGNING_KEY = { type: "secret" };
   if (options.environment !== undefined) env.RUNMILL_ENV = { type: "text", value: options.environment };
   if (options.access !== undefined) {
-    const { teamDomain, aud, roles } = options.access;
+    const { teamDomain, aud, roles, instance, roleClaims, roleTable } = options.access;
     if (typeof teamDomain !== "string" || teamDomain.trim() === "") throw new Error("runmill/cf: access.teamDomain is the Zero Trust team, such as \"acme\"");
     const tags = Array.isArray(aud) ? aud : [aud];
     if (tags.length === 0 || tags.some((t) => typeof t !== "string" || t.trim() === "")) {
@@ -115,7 +134,28 @@ export function runmill<const E extends string | undefined = undefined, const S 
     }
     env.RUNMILL_ACCESS_TEAM_DOMAIN = { type: "text", value: teamDomain };
     env.RUNMILL_ACCESS_AUD = { type: "text", value: tags.join(",") };
-    env.RUNMILL_ACCESS_ROLES = { type: "text", value: JSON.stringify(roles ?? {}) };
+    const shared = instance !== undefined || roleClaims !== undefined || roleTable !== undefined;
+    // Without the shared sources, the lists are the only roles there are, so
+    // they are always declared, as runmill access setup prints them.
+    if (!shared || roles !== undefined) env.RUNMILL_ACCESS_ROLES = { type: "text", value: JSON.stringify(roles ?? {}) };
+    if (instance !== undefined) {
+      if (typeof instance !== "string" || !INSTANCE_NAME.test(instance)) {
+        throw new Error('runmill/cf: access.instance is this instance\'s name: lower case letters, digits, ".", "_" and "-", at most 63');
+      }
+      env.RUNMILL_INSTANCE = { type: "text", value: instance };
+    }
+    if (roleClaims !== undefined) {
+      if (roleClaims !== true && (roleClaims === null || typeof roleClaims !== "object" || Array.isArray(roleClaims))) {
+        throw new Error("runmill/cf: access.roleClaims is true or { claim?, prefix? }");
+      }
+      env.RUNMILL_ACCESS_ROLE_CLAIMS = { type: "text", value: roleClaims === true ? "true" : JSON.stringify(roleClaims) };
+    }
+    if (roleTable !== undefined) {
+      if (typeof roleTable !== "string" || !/^[0-9a-f]{32}$/i.test(roleTable)) {
+        throw new Error("runmill/cf: access.roleTable is the role table's KV namespace id, 32 hexadecimal digits");
+      }
+      env.RUNMILL_ACCESS_ROLES_KV = { type: "kv", id: roleTable };
+    }
   }
   return {
     exports: { Runmill: { type: "durable-object", storage: "sqlite" } },

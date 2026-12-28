@@ -38,7 +38,7 @@ import {
 } from "jose";
 import { isRole, parseDuration, type DurationInput, type Role } from "@runmill/engine";
 import { sessionNow } from "./sessions";
-import { ACCESS_EMAIL_ENTRY, accessTeamName } from "./access-names";
+import { ACCESS_EMAIL_ENTRY, accessTeamName, INSTANCE_NAME } from "./access-names";
 
 /** The signature algorithms a `jwt` method may accept: every asymmetric one Workers implements. */
 export const JWS_ALGORITHMS = [
@@ -495,8 +495,7 @@ export const DEFAULT_ROLE_TABLE = "RUNMILL_ACCESS_ROLES_KV";
 const isKvBinding = (v: unknown): boolean =>
   v !== null && typeof v === "object" && typeof (v as { get?: unknown }).get === "function" && typeof (v as { list?: unknown }).list === "function";
 
-/** An instance name: lower case letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 63. */
-export const INSTANCE_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+export { INSTANCE_NAME };
 
 /** The default prefix of a role in an identity provider's groups: `runmill:<instance>:<role>`. */
 export const ROLE_CLAIM_PREFIX = "runmill:";

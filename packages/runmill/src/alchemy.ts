@@ -75,7 +75,7 @@ import * as Redacted from "effect/Redacted";
 import { type EngineInstance, rpcMethods, shapeOf } from "./alchemy-bridge";
 import { mount as mountHandler, type RunmillHttpHandler } from "./effect/http";
 import { SECURITY_HEADERS } from "./security-headers";
-import { ACCESS_EMAIL_ENTRY, accessTeamName } from "./access-names";
+import { ACCESS_EMAIL_ENTRY, accessTeamName, INSTANCE_NAME } from "./access-names";
 import { Bindings } from "./effect/services";
 import { withHostServices } from "./effect/host";
 import type { RunmillConfig } from "./runmill";
@@ -134,12 +134,20 @@ export interface EnvOptions {
    * local API is open on loopback.
    *
    * Needs a Zero Trust organization on the account, and a deploy token
-   * allowed to edit Access applications. Don't use Alchemy's own Worker
+   * allowed to edit Access applications.
+   *
+   * With `application`, this Worker joins one Access application every
+   * instance on the account shares instead (issue #93): nothing is created
+   * or changed in Access, and roles come per instance from the identity
+   * provider's groups (`roleClaims`), the account's role table (`roleTable`)
+   * and any email lists given here. See {@link SharedAccessOptions}.
+   *
+   * Don't use Alchemy's own Worker
    * `access` prop for this Worker: it puts the whole Worker behind Access,
    * which refuses WebSockets and every machine caller (apps, runners,
    * webhooks).
    */
-  access?: AccessOptions;
+  access?: AccessOptions | SharedAccessOptions;
 }
 
 /** Cloudflare Access for {@link EnvOptions.access}. */
@@ -165,6 +173,52 @@ export interface AccessOptions {
   basePath?: string;
 }
 
+/**
+ * Joining the one Access application every instance on the account shares,
+ * for {@link EnvOptions.access}. Its policy says who is on the team and
+ * stays the team's to manage: a deploy never creates, changes or deletes the
+ * application, its policy, or the role table, all of which are only looked
+ * up. This Worker's login path must be one of the application's
+ * destinations: `npx runmill access join --application <id> --url <mount>`
+ * adds it, once per instance.
+ */
+export interface SharedAccessOptions {
+  /** The Zero Trust team: `"acme"` or `"acme.cloudflareaccess.com"`. */
+  teamDomain: string;
+  /**
+   * The shared application: its audience tag (64 hexadecimal digits), bound
+   * as it is, or its id (a UUID), looked up at deploy for its audience tag.
+   * `runmill access setup --shared` prints both.
+   */
+  application: string;
+  /**
+   * This instance's name in role assignments (`RUNMILL_INSTANCE`), such as
+   * `"samarkand"`: lower case letters, digits, `.`, `_` and `-`, at most 63.
+   */
+  instance: string;
+  /**
+   * The account's role table, bound as `RUNMILL_ACCESS_ROLES_KV`: the KV
+   * namespace's id, or `{ title }` (`runmill access setup --shared` names it
+   * `runmill-access-roles`). Looked up, never created or deleted, so no
+   * instance's deploy or destroy can remove what the others read.
+   */
+  roleTable?: string | { title: string };
+  /**
+   * Read roles from the identity provider's groups (`runmill:<instance>:<role>`,
+   * `runmill:*:<role>`), through Access's `get-identity`. `true` takes the
+   * default claim (`groups`) and prefix (`runmill:`).
+   */
+  roleClaims?: true | { claim?: string; prefix?: string };
+  /** Emails, or `"*@domain"`, who are admins of this instance only. */
+  admins?: string[];
+  /** Emails, or `"*@domain"`, who are operators of this instance only. */
+  operators?: string[];
+  /** Emails, or `"*@domain"`, who are viewers of this instance only. */
+  viewers?: string[];
+  /** Where the handler mounts Runmill, for the hint that names the login path. Default: the engine's `basePath`, else `/admin/runmill`. */
+  basePath?: string;
+}
+
 /** What Runmill reads from a Worker's `env`, apart from its Durable Object binding. */
 export interface RunmillVariables {
   CF_VERSION_METADATA: Cloudflare.VersionMetadataBinding;
@@ -180,6 +234,12 @@ export interface RunmillVariables {
   RUNMILL_ACCESS_TEAM_DOMAIN?: string;
   RUNMILL_ACCESS_AUD?: string | Alchemy.Output<string>;
   RUNMILL_ACCESS_ROLES?: string;
+  /** This instance's name, with a shared Access application. */
+  RUNMILL_INSTANCE?: string;
+  /** Read roles from identity-provider groups: `"true"`, or `{ claim, prefix }` as JSON. */
+  RUNMILL_ACCESS_ROLE_CLAIMS?: string;
+  /** The account's role table, looked up. */
+  RUNMILL_ACCESS_ROLES_KV?: Cloudflare.KV.Namespace;
 }
 
 /** The Durable Object binding of an async Worker: the class its module exports as `Runmill`. */
@@ -255,10 +315,20 @@ const variablesAt = (mount: string | undefined, options: EnvOptions = {}) =>
     }
     if (options.bucket !== undefined) vars.RUNMILL_BUCKET = options.bucket;
     if (options.access !== undefined && !dev) {
-      const access = yield* accessApplication(options.access, mount);
-      vars.RUNMILL_ACCESS_TEAM_DOMAIN = access.team;
-      vars.RUNMILL_ACCESS_AUD = access.aud;
-      vars.RUNMILL_ACCESS_ROLES = access.roles;
+      if ("application" in options.access && options.access.application !== undefined) {
+        const shared = yield* sharedAccess(options.access, mount);
+        vars.RUNMILL_ACCESS_TEAM_DOMAIN = shared.team;
+        vars.RUNMILL_ACCESS_AUD = shared.aud;
+        vars.RUNMILL_INSTANCE = shared.instance;
+        if (shared.roles !== undefined) vars.RUNMILL_ACCESS_ROLES = shared.roles;
+        if (shared.claims !== undefined) vars.RUNMILL_ACCESS_ROLE_CLAIMS = shared.claims;
+        if (shared.table !== undefined) vars.RUNMILL_ACCESS_ROLES_KV = shared.table;
+      } else {
+        const access = yield* accessApplication(options.access as AccessOptions, mount);
+        vars.RUNMILL_ACCESS_TEAM_DOMAIN = access.team;
+        vars.RUNMILL_ACCESS_AUD = access.aud;
+        vars.RUNMILL_ACCESS_ROLES = access.roles;
+      }
     }
     return vars;
   });
@@ -318,6 +388,103 @@ const accessApplication = (options: AccessOptions, mount: string | undefined) =>
       ],
     });
     return { team, aud: app.aud, roles: JSON.stringify(roles) };
+  });
+
+/** The per-instance role lists of an `access` option, as `RUNMILL_ACCESS_ROLES` holds them; refuses an entry that isn't an email. */
+const roleLists = (options: { admins?: string[]; operators?: string[]; viewers?: string[] }, die: (m: string) => Effect.Effect<never>) =>
+  Effect.gen(function* () {
+    const roles: Record<string, string[]> = {};
+    for (const [field, role] of [
+      ["admins", "admin"],
+      ["operators", "operator"],
+      ["viewers", "viewer"],
+    ] as const) {
+      const entries = (options[field] ?? []).map((e) => String(e).trim().toLowerCase());
+      for (const e of entries) {
+        if (!ACCESS_EMAIL_ENTRY.test(e)) return yield* die(`${field}: ${JSON.stringify(e)} is not an email or "*@domain"`);
+      }
+      if (entries.length > 0) roles[role] = entries;
+    }
+    return roles;
+  });
+
+const AUD_TAG = /^[0-9a-f]{64}$/i;
+const APPLICATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Joining a shared Access application ({@link SharedAccessOptions}): only
+ * lookups, checked before anything is planned, and a hint at plan and deploy
+ * time that the login path must be one of the application's destinations.
+ */
+const sharedAccess = (options: SharedAccessOptions, mount: string | undefined) =>
+  Effect.gen(function* () {
+    const die = (message: string) => Effect.die(new Error(`runmill/alchemy: access.${message}`));
+    const team = accessTeamName(String(options.teamDomain ?? ""));
+    if (team === undefined) {
+      return yield* die(`teamDomain must be the Zero Trust team, such as "acme" or "acme.cloudflareaccess.com"`);
+    }
+    const loose = options as SharedAccessOptions & { hostnames?: unknown; sessionDuration?: unknown };
+    if (loose.hostnames !== undefined || loose.sessionDuration !== undefined) {
+      return yield* die(
+        "application joins a shared Access application, which this deploy never changes: hostnames and sessionDuration " +
+          "belong to the application (add this Worker's login path with npx runmill access join, and set the session " +
+          "duration in the Zero Trust dashboard)"
+      );
+    }
+    const application = String(options.application).trim();
+    let aud: string | Alchemy.Output<string>;
+    if (AUD_TAG.test(application)) aud = application.toLowerCase();
+    else if (APPLICATION_ID.test(application)) aud = Cloudflare.Access.Application.lookup({ applicationId: application }).aud as Alchemy.Output<string>;
+    else return yield* die("application must be the shared Access application's audience tag (64 hexadecimal digits) or its id (a UUID)");
+    const instance = String(options.instance ?? "").trim().toLowerCase();
+    if (instance === "*" || !INSTANCE_NAME.test(instance)) {
+      return yield* die('instance must be this instance\'s name: lower case letters, digits, ".", "_" and "-", starting with a letter or digit, at most 63');
+    }
+    let claims: string | undefined;
+    if (options.roleClaims !== undefined) {
+      const rc = options.roleClaims as unknown;
+      if (rc === true) claims = "true";
+      else if (rc !== null && typeof rc === "object" && !Array.isArray(rc)) {
+        const { claim, prefix, ...rest } = rc as { claim?: unknown; prefix?: unknown };
+        if (
+          Object.keys(rest).length > 0 ||
+          (claim !== undefined && (typeof claim !== "string" || claim.trim() === "")) ||
+          (prefix !== undefined && (typeof prefix !== "string" || prefix.trim() === ""))
+        ) {
+          return yield* die("roleClaims must be true or { claim?, prefix? }, each a non-empty string");
+        }
+        claims = JSON.stringify({ ...(claim === undefined ? {} : { claim }), ...(prefix === undefined ? {} : { prefix }) });
+      } else return yield* die("roleClaims must be true or { claim?, prefix? }");
+    }
+    let table: Cloudflare.KV.Namespace | undefined;
+    if (options.roleTable !== undefined) {
+      const rt = options.roleTable as unknown;
+      if (typeof rt === "string" && /^[0-9a-f]{32}$/i.test(rt)) table = Cloudflare.KV.Namespace.lookup({ namespaceId: rt });
+      else if (rt !== null && typeof rt === "object" && typeof (rt as { title?: unknown }).title === "string" && (rt as { title: string }).title !== "") {
+        table = Cloudflare.KV.Namespace.lookup({ title: (rt as { title: string }).title });
+      } else return yield* die("roleTable must be the role table's KV namespace id (32 hexadecimal digits) or { title }");
+    }
+    const roles = yield* roleLists(options, die);
+    const listed = Object.keys(roles).length > 0;
+    if (claims === undefined && table === undefined && !listed) {
+      return yield* die("gives nobody a role: set roleClaims, roleTable, or list someone in admins, operators or viewers");
+    }
+    if (options.basePath !== undefined && (typeof options.basePath !== "string" || !options.basePath.startsWith("/"))) {
+      return yield* die(`basePath must be a path that starts with "/", such as "/admin/runmill"`);
+    }
+    // For whoever plans or deploys, not the Worker, which builds its props
+    // again in every isolate (Alchemy's bundler folds the flag to `true`).
+    if (!globalThis.__ALCHEMY_RUNTIME__) {
+      const base = (options.basePath ?? mount ?? "/admin/runmill").replace(/\/+$/, "");
+      yield* Effect.logInfo(
+        [
+          `Runmill: this Worker signs in through the shared Access application ${application}, which this deploy doesn't change.`,
+          `Its login path, https://<the Worker's host>${base}/auth/access, must be one of the application's destinations. Once per instance:`,
+          `  npx runmill access join --application ${APPLICATION_ID.test(application) ? application : "<the application's id>"} --url https://<the Worker's host>${base} --instance ${instance}`,
+        ].join("\n")
+      );
+    }
+    return { team, aud, instance, ...(listed ? { roles: JSON.stringify(roles) } : {}), claims, table };
   });
 
 /**
