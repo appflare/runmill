@@ -455,9 +455,6 @@ describe("every route in the table", () => {
       "POST /api/keys": { method: "POST", path: "/api/keys", body: {} },
       "PATCH /api/keys/:id": { method: "PATCH", path: "/api/keys/k_none", body: {} },
       "DELETE /api/keys/:id": { method: "DELETE", path: "/api/keys/k_none" },
-      "GET /api/access/team": { method: "GET", path: "/api/access/team" },
-      "PUT /api/access/team/:entry": { method: "PUT", path: "/api/access/team/ada%40example.com", body: {} },
-      "DELETE /api/access/team/:entry": { method: "DELETE", path: "/api/access/team/ada%40example.com" },
     };
     // What each sample answers an operator: its work done, or the reason it
     // is refused. A list a sample reads is not empty where it can be seeded.
@@ -518,9 +515,6 @@ describe("every route in the table", () => {
       "POST /api/keys": 403,
       "PATCH /api/keys/:id": 403,
       "DELETE /api/keys/:id": 403,
-      "GET /api/access/team": 403,
-      "PUT /api/access/team/:entry": 403,
-      "DELETE /api/access/team/:entry": 403,
     };
     // Lists the samples read that the seeding above fills.
     const nonEmpty: Record<string, (body: Record<string, unknown>) => unknown[]> = {

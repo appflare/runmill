@@ -86,8 +86,8 @@ mount path the handler registered (`/admin/runmill` by default, or its
 `basePath`), so a raw `env.JOBS.fetch("https://internal/admin/runmill/api/runs")`
 works too. A Worker with several handlers registers the `basePath` of the one
 created last, and the entrypoint serves at that path only. It doesn't serve
-the dashboard or the sign-in routes (`POST /api/auth/login` and the Access
-login paths), which answer `404` there.
+the dashboard or the sign-in routes (`POST /api/auth/login` and the sign-in
+path), which answer `404` there.
 
 A handler's own `auth` options don't apply to calls through the entrypoint.
 They use `createRunmill`'s settings: its `audit` retention, cap and `ip`, for

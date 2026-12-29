@@ -1,6 +1,7 @@
 /**
- * Signing in with a token from an identity provider (`jwt`, design §4.2) and
- * with Cloudflare Access (§4.3), through the handler.
+ * Signing in with a token from an identity provider (`jwt`, design §4.2),
+ * through the handler: on every request, and on the sign-in path (`signIn`).
+ * Cloudflare Access, one such configuration, has `cloudflare-access.test.ts`.
  *
  * Every key set comes from a key server in this file, reached through the
  * fetch the remote key sets are given (`setJwksFetch`), with RS256, ES256 and
@@ -11,8 +12,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT, type JWK, type JWTPayload } from "jose";
 import { authDOName } from "@runmill/engine";
 import { createRunmillHandler } from "../src/handler";
-import { safeReturn } from "../src/access";
-import { accessLoginHref } from "../../dashboard/src/lib/sign-in";
 import { claimAt, clearJwksCache, compileJwt, JwtConfigError, setJwksFetch, type JwtConfig } from "../src/jwt";
 import { clearSessionCache, setSessionClock } from "../src/sessions";
 
@@ -28,10 +27,6 @@ const BASE = `${ORIGIN}/admin/runmill`;
 const ISSUER = "https://idp.example.com/";
 const JWKS = "https://idp.example.com/.well-known/jwks.json";
 const AUD = "runmill-dashboard";
-const TEAM = "acme";
-const ACCESS_ISSUER = `https://${TEAM}.cloudflareaccess.com`;
-const ACCESS_CERTS = `${ACCESS_ISSUER}/cdn-cgi/access/certs`;
-const ACCESS_AUD = "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2";
 
 // The key server
 
@@ -59,7 +54,6 @@ const server = {
 let rsa: Signer;
 let ec: Signer;
 let ed: Signer;
-let accessKey: Signer;
 
 let now = 0;
 let restoreClock: () => void;
@@ -71,11 +65,7 @@ beforeEach(async () => {
   rsa ??= await signer("RS256", "rsa-1");
   ec ??= await signer("ES256", "ec-1");
   ed ??= await signer("Ed25519", "ed-1");
-  accessKey ??= await signer("RS256", "access-1");
-  server.sets = new Map([
-    [JWKS, [rsa.jwk, ec.jwk, ed.jwk]],
-    [ACCESS_CERTS, [accessKey.jwk]],
-  ]);
+  server.sets = new Map([[JWKS, [rsa.jwk, ec.jwk, ed.jwk]]]);
   server.fetches = [];
   server.down = false;
   restoreFetch = setJwksFetch(async (input) => {
@@ -118,18 +108,6 @@ async function token(s: Signer, claims: Record<string, unknown> = {}, header: Re
   return new SignJWT(merged as JWTPayload).setProtectedHeader({ alg: s.alg, kid: s.kid, ...header }).sign(s.privateKey);
 }
 
-/** An Access assertion for `email`, signed with the team's key. */
-const assertion = (email: string, claims: Record<string, unknown> = {}) =>
-  token(accessKey, {
-    iss: ACCESS_ISSUER,
-    aud: [ACCESS_AUD],
-    sub: `sub-${email.toLowerCase()}`,
-    email,
-    roles: undefined,
-    type: "app",
-    ...claims,
-  });
-
 const b64 = (value: string | Uint8Array) => {
   const bytes = typeof value === "string" ? new TextEncoder().encode(value) : value;
   let bin = "";
@@ -150,12 +128,6 @@ const vars = (over: Record<string, unknown> = {}) => ({
   RUNMILL_ENV: envName,
   RUNMILL_API_KEY: ENV_KEY,
   ...over,
-});
-
-const accessVars = (roles: Record<string, string[]> = { admin: ["owner@example.com"], viewer: ["*@example.com"] }) => ({
-  RUNMILL_ACCESS_TEAM_DOMAIN: TEAM,
-  RUNMILL_ACCESS_AUD: ACCESS_AUD,
-  RUNMILL_ACCESS_ROLES: JSON.stringify(roles),
 });
 
 type Handler = ReturnType<typeof createRunmillHandler>;
@@ -463,8 +435,6 @@ describe("ambient tokens", () => {
   });
 });
 
-// Cloudflare Access
-
 /** The namespace with every object name prefixed, so each test has a production hub of its own. */
 function isolatedNamespace(): DurableObjectNamespace {
   return new Proxy(env.RUNMILL, {
@@ -476,271 +446,66 @@ function isolatedNamespace(): DurableObjectNamespace {
   });
 }
 
-const navigate = { "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Sec-Fetch-Site": "cross-site" };
+describe("signing in on the sign-in path (signIn)", () => {
+  const { roleClaim: _c, roles: _r, ...plain } = BASE_JWT;
+  const PROXY: JwtConfig = { ...plain, from: { header: "X-Proxy-Token" }, role: (claims) => (claims.sub === "user-1" ? "operator" : null), signIn: true };
+  const navigate = { "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document" };
 
-/** The session cookie a response sets, as `name=value`, and its Max-Age. */
-function setCookie(res: Response): { pair: string; maxAge: number } | undefined {
-  const raw = res.headers.get("Set-Cookie");
-  if (raw === null) return undefined;
-  const pair = raw.split(";")[0]!;
-  return { pair, maxAge: Number(/Max-Age=(\d+)/.exec(raw)?.[1]) };
-}
+  it("checks label and logoutUrl, and takes at most one configuration that signs in", () => {
+    expect(compileJwt({ ...PROXY, signIn: true })[0]!.signIn).toEqual({ label: "your identity provider" });
+    expect(compileJwt({ ...PROXY, signIn: { label: "Okta", logoutUrl: "/oauth2/sign_out" } })[0]!.signIn).toEqual({ label: "Okta", logoutUrl: "/oauth2/sign_out" });
+    expect(compileJwt({ ...PROXY, signIn: { logoutUrl: "https://idp.example.com/logout" } })[0]!.signIn?.logoutUrl).toBe("https://idp.example.com/logout");
+    for (const signIn of [{ label: "" }, { label: "x".repeat(61) }, { logoutUrl: "//evil.example" }, { logoutUrl: "http://idp.example.com/logout" }, { logoutUrl: "javascript:alert(1)" }, { logoutUrl: "logout" }]) {
+      expect(() => compileJwt({ ...PROXY, signIn }), JSON.stringify(signIn)).toThrow(JwtConfigError);
+    }
+    expect(() => compileJwt([PROXY, { ...PROXY, issuer: "https://other.example.com/" }])).toThrow(/at most one configuration signs in/);
+  });
 
-describe("the Access login path", () => {
-  const h = createRunmillHandler();
-
-  const login = (assertionValue: string | undefined, opts: { query?: string; headers?: Record<string, string>; vars?: Record<string, unknown> } = {}) =>
-    call(h, `/auth/access${opts.query ?? ""}`, {
-      headers: { ...navigate, ...(assertionValue === undefined ? {} : { "Cf-Access-Jwt-Assertion": assertionValue }), ...opts.headers },
-      vars: opts.vars ?? vars(accessVars()),
-    });
-
-  it("signs a browser in on a page load and redirects it to return, with a session that ends at the assertion's exp", async () => {
-    const res = await login(await assertion("owner@example.com", { exp: sec() + 3600 }), { query: "?return=%2Fadmin%2Frunmill%2Fruns%3Fstatus%3Dfailed" });
+  it("reads the token there only, turns it into a session, and signs out to the proxy's logout", async () => {
+    const h = createRunmillHandler({ auth: { jwt: { ...PROXY, signIn: { label: "the proxy", logoutUrl: "/oauth2/sign_out" } } } });
+    const t = await token(rsa);
+    // Elsewhere under the mount, the header is no credential.
+    expect((await me(h, { headers: { "X-Proxy-Token": t } })).status).toBe(401);
+    const res = await call(h, "/auth/sign-in", { headers: { ...navigate, "X-Proxy-Token": t } });
     expect(res.status).toBe(302);
-    expect(res.headers.get("Location")).toBe("/admin/runmill/runs?status=failed");
-    expect(res.headers.get("Cache-Control")).toBe("no-store");
-    const cookie = setCookie(res)!;
-    expect(cookie.pair).toMatch(/^__Host-runmill-session-[0-9a-v]{8}=rms_/);
-    expect(cookie.maxAge).toBe(3600);
-    const signedIn = await me(h, { headers: { Cookie: cookie.pair }, vars: vars(accessVars()) });
-    expect(signedIn.body.principal).toEqual({
-      id: "access:sub-owner@example.com",
-      name: "owner@example.com",
-      role: "admin",
-      source: "session",
-      login: "access",
-      apps: "*",
-    });
-    expect(signedIn.body.session?.expiresAt).toBe((sec() + 3600) * 1000);
-    // An assertion that outlasts the browser lifetime is capped by it instead.
-    const long = setCookie(await login(await assertion("owner@example.com", { exp: sec() + 7 * 86_400 })))!;
-    expect(long.maxAge).toBe(24 * 3600);
+    const cookie = res.headers.get("Set-Cookie")!.split(";")[0]!;
+    expect((await me(h, { headers: { Cookie: cookie } })).body.principal).toMatchObject({ id: `jwt:${ISSUER}#user-1`, role: "operator", login: "jwt" });
+    const methods = (await (await call(h, "/api/auth/methods")).json()) as { methods: string[]; signIn: { label: string; logout: string } };
+    expect(methods.methods).toEqual(expect.arrayContaining(["sign-in"]));
+    expect(methods.signIn).toMatchObject({ label: "the proxy", logout: `${ORIGIN}/oauth2/sign_out` });
+    const out = await call(h, "/api/auth/logout", { headers: { Cookie: cookie, Origin: ORIGIN }, body: {} });
+    expect(await out.json()).toEqual({ ended: 1, signOut: `${ORIGIN}/oauth2/sign_out` });
   });
 
-  it("refuses a fetch() or a frame, and takes a navigation or a client that sends no Fetch Metadata", async () => {
-    const a = await assertion("owner@example.com");
-    const fetches: Record<string, string>[] = [{ "Sec-Fetch-Mode": "cors" }, { "Sec-Fetch-Mode": "no-cors" }, { "Sec-Fetch-Dest": "iframe" }, { "Sec-Fetch-Dest": "empty" }];
-    for (const headers of fetches) {
-      const res = await call(h, "/auth/access", { headers: { "Cf-Access-Jwt-Assertion": a, ...headers }, vars: vars(accessVars()) });
-      expect(res.status, JSON.stringify(headers)).toBe(403);
-      expect(res.headers.get("Set-Cookie")).toBeNull();
-    }
-    expect((await call(h, "/auth/access", { headers: { "Cf-Access-Jwt-Assertion": a }, vars: vars(accessVars()) })).status).toBe(302);
-  });
-
-  it("sends a return value that leaves the mount to the mount itself", async () => {
-    const a = await assertion("owner@example.com");
-    for (const value of ["//evil.example/x", "/\\evil.example", "/admin/runmill/../evil", "/admin/runmill/%2e%2e/evil", "https://evil.example/admin/runmill", "/admin/runmillevil", "evil", "/\t/evil.example"]) {
-      const res = await login(a, { query: `?return=${encodeURIComponent(value)}` });
-      expect(res.headers.get("Location"), value).toBe("/admin/runmill/");
-    }
-    expect(safeReturn("/admin/runmill", BASE)).toBe("/admin/runmill");
-    expect(safeReturn("/admin/runmill/runs/run_1#frag", BASE)).toBe("/admin/runmill/runs/run_1");
-    expect(safeReturn(null, BASE)).toBe("/admin/runmill/");
-    // A root mount takes any path on its origin.
-    expect(safeReturn("/runs", ORIGIN)).toBe("/runs");
-    expect(safeReturn("//evil.example", ORIGIN)).toBe("/");
-    // Nor a path that normalizes to //host there, through dot segments.
-    for (const value of ["/.//evil.example", "/x/..//evil.example", "/%2e//evil.example", "/x/%2e%2e//evil.example", "/x/%2E%2E//evil.example/p?q=1"]) {
-      expect(safeReturn(value, ORIGIN), value).toBe("/");
-      expect(safeReturn(value, BASE), value).toBe("/admin/runmill/");
-    }
-  });
-
-  it("comes back to the page the dashboard's sign-in button was on", async () => {
-    const href = accessLoginHref(`${BASE}/auth/access`, { pathname: "/admin/runmill/runs/run_1", search: "?tab=trace" });
-    const res = await h(
-      new Request(href, { headers: { ...navigate, "Cf-Access-Jwt-Assertion": await assertion("owner@example.com") }, redirect: "manual" }),
-      vars(accessVars())
-    );
-    expect(res!.headers.get("Location")).toBe("/admin/runmill/runs/run_1?tab=trace");
-  });
-
-  it("redirects a root mount's return only to a path on its own origin", async () => {
-    const root = createRunmillHandler({ basePath: "/" });
-    const a = await assertion("owner@example.com");
-    for (const [value, location] of [
-      ["/runs?status=failed", "/runs?status=failed"],
-      ["/.//evil.example", "/"],
-      ["/x/..//evil.example", "/"],
-      ["/%2e//evil.example", "/"],
-      ["/x/%2e%2e//evil.example", "/"],
-      ["//evil.example", "/"],
-    ]) {
-      const res = await root(
-        new Request(`${ORIGIN}/auth/access?return=${encodeURIComponent(value!)}`, {
-          headers: { ...navigate, "Cf-Access-Jwt-Assertion": a },
-          redirect: "manual",
-        }),
-        vars(accessVars())
-      );
-      expect(res!.status, value).toBe(302);
-      expect(res!.headers.get("Location"), value).toBe(location);
-    }
-  });
-
-  it("refuses a missing or invalid assertion, one for another application, and answers 503 without keys", async () => {
-    expect((await login(undefined)).status).toBe(401);
-    expect((await login(await assertion("owner@example.com", { aud: ["0".repeat(64)] }))).status).toBe(401);
-    expect((await login(await assertion("owner@example.com", { iss: "https://other.cloudflareaccess.com" }))).status).toBe(401);
-    // Signed by a key that isn't the team's.
-    expect((await login(await token(rsa, { iss: ACCESS_ISSUER, aud: [ACCESS_AUD], email: "owner@example.com" }))).status).toBe(401);
-    // An assertion anywhere else under the mount is ignored.
-    const elsewhere = await call(h, "/api/tasks", { headers: { "Cf-Access-Jwt-Assertion": await assertion("owner@example.com") }, vars: vars(accessVars()) });
-    expect(elsewhere.status).toBe(401);
-    // Keys held from an earlier fetch keep working through an outage; an
-    // isolate that holds none answers 503.
-    server.down = true;
-    expect((await login(await assertion("owner@example.com"))).status).toBe(302);
-    clearJwksCache();
-    expect((await login(await assertion("owner@example.com"))).status).toBe(503);
-  });
-
-  it("maps emails in any case to roles, and answers 403 naming an email with none", async () => {
-    const roles = { admin: ["Owner@Example.COM"], operator: ["*@Ops.Example.com"] };
-    const v = vars(accessVars(roles));
-    const roleOf = async (email: string) => {
-      const res = await login(await assertion(email), { vars: v });
-      if (res.status !== 302) return res.status;
-      return (await me(h, { headers: { Cookie: setCookie(res)!.pair }, vars: v })).body.principal?.role;
-    };
-    expect(await roleOf("OWNER@example.com")).toBe("admin");
-    expect(await roleOf("Someone@OPS.example.COM")).toBe("operator");
-    expect(await roleOf("someone@sub.ops.example.com")).toBe(403);
-    const res = await login(await assertion("stranger@else.example"), { vars: v });
-    expect(res.status).toBe(403);
-    expect(await res.json()).toMatchObject({ hint: "signed in as stranger@else.example, who has no Runmill role" });
-  });
-
-  it("rechecks a session's email against the current roles every minute", async () => {
-    const res = await login(await assertion("ada@example.com"));
-    const cookie = setCookie(res)!.pair;
-    expect((await me(h, { headers: { Cookie: cookie }, vars: vars(accessVars()) })).body.principal?.role).toBe("viewer");
-    const promoted = vars(accessVars({ operator: ["ada@example.com"] }));
-    // Within the minute, the isolate's answer stands.
-    expect((await me(h, { headers: { Cookie: cookie }, vars: promoted })).body.principal?.role).toBe("operator");
-    // Removed from every role: the session ends.
-    const removed = vars(accessVars({ admin: ["owner@example.com"] }));
-    now += 61_000;
-    expect((await me(h, { headers: { Cookie: cookie }, vars: removed })).status).toBe(401);
-    // Access turned off ends Access sessions too.
-    const res2 = await login(await assertion("ada@example.com"));
-    expect((await me(h, { headers: { Cookie: setCookie(res2)!.pair }, vars: vars() })).status).toBe(401);
-  });
-
-  it("signs out of both: the session ends, and the answer names the team's logout", async () => {
-    const cookie = setCookie(await login(await assertion("owner@example.com")))!.pair;
-    const out = await call(h, "/api/auth/logout", { headers: { Cookie: cookie, Origin: ORIGIN }, body: {}, vars: vars(accessVars()) });
-    expect(out.status).toBe(200);
-    expect(await out.json()).toEqual({ ended: 1, accessLogout: `${ORIGIN}/cdn-cgi/access/logout` });
-    expect((await me(h, { headers: { Cookie: cookie }, vars: vars(accessVars()) })).status).toBe(401);
-  });
-
-  it("lists Access on the sign-in screen, and keeps a misconfiguration to Access alone", async () => {
-    const methods = (await (await call(h, "/api/auth/methods", { vars: vars(accessVars()) })).json()) as {
-      methods: string[];
-      access: Record<string, string>;
-    };
-    expect(methods.methods).toContain("access");
-    expect(methods.access).toEqual({
-      login: `${BASE}/auth/access`,
-      cli: `${BASE}/auth/access/cli`,
-      logout: `${ORIGIN}/cdn-cgi/access/logout`,
-      team: TEAM,
-    });
-    const half = vars({ RUNMILL_ACCESS_TEAM_DOMAIN: TEAM });
-    const res = await login(await assertion("owner@example.com"), { vars: half });
-    expect(res.status).toBe(500);
-    expect(await res.json()).toMatchObject({ error: expect.stringContaining("RUNMILL_ACCESS_AUD") });
-    // The env key still works.
-    expect((await call(h, "/api/tasks", { headers: bearer(ENV_KEY), vars: half })).status).toBe(200);
-    const listed = (await (await call(h, "/api/auth/methods", { vars: half })).json()) as { access: { error: string } };
-    expect(listed.access.error).toContain("RUNMILL_ACCESS_AUD");
-    // Roles alone are half a configuration too, not Access off.
-    const rolesOnly = vars({ RUNMILL_ACCESS_ROLES: JSON.stringify({ admin: ["owner@example.com"] }) });
-    expect((await login(await assertion("owner@example.com"), { vars: rolesOnly })).status).toBe(500);
-    // Not configured at all: not found.
-    expect((await login(await assertion("owner@example.com"), { vars: vars() })).status).toBe(404);
+  it("reads Authorization there when the configuration does, and a CLI posts it", async () => {
+    const h = createRunmillHandler({ auth: { jwt: { ...plain, role: () => "viewer", signIn: true } } });
+    const res = await call(h, "/auth/sign-in/cli", { method: "POST", headers: bearer(await token(rsa)), body: {} });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { principal: { login: string } }).principal.login).toBe("jwt");
+    // A bearer token elsewhere is not read by a configuration that signs in.
+    expect((await me(h, { headers: bearer(await token(rsa)) })).status).toBe(401);
   });
 });
 
-describe("the Access CLI route", () => {
-  const h = createRunmillHandler();
-  const cli = async (headers: Record<string, string>, opts: { vars?: Record<string, unknown> } = {}) =>
-    call(h, "/auth/access/cli", { method: "POST", headers, body: {}, vars: opts.vars ?? vars(accessVars()) });
-
-  it("returns a CLI session that expires with the assertion", async () => {
-    const a = await assertion("owner@example.com", { exp: sec() + 1800 });
-    const res = await cli({ "Cf-Access-Jwt-Assertion": a, "cf-access-token": a });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { cli: { token: string; expiresAt: number }; principal: Record<string, unknown> };
-    expect(body.principal).toEqual({ id: "access:sub-owner@example.com", name: "owner@example.com", role: "admin", source: "cli-session", login: "access" });
-    expect(body.cli.token).toMatch(/^rmc_/);
-    expect(body.cli.expiresAt).toBe((sec() + 1800) * 1000);
-    expect((await me(h, { headers: bearer(body.cli.token), vars: vars(accessVars()) })).body.principal).toMatchObject({
-      source: "cli-session",
-      login: "access",
-      role: "admin",
+describe("role(claims, { token })", () => {
+  it("is given the verified token, and may answer asynchronously", async () => {
+    const { roleClaim: _c, roles: _r, ...plain } = BASE_JWT;
+    const tokens: string[] = [];
+    const h = createRunmillHandler({
+      auth: {
+        jwt: {
+          ...plain,
+          role: async (claims, { token: raw }) => {
+            tokens.push(raw);
+            await new Promise((r) => setTimeout(r, 1));
+            return claims.email === "ada@example.com" ? "admin" : null;
+          },
+        },
+      },
     });
-    // It mints a sign-in link, whose browser session ends with it too.
-    const link = await call(h, "/api/auth/login", { headers: bearer(body.cli.token), body: { want: ["link"] }, vars: vars(accessVars()) });
-    expect(link.status).toBe(200);
-    const linkValue = ((await link.json()) as { link: string }).link.split("#")[1];
-    const browser = await call(h, "/api/auth/login", { headers: { Origin: ORIGIN }, body: { link: linkValue }, vars: vars(accessVars()) });
-    expect(browser.status).toBe(200);
-    expect(((await browser.json()) as { session: { expiresAt: number } }).session.expiresAt).toBe((sec() + 1800) * 1000);
-    // Past exp, the CLI session is gone.
-    now = (sec() + 1801) * 1000;
-    clearSessionCache();
-    expect((await me(h, { headers: bearer(body.cli.token), vars: vars(accessVars()) })).status).toBe(401);
-  });
-
-  it("refuses Origin, Referer, every Sec-Fetch-* header and the CF_Authorization cookie", async () => {
-    const a = await assertion("owner@example.com");
-    const base = { "Cf-Access-Jwt-Assertion": a, "cf-access-token": a };
-    const browserHeaders: Record<string, string>[] = [
-      { Origin: ORIGIN },
-      { Origin: "null" },
-      { Referer: `${BASE}/` },
-      { "Sec-Fetch-Site": "same-origin" },
-      { "Sec-Fetch-Mode": "cors" },
-      { "Sec-Fetch-Dest": "empty" },
-      { "Sec-Fetch-User": "?1" },
-      { Cookie: `CF_Authorization=${a}` },
-      { Cookie: `other=1; cf_authorization=${a}` },
-    ];
-    for (const extra of browserHeaders) {
-      const res = await cli({ ...base, ...extra });
-      expect(res.status, JSON.stringify(extra)).toBe(403);
-    }
-    // cf-access-token proves nothing (any client can set it), so it isn't
-    // required; the assertion Access attached is.
-    expect((await cli({ "Cf-Access-Jwt-Assertion": a })).status).toBe(200);
-    expect((await cli({ "cf-access-token": a })).status).toBe(401);
-  });
-
-  it("refuses a sign-in link from an Access session whose email has no role any more, and spends it", async () => {
-    const a = await assertion("ada@example.com");
-    const v = vars(accessVars({ operator: ["ada@example.com"] }));
-    const cliSession = ((await (await cli({ "Cf-Access-Jwt-Assertion": a }, { vars: v })).json()) as { cli: { token: string } }).cli.token;
-    const mint = async () => {
-      const res = await call(h, "/api/auth/login", { headers: bearer(cliSession), body: { want: ["link"] }, vars: v });
-      return ((await res.json()) as { link: string }).link.split("#")[1]!;
-    };
-    const exchange = (link: string, over: Record<string, unknown>) =>
-      call(h, "/api/auth/login", { headers: { Origin: ORIGIN }, body: { link }, vars: over });
-    // Promoted since the link was minted: the cookie signs in as the new role.
-    const promoted = await exchange(await mint(), vars(accessVars({ admin: ["ada@example.com"] })));
-    expect(promoted.status).toBe(200);
-    expect(((await promoted.json()) as { principal: { role: string } }).principal.role).toBe("admin");
-    // Removed from every role: refused, no cookie, and the link is spent.
-    const link = await mint();
-    const removed = vars(accessVars({ admin: ["owner@example.com"] }));
-    const refused = await exchange(link, removed);
-    expect(refused.status).toBe(401);
-    expect(refused.headers.get("Set-Cookie")).toBeNull();
-    expect((await exchange(link, v)).status).toBe(401);
+    const t = await token(rsa);
+    expect((await me(h, { headers: bearer(t) })).body.principal?.role).toBe("admin");
+    expect(tokens).toEqual([t]);
   });
 });
 
@@ -763,31 +528,6 @@ describe("the first admin through an identity provider", () => {
       authBootstrap(a: { env: string }): Promise<{ closed: boolean; closedBy?: string; reason?: string }>;
     }).authBootstrap({ env: "production" });
   };
-
-  it("closes the Cloudflare-login bootstrap through Access, in the write that creates the session, and not for a lower role", async () => {
-    const h = createRunmillHandler();
-    const v = prodVars(accessVars({ admin: ["owner@example.com"], viewer: ["ada@example.com"] }));
-    expect(await state(h, v)).toBe("open");
-    const viewer = await call(h, "/auth/access", { headers: { ...navigate, "Cf-Access-Jwt-Assertion": await assertion("ada@example.com") }, vars: v });
-    expect(viewer.status).toBe(302);
-    expect(await state(h, v)).toBe("open");
-    const admin = await call(h, "/auth/access", { headers: { ...navigate, "Cf-Access-Jwt-Assertion": await assertion("owner@example.com") }, vars: v });
-    expect(admin.status).toBe(302);
-    expect(await state(h, v)).toBe("closed");
-    const closed = await closure();
-    expect(closed.reason).toBe("access");
-    expect(JSON.parse(closed.closedBy!)).toEqual({ id: "access:sub-owner@example.com", name: "owner@example.com" });
-    // The admin's session survives the closure it made.
-    expect((await me(h, { headers: { Cookie: setCookie(admin)!.pair }, vars: v })).body.principal?.role).toBe("admin");
-  });
-
-  it("closes it through the Access CLI route too", async () => {
-    const h = createRunmillHandler();
-    const v = prodVars(accessVars({ admin: ["owner@example.com"] }));
-    const a = await assertion("owner@example.com");
-    expect((await call(h, "/auth/access/cli", { method: "POST", headers: { "Cf-Access-Jwt-Assertion": a, "cf-access-token": a }, body: {}, vars: v })).status).toBe(200);
-    expect((await closure()).reason).toBe("access");
-  });
 
   it("closes it at the first admin a jwt issuer signs in, and not for a lower role", async () => {
     const h = createRunmillHandler({ auth: { jwt: BASE_JWT } });

@@ -32,13 +32,12 @@ export type AuditActorSource =
   | "session"
   | "authorize"
   | "jwt"
-  | "access"
   | "open"
   | "grant";
 
 /** Who did something. Never a secret: ids, names and public session ids only. */
 export interface AuditActor {
-  /** The principal's id (`key:k_…`, `access:<sub>`, `env-key`, …), or `grant` for a public token. */
+  /** The principal's id (`key:k_…`, `jwt:<issuer>#<sub>`, `env-key`, …), or `grant` for a public token. */
   id: string;
   /** What a person is shown: an email, a key's name. */
   name?: string;
@@ -246,7 +245,6 @@ const SOURCES: ReadonlySet<string> = new Set<AuditActorSource>([
   "session",
   "authorize",
   "jwt",
-  "access",
   "open",
   "grant",
 ]);

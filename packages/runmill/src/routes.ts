@@ -18,7 +18,7 @@ const RANK: Record<Role, number> = { viewer: 0, operator: 1, admin: 2 };
  * - `ticket`: a pass ticket, which the run object checks. The handler does
  *   not authenticate these requests.
  * - `login`: the route checks the credential it is given itself
- *   (`POST /api/auth/login`, and Cloudflare Access's login paths), so it is
+ *   (`POST /api/auth/login`, and the sign-in path a proxy covers), so it is
  *   not authenticated beforehand.
  * - `any`: any principal or grant.
  * - a role, the lowest a principal needs, and optionally the grant scope that
@@ -355,39 +355,21 @@ export const ROUTES = [
     need: { role: "admin" },
     audit: ["key.revoke"],
   },
-  // The account's Access role table, which every instance reads: only a
-  // super-admin (`*:admin` from Access groups or the table) reads or edits
-  // it, which the routes check themselves, afresh, on top of admin here.
-  { id: "GET /api/access/team", methods: ["GET"], path: "/api/access/team", need: { role: "admin" } },
-  {
-    id: "PUT /api/access/team/:entry",
-    methods: ["PUT"],
-    path: /^\/api\/access\/team\/([^/]+)$/,
-    need: { role: "admin" },
-    audit: ["access.role-set"],
-  },
-  {
-    id: "DELETE /api/access/team/:entry",
-    methods: ["DELETE"],
-    path: /^\/api\/access\/team\/([^/]+)$/,
-    need: { role: "admin" },
-    audit: ["access.role-remove"],
-  },
-  // Cloudflare Access's login paths, which an Access application covers:
-  // each checks the assertion Access attaches itself, so neither is
+  // The sign-in path, which a proxy such as Cloudflare Access covers: each
+  // route checks the token the proxy attaches itself, so neither is
   // authenticated beforehand. The page load signs a browser in; the CLI
   // route refuses anything a browser sends.
   {
-    id: "GET {mount}/auth/access",
+    id: "GET {mount}/auth/sign-in",
     methods: ["GET"],
-    path: "/auth/access",
+    path: "/auth/sign-in",
     need: { login: true },
     audit: ["session.login", "auth.bootstrap-close"],
   },
   {
-    id: "POST {mount}/auth/access/cli",
+    id: "POST {mount}/auth/sign-in/cli",
     methods: ["POST"],
-    path: "/auth/access/cli",
+    path: "/auth/sign-in/cli",
     need: { login: true },
     audit: ["session.login", "auth.bootstrap-close"],
   },

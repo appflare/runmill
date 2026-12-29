@@ -4,7 +4,7 @@ import { CopyButton } from "@/components/shared/run-id";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api, authStore, insecureOrigin, keyLastsUntilReload, signInWithKey, type AuthMethods } from "@/lib/api";
-import { accessLoginHref } from "@/lib/sign-in";
+import { signInHref } from "@/lib/sign-in";
 
 /**
  * The sign-in screen, shown after Runmill answers 401. It is built from
@@ -61,16 +61,18 @@ export function SignInScreen() {
         {auth.notice && <p className="text-sm text-muted-foreground">{auth.notice}</p>}
         {methodsError && <p className="text-sm text-status-error">{methodsError}</p>}
 
-        {methods?.access !== undefined && (
+        {methods?.signIn !== undefined && (
           <section className="space-y-2">
-            {methods.access.error !== undefined ? (
-              <p className="text-sm text-status-error">Cloudflare Access is misconfigured: {methods.access.error}</p>
+            {methods.signIn.error !== undefined ? (
+              <p className="text-sm text-status-error">
+                Signing in with {methods.signIn.label} can't work yet: {methods.signIn.error}
+              </p>
             ) : (
               <Button asChild className="w-full">
-                {/* A top-level navigation: Access signs in on a page load, never through fetch. */}
-                <a href={accessLoginHref(methods.access.login, window.location)}>
+                {/* A top-level navigation: the proxy signs in on a page load, never through fetch. */}
+                <a href={signInHref(methods.signIn.login, window.location)}>
                   <ShieldCheck className="mr-2 h-4 w-4" />
-                  Sign in with Cloudflare Access
+                  Sign in with {methods.signIn.label}
                 </a>
               </Button>
             )}

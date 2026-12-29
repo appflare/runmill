@@ -169,11 +169,8 @@ describe("the route table", () => {
       "POST /api/keys": "admin",
       "PATCH /api/keys/:id": "admin",
       "DELETE /api/keys/:id": "admin",
-      "GET /api/access/team": "admin",
-      "PUT /api/access/team/:entry": "admin",
-      "DELETE /api/access/team/:entry": "admin",
-      "GET {mount}/auth/access": "login",
-      "POST {mount}/auth/access/cli": "login",
+      "GET {mount}/auth/sign-in": "login",
+      "POST {mount}/auth/sign-in/cli": "login",
       "GET {mount}/login": "public",
       "GET {mount}/*": "public",
     });
@@ -244,9 +241,6 @@ const SAMPLES: Record<string, { method: string; path: string; body?: unknown }> 
   "POST /api/keys": { method: "POST", path: "/api/keys", body: {} },
   "PATCH /api/keys/:id": { method: "PATCH", path: "/api/keys/k_none", body: {} },
   "DELETE /api/keys/:id": { method: "DELETE", path: "/api/keys/k_none" },
-  "GET /api/access/team": { method: "GET", path: "/api/access/team" },
-  "PUT /api/access/team/:entry": { method: "PUT", path: "/api/access/team/ada%40example.com", body: {} },
-  "DELETE /api/access/team/:entry": { method: "DELETE", path: "/api/access/team/ada%40example.com" },
 };
 
 const roleRoutes = ROUTES.filter((r) => "role" in r.need);

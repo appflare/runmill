@@ -5,57 +5,55 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ## Unreleased
 
-### Cloudflare Access
+### Cloudflare Access (breaking, #93)
 
-- **One Access application for every instance, with roles per instance**
-  (#93). Instances on one account can share a single Access application:
-  each names itself with `RUNMILL_INSTANCE` (or `cloudflareAccess.instance`)
-  and decides each person's role from attributes of their identity, without
-  listing anyone in its own config. The highest role from any source wins:
-  - **identity-provider groups**, `runmill:<instance>:<role>` and
-    `runmill:*:<role>`, read from Access's `get-identity` at sign-in and at
-    every one-minute recheck, with `RUNMILL_ACCESS_ROLE_CLAIMS` (`true`, or
-    `{ "claim", "prefix" }`), or `cloudflareAccess.roleClaims`;
-  - **an account-wide role table** in a shared KV namespace bound as
-    `RUNMILL_ACCESS_ROLES_KV` (`cloudflareAccess.roleTable: false` ignores
-    it), one entry per email or `*@domain` mapping instance names or `*` to
-    roles;
-  - each instance's existing email lists.
+Who may sign in is the Access policy's to say; what each person may do is now
+your code's, through one callback. Runmill names no groups and keeps no role
+lists, so it fits however your Access and identity provider are set up.
 
-  Reading groups trusts whoever can name a group in the identity provider:
-  turn it on only where that is your administrators' alone. The guide says
-  how, and when to use the table instead.
+```ts
+import { cloudflareAccess, createRunmill } from "runmill/worker";
 
-  Both new sources fail closed. When one can't be read, the request answers
-  `503`. When Access no longer accepts the person's token, the sign-in
-  answers `401` and the session ends. Losing every role ends the session at
-  its next recheck. A session keeps the person's Access token so that it can
-  ask `get-identity` again. The token is sealed with AES-GCM under a key
-  derived from the signing secret, and bound to the session's principal.
-  Rotating the secret drops the groups of existing sessions. Reading groups
-  without a signing secret, or reading groups or the table without an
-  instance name, fails Access alone with `500`.
-- **Settings → Team**, `GET /api/access/team`, and `PUT` and `DELETE
-  /api/access/team/:entry` (#93). A super-admin edits the table from any
-  instance's dashboard; a super-admin is an Access identity that its groups
-  or the table make `*:admin`, checked afresh on each request. An instance
-  admin, a key or the env key can't edit it. A change is recorded in the
-  audit log of the instance it was made from (`access.role-set`,
-  `access.role-remove`) and in a log kept with the table, and reaches every
-  instance within about a minute.
-- **`npx runmill access setup --shared`** creates the shared application,
-  with a policy that says only who is on the team (`--allow`), and the role
-  table namespace `runmill-access-roles`, and gives `--super-admins`
-  `*:admin` in it. **`npx runmill access join`** adds another instance's
-  login path to the application's destinations and changes nothing else. It
-  never sends the application's policies, and it stops with an error if
-  they changed.
-- **`runmill/alchemy`'s `access: { application, instance, roleTable,
-  roleClaims }`** joins the shared application. It looks up the application
-  and the role table and never creates or changes either, so one instance's
-  deploy or destroy can't remove what the others read. At plan time it
-  prints the `access join` command. **`runmill/cf`'s `access`** takes
-  `instance`, `roleClaims` and `roleTable` too.
+createRunmill({
+  tasks,
+  auth: {
+    jwt: cloudflareAccess({
+      teamDomain: "acme",
+      aud: "<the application's audience tag>",
+      role: async (claims, { identity }) => {
+        const { groups = [] } = await identity(); // Access's get-identity
+        return groups.some((g) => (typeof g === "string" ? g : g.name) === "eng-leads") ? "admin" : null;
+      },
+    }),
+  },
+});
+```
+
+- **`cloudflareAccess()` replaces `auth.cloudflareAccess`** and the
+  `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and `RUNMILL_ACCESS_ROLES`
+  variables, which Runmill no longer reads. It returns an ordinary `auth.jwt`
+  configuration. `role` is asked at sign-in and at every recheck (once a
+  minute per isolate): a change applies within a minute, `null` ends the
+  session for good, and a throw answers `503` at a recheck and keeps the
+  session. `identity()` reads the person's groups and attributes from Access,
+  and when Access no longer accepts their token the answer is `null`.
+- **The sign-in path is `{mount}/auth/sign-in`** (and `/auth/sign-in/cli`),
+  not `/auth/access`. Fix: change the Access application's destinations, or
+  run `npx runmill access setup` again.
+- **A sign-in session needs a signing secret** (`RUNMILL_SIGNING_KEY`, else
+  `RUNMILL_API_KEY`): it keeps the person's token, sealed under it, to ask
+  `role` again. Without one, the sign-in path answers `500` saying so.
+- **`auth.jwt` gains `signIn`**, for any proxy that covers only the sign-in
+  path, and `role(claims, { token })`, which may be async. A `jwt`
+  principal and a session from the sign-in path are both `jwt:<iss>#<sub>`
+  (Access's were `access:<sub>`), with `login: "jwt"`. `/api/auth/methods`
+  lists `"sign-in"` and a `signIn` object in place of `"access"` and
+  `access`, and logout answers `signOut` in place of `accessLogout`.
+- **`runmill access setup` takes `--allow`** (who may sign in) in place of
+  `--admins`, `--operators` and `--viewers`, and prints the `cloudflareAccess()`
+  call. `runmill/alchemy`'s `access` takes `allow` likewise, and binds the team
+  and audience tag for that call. `runmill/cf`'s `access` option is gone.
+- Existing Access sessions end on upgrade.
 
 ## 0.1.0-alpha.5
 

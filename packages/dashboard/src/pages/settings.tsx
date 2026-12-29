@@ -15,15 +15,10 @@
  * same way (for the env key, everyone who signed in with it). An admin sees
  * every session and can end any of them; anyone else sees their own.
  *
- * **Team**, for a super-admin (`*:admin` from Cloudflare Access groups or the
- * table itself) on an instance that reads the account's role table: who has
- * which role on which instance, editable from any instance, and the table's
- * recent changes. Hidden for everyone else.
- *
  * **Audit log**, for operators and admins, lists who did what in this
  * environment (see `components/audit/audit-log.tsx`).
  */
-import { KeyRound, LogOut, Plus, RefreshCw, X } from "lucide-react";
+import { KeyRound, LogOut, RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { useLocation } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
@@ -48,20 +43,8 @@ import {
   type KeyRow,
 } from "@/lib/admin-keys";
 import {
-  describeRoles,
-  readTeam,
-  removeTeamEntry,
-  rolesToRows,
-  rowsToRoles,
-  setTeamEntry,
-  type RoleRow,
-  type TeamEntry,
-  type TeamRole,
-} from "@/lib/access-team";
-import {
   api,
   authChanged,
-  request,
   fallbackKeySource,
   insecureOrigin,
   keyDeps,
@@ -187,8 +170,6 @@ export function SettingsPage() {
             }}
           />
         )}
-
-        {admin && <Team />}
 
         <section className="space-y-3">
           <h3 className="text-sm font-semibold">Sessions</h3>
@@ -599,235 +580,6 @@ function ApiKeys({
   );
 }
 
-/** A fresh row for the edit form: this instance, as a viewer. */
-const newRow = (instance: string): RoleRow => ({ instance, role: "viewer" });
-
-/**
- * Settings → Team: the account's Access role table, for a super-admin. Read
- * only by an admin here (the route needs it), and shown only when it answers:
- * a 403 (not a super-admin) or a 404 (no table here) hides it.
- */
-function Team() {
-  const team = usePoll(() => readTeam(request), [], POLL_MS);
-  const read = team.data;
-  const [entry, setEntry] = useState("");
-  const [rows, setRows] = useState<RoleRow[] | undefined>(undefined);
-  const [editing, setEditing] = useState<string | undefined>(undefined);
-  const [removing, setRemoving] = useState<string | undefined>(undefined);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | undefined>(undefined);
-
-  if (read === undefined || "hidden" in read) return null;
-  if ("error" in read) {
-    return (
-      <section className="space-y-3">
-        <h3 className="text-sm font-semibold">Team</h3>
-        <p className="text-sm text-status-error">{read.error}</p>
-      </section>
-    );
-  }
-  const table = read.table;
-  const formRows = rows ?? [newRow(table.instance)];
-
-  const reset = () => {
-    setEntry("");
-    setRows(undefined);
-    setEditing(undefined);
-  };
-
-  const edit = (row: TeamEntry) => {
-    setError(undefined);
-    setEditing(row.entry);
-    setEntry(row.entry);
-    setRows(rolesToRows(row.roles));
-  };
-
-  const save = async () => {
-    setError(undefined);
-    const parsed = rowsToRoles(formRows);
-    if ("error" in parsed) {
-      setError(parsed.error);
-      return;
-    }
-    setBusy(true);
-    const result = await setTeamEntry(request, entry, parsed.roles);
-    setBusy(false);
-    if (!result.ok) {
-      setError(result.error);
-      return;
-    }
-    reset();
-    team.refresh();
-  };
-
-  const remove = async (name: string) => {
-    setError(undefined);
-    const result = await removeTeamEntry(request, name);
-    setRemoving(undefined);
-    if (!result.ok) setError(result.error);
-    team.refresh();
-  };
-
-  const setRow = (i: number, patch: Partial<RoleRow>) => setRows(formRows.map((r, j) => (j === i ? { ...r, ...patch } : r)));
-
-  return (
-    <section className="space-y-3">
-      <h3 className="text-sm font-semibold">Team</h3>
-      <p className="max-w-2xl text-sm text-muted-foreground">
-        Who has which role on which Runmill instance of this account, for everyone Cloudflare Access lets in.
-        Every instance reads this one table, so a change made here reaches all of them within about a minute,
-        and a session that loses its role ends then. <code>*</code> is every instance. Identity-provider groups,
-        when an instance reads them, add to what this table gives. This instance is{" "}
-        <span className="font-medium text-foreground">{table.instance}</span>.
-      </p>
-      <form
-        className="max-w-3xl space-y-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void save();
-        }}
-      >
-        <Input
-          className="max-w-md"
-          placeholder="Email, or *@example.com for a whole domain"
-          aria-label="Email or domain"
-          value={entry}
-          disabled={editing !== undefined}
-          onChange={(e) => setEntry(e.target.value)}
-        />
-        {formRows.map((row, i) => (
-          <div key={i} className="flex flex-wrap items-center gap-2">
-            <Input
-              className="w-48"
-              placeholder="Instance, or *"
-              aria-label="Instance"
-              value={row.instance}
-              onChange={(e) => setRow(i, { instance: e.target.value })}
-            />
-            <Select value={row.role} onValueChange={(v) => setRow(i, { role: v as TeamRole })}>
-              <SelectTrigger className="h-9 w-[8.5rem]" aria-label="Role">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="viewer">Viewer</SelectItem>
-                <SelectItem value="operator">Operator</SelectItem>
-                <SelectItem value="admin">Admin</SelectItem>
-              </SelectContent>
-            </Select>
-            {formRows.length > 1 && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                className="h-9 px-2"
-                title="Remove this instance"
-                onClick={() => setRows(formRows.filter((_, j) => j !== i))}
-              >
-                <X className="h-3.5 w-3.5" />
-              </Button>
-            )}
-          </div>
-        ))}
-        <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="ghost" size="sm" className="h-9" onClick={() => setRows([...formRows, newRow("")])}>
-            <Plus className="mr-2 h-3.5 w-3.5" />
-            Another instance
-          </Button>
-          <Button type="submit" size="sm" className="h-9" disabled={busy || entry.trim() === ""}>
-            {editing === undefined ? "Add" : `Save ${editing}`}
-          </Button>
-          {(editing !== undefined || rows !== undefined || entry !== "") && (
-            <Button type="button" variant="ghost" size="sm" className="h-9" onClick={reset}>
-              Cancel
-            </Button>
-          )}
-        </div>
-      </form>
-      {error && <p className="text-sm text-status-error">{error}</p>}
-      {table.truncated && (
-        <p className="text-xs text-muted-foreground">Only the first {table.entries.length} entries are listed.</p>
-      )}
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[44rem] text-sm">
-          <thead>
-            <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
-              <th className="py-2 pr-4 font-medium">Who</th>
-              <th className="py-2 pr-4 font-medium">Roles</th>
-              <th className="py-2 pr-4 font-medium">Changed</th>
-              <th className="py-2 pr-4 font-medium">By</th>
-              <th className="py-2 text-right font-medium" />
-            </tr>
-          </thead>
-          <tbody>
-            {table.entries.map((row) => (
-              <tr key={row.entry} className="border-b border-border/60">
-                <td className="py-2 pr-4">
-                  {row.entry}
-                  {row.entry === table.you && <span className="ml-2 text-xs text-muted-foreground">(you)</span>}
-                </td>
-                <td className="py-2 pr-4 text-xs">{describeRoles(row.roles)}</td>
-                <td className="py-2 pr-4" title={row.updatedAt === undefined ? undefined : formatAbsoluteTime(row.updatedAt)}>
-                  {row.updatedAt === undefined ? "" : formatRelativeTime(row.updatedAt)}
-                </td>
-                <td className="py-2 pr-4 text-xs text-muted-foreground">{row.updatedBy ?? ""}</td>
-                <td className="py-2 text-right">
-                  {removing === row.entry ? (
-                    <span className="inline-flex flex-wrap items-center justify-end gap-1">
-                      <span className="max-w-xs text-left text-xs text-muted-foreground">
-                        {row.entry === table.you
-                          ? "This is your own entry: if it is what makes you a super-admin, you lose this page and your roles here."
-                          : "Their sessions end on every instance within a minute, unless another role remains."}
-                      </span>
-                      <Button variant="outline" size="sm" className="h-7" onClick={() => void remove(row.entry)}>
-                        Remove
-                      </Button>
-                      <Button variant="ghost" size="sm" className="h-7" onClick={() => setRemoving(undefined)}>
-                        Cancel
-                      </Button>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center justify-end gap-1">
-                      <Button variant="ghost" size="sm" className="h-7" onClick={() => edit(row)}>
-                        Edit
-                      </Button>
-                      <Button variant="ghost" size="sm" className="h-7" onClick={() => setRemoving(row.entry)}>
-                        Remove
-                      </Button>
-                    </span>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {table.log.length > 0 && (
-        <div className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">Recent changes</h4>
-          <ul className="max-w-3xl space-y-1 text-xs">
-            {table.log.map((l, i) => (
-              <li key={`${l.at}-${i}`} className="text-muted-foreground">
-                <span title={formatAbsoluteTime(l.at)}>{formatRelativeTime(l.at)}</span>:{" "}
-                <span className="text-foreground">{l.by}</span>{" "}
-                {l.roles === null ? (
-                  <>
-                    removed <span className="text-foreground">{l.entry}</span>
-                  </>
-                ) : (
-                  <>
-                    set <span className="text-foreground">{l.entry}</span> to {describeRoles(l.roles)}
-                  </>
-                )}
-                , from {l.from}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </section>
-  );
-}
-
 function SignedInAs({ me }: { me: AuthMe }) {
   const p = me.principal;
   if (p === undefined) return <p className="text-sm text-muted-foreground">Not signed in.</p>;
@@ -871,9 +623,7 @@ function describePrincipal(p: { id?: string; name?: string; login?: string; sour
       ? "the env key"
       : p.login === "cloudflare" || p.id === "cloudflare"
         ? "a Cloudflare login"
-        : p.login === "access"
-          ? "Cloudflare Access"
-          : p.source === "jwt"
+        : p.source === "jwt" || p.login === "jwt"
             ? `a token from ${p.id?.replace(/^jwt:/, "").replace(/#.*$/, "") ?? "an identity provider"}`
             : p.login === "key" || p.source === "key" || p.id?.startsWith("key:")
               ? `the key ${p.id?.replace(/^key:/, "") ?? ""}`.trim()

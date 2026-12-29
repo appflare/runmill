@@ -350,21 +350,8 @@ export function cloudflareApi({ token, base = DEFAULT_API_BASE, fetch: doFetch =
     }
     return envelope?.result;
   }
-  /** A raw body, such as a KV value: undefined on a 404. */
-  async function text(path) {
-    let res;
-    try {
-      res = await doFetch(`${root}${path}`, { method: "GET", headers: { Authorization: `Bearer ${token}` } });
-    } catch (err) {
-      throw new CloudflareApiError(`could not reach the Cloudflare API: ${err.message}`);
-    }
-    if (res.status === 404) return undefined;
-    if (!res.ok) throw new CloudflareApiError(`the Cloudflare API answered ${res.status} to GET ${path.split("?")[0]}`, res.status);
-    return res.text();
-  }
   return {
     get: (path, opts) => request("GET", path, opts),
-    text,
     put: (path, body, contentType) => request("PUT", path, { body, contentType }),
     post: (path, json) => request("POST", path, { body: JSON.stringify(json), contentType: "application/json" }),
   };

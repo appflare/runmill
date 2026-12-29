@@ -10096,7 +10096,7 @@ export function defineRunmill<Env = unknown>(
       rows: AuthRowInput[];
       end?: string;
       parent?: string;
-      close?: { by: string; reason: "jwt" | "access" };
+      close?: { by: string; reason: "jwt" };
     }): Promise<{ ids: string[]; hashes?: string[]; closed?: true } | { refused: "revoked" | "closed" | "ended" }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "auth", key: "hub" });
@@ -10116,7 +10116,7 @@ export function defineRunmill<Env = unknown>(
         const closed =
           args.close === undefined
             ? undefined
-            : this.#closeBootstrap(args.now, args.close.by, args.close.reason === "access" ? "access" : "jwt");
+            : this.#closeBootstrap(args.now, args.close.by, "jwt");
         const ids = args.rows.map((row) => this.#authRow(row.hash)?.id ?? this.#insertAuthRow(row, args.now));
         this.#tieLinks(args.rows, args.parent);
         return closed === undefined

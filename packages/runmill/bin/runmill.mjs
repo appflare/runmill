@@ -58,16 +58,10 @@ import {
 } from "./cloudflare-login.mjs";
 import {
   accessBlock,
-  accessRoles,
-  APPLICATION_ID,
   cloudflaredToken,
-  INSTANCE_NAME,
-  joinSharedAccess,
   parseEmails,
   postAccessCli,
   setupAccess,
-  setupSharedAccess,
-  sharedBlock,
 } from "./access.mjs";
 import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
@@ -1063,7 +1057,7 @@ async function loginCommand(rest) {
     methods = await api({ ...conn, key: undefined, session: false }, "/api/auth/methods");
     // Proofs in order: a key, Cloudflare credentials while that sign-in is
     // open, then Cloudflare Access through cloudflared.
-    if (methods.cloudflareLogin !== "open" && Array.isArray(methods.methods) && methods.methods.includes("access")) {
+    if (methods.cloudflareLogin !== "open" && signsInWithAccess(methods)) {
       await accessLogin(conn, flags, methods);
       return;
     }
@@ -1128,29 +1122,37 @@ async function loginCommand(rest) {
   }
 }
 
+/** Whether a mount's sign-in path is Cloudflare Access's: its issuer is a team's. */
+function signsInWithAccess(methods) {
+  return (
+    Array.isArray(methods.methods) &&
+    methods.methods.includes("sign-in") &&
+    typeof methods.signIn?.issuer === "string" &&
+    /^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(methods.signIn.issuer)
+  );
+}
+
 /**
  * `runmill login` through Cloudflare Access: the application's token from
- * `cloudflared`, posted to `{mount}/auth/access/cli` for a CLI session that
+ * `cloudflared`, posted to `{mount}/auth/sign-in/cli` for a CLI session that
  * ends with the Access session, then a sign-in link from that session to open
  * the dashboard.
  */
 async function accessLogin(conn, flags, known) {
   if (insecureRemote(conn.url)) fail(`${conn.url} is plain http on another machine; sign in with Access over the mount's https URL`);
   // The mount says whether it offers Access, and what is wrong with it if
-  // its configuration is broken, before cloudflared opens a browser.
+  // it can't sign in, before cloudflared opens a browser.
   const methods = known ?? (await api({ ...conn, key: undefined, session: false }, "/api/auth/methods"));
-  if (typeof methods.access?.error === "string") fail(`Cloudflare Access is misconfigured on ${conn.url}: ${printable(methods.access.error)}`);
-  if (!Array.isArray(methods.methods) || !methods.methods.includes("access")) {
-    fail(`${conn.url} doesn't sign people in with Cloudflare Access; sign in with a key instead`);
-  }
-  const appUrl = `${conn.url}/auth/access`;
+  if (!signsInWithAccess(methods)) fail(`${conn.url} doesn't sign people in with Cloudflare Access; sign in with a key instead`);
+  if (typeof methods.signIn?.error === "string") fail(`${conn.url} can't sign people in yet: ${printable(methods.signIn.error)}`);
+  const appUrl = `${conn.url}/auth/sign-in`;
   console.log(`Signing in with Cloudflare Access through cloudflared (${appUrl}).`);
   const got = await cloudflaredToken(appUrl);
   if (got.error !== undefined) fail(got.error);
-  const res = await postAccessCli(`${conn.url}/auth/access/cli`, got.token, {});
-  if (res.error !== undefined) fail(`could not reach ${conn.url}/auth/access/cli: ${res.error.message}`);
+  const res = await postAccessCli(`${conn.url}/auth/sign-in/cli`, got.token, {});
+  if (res.error !== undefined) fail(`could not reach ${conn.url}/auth/sign-in/cli: ${res.error.message}`);
   if (!res.ok || typeof res.body?.cli?.token !== "string") {
-    fail(`${res.status} from ${conn.url}/auth/access/cli: ${printable(res.body?.error ?? res.body?.hint ?? "not a Runmill answer")}`);
+    fail(`${res.status} from ${conn.url}/auth/sign-in/cli: ${printable(res.body?.error ?? res.body?.hint ?? "not a Runmill answer")}`);
   }
   // A link from the new session, checked before anything is stored or the
   // session it replaces is ended.
@@ -1189,22 +1191,16 @@ async function accessLogin(conn, flags, known) {
 }
 
 /**
- * `runmill access setup --url <mount> --admins a@x.com [--operators ...] [--viewers ...]`:
- * create the Cloudflare Access application that covers only the mount's
- * login path, with the user's Cloudflare credential, and print the variables
- * the Worker reads.
+ * `runmill access setup --url <mount> --allow a@x.com,*@example.com`: create
+ * the Cloudflare Access application that covers only the mount's sign-in
+ * path, letting in who `--allow` lists, with the user's Cloudflare
+ * credential, and print the `cloudflareAccess()` configuration to add.
  */
 async function accessCommand(rest) {
   const [sub, ...more] = rest;
-  if (sub !== "setup" && sub !== "join") {
-    fail(
-      "usage: runmill access setup --url <mount> --admins you@example.com [--operators ...] [--viewers ...]\n" +
-        "       runmill access setup --shared --url <mount> --allow '*@example.com' [--super-admins you@example.com]\n" +
-        "       runmill access join --application <id> --url <mount> [--instance <name>]"
-    );
-  }
+  if (sub !== "setup") fail("usage: runmill access setup --url <mount> --allow you@example.com[,*@example.com]");
   const { flags } = parseFlags(more);
-  if (typeof flags.url !== "string") fail(`access ${sub} needs --url, the mount's public URL, such as https://jobs.example.com/admin/runmill`);
+  if (typeof flags.url !== "string") fail("access setup needs --url, the mount's public URL, such as https://jobs.example.com/admin/runmill");
   const url = String(flags.url).replace(/\/+$/, "");
   let parsed;
   try {
@@ -1213,18 +1209,16 @@ async function accessCommand(rest) {
     fail(`${url} is not a URL`);
   }
   if (parsed.protocol !== "https:") fail("Cloudflare Access protects https URLs: give the mount's https URL");
-  if (sub === "join" || flags.shared !== undefined) return sharedAccessCommand(sub, flags, url);
-  let roles;
+  if (flags.admins !== undefined || flags.operators !== undefined || flags.viewers !== undefined) {
+    fail("--admins, --operators and --viewers are gone: --allow says who may sign in, and cloudflareAccess()'s role, in the Worker, what each may do");
+  }
+  let allow;
   try {
-    roles = accessRoles({
-      admins: parseEmails(flags.admins, "--admins"),
-      operators: parseEmails(flags.operators, "--operators"),
-      viewers: parseEmails(flags.viewers, "--viewers"),
-    });
+    allow = parseEmails(flags.allow, "--allow");
   } catch (err) {
     fail(err.message);
   }
-  if (Object.keys(roles).length === 0) fail("give at least one person a role: --admins you@example.com");
+  if (allow.length === 0) fail("say who may sign in: --allow you@example.com, or --allow '*@example.com'");
   for (const flag of ["account", "cf-profile", "name", "session-duration"]) {
     if (flags[flag] === true || flags[flag] === "") fail(`--${flag} needs a value`);
   }
@@ -1240,19 +1234,19 @@ async function accessCommand(rest) {
       api: cf,
       accountId: accounts[0],
       mountUrl: url,
-      roles,
+      allow,
       name: flags.name,
       sessionDuration: flags["session-duration"],
     });
     console.log(
       result.created
-        ? `Created the Access application for ${result.domain}, letting in everyone given a role below.`
+        ? `Created the Access application for ${result.domain}, letting in ${allow.join(", ")}.`
         : `An Access application already covers ${result.domain}; it is left as it is (its policy decides who Access lets in).`
     );
     console.log("");
-    console.log(accessBlock({ team: result.team, aud: result.aud, roles }));
+    console.log(accessBlock({ team: result.team, aud: result.aud, allow }));
     console.log("");
-    console.log(`Then sign in at ${url}/auth/access, or with: npx runmill login --url ${url} --access`);
+    console.log(`Then sign in at ${url}/auth/sign-in, or with: npx runmill login --url ${url} --access`);
   } catch (err) {
     if (err instanceof CloudflareApiError) {
       fail(
@@ -1260,109 +1254,6 @@ async function accessCommand(rest) {
           (err.status === 401 || err.status === 403
             ? "\nThe credential needs Access: Apps and Policies Edit on the account (a Wrangler login does not include it; " +
               "use an API token with CLOUDFLARE_API_TOKEN)."
-            : "")
-      );
-    }
-    fail(err.message);
-  }
-}
-
-/**
- * `runmill access setup --shared` and `runmill access join` (issue #93): one
- * Access application for every instance on the account, whose policy says
- * only who is on the team, with roles decided per instance. `setup --shared`
- * creates it and the account's role table; `join` adds another instance's
- * login path to its destinations and touches nothing else.
- */
-async function sharedAccessCommand(sub, flags, url) {
-  for (const flag of ["account", "cf-profile", "name", "session-duration", "application", "instance", "allow", "super-admins"]) {
-    if (flags[flag] === true || flags[flag] === "") fail(`--${flag} needs a value`);
-  }
-  if (flags.account !== undefined && !CLOUDFLARE_ID.test(String(flags.account))) fail("--account must be a Cloudflare id: 32 hexadecimal digits");
-  let instance;
-  if (flags.instance !== undefined) {
-    instance = String(flags.instance).trim().toLowerCase();
-    if (instance === "*" || !INSTANCE_NAME.test(instance)) {
-      fail('--instance must be an instance name: lower case letters, digits, ".", "_" and "-", starting with a letter or digit, at most 63');
-    }
-  }
-  let allow = [];
-  let superAdmins = [];
-  if (sub === "setup") {
-    if (flags.shared !== true) fail("--shared takes no value");
-    if (flags.admins !== undefined || flags.operators !== undefined || flags.viewers !== undefined) {
-      fail("--shared decides roles per instance, not in the application: give --allow (who is on the team) and --super-admins instead of --admins, --operators or --viewers");
-    }
-    try {
-      allow = parseEmails(flags.allow, "--allow");
-      superAdmins = parseEmails(flags["super-admins"], "--super-admins");
-    } catch (err) {
-      fail(err.message);
-    }
-    if (allow.length === 0) fail("--shared needs --allow: who is on the team, such as --allow '*@example.com'");
-    if (superAdmins.some((e) => e.startsWith("*@"))) fail("--super-admins lists emails, not *@domain");
-  } else {
-    if (typeof flags.application !== "string") fail("access join needs --application, the shared Access application's id (runmill access setup --shared prints it)");
-    if (!APPLICATION_ID.test(flags.application)) fail("--application must be the Access application's id, a UUID");
-  }
-  const credential = cloudflareCredential({ cfProfile: flags["cf-profile"] });
-  if (credential.error !== undefined) fail(credential.error);
-  const cf = cloudflareApi({ token: credential.token, base: process.env.CLOUDFLARE_API_BASE_URL || DEFAULT_API_BASE });
-  try {
-    const accounts = await accountsOf(cf, { accountId: flags.account ?? credential.accountId });
-    if (accounts.length === 0) fail(`your Cloudflare credentials (${credential.source}) reach no account`);
-    if (accounts.length > 1) fail("your Cloudflare credentials reach several accounts: pass --account <id>");
-    if (sub === "setup") {
-      const result = await setupSharedAccess({
-        api: cf,
-        accountId: accounts[0],
-        mountUrl: url,
-        allow,
-        superAdmins,
-        name: flags.name,
-        sessionDuration: flags["session-duration"],
-      });
-      console.log(
-        result.app.created
-          ? `Created the shared Access application ${result.app.id} for ${result.domain}, letting in: ${allow.join(", ")}.`
-          : `An Access application (${result.app.id}) already covers ${result.domain}; it is left as it is (its policy decides who Access lets in).`
-      );
-      console.log(
-        `${result.namespace.created ? "Created" : "Found"} the account's role table, the KV namespace ${result.namespace.title} (${result.namespace.id}).`
-      );
-      if (superAdmins.length > 0) console.log(`Gave *:admin in it to: ${superAdmins.join(", ")}.`);
-      console.log("");
-      console.log(
-        sharedBlock({ team: result.team, aud: result.app.aud, applicationId: result.app.id, instance, namespaceId: result.namespace.id })
-      );
-      console.log("");
-      console.log("To read roles from identity-provider groups (runmill:<instance>:<role>) too, also set RUNMILL_ACCESS_ROLE_CLAIMS=true.");
-      console.log(`For each further instance: npx runmill access join --application ${result.app.id} --url <its mount> --instance <its name>`);
-      console.log(`Then sign in at ${url}/auth/access, or with: npx runmill login --url ${url} --access`);
-    } else {
-      const result = await joinSharedAccess({ api: cf, accountId: accounts[0], applicationId: flags.application, mountUrl: url });
-      console.log(
-        result.added
-          ? `Added ${result.uri} to the shared Access application ${result.id}'s destinations; its policies are unchanged (${result.policies.join(", ") || "none"}).`
-          : `${result.uri} is already a destination of the shared Access application ${result.id}; nothing changed.`
-      );
-      console.log("");
-      console.log(sharedBlock({ team: result.team, aud: result.aud, applicationId: result.id, instance }));
-      console.log("");
-      console.log(
-        "Bind the account's role table (the KV namespace runmill-access-roles) as RUNMILL_ACCESS_ROLES_KV to read roles from it, " +
-          "and set RUNMILL_ACCESS_ROLE_CLAIMS=true to read them from identity-provider groups."
-      );
-      console.log(`Then sign in at ${url}/auth/access, or with: npx runmill login --url ${url} --access`);
-    }
-  } catch (err) {
-    if (err instanceof CloudflareApiError) {
-      fail(
-        `${err.message}.` +
-          (err.status === 401 || err.status === 403
-            ? "\nThe credential needs Access: Apps and Policies Edit" +
-              (sub === "setup" ? " and Workers KV Storage Edit" : "") +
-              " on the account (a Wrangler login does not include it; use an API token with CLOUDFLARE_API_TOKEN)."
             : "")
       );
     }
@@ -1570,7 +1461,7 @@ async function whoamiCommand(rest) {
       : p.source === "key"
         ? `the ${printable(p.role)} key ${printable(p.id.replace(/^key:/, ""))}${p.apps !== undefined && p.role !== "admin" ? ` (apps: ${p.apps === "*" ? "*" : p.apps.map(printable).join(", ")})` : ""}`
         : p.source === "cli-session"
-          ? `a CLI session${p.login === "cloudflare" ? " from a Cloudflare login" : p.login === "access" ? " from Cloudflare Access" : ""}${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
+          ? `a CLI session${p.login === "cloudflare" ? " from a Cloudflare login" : p.login === "jwt" ? " from your identity provider" : ""}${body.session ? ` until ${new Date(body.session.expiresAt).toISOString()}` : ""}`
           : (conn.keySource ?? printable(p.source));
   console.log(`${conn.url}: ${printable(p.name ?? p.id)} (${printable(p.role)}), with ${how}`);
 }
@@ -1617,26 +1508,16 @@ Usage:
   runmill login --access [--url <mount>]    sign in with Cloudflare Access, through cloudflared
                                             (cloudflared access token, and access login when it
                                             has none); the CLI session ends with the Access
-                                            session. Chosen by itself when the mount offers Access
-                                            and there is no key and no open Cloudflare sign-in
-  runmill access setup --url <mount> --admins a@example.com[,b@example.com]
-                       [--operators ...] [--viewers '*@example.com'] [--account <id>]
-                       [--name <name>] [--session-duration 24h] [--cf-profile <name>]
+                                            session. Chosen by itself when the mount signs in
+                                            with Access and there is no key and no open
+                                            Cloudflare sign-in
+  runmill access setup --url <mount> --allow a@example.com[,'*@example.com']
+                       [--account <id>] [--name <name>] [--session-duration 24h]
+                       [--cf-profile <name>]
                                             create the Cloudflare Access application that covers
-                                            only <mount>/auth/access, with your Cloudflare
-                                            credential, and print the RUNMILL_ACCESS_* variables
-  runmill access setup --shared --url <mount> --allow '*@example.com'[,a@example.org]
-                       [--super-admins a@example.com] [--instance <name>] [--account <id>]
-                       [--name <name>] [--session-duration 24h] [--cf-profile <name>]
-                                            one Access application for every instance on the
-                                            account, letting in --allow; also the account's role
-                                            table (KV namespace runmill-access-roles), giving
-                                            --super-admins *:admin, edited under Settings → Team
-  runmill access join --application <id> --url <mount> [--instance <name>]
-                      [--account <id>] [--cf-profile <name>]
-                                            add another instance's login path to the shared
-                                            application's destinations (never its policy), and
-                                            print that instance's variables
+                                            only <mount>/auth/sign-in, letting in who --allow
+                                            lists, with your Cloudflare credential, and print the
+                                            cloudflareAccess() configuration to add
   runmill logout [--all]                    end the CLI session; --all ends every session that
                                             began the same way, in every browser and CLI
   runmill whoami                            say who the CLI is signed in as

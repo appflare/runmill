@@ -36,9 +36,10 @@ Runmill accepts the env key (`RUNMILL_API_KEY`), an [admin key](#admin-keys)
 (`rmk_…`), a scoped public token, a CLI session from `runmill login`, the
 dashboard's session cookie, whatever the host app's
 [`authorize`](/docs/guides/authorize) recognizes, and tokens from an
-[identity provider](/docs/guides/jwt) (`auth.jwt`). [Cloudflare
-Access](#cloudflare-access) signs people in on its own login path, into a
-session. The handler checks these locations in order:
+[identity provider](/docs/guides/jwt) (`auth.jwt`). A `jwt` configuration
+with `signIn`, such as [Cloudflare Access](#the-sign-in-path), signs people
+in on the sign-in path instead, into a session. The handler checks these
+locations in order:
 
 1. `Authorization: Bearer <credential>` header, which carries the env key, an
    admin key, a CLI session (`rmc_…`) or a scoped public token. The scheme matches in
@@ -72,8 +73,7 @@ session. The handler checks these locations in order:
    request carries a token there. A token whose issuer no config reading that
    place names, or that doesn't verify, is `401`.
 
-A valid `jwt` token whose identity maps to no role, and an Access identity
-whose email matches no role, get `403`:
+A valid `jwt` token whose identity maps to no role gets `403`:
 
 ```json
 { "error": "forbidden", "why": "no-role", "hint": "signed in as ada@example.com, who has no Runmill role" }
@@ -238,28 +238,21 @@ it is open, any credential that can write Workers KV in the account can sign
 in as an admin. The handler reads the namespace and deletes from it, and never
 writes it; nothing else should bind or write it.
 
-### Cloudflare Access
+### The sign-in path
 
-With `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` set (or
-`auth.cloudflareAccess`), an Access application covers
-[`GET /auth/access`](#get-authaccess) and
-[`POST /auth/access/cli`](#post-authaccesscli) under the mount, and those two
-routes read the `Cf-Access-Jwt-Assertion` header Access attaches: RS256,
-issued by `https://<team>.cloudflareaccess.com`, with a configured audience
-tag, checked against the team's published keys. An assertion on any other
-route is ignored. Access configuration ends open mode and lifts the
-production lock. A half-done configuration fails those two routes with `500`
-and a message, and nothing else. See
-[Sign in with Cloudflare Access](/docs/guides/cloudflare-access).
-
-With one application shared by every instance (`RUNMILL_INSTANCE`, and
-`RUNMILL_ACCESS_ROLE_CLAIMS` or `RUNMILL_ACCESS_ROLES_KV`), the role also
-comes from the identity provider's groups, read from Access's
-`get-identity`, and from the account's role table, at sign-in and at every
-recheck. When either can't be read, a sign-in or a request with an Access
-session answers `503`; when Access no longer accepts the person's token,
-the sign-in answers `401` and the session ends. See
-[One application for every instance](/docs/guides/cloudflare-access#one-application-for-every-instance).
+With a `jwt` configuration that has `signIn` (`cloudflareAccess()` returns
+one), a proxy covers [`GET /auth/sign-in`](#get-authsign-in) and
+[`POST /auth/sign-in/cli`](#post-authsign-incli) under the mount, and those
+two routes read that configuration's token where it says (for Cloudflare
+Access, the `Cf-Access-Jwt-Assertion` header: RS256, issued by
+`https://<team>.cloudflareaccess.com`, with a configured audience tag,
+checked against the team's published keys). Its token on any other route is
+ignored. Each session keeps the token, sealed under the signing secret, and
+asks the configuration's `role` again at every recheck; when `role` can't
+answer, a request with that session gets `503` and the session is kept. The
+configuration ends open mode and lifts the production lock. See
+[Sign in with an identity provider](/docs/guides/jwt#signing-in-on-the-sign-in-path)
+and [Sign in with Cloudflare Access](/docs/guides/cloudflare-access).
 
 ### Scoped public tokens
 
@@ -342,19 +335,22 @@ it has closed.
 `methods` lists `"key"` when the Worker has a `RUNMILL_API_KEY`, binds
 `RUNMILL_LOGIN_KV`, or signs people in another way that can make an admin
 who creates keys; `"cloudflare"` while Cloudflare sign-in is open;
-`"authorize"`, `"jwt"` and `"access"` when those are configured. With
-Access, `access` gives its paths:
+`"authorize"` and `"jwt"` (a token on every request) when those are
+configured, and `"sign-in"` with a configuration that signs in on the
+sign-in path, which `signIn` describes:
 
 ```json
-"access": {
-  "login": "https://example.com/admin/runmill/auth/access",
-  "cli": "https://example.com/admin/runmill/auth/access/cli",
-  "logout": "https://example.com/cdn-cgi/access/logout",
-  "team": "acme"
+"signIn": {
+  "label": "Cloudflare Access",
+  "issuer": "https://acme.cloudflareaccess.com",
+  "login": "https://example.com/admin/runmill/auth/sign-in",
+  "cli": "https://example.com/admin/runmill/auth/sign-in/cli",
+  "logout": "https://example.com/cdn-cgi/access/logout"
 }
 ```
 
-and `error` in place of `team` when its configuration is wrong.
+with `error` when the deployment can't sign anyone in there yet (no signing
+secret).
 `cloudflareLogin` is `"open"`, `"closed"`, `"none"` (not production, or no
 `RUNMILL_LOGIN_KV`), or `"unavailable"` while the sign-in store can't be
 reached. `open` is true in open mode. `signing` says whether public tokens
@@ -443,22 +439,23 @@ Ends the session or CLI session that authenticated the request, and clears
 the cookie. `{ "all": true }` ends every session that began the same way: for
 the env key or a Cloudflare login, every browser and CLI session anyone opened
 that way; for an admin key, every session of that key. Answers
-`{ "ended": <count> }`. A session Cloudflare Access began also answers
-`"accessLogout": "<origin>/cdn-cgi/access/logout"`, where the dashboard then
-sends the browser to end the Access session too. A request with no session
+`{ "ended": <count> }`. A session the sign-in path began also answers
+`"signOut": "<url>"` when its configuration has a `logoutUrl` (for Cloudflare
+Access, `<origin>/cdn-cgi/access/logout`), where the dashboard then sends the
+browser to end the proxy's session too. A request with no session
 (the API key, a token, a `jwt` token, open mode) returns `400`, as does a
 body that is not a JSON object.
 
-### GET /auth/access
+### GET /auth/sign-in
 
-Under the mount, not `/api`. Signs a browser in with Cloudflare Access and
-redirects it. Only a top-level navigation does: a request whose
+Under the mount, not `/api`. Signs a browser in with the token the proxy
+attached, and redirects it. Only a top-level navigation does: a request whose
 `Sec-Fetch-Mode` is present and not `navigate`, or whose `Sec-Fetch-Dest` is
 present and not `document`, gets `403` and no session.
 
-With a valid assertion and a role for its email, it answers `302` with
+With a valid token that `role` gives a role, it answers `302` with
 `Set-Cookie` for a new browser session (replacing, and ending, the one the
-browser held), which lasts until the earlier of 24 hours and the assertion's
+browser held), which lasts until the earlier of 24 hours and the token's
 `exp`. `Location` is the `return` query parameter when it is a path at or
 under the mount: it must start with exactly one `/`, hold no `\` or control
 character, and still be under the mount once `..` is resolved against the
@@ -468,33 +465,34 @@ Anything else redirects to the mount.
 | Status | When |
 | --- | --- |
 | `302` | signed in |
-| `401` | no assertion, or one that is not valid for this application |
-| `403` | not a top-level navigation, or an email with no role (`"why": "no-role"`) |
-| `404` | Access isn't configured |
-| `500` | Access is configured wrongly; the body says how |
-| `503` | the team's keys can't be fetched, or the sign-in store can't be reached |
+| `401` | no token, or one that is not valid for the configuration |
+| `403` | not a top-level navigation, or an identity with no role (`"why": "no-role"`) |
+| `404` | no configuration signs in here |
+| `500` | no signing secret (the body says so), or `role` threw |
+| `503` | the issuer's keys can't be fetched, `role` couldn't reach what it asks (Cloudflare Access's `get-identity`), or the sign-in store can't be reached |
 
 The first admin it signs in on a production deploy with
 [Cloudflare sign-in](#cloudflare-sign-in) open closes it, in the same write
 that creates the session.
 
-### POST /auth/access/cli
+### POST /auth/sign-in/cli
 
-Under the mount. Returns a CLI session for the Access identity, for
-`runmill login` through `cloudflared`. It refuses with `403` a request that
-carries an `Origin` or `Referer` header, any `Sec-Fetch-*` header, or a
-`CF_Authorization` cookie, and with `401` one without a valid assertion. The
-CLI also sends the token as `cf-access-token`, which the route doesn't
-require: any client can set a header. The body is ignored.
+Under the mount. Returns a CLI session for the identity the token is, for
+`runmill login --access` through `cloudflared`. It refuses with `403` a
+request that carries an `Origin` or `Referer` header, any `Sec-Fetch-*`
+header, or a cookie (unless the configuration reads its token from one), and
+with `401` one without a valid token. Through Cloudflare Access, the CLI also
+sends the token as `cf-access-token`, which the route doesn't require: any
+client can set a header. The body is ignored.
 
 ```json
 {
-  "principal": { "id": "access:<sub>", "name": "owner@example.com", "role": "admin", "source": "cli-session", "login": "access" },
+  "principal": { "id": "jwt:https://acme.cloudflareaccess.com#<sub>", "name": "owner@example.com", "role": "admin", "source": "cli-session", "login": "jwt" },
   "cli": { "token": "rmc_…", "id": "s_…", "expiresAt": 1767225600000 }
 }
 ```
 
-The session ends at the assertion's `exp`, however long CLI sessions
+The session ends at the token's `exp`, however long CLI sessions
 otherwise last. It mints sign-in links through
 [`POST /api/auth/login`](#post-apiauthlogin) like any CLI session, and the
 browser sessions those links open end with it.
@@ -598,52 +596,6 @@ key must authenticate again within 15 minutes, as one opened with a session
 does: it closes with `4001`, and opening it again with a revoked key is a
 `401`.
 
-### GET /api/access/team
-
-Admin here, and a super-admin: a Cloudflare Access session whose groups or
-the table make it `*:admin`, checked afresh on each request. Anyone else gets
-`403` `{ "why": "not-super-admin" }`; an instance without a role table,
-`404`; a table or `get-identity` that can't be read, `503`. Answers the
-account's role table and its recent changes:
-
-```json
-{
-  "instance": "billing",
-  "you": "lead@example.com",
-  "entries": [
-    { "entry": "dev2@example.com", "roles": { "samarkand": "admin" }, "updatedAt": 1767139200000, "updatedBy": "lead@example.com" },
-    { "entry": "lead@example.com", "roles": { "*": "admin" } }
-  ],
-  "truncated": false,
-  "log": [
-    { "at": 1767139200000, "by": "lead@example.com", "from": "billing", "entry": "dev2@example.com", "roles": { "samarkand": "admin" } }
-  ]
-}
-```
-
-At most 1,000 entries are listed (`truncated` says when there are more), and
-the 50 latest changes, which the table keeps for 400 days.
-
-### PUT /api/access/team/:entry
-
-As `GET /api/access/team`. Sets the roles of `:entry`, an email or
-`*@domain` (URL-encoded, stored in lower case), replacing what it had:
-
-```json
-{ "roles": { "samarkand": "admin", "*": "viewer" } }
-```
-
-Each key is an instance name (lower case letters, digits, `.`, `_`, `-`, at
-most 63) or `*` for every instance, and each value `viewer`, `operator` or
-`admin`; at most 100. Anything else is `400`. Recorded as `access.role-set` in this instance's
-audit log, and in the table's own log. It reaches every instance within
-about a minute.
-
-### DELETE /api/access/team/:entry
-
-As `PUT`. Removes the entry: `{ "entry": "...", "removed": true }`. Recorded
-as `access.role-remove`.
-
 ### GET /api/sessions
 
 Live sessions, newest first: every session for an admin, else the caller's
@@ -690,7 +642,7 @@ only (`initiator`, `completedBy`). An `operator` reads the whole log; a
 | Name | Type | Description |
 |---|---|---|
 | `target` | string | `<kind>:<id>`, such as `run:run_…`, `key:k_…`, `session:s_…`, `bulk:bulk_…`, `schedule:<task>/<id>`, `app:<name>` |
-| `actor` | string | An actor's id, such as `key:k_…`, `access:<sub>`, `env-key` |
+| `actor` | string | An actor's id, such as `key:k_…`, `jwt:<issuer>#<sub>`, `env-key` |
 | `action` | string | One action (`run.cancel`), or every action of a family with a trailing dot (`run.`) |
 | `since`, `until` | string | A duration back from now (`24h`) or a datetime, as `GET /api/runs` takes them |
 | `before` | number | A page's `next`, for the entries before it |
@@ -707,7 +659,7 @@ curl "https://example.com/admin/runmill/api/audit?action=run.&since=7d" \
     {
       "seq": 412,
       "at": 1767139200000,
-      "actor": { "id": "access:4f1c…", "name": "alice@example.com", "source": "session", "role": "operator", "login": "access", "session": "s_3f9a…" },
+      "actor": { "id": "jwt:https://acme.cloudflareaccess.com#4f1c…", "name": "alice@example.com", "source": "session", "role": "operator", "login": "jwt", "session": "s_3f9a…" },
       "action": "run.cancel",
       "target": { "kind": "run", "id": "run_01jx…" },
       "ray": "8f0c2b1e9a7d4c3b-LHR"
@@ -751,17 +703,18 @@ The actions:
 | `queue.pause`, `queue.resume` | the queue routes |
 | `schedule.update`, `schedule.delete`, `schedule.pause`, `schedule.resume`, `schedule.kick` | the schedule routes |
 | `environment.destroy` | `POST /api/environments/:name/destroy`, before the walk starts |
-| `session.login`, `session.logout`, `session.revoke` | `POST /api/auth/login`, the Access login paths, `POST /api/auth/logout` and `DELETE /api/sessions/:id` |
-| `session.orphaned` | a refused Access link exchange whose session couldn't be ended (below) |
+| `session.login`, `session.logout`, `session.revoke` | `POST /api/auth/login`, the sign-in path, `POST /api/auth/logout` and `DELETE /api/sessions/:id` |
+| `session.orphaned` | a refused sign-in link exchange whose session couldn't be ended (below) |
 | `key.create`, `key.update`, `key.revoke` | the key routes |
-| `auth.bootstrap-close` | closing Cloudflare sign-in: by hand, by the first admin key, or by the first admin `authorize`, a `jwt` issuer or Access signs in |
+| `auth.bootstrap-close` | closing Cloudflare sign-in: by hand, by the first admin key, or by the first admin `authorize` or a `jwt` configuration (Cloudflare Access among them) signs in |
 
 An entry is written once the action succeeds. When the log can't be reached,
 or holds its cap, the entry goes to the Worker's log in full and the response
 still succeeds. There is no route that changes or deletes an entry.
 
-A sign-in link minted by an Access session signs in as the role its email has
-when the link is used. When the email has none any more, the link is refused,
+A sign-in link minted by a sign-in path session signs in as the role its
+configuration's `role` gives when the link is used. When it gives none, the
+link is refused,
 and the session the exchange made is ended at once; if that can't be done,
 `session.orphaned` names the session, which no cookie holds and no recheck
 accepts, and which an admin can end from **Settings → Sessions** before it

@@ -31,7 +31,7 @@ standards cite the sources listed at the end.
 | CSRF | `SameSite=Strict`, plus an `Origin` / `Sec-Fetch-Site` check on every mutating request and WebSocket upgrade that relies on an ambient credential. Missing headers fail closed, except in open mode. | 7.6 |
 | Keys | `rmk_` + 30 random base62 + a 6-character CRC32 checksum, stored as SHA-256 in the `auth` object. P1c ships admin keys, enough to close the bootstrap; P3 adds lower roles, app grants and expiry. Rotation by creating a key and expiring the old one; revocation takes effect everywhere within 60 s. An app grant isolates one app from another. `RUNMILL_API_KEY` stays an unnamed admin key. | 4.5, 5.4 |
 | `runmill login` | Proof by an existing key (P1b), or by Cloudflare credentials (P1c): the CLI finds the Worker and its `RUNMILL_LOGIN_KV` namespace through the Cloudflare API and writes `login:<sha256(verifier)>` naming the mount; the Worker reads it once and spends the hash. Cloudflare login is bootstrap-only, and closes for good at the first admin key, which ships with it. Either proof yields a single-use link in the URL fragment (2 min) and a CLI session. | 4.6 |
-| Access | Access protects only `{mount}/auth/access`, where a verified assertion creates a Runmill session; roles map from emails. The CLI route refuses anything a browser sends. Gate mode, service tokens and groups come later. Worker-level Access (`ctx.access`) is not used. | 4.3 |
+| Access | `cloudflareAccess()` is a `jwt` configuration with `signIn`: Access protects only `{mount}/auth/sign-in`, where a verified assertion creates a Runmill session, and the host's `role(claims, { identity })` decides the role, at sign-in and every recheck. Runmill names no groups and keeps no role lists. The CLI route refuses anything a browser sends. Gate mode and service tokens come later. Worker-level Access (`ctx.access`) is not used. | 4.3 |
 | `jwt` | `jose` and its remote key set, asymmetric algorithms only, keys only from an `https` `jwksUrl`, 60 s clock tolerance, claims mapped to roles. | 4.2 |
 | Internal | A named entrypoint, `RunmillInternal`, reached only through service bindings. Off unless `createRunmill` sets `auth.internal.role`, which caps what a binding's props may claim. | 4.4 |
 | Audit | Human-scale actions go to a per-environment `audit` object (90 days, never evicted for space). Who started and who canceled a run ride on writes the run already makes. | 8 |
@@ -291,7 +291,7 @@ type Role = "viewer" | "operator" | "admin";
 interface Principal {
   /**
    * Stable, and namespaced by the method that produced it: "env-key",
-   * "key:<key id>", "cloudflare", "access:<sub>", "authorize:<id>",
+   * "key:<key id>", "cloudflare", "authorize:<id>",
    * "jwt:<iss>#<sub>", "internal:<caller>", "open".
    */
   id: string;
@@ -348,7 +348,7 @@ this; it is not stored.
 | Session cookie (§7) | `__Host-runmill-session-<mountHash>` | The principal stored with the session, re-derived every 60 s | Yes | P1b |
 | `authorize` (§4.1) | Whatever the host app reads | `authorize:<id>`, the returned role | Yes, unless it returns `via: "header"` | P2 |
 | `jwt` (§4.2) | Bearer, a configured header, or a cookie | `jwt:<iss>#<sub>`, mapped role | From a cookie, or a header marked `ambient` | P4 |
-| Access (§4.3) | `Cf-Access-Jwt-Assertion`, on the login paths only | `access:<sub>`, through a session | Yes | P4 |
+| `jwt` with `signIn`, Access among them (§4.2, §4.3) | Its token (Access: `Cf-Access-Jwt-Assertion`), on the sign-in path only | `jwt:<iss>#<sub>`, through a session | Yes | P4, #93 |
 | Open mode (§3.4) | Nothing, on a loopback host | `open`, `admin` | Yes | today |
 
 ### 3.3 Order
@@ -387,8 +387,9 @@ this; it is not stored.
 4. **`?token=`**, with no `Bearer`: a grant only, as today (WebSockets,
    completion URLs). Invalid: 401.
 5. **Ambient**, the first that yields: the Runmill session cookie, then
-   `authorize`, then `jwt` from a cookie or proxy header, then the Access
-   assertion, on the Access login paths only (§4.3). A method that recognizes its
+   `authorize`, then `jwt` from a cookie or proxy header. A `jwt`
+   configuration with `signIn` (Access, §4.3) is read on the sign-in path
+   only, never here. A method that recognizes its
    credential but can't check it (its keys can't be fetched, say) answers 503
    and ends resolution: an outage never hands the request to the next method.
    A session cookie that doesn't resolve (unknown, expired, revoked) is
@@ -528,8 +529,7 @@ interface AuthConfig {
   authorize?: (request: Request, env: Env) => AuthorizeResult | null | Promise<AuthorizeResult | null>; // §4.1, P2
   loginUrl?: string;  // where the dashboard sends someone to sign in to the host app
   logoutUrl?: string;
-  jwt?: JwtConfig | JwtConfig[];                       // §4.2, P4
-  cloudflareAccess?: AccessConfig | false;             // §4.3, P4
+  jwt?: JwtConfig | JwtConfig[];                       // §4.2, P4; cloudflareAccess() returns one (§4.3)
   internal?: { role: Role } | false;                   // §4.4, P6; createRunmill only; unset: RunmillInternal refuses every call
   envKey?: boolean;                                    // §4.5, P3; false: RUNMILL_API_KEY neither authenticates nor signs
   sessions?: { absolute?: Duration; cliIdle?: Duration; cliAbsolute?: Duration }; // §7.4
@@ -541,9 +541,8 @@ interface AuthConfig {
 // Variables the deploy integrations set:
 // RUNMILL_LOGIN_KV             KV namespace binding, dedicated to `runmill login`; bound where Runmill generated the key (§4.6)
 // RUNMILL_PUBLIC_URL           (existing) the mount's public origin (§3.6)
-// RUNMILL_ACCESS_TEAM_DOMAIN   e.g. "acme" (§4.3)
-// RUNMILL_ACCESS_AUD           application audience tag(s), comma-separated
-// RUNMILL_ACCESS_ROLES         JSON: { admin: [...], operator: [...], viewer: [...] }
+// RUNMILL_ACCESS_TEAM_DOMAIN   e.g. "acme", bound by runmill/alchemy's access for the host's cloudflareAccess() call (§9.2)
+// RUNMILL_ACCESS_AUD           the application's audience tag, likewise; Runmill itself reads neither
 ```
 
 The handler's signature gains an optional third argument, the Worker's
@@ -720,7 +719,7 @@ first in P4 and the second later, provisions only the first, and does not use
 the third.
 
 1. **A login path (P4, and what the integrations provision).** An Access
-   self-hosted application covers only `{host}{mount}/auth/access`, which
+   self-hosted application covers only `{host}{mount}/auth/sign-in`, which
    includes the CLI route under it. A verified assertion there creates a
    Runmill session (§7). Everything else under the mount is Runmill's to
    authenticate, and an assertion that arrives anywhere else is ignored.
@@ -762,23 +761,25 @@ in every shape, so Runmill reads it, and doesn't need the handler's
   keeps the previous key valid for seven days, publishing both [1], so a
   10-minute cache never misses a rotation.
 
-The preset is a `jwt` config with these values filled in, plus the login path
-and the role mapping below.
+`cloudflareAccess({ teamDomain, aud, role })` returns a `jwt` config with
+these values filled in and `signIn`, so it is read on the sign-in path below
+and nowhere else. (Until #93 it was a separate `auth.cloudflareAccess`
+setting with email lists in `RUNMILL_ACCESS_ROLES`; both are gone.)
 
 **The login path.**
 
 ```text
 browser                     Access                        Runmill (handler)
 GET {mount}/runs ─────────────────────────────────────▶  SPA (public)
-SPA: GET /api/auth/me ────────────────────────────────▶  401, methods: access
-navigate {mount}/auth/access?return=/runs ─▶ team login
+SPA: GET /api/auth/me ────────────────────────────────▶  401, methods: sign-in
+navigate {mount}/auth/sign-in?return=/runs ─▶ team login
                          ◀─ identity provider ─▶
-                      request + Cf-Access-Jwt-Assertion ─▶ verify, map role,
+                      request + Cf-Access-Jwt-Assertion ─▶ verify, role(),
                                                            create session
 ◀───────────── 302 {mount}/runs, Set-Cookie: __Host-runmill-session-<mountHash>
 ```
 
-- `GET {mount}/auth/access` creates a session only for a top-level
+- `GET {mount}/auth/sign-in` creates a session only for a top-level
   navigation: when `Sec-Fetch-Mode` or `Sec-Fetch-Dest` is present, they must
   be `navigate` and `document`. A `fetch()` or a frame from a script on the
   origin gets 403, so it can't mint a session without the person seeing a
@@ -792,16 +793,18 @@ navigate {mount}/auth/access?return=/runs ─▶ team login
   assertion's `exp`, so a Runmill session never outlives the Access session
   that started it. Signing in again is a redirect that stays silent while the
   team's Access session is still valid.
-- Access-derived sessions keep the email they were created with. Each
-  60-second recheck (§7.2) maps it through the current role settings, so a
-  role change applies within a minute. Removing someone from the Access
-  policy ends their Runmill session at its expiry, or at once when an admin
-  revokes it (§7.5).
+- A sign-in session keeps the assertion it was created with, sealed with
+  AES-256-GCM under a key derived (HKDF-SHA-256) from the signing secret and
+  bound to the principal id, so the auth object's storage alone neither reads
+  nor replays it. Each 60-second recheck (§7.2) opens it and asks `role`
+  again, so a role change applies within a minute, and `null` revokes the
+  session. A `role` that throws, or can't reach Access, answers 503 and keeps
+  the session. A token that doesn't open (the secret rotated) ends it.
 - **Sign out** ends the Runmill session, then sends the browser to
   `/cdn-cgi/access/logout` on the mount's host, so the Access session ends
   too and the next visit asks the identity provider again.
 
-**The CLI route.** `POST {mount}/auth/access/cli` returns a CLI session for
+**The CLI route.** `POST {mount}/auth/sign-in/cli` returns a CLI session for
 the assertion Access attached. Access attaches one for a browser's
 `CF_Authorization` cookie as well, so a script on the host origin could
 otherwise turn that cookie into a bearer it keeps. The route therefore
@@ -815,100 +818,37 @@ Browsers send `Origin` on every `POST` [20], and modern browsers send the
 `Sec-Fetch-*` headers on every request [18]; a script can't remove either.
 The cookie check backs them up, though Access doesn't promise to pass the
 cookie on [1]. The CLI presents the token from
-`cloudflared access token -app=<mount>/auth/access` as the `cf-access-token`
+`cloudflared access token -app=<mount>/auth/sign-in` as the `cf-access-token`
 header [29], which is how Access reads a command-line client's token; the
 route doesn't require that header (§15.3). The CLI session it returns
 expires with the assertion, at its `exp`, however long CLI sessions
 otherwise last (§7.4).
 
-**Roles.** `roles: { admin: [...], operator: [...], viewer: [...] }`, each
-entry an email or `*@domain`, compared in lower case on both sides, since
-identity providers differ in the case they return. An identity that matches
-nothing gets `defaultRole`; the default is none, a 403 that names the email.
+**Roles (#93).** The host decides, in code: `role(claims, { identity })`
+answers a role or `null` (a 403 that names who signed in). Runmill imposes no
+group naming and keeps no role table, since identity providers and Access
+setups differ (group names, Entra's group ids, SAML attributes, one-time PIN
+with no groups), and a convention of Runmill's would force each to rename
+things. `identity()` asks Access's `get-identity` endpoint with the person's
+token, because the JWT's own `custom.groups` is best effort and trimmed past
+about 1 KB, which drops groups for exactly the users in many groups [2]. It
+is fetched at most once per `role` call, and only when called. It fails
+closed: unreachable, a non-200 other than a refusal, or a body that isn't an
+identity throws, which answers 503 and never maps the person to a lower
+role; a refusal (a redirect, 400, 401, 403), or an identity whose email isn't
+the token's, makes the answer `null` whatever `role` returns. Several
+instances may share one application: each has its own `role`, and since an
+assertion for one verifies on all of them, an instance's deployers could
+replay its visitors' assertions on the others until they expire (the guide
+says so).
 
-**Later: gate mode, groups and service tokens.** Groups would come from
-Access's `get-identity` endpoint, because the JWT's own `custom.groups` is
-best effort and trimmed past about 1 KB, which drops groups for exactly the
-users in many groups [2]. When groups come, a `get-identity` failure answers
-503 and never maps the person to a lower role. Service tokens, which only a
-gate sees, would map by `common_name`. A gate also stops the CLI's own
+**Later: gate mode and service tokens.** Service tokens, which only a
+gate sees, carry `common_name` rather than an email. A gate also stops the CLI's own
 requests at the edge unless they carry `cf-access-token`, so the CLI sends it
 on every request to a gate-mode mount, beside its CLI session or key.
 
 **The second login.** With Access configured, nobody pastes a key: the Access
 identity is the principal. That closes the problem the issue describes.
-
-#### Roles shared across instances (#93)
-
-Several instances on one account can share **one** Access application, whose
-policy says only who is on the team, and each instance decides roles from
-attributes of the identity. Authentication happens once, at Access, and
-authorization happens per instance, at Runmill.
-
-- **The instance's name.** `RUNMILL_INSTANCE` (`cloudflareAccess.instance`)
-  is lower case letters, digits, `.`, `_` and `-`, at most 63, and never `*`.
-  A Worker can't read its own script name at runtime, so there is no default.
-  Reading groups or the table without one is a configuration error.
-- **Groups** (`roleClaims`). Values of `claim` (default `groups`, a dot path)
-  in what `https://<team>.cloudflareaccess.com/cdn-cgi/access/get-identity`
-  returns for the identity's application token (sent as the
-  `CF_Authorization` cookie, with redirects off and a 5-second timeout). A
-  value `<prefix><instance>:<role>` or `<prefix>*:<role>` gives that role,
-  compared in lower case, and a group object counts by its `name`. Whoever
-  may name a group in the identity provider may therefore grant roles, up to
-  `*:admin`: the guide says to read groups only where that is the admins'
-  alone, and to use the table otherwise. A 3xx, 400, 401 or 403 means Access
-  no longer accepts the token,
-  so the identity has no role at all; any other failure is a 503. The
-  answer's email must be the session's email.
-- **The table** (the binding `RUNMILL_ACCESS_ROLES_KV`; `roleTable: false` ignores it). KV
-  keys `role:<email or *@domain>` hold `{ roles: { <instance or *>: role },
-  updatedAt, updatedBy }`. A lookup reads the email's own entry and its
-  domain's. The Team page writes each value as the key's metadata too, so a
-  listing makes no read per entry. A change is also logged under
-  `log:<inverted ms>:<random>`, for 400 days. A read that throws is a 503. A
-  log line that can't be written goes to the Worker's log, since the change
-  is made either way. Writes are last-writer-wins per entry (KV has no
-  compare-and-set), and both writes are logged.
-- **Rechecks.** The email lists are read on every request. The shared
-  sources are read at sign-in, at each hub lookup (once a minute per
-  isolate), when a sign-in link is exchanged, and afresh on every Team
-  request. `ResolvedSession.accessExternal` carries the last answer for the
-  rest of the minute. A source that can't be read makes the session lookup
-  throw `SessionStoreUnavailable` (a 503) instead of ending the session.
-- **The token a session keeps.** Asking `get-identity` again needs the
-  application token. The principal stores it as `accessToken`: AES-256-GCM
-  under HKDF-SHA-256(signing secret, salt `runmill`, info
-  `access-identity-token/v1`), with the principal id as additional data. The
-  hub's storage alone therefore can't replay it against the shared
-  application. Every instance accepts that application's audience, so a
-  replayed token would sign in elsewhere. No view returns it. Groups without
-  a signing secret are a configuration error.
-- **Super-admins.** `*:admin` from groups or the table (never from an email
-  list, which is per instance) reads and edits the table through
-  `/api/access/team`. Those routes need admin first, and they check
-  super-admin on every request, not from the session's cache. KV may still
-  serve a read up to about a minute old in a location, and Access refreshes
-  groups on its own schedule, so a removal can take that long to stop
-  edits. A super-admin may remove their own entry; `runmill access setup
-  --shared --super-admins` gives it back.
-- **The audience.** Every instance accepts the same `aud`, so an assertion
-  for one instance verifies on all of them. Roles are decided per instance,
-  so an identity with no role on an instance gets `403` there. Each
-  instance's Worker sees the raw assertions of whoever visits it, so
-  per-instance roles don't isolate instances from each other's deployers
-  (B5, §2.5). The guide says to give such an instance its own application.
-- **Bootstrap.** The first admin who signs in on an instance through the
-  shared application closes that instance's Cloudflare-login bootstrap, as
-  with an application of its own.
-- **Deploys can't remove the table.** `runmill/alchemy` only looks up the
-  shared application (`Access.Application.lookup`) and the namespace
-  (`KV.Namespace.lookup`). It never creates them, so no instance's destroy
-  deletes them. `runmill access setup --shared` creates both once.
-  `runmill access join` adds a destination with a PUT of the fields it read,
-  less `policies`. It then reads the application back and refuses to go on
-  if the policies changed, because Cloudflare's reference doesn't say that a
-  PUT without `policies` keeps them.
 
 ### 4.4 Service bindings and same-Worker RPC
 
@@ -1408,8 +1348,8 @@ New routes:
 | `POST /api/auth/cloudflare/close` | admin | P1c |
 | `GET`, `POST /api/keys`; `DELETE /api/keys/:id` | admin; every key is admin until P3 | P1c |
 | `PATCH /api/keys/:id` | admin | P3 |
-| `GET {mount}/auth/access` | an Access assertion, on a top-level navigation | P4 |
-| `POST {mount}/auth/access/cli` | an Access assertion, from a request no browser sent | P4 |
+| `GET {mount}/auth/sign-in` | an Access assertion, on a top-level navigation | P4 |
+| `POST {mount}/auth/sign-in/cli` | an Access assertion, from a request no browser sent | P4 |
 | `GET /api/audit` | operator; viewer when the filter is one run | P5 |
 
 Answers: no credential, or a bad one, is 401 `{ "error": "unauthorized" }`
@@ -2171,8 +2111,9 @@ offers either default; this one works on every account.
 ```ts
 env: { ...(yield* RunmillAlchemy.env({
   access: {
-    admins: ["owner@example.com"],
-    operators: ["*@example.com"],   // emails or "*@domain"
+    teamDomain: "acme",
+    hostnames: ["jobs.example.com"],
+    allow: ["owner@example.com", "*@example.com"],   // who may sign in
     sessionDuration: "24h",
   },
 })) }
@@ -2180,10 +2121,12 @@ env: { ...(yield* RunmillAlchemy.env({
 
 - Creates a `Cloudflare.Access.Application` (Alchemy's resource) of type
   `self_hosted` with one public destination per hostname,
-  `{host}{basePath}/auth/access`, and an allow policy that includes everyone
-  listed in any role.
-- Binds `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` (the application's
-  audience output) and `RUNMILL_ACCESS_ROLES`. The first admin who signs in
+  `{host}{basePath}/auth/sign-in`, and an allow policy that includes who
+  `allow` lists. (`admins`, `operators` and `viewers` are gone with #93, and
+  refused with a message.)
+- Binds `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` (the
+  application's audience output) for the host's `cloudflareAccess()` call,
+  whose `role` decides each person's role. The first admin who signs in
   through it closes the Cloudflare-login bootstrap (§4.6).
 - **Hostnames and team.** The Worker's `workers.dev` hostname and custom
   domains are outputs of the Worker, whose `env` this is, so taking them from
@@ -2195,9 +2138,9 @@ env: { ...(yield* RunmillAlchemy.env({
   Zero Trust organization either. (As implemented in P4.)
 - **Account members.** Cloudflare's Worker-level Access can admit "Cloudflare
   account membership" [4]. If the Access policy API exposes that rule to
-  self-hosted applications, `admins: "account-members"` becomes the shortest
+  self-hosted applications, `allow: "account-members"` becomes the shortest
   way to "log in with your Cloudflare identity"; P4 checks the API.
-- Groups (`group:<name>`) come with groups in Access (§4.3), later.
+- Groups are the host's `role` to read, through `identity()` (§4.3).
 - The docs warn against Alchemy's own Worker `access` prop for this Worker.
   It enrolls the whole Worker in Worker-level Access, which refuses
   WebSockets and every machine caller (§4.3).
@@ -2603,7 +2546,7 @@ with a `BREAKING CHANGE:` footer for the app isolation rules (§10.3).
 `feat(sdk,dashboard,cli): sign in with Cloudflare Access or any JWT issuer (#53)`
 
 - `jwt` with `jose`'s remote key set, and `from.ambient` (§4.2); the Access
-  preset; the login path with email roles; `/auth/access/cli` with its
+  preset; the login path with email roles; `/auth/sign-in/cli` with its
   refusals; the `return` rules; the navigation requirement; signing out of
   both; Alchemy `env({ access })`; `runmill access setup`; the CLI through
   `cloudflared`; the first admin through Access or `jwt` closing the

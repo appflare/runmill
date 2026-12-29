@@ -637,14 +637,15 @@ npx runmill login --url https://example.com/admin/runmill --access
 
 For a mount that signs people in with [Cloudflare Access](/docs/guides/cloudflare-access).
 The CLI picks it by itself, without `--access`, when `/api/auth/methods`
-lists `"access"`, no key is configured for the URL, and Cloudflare sign-in is
-not open.
+lists `"sign-in"` with a Cloudflare Access issuer
+(`https://<team>.cloudflareaccess.com`), no key is configured for the URL,
+and Cloudflare sign-in is not open.
 
-1. It runs `cloudflared access token -app=<mount>/auth/access` for the
+1. It runs `cloudflared access token -app=<mount>/auth/sign-in` for the
    Access application's token. When `cloudflared` has none, it runs
-   `cloudflared access login <mount>/auth/access`, which opens your browser
+   `cloudflared access login <mount>/auth/sign-in`, which opens your browser
    to sign in, and asks again. `CLOUDFLARED` names another binary.
-2. It posts the token to `<mount>/auth/access/cli` as the `cf-access-token`
+2. It posts the token to `<mount>/auth/sign-in/cli` as the `cf-access-token`
    header, with `node:https` rather than `fetch`: that route refuses any
    request that carries a header a browser sends, and Node's `fetch` sends
    `Sec-Fetch-Mode`.
@@ -653,8 +654,9 @@ not open.
    link from it.
 
 Before it runs `cloudflared`, the CLI asks `/api/auth/methods`, and stops
-when the mount doesn't offer Access or reports its configuration wrong. The
-post to `/auth/access/cli` gives up after 30 seconds, and connects directly:
+when the mount doesn't sign in through Access or can't sign anyone in yet
+(no signing secret). The post to `/auth/sign-in/cli` gives up after 30
+seconds, and connects directly:
 it doesn't read `HTTPS_PROXY` or `NO_PROXY` (`cloudflared` follows its own
 proxy settings). Plain `http` to another machine is refused. Install
 `cloudflared` from
@@ -664,22 +666,22 @@ proxy settings). Plain `http` to another machine is refused. Install
 
 ```bash
 npx runmill access setup --url https://example.com/admin/runmill \
-  --admins owner@example.com --operators '*@example.com'
+  --allow 'owner@example.com,*@example.com'
 ```
 
 Creates the Cloudflare Access application for a mount with your Cloudflare
 credential (`CLOUDFLARE_API_TOKEN`, a `cf` CLI profile, or a Wrangler login),
-and prints `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and
-`RUNMILL_ACCESS_ROLES`, as Wrangler `vars` and as a
-[`runmill/cf`](/docs/reference/sdk/cf) `access` block. The application is
-`self_hosted`, covers only `<host><mount>/auth/access`, and has an allow
-policy for everyone given a role. An application that already covers that
-path is left as it is, and its audience tag is printed.
+and prints the [`cloudflareAccess()`](/docs/guides/cloudflare-access) call to
+add to `createRunmill`, with its team and audience tag. The application is
+`self_hosted`, covers only `<host><mount>/auth/sign-in`, and has an allow
+policy for who `--allow` lists. What each person may do is that call's
+`role`, in your code. An application that already covers that path is left
+as it is, and its audience tag is printed.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--url <mount>` | required | The mount's public `https` URL |
-| `--admins`, `--operators`, `--viewers` | none | Emails, or `*@domain`, separated by commas. Someone must be listed |
+| `--allow` | required | Who may sign in: emails, or `*@domain`, separated by commas |
 | `--account <id>` | the one account the credential reaches | The account to create it in |
 | `--name <name>` | `Runmill sign-in (<host>)` | The application's name |
 | `--session-duration <d>` | `24h` | How long an Access session lasts |
@@ -688,37 +690,6 @@ path is left as it is, and its audience tag is printed.
 It needs a Zero Trust organization on the account, and a credential that may
 edit Access applications ("Access: Apps and Policies Edit"); a Wrangler login
 doesn't include that, so use an API token.
-
-### One application for every instance
-
-```bash
-npx runmill access setup --shared --url https://samarkand.example.com/admin/runmill \
-  --allow '*@example.com' --super-admins lead@example.com [--instance samarkand]
-```
-
-Creates one Access application for every instance on the account
-("Runmill sign-in (shared)"), whose policy lets in only who `--allow` names
-(emails or `*@domain`), with the mount's login path as its first
-destination; an application that already covers that path is reused and left
-as it is. Finds or creates the account's role table, a KV namespace titled
-`runmill-access-roles`, and gives each `--super-admins` email `*:admin` in it,
-keeping any other roles the entry has. Prints the application's id and
-audience tag, the namespace id, and the variables each instance sets. It
-also needs "Workers KV Storage Edit". `--admins`, `--operators` and
-`--viewers` are refused here: roles come from the table, the identity
-provider's groups, or each instance's own lists.
-
-```bash
-npx runmill access join --application <id> --url https://billing.example.com/admin/runmill \
-  [--instance billing]
-```
-
-Adds `<host><mount>/auth/access` to the shared application's destinations,
-and nothing else: it writes back every field it read except the policies,
-then reads the application again and stops with an error if its policies
-changed. Does nothing when the path is a destination already. Prints the
-instance's variables. See
-[One application for every instance](/docs/guides/cloudflare-access#one-application-for-every-instance).
 
 ## runmill logout
 

@@ -5,8 +5,9 @@ description: Accept tokens from Auth0, Clerk, WorkOS, Google, Okta or an identit
 
 `auth.jwt` lets a token that something else obtained sign people in: an
 identity provider your app already uses, or an identity-aware proxy in front
-of the Worker (oauth2-proxy, Pomerium). Runmill doesn't run a login flow; it
-verifies the token on every request with the issuer's published keys and
+of the Worker (oauth2-proxy, Pomerium, Cloudflare Access). Runmill doesn't
+run a login flow; it verifies the token with the issuer's published keys, on
+every request or [on its sign-in path](#signing-in-on-the-sign-in-path), and
 maps its claims to a role.
 
 ```ts
@@ -42,9 +43,10 @@ handler's own `auth.jwt` replaces `createRunmill`'s.
 | `roleClaim` | none | The claim with the token's roles, or a dot path into one (`"realm_access.roles"`). A string, a list, or space-separated values. |
 | `roles` | none | The claim values that give each role. The highest match wins. |
 | `defaultRole` | none | The role of a valid token that matched nothing. Without it that is a `403` naming who signed in. |
-| `role` | none | `(claims) => role \| null`, instead of `roleClaim` and `roles`. `null` is no role (then `defaultRole`); a throw, or any other answer (`undefined` included), answers `500` and lets nobody in. |
+| `role` | none | `(claims, { token }) => role \| null`, or a promise of one, instead of `roleClaim` and `roles`. `token` is the verified token itself, for asking the issuer more. `null` is no role (then `defaultRole`); a throw, or any other answer (`undefined` included), answers `500` and lets nobody in. |
 | `idClaim` | `"sub"` | The claim that identifies the person. The principal is `jwt:<iss>#<id>`. |
 | `nameClaim` | `"email"`, then `"name"` | What the dashboard shows. |
+| `signIn` | none | `true` or `{ label?, logoutUrl? }`: read the token only on the sign-in path, and turn it into a session. See below. |
 
 Several issuers are an array of configs: the token's (unverified) `iss`
 picks one, and that config's keys and rules verify it. A configuration that
@@ -102,10 +104,36 @@ public tokens.
   browser's cookie (oauth2-proxy's `--pass-authorization-header`) needs
   `from: { header: "Authorization", ambient: true }`.
 
-No Runmill session is created for a `jwt` token: it is checked on every
-request, so the identity provider's own sign-out, or a removed account,
-takes effect on the next request. The dashboard's **Sign out** goes to
-`logoutUrl` when you set one.
+Without `signIn`, no Runmill session is created for a `jwt` token: it is
+checked on every request, so the identity provider's own sign-out, or a
+removed account, takes effect on the next request. The dashboard's **Sign
+out** goes to `logoutUrl` when you set one.
+
+## Signing in on the sign-in path
+
+A proxy that covers the whole Worker refuses WebSocket upgrades and every
+caller without an identity (apps, runners, webhook senders). With `signIn`,
+the proxy covers only `{mount}/auth/sign-in`, and the configuration reads its
+token there and nowhere else:
+
+- `GET {mount}/auth/sign-in?return=<path>` signs a browser in on a page load
+  and redirects it to `return` (a path under the mount); the dashboard's
+  sign-in screen links to it as **Sign in with** `label`;
+- `POST {mount}/auth/sign-in/cli` returns a CLI session to a client outside a
+  browser, and refuses anything a browser sends.
+
+The token becomes a Runmill session that ends when the token does, at the
+latest. The session keeps the token, sealed with AES-GCM under a key derived
+from the signing secret (`RUNMILL_SIGNING_KEY`, else `RUNMILL_API_KEY`, which
+it then needs) and bound to the principal, and asks `role` again with it at
+each recheck, once a minute per isolate: a change applies within a minute,
+`null` ends the session for good, and a `role` that throws answers `503` and
+keeps the session. **Sign out** then goes to `logoutUrl`, a path on the
+mount's host or an `https:` URL, to end the proxy's own session too.
+
+At most one configuration signs in this way.
+[`cloudflareAccess()`](/docs/guides/cloudflare-access) is one, for Cloudflare
+Access.
 
 ## The first admin
 
@@ -113,5 +141,5 @@ On a fresh Alchemy deploy, [Cloudflare sign-in](/docs/guides/alchemy#signing-in-
 stays open until the owner has another way in. The first request a `jwt`
 token signs in as an admin closes it for good, before it is answered.
 
-For Cloudflare Access, use [its own preset](/docs/guides/cloudflare-access),
-which covers the login path and email roles.
+For Cloudflare Access, use [`cloudflareAccess()`](/docs/guides/cloudflare-access),
+which returns a configuration that signs in on the sign-in path.

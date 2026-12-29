@@ -25,6 +25,7 @@ import {
   KEY_PREFIX,
   LINK_PREFIX,
   SessionStoreUnavailable,
+  SignInRoleUnavailable,
   type LoginKind,
   type AuthorizeResult,
   type ResolvedSession,
@@ -112,8 +113,8 @@ export type Authentication =
       failed?: boolean;
       /** What failed, when it was a `jwt` method's `role()`. */
       failedBy?: "jwt";
-      /** A `jwt` token that couldn't be checked: its issuer's keys couldn't be fetched (503). */
-      keysUnavailable?: boolean;
+      /** A `jwt` token that couldn't be checked (503): its issuer's keys couldn't be fetched, or its `role()` couldn't ask. What the answer says. */
+      jwtUnavailable?: string;
       /** A valid `jwt` token whose identity has no Runmill role (403): who it is. */
       noRole?: string;
       principal?: Principal;
@@ -167,7 +168,7 @@ export interface AuthenticateInput {
  *    accepted only as its cookie, and a link only by `POST /api/auth/login`.
  *    A JWT whose unverified `iss` is the issuer of a `jwt` method that
  *    reads `Authorization` is verified by that method: invalid is refused,
- *    and no keys to verify it with is `keysUnavailable` (503).
+ *    and no keys to verify it with is `jwtUnavailable` (503).
  *    A value no Runmill method recognizes goes to `authorize`, and counts
  *    only when the app answers `via: "header"`, saying it read that header.
  * 3. `?token=`, with no `Bearer`: a grant only, never the env key.
@@ -182,7 +183,7 @@ export interface AuthenticateInput {
  *
  * A session that can't be checked because the sign-in hub can't be reached
  * is `unavailable` (503), never a fall-through to the next step; so is a
- * token whose issuer's keys can't be fetched (`keysUnavailable`). An
+ * token whose issuer's keys can't be fetched (`jwtUnavailable`). An
  * `authorize` that throws is `failed` (500): it lets nobody in.
  */
 export async function authenticate(input: AuthenticateInput): Promise<Authentication> {
@@ -260,7 +261,7 @@ async function ambientJwtOf(input: AuthenticateInput): Promise<Authentication> {
 /** The principal a `jwt` token is, by the method that verifies it. */
 async function jwtOf(token: string, method: CompiledJwt): Promise<Authentication> {
   const verdict = await verifyJwt(token, method);
-  if ("unavailable" in verdict) return { keysUnavailable: true };
+  if ("unavailable" in verdict) return { jwtUnavailable: verdict.unavailable };
   if ("failed" in verdict) return { failed: true, failedBy: "jwt" };
   if ("noRole" in verdict) return { noRole: verdict.name };
   if ("refused" in verdict) return REFUSED;
@@ -354,6 +355,7 @@ async function sessionOf(secret: string, kind: "browser" | "cli", input: Authent
   try {
     session = await input.sessions.resolve(secret, kind);
   } catch (err) {
+    if (err instanceof SignInRoleUnavailable) return { jwtUnavailable: err.message };
     if (err instanceof SessionStoreUnavailable) return { unavailable: true };
     throw err;
   }
@@ -436,7 +438,7 @@ export function authorizeRoute(
   const scope = "role" in need ? need.grant?.(m, url) : undefined;
   if (auth.refused) return unauthorized();
   if (auth.unavailable) return sessionsUnavailable();
-  if (auth.keysUnavailable) return jwtKeysUnavailable();
+  if (auth.jwtUnavailable !== undefined) return jwtUnavailable(auth.jwtUnavailable);
   if (auth.failed) return auth.failedBy === "jwt" ? jwtRoleFailed() : authorizeFailed();
   if (auth.noRole !== undefined) return noRunmillRole(auth.noRole);
   if ("any" in need) return auth.principal !== undefined || auth.grant !== undefined ? undefined : unauthorized();
@@ -458,12 +460,12 @@ export const authorizeFailed = () =>
 export const jwtRoleFailed = () =>
   Response.json({ error: "auth.jwt role() failed; see the Worker's logs" }, { status: 500 });
 
-/** The answer while an issuer's keys can't be fetched: an outage, not a wrong credential, and never another method's answer. */
-export const jwtKeysUnavailable = () =>
-  Response.json(
-    { error: "could not fetch the keys to verify this token; try again shortly" },
-    { status: 503 }
-  );
+/**
+ * The answer while a token can't be checked (its issuer's keys can't be
+ * fetched, or its `role()` couldn't ask): an outage, not a wrong credential,
+ * and never another method's answer.
+ */
+export const jwtUnavailable = (error: string) => Response.json({ error }, { status: 503 });
 
 /** The answer for an identity that signed in and has no role here. */
 export const noRunmillRole = (who: string) =>

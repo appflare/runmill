@@ -34,8 +34,9 @@ import {
 import { sdkConfig } from "./config";
 import type { AuditOptions } from "./audit";
 import { isLoopbackHost } from "./env";
-import { compileJwt, type AccessConfig, type CompiledJwt, type JwtConfig } from "./jwt";
-import { AccessRolesUnavailable, type AccessRoles, type ExternalRoles } from "./access-roles";
+import { decodeJwt } from "jose";
+import { compileJwt, RoleUnavailable, type CompiledJwt, type JwtConfig } from "./jwt";
+import { openToken } from "./sealed-token";
 
 /** A role, lowest first: `viewer` < `operator` < `admin`. */
 export type { Role };
@@ -104,18 +105,12 @@ export interface AuthOptions {
   /**
    * Sign people in with a token from an identity provider or an
    * identity-aware proxy (Auth0, Clerk, WorkOS, Google, Okta, oauth2-proxy,
-   * Pomerium): verified on every request, with the issuer's published keys,
-   * and mapped to a role. Configuring it ends keyless open mode.
+   * Pomerium, and Cloudflare Access through `cloudflareAccess()`): verified
+   * with the issuer's published keys, on every request or, with `signIn`,
+   * on Runmill's sign-in path, and mapped to a role. Configuring it ends
+   * keyless open mode.
    */
   jwt?: JwtConfig | JwtConfig[];
-  /**
-   * Sign people in with Cloudflare Access, through an Access application
-   * that covers only `{mount}/auth/access`. Each field falls back to the
-   * variable the deploy integrations set (`RUNMILL_ACCESS_TEAM_DOMAIN`,
-   * `RUNMILL_ACCESS_AUD`, `RUNMILL_ACCESS_ROLES`); `false` turns Access off
-   * even where they are set.
-   */
-  cloudflareAccess?: AccessConfig | false;
   /**
    * The audit log: how long its entries are kept (`retention`, default
    * `"90d"`), how many it holds at most (`maxEntries`, default 1,000,000),
@@ -175,7 +170,6 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
   loginUrl?: string;
   logoutUrl?: string;
   jwt: CompiledJwt[];
-  cloudflareAccess?: AccessConfig | false;
 } {
   const base = sdkConfig().auth ?? {};
   const sessions = { ...base.sessions, ...own?.sessions };
@@ -184,10 +178,8 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
   const authorize = own?.authorize ?? base.authorize;
   const loginUrl = own?.loginUrl ?? base.loginUrl;
   const logoutUrl = own?.logoutUrl ?? base.logoutUrl;
-  const cloudflareAccess = own?.cloudflareAccess ?? base.cloudflareAccess;
   return {
     jwt: compileJwt(own?.jwt ?? base.jwt),
-    ...(cloudflareAccess !== undefined ? { cloudflareAccess } : {}),
     ...(authorize !== undefined ? { authorize } : {}),
     ...(loginUrl !== undefined ? { loginUrl } : {}),
     ...(logoutUrl !== undefined ? { logoutUrl } : {}),
@@ -431,18 +423,16 @@ export type SessionBasis =
   | { kind: "env-key"; keyHash: string }
   | { kind: "key" }
   | { kind: "cloudflare" }
-  /** A Cloudflare Access login: its principal's email is mapped through the current role settings at every recheck. */
-  | { kind: "access" };
+  /** A login on the sign-in path: holds while the `signIn` configuration of this issuer does, and asks its `role()` again at every recheck. */
+  | { kind: "jwt"; issuer: string };
 
 export const KEY_BASIS = JSON.stringify({ kind: "key" } satisfies SessionBasis);
 export const CLOUDFLARE_BASIS = JSON.stringify({ kind: "cloudflare" } satisfies SessionBasis);
-export const ACCESS_BASIS = JSON.stringify({ kind: "access" } satisfies SessionBasis);
+/** The basis of a login on the sign-in path, as the rows store it. */
+export const jwtBasis = (issuer: string): string => JSON.stringify({ kind: "jwt", issuer } satisfies SessionBasis);
 
 /** How a session began, as a principal names it. */
-export type LoginKind = "env-key" | "key" | "cloudflare" | "access";
-
-/** The session group of every session an Access identity began, which signing out everywhere ends. */
-export const accessSessionGroup = (sub: string): string => `access:${sub}`;
+export type LoginKind = "env-key" | "key" | "cloudflare" | "jwt";
 
 /** The principal a session row stores: everything but how this request presented it. */
 export interface StoredPrincipal {
@@ -450,14 +440,12 @@ export interface StoredPrincipal {
   name?: string;
   role: Role;
   login: LoginKind;
-  /** For an Access login: the email it signed in with, which each recheck maps to a role. */
-  email?: string;
   /**
-   * For an Access login whose roles come from identity-provider groups: the
-   * application token, sealed under the signing secret, which each recheck
-   * asks `get-identity` with. Never shown.
+   * For a login on the sign-in path: the token it signed in with, sealed
+   * under the signing secret, which each recheck asks the configuration's
+   * `role()` with. Never shown.
    */
-  accessToken?: string;
+  token?: string;
   /** The apps the principal holds grants for, as the key it began with did. A key's grants never change. */
   apps?: readonly string[] | "*";
 }
@@ -471,8 +459,6 @@ export interface ResolvedSession {
   basis: SessionBasis;
   group: string;
   expiresAt: number;
-  /** For an Access session: what the shared role sources gave it at its last recheck. */
-  accessExternal?: ExternalRoles;
 }
 
 /**
@@ -637,33 +623,36 @@ export class SessionStoreUnavailable extends Error {
   override readonly name = "SessionStoreUnavailable";
 }
 
+/** A sign-in session's `role()` couldn't be asked at its recheck: a 503 with this message, and the session is kept. */
+export class SignInRoleUnavailable extends SessionStoreUnavailable {}
+
 /**
  * One environment's sessions and keys, for one request. `apiKey` is the env
  * key the deployment has now, which an env-key session is rechecked against;
  * `cloudflareLogin` is whether this deployment offers Cloudflare login at all
  * (production, with `RUNMILL_LOGIN_KV` bound), which a Cloudflare session
- * needs; `access` decides the role an Access session's identity has now,
- * from its email lists and the shared sources, undefined while Access isn't
- * configured, which ends every Access session.
+ * needs; `signIn` is the `jwt` configuration that signs in on the sign-in
+ * path and the signing secret its sessions keep their token sealed under,
+ * undefined while there is none, which ends every such session.
  */
 export class SessionStore {
   readonly #ns: DurableObjectNamespace;
   readonly #env: string;
   readonly #apiKey: string | undefined;
   readonly #cloudflareLogin: boolean;
-  readonly #access: AccessRoles | undefined;
+  readonly #signIn: { method: CompiledJwt; secret: string } | undefined;
 
   constructor(
     ns: DurableObjectNamespace,
     env: string,
     apiKey: string | undefined,
-    opts: { cloudflareLogin?: boolean; access?: AccessRoles } = {}
+    opts: { cloudflareLogin?: boolean; signIn?: { method: CompiledJwt; secret: string } } = {}
   ) {
     this.#ns = ns;
     this.#env = env;
     this.#apiKey = apiKey;
     this.#cloudflareLogin = opts.cloudflareLogin === true;
-    this.#access = opts.access;
+    this.#signIn = opts.signIn;
   }
 
   #hub(): AuthHubStub {
@@ -723,41 +712,50 @@ export class SessionStore {
 
   /**
    * A session as it stands now: undefined when its basis no longer holds,
-   * and an Access session with the role its identity has now, so a role
-   * change applies at the next recheck, and an identity that no longer has
-   * any role ends the session. The email lists are read every time; the
-   * shared sources (identity-provider groups, the account's role table) at
-   * a `fresh` recheck, once a minute per isolate, and a source that can't
-   * be read answers 503 rather than reuse an older answer.
+   * and a sign-in session with the role its configuration's `role()` gives
+   * now, asked at a `fresh` recheck (a hub lookup, once a minute per
+   * isolate), so a role change applies at the next recheck and `null` ends
+   * the session. A `role()` that throws, or can't ask, answers 503 and keeps
+   * the session for the next recheck.
    */
   async #current(session: ResolvedSession, fresh: boolean): Promise<ResolvedSession | undefined> {
     if (!(await this.#basisHolds(session.basis))) return undefined;
-    if (session.basis.kind !== "access") return session;
-    const access = this.#access!;
-    const email = session.principal.email;
-    if (email === undefined) return undefined;
-    let external = session.accessExternal;
-    if (fresh || external === undefined) {
-      const answer = await this.#external(session.principal, email);
-      if ("gone" in answer) return undefined;
-      external = answer;
+    if (session.basis.kind !== "jwt" || !fresh) return session;
+    const role = await this.#signInRole(session.principal);
+    if (role === undefined) {
+      // Ended for good: a role given back later signs in again, rather than
+      // bringing this session back.
+      try {
+        await this.revoke({ hash: session.hash });
+      } catch (err) {
+        if (!(err instanceof SessionStoreUnavailable)) throw err;
+      }
+      return undefined;
     }
-    const role = access.combine(email, external);
-    if (role === undefined) return undefined;
-    return { ...session, accessExternal: external, principal: { ...session.principal, role } };
+    return role === session.principal.role ? session : { ...session, principal: { ...session.principal, role } };
   }
 
-  /** The shared sources' roles for an Access principal now. Throws {@link SessionStoreUnavailable} when one can't be read. */
-  async #external(principal: StoredPrincipal, email: string) {
+  /**
+   * The role a sign-in principal has now, from its sealed token: undefined
+   * for none, or a token that doesn't open (sealed under another secret).
+   * Throws {@link SessionStoreUnavailable} when `role()` throws or can't ask.
+   */
+  async #signInRole(principal: StoredPrincipal): Promise<Role | undefined> {
+    const { method, secret } = this.#signIn!;
+    const token = principal.token === undefined ? undefined : await openToken(secret, principal.token, principal.id);
+    if (token === undefined) return undefined;
+    let claims;
     try {
-      return await this.#access!.external({
-        id: principal.id,
-        email,
-        ...(principal.accessToken === undefined ? {} : { accessToken: principal.accessToken }),
-      });
+      claims = decodeJwt(token);
+    } catch {
+      return undefined;
+    }
+    try {
+      return (await method.roleOf(claims, token)) ?? undefined;
     } catch (err) {
-      if (err instanceof AccessRolesUnavailable) throw new SessionStoreUnavailable(err.message);
-      throw err;
+      if (err instanceof RoleUnavailable) throw new SignInRoleUnavailable(err.message);
+      console.error("[runmill] auth.jwt role() threw at a session's recheck; the request is refused and the session kept", err);
+      throw new SignInRoleUnavailable("could not decide this session's role; try again shortly");
     }
   }
 
@@ -783,8 +781,8 @@ export class SessionStore {
         return true;
       case "cloudflare":
         return this.#cloudflareLogin && bootstraps.get(this.#env)?.closed !== true;
-      case "access":
-        return this.#access !== undefined;
+      case "jwt":
+        return this.#signIn !== undefined && this.#signIn.method.issuer === basis.issuer;
       default:
         return false;
     }
@@ -799,7 +797,7 @@ export class SessionStore {
     const bases = this.#apiKey === undefined ? [] : [await envKeyBasis(this.#apiKey)];
     bases.push(KEY_BASIS);
     if (await this.#basisHolds({ kind: "cloudflare" })) bases.push(CLOUDFLARE_BASIS);
-    if (this.#access !== undefined) bases.push(ACCESS_BASIS);
+    if (this.#signIn !== undefined) bases.push(jwtBasis(this.#signIn.method.issuer));
     return bases;
   }
 
@@ -813,7 +811,7 @@ export class SessionStore {
    */
   async create(
     rows: AuthRowInput[],
-    opts: { end?: string; parent?: string; keyHash?: string; close?: { by: string; reason: "jwt" | "access" } } = {}
+    opts: { end?: string; parent?: string; keyHash?: string; close?: { by: string; reason: "jwt" } } = {}
   ): Promise<{ ids: string[]; closed?: boolean } | { refused: "revoked" | "closed" | "ended" }> {
     const { end, parent, close } = opts;
     const result = await this.#call((hub) =>
@@ -849,27 +847,26 @@ export class SessionStore {
     const now = clock();
     const record = await this.#call((hub) => hub.authExchange({ env: this.#env, now, link: linkHash, bases, session, end }));
     if (record !== undefined && end !== undefined) this.forget([end]);
-    if (record === undefined || record.basis !== ACCESS_BASIS) return record;
-    // A link an Access session minted signs in as the role its email has
-    // now. One whose email has none any more is refused: the link is spent
-    // already, and the session the exchange just made ends at once, before
-    // any cookie names it.
-    let principal: StoredPrincipal;
+    if (record === undefined || this.#signIn === undefined || record.basis !== jwtBasis(this.#signIn.method.issuer)) return record;
+    // A link a sign-in session minted signs in as the role `role()` gives
+    // now. One with no role any more is refused: the link is spent already,
+    // and the session the exchange just made ends at once, before any cookie
+    // names it.
+    let principal: StoredPrincipal | undefined;
     try {
       principal = JSON.parse(record.principal) as StoredPrincipal;
     } catch {
-      principal = undefined as unknown as StoredPrincipal;
+      principal = undefined;
     }
     let role: Role | undefined;
-    if (principal?.email !== undefined && this.#access !== undefined) {
+    if (principal !== undefined) {
       try {
-        const answer = await this.#external(principal, principal.email);
-        role = "gone" in answer ? undefined : this.#access.combine(principal.email, answer);
+        role = await this.#signInRole(principal);
       } catch (err) {
         if (!(err instanceof SessionStoreUnavailable)) throw err;
-        // The shared sources can't be read now: the session keeps the role
-        // the link was minted with, and its first use rechecks every source
-        // (it isn't cached here), answering 503 until they can be read.
+        // `role()` can't be asked now: the session keeps the role the link
+        // was minted with, and its first use rechecks (it isn't cached
+        // here), answering 503 until it can be asked.
         return record;
       }
     }
@@ -879,13 +876,13 @@ export class SessionStore {
       } catch (err) {
         if (!(err instanceof SessionStoreUnavailable)) throw err;
         // The session row stays until it expires. No cookie names it, and
-        // its recheck maps the email to no role, so it signs nobody in; the
+        // its recheck finds no role, so it signs nobody in; the
         // caller records it, so it can be found and revoked by hand.
         return { orphan: record };
       }
       return undefined;
     }
-    return role === principal.role ? record : { ...record, principal: JSON.stringify({ ...principal, role }) };
+    return role === principal!.role ? record : { ...record, principal: JSON.stringify({ ...principal!, role }) };
   }
 
   /** Delete sessions, and forget them in this isolate at once. Returns how many ended. */
