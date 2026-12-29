@@ -419,6 +419,16 @@ describe("the sign-in path", () => {
     const cookie2 = await cookieFor(h, "owner@example.com");
     clearSessionCache();
     expect(await roleNow(elsewhere, cookie2)).toBe(401);
+    // Or accepts another application's audience tag now: a cutover ends the old sessions.
+    const cutover = createRunmillHandler({ auth: { jwt: cloudflareAccess({ teamDomain: TEAM, aud: "b".repeat(64), role: () => "admin" }) } });
+    const cookie3 = await cookieFor(h, "owner@example.com");
+    clearSessionCache();
+    expect(await roleNow(cutover, cookie3)).toBe(401);
+    // The same tag among others keeps them.
+    const both = createRunmillHandler({ auth: { jwt: cloudflareAccess({ teamDomain: TEAM, aud: ["b".repeat(64), AUD], role: () => "admin" }) } });
+    const cookie4 = await cookieFor(h, "owner@example.com");
+    clearSessionCache();
+    expect(await roleNow(both, cookie4)).toBe("admin");
   });
 
   it("signs out of both: the session ends, and the answer names Access's logout on the mount's host", async () => {

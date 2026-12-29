@@ -1209,9 +1209,6 @@ async function accessCommand(rest) {
     fail(`${url} is not a URL`);
   }
   if (parsed.protocol !== "https:") fail("Cloudflare Access protects https URLs: give the mount's https URL");
-  if (flags.admins !== undefined || flags.operators !== undefined || flags.viewers !== undefined) {
-    fail("--admins, --operators and --viewers are gone: --allow says who may sign in, and cloudflareAccess()'s role, in the Worker, what each may do");
-  }
   let allow;
   try {
     allow = parseEmails(flags.allow, "--allow");

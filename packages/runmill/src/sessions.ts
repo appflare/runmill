@@ -428,6 +428,19 @@ export type SessionBasis =
 
 export const KEY_BASIS = JSON.stringify({ kind: "key" } satisfies SessionBasis);
 export const CLOUDFLARE_BASIS = JSON.stringify({ kind: "cloudflare" } satisfies SessionBasis);
+/** Whether a sign-in session's token still has an audience and the required claims its configuration accepts now. */
+function claimsStillAccepted(claims: Record<string, unknown>, method: CompiledJwt): boolean {
+  if (method.audience !== null) {
+    const aud = typeof claims.aud === "string" ? [claims.aud] : Array.isArray(claims.aud) ? claims.aud : [];
+    if (!aud.some((a) => method.audience!.includes(a as string))) return false;
+  }
+  for (const [name, values] of method.requiredClaims) {
+    const value = Object.hasOwn(claims, name) ? claims[name] : undefined;
+    if (typeof value !== "string" || !values.includes(value)) return false;
+  }
+  return true;
+}
+
 /** The basis of a login on the sign-in path, as the rows store it. */
 export const jwtBasis = (issuer: string): string => JSON.stringify({ kind: "jwt", issuer } satisfies SessionBasis);
 
@@ -542,7 +555,7 @@ interface AuthHubStub {
     rows: AuthRowInput[];
     end?: string;
     parent?: string;
-    close?: { by: string; reason: "jwt" | "access" };
+    close?: { by: string; reason: "jwt" };
   }): Promise<{ ids: string[]; hashes?: string[]; closed?: true } | { refused: "revoked" | "closed" | "ended" }>;
   authExchange(args: {
     env: string;
@@ -750,6 +763,10 @@ export class SessionStore {
     } catch {
       return undefined;
     }
+    // The configuration's audience and required claims may have changed
+    // since sign-in (a cutover to another Access application): a token they
+    // no longer accept ends the session.
+    if (!claimsStillAccepted(claims, method)) return undefined;
     try {
       return (await method.roleOf(claims, token)) ?? undefined;
     } catch (err) {

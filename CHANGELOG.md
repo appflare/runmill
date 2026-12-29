@@ -43,7 +43,8 @@ createRunmill({
 - **A sign-in session needs a signing secret** (`RUNMILL_SIGNING_KEY`, else
   `RUNMILL_API_KEY`): it keeps the person's token, sealed under it, to ask
   `role` again. Without one, the sign-in path answers `500` saying so.
-- **`auth.jwt` gains `signIn`**, for any proxy that covers only the sign-in
+  Rotating that secret ends every sign-in session.
+- **`auth.jwt` gains `signIn: { label?, logoutUrl? }`**, for any proxy that covers only the sign-in
   path, and `role(claims, { token })`, which may be async. A `jwt`
   principal and a session from the sign-in path are both `jwt:<iss>#<sub>`
   (Access's were `access:<sub>`), with `login: "jwt"`. `/api/auth/methods`

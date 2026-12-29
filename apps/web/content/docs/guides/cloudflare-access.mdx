@@ -65,8 +65,19 @@ env: { ...(yield* RunmillAlchemy.env({
 It creates a self-hosted Access application with one destination per
 hostname at `{host}{basePath}/auth/sign-in` and an allow policy for who
 `allow` lists, and binds `RUNMILL_ACCESS_TEAM_DOMAIN` and
-`RUNMILL_ACCESS_AUD` for your `cloudflareAccess()` call
-(`import { env } from "cloudflare:workers"`, then `aud: env.RUNMILL_ACCESS_AUD`).
+`RUNMILL_ACCESS_AUD` for your `cloudflareAccess()` call. Under `alchemy dev`
+it binds neither, so give the call only when they are set:
+
+```ts
+import { env } from "cloudflare:workers";
+
+auth: {
+  jwt: env.RUNMILL_ACCESS_AUD
+    ? cloudflareAccess({ teamDomain: env.RUNMILL_ACCESS_TEAM_DOMAIN, aud: env.RUNMILL_ACCESS_AUD, role })
+    : [],
+},
+```
+
 A `workers.dev` host goes in `hostnames` too: the Worker's own hostnames are
 its outputs, so they can't be read from the `env` they feed. See
 [the Alchemy reference](/docs/reference/sdk/alchemy#accessoptions).
@@ -81,8 +92,8 @@ npx runmill access setup --url https://jobs.example.com/admin/runmill \
 
 **Local development.** Access can't sit in front of `localhost`, and a
 `cloudflareAccess()` configuration ends keyless open mode wherever it is
-given, local dev included. Leave it out locally, or sign in locally with a
-key.
+given, local dev included. Leave it out locally, as the `jwt: … : []` above
+does, or sign in locally with a key.
 
 **`workers.dev` and other hostnames.** The application covers only the
 destinations it lists. A Worker reached on its `workers.dev` host too either
@@ -151,9 +162,15 @@ isolate:
 
 Access computes what `get-identity` returns when the person signs in to
 Access, so a group change in the identity provider reaches Runmill at their
-next Access login (or through SCIM provisioning where you use it). Revoke
-their Access session to make it immediate. Removing someone from the Access
-policy stops any new sign-in at once.
+next Access login (or through SCIM provisioning where you use it). Revoking
+their Access session ends their Runmill session at the next recheck when
+`role` calls `identity()`; a `role` that never calls it can't see the
+revocation, and the session runs to the assertion's `exp`. Removing someone
+from the Access policy stops any new sign-in at once.
+
+Each recheck also checks the assertion's audience against `aud` as it is
+now, so pointing `aud` at another application ends sessions from the old
+one.
 
 ### Several instances, one application
 

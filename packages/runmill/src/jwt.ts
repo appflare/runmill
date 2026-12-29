@@ -141,7 +141,7 @@ export interface JwtConfig {
    * the browser next to end the proxy's own session: a path on the mount's
    * host, or an `https:` URL.
    */
-  signIn?: true | { label?: string; logoutUrl?: string };
+  signIn?: { label?: string; logoutUrl?: string };
 }
 
 /** A `jwt` method, checked and ready to verify with. */
@@ -342,8 +342,8 @@ function compileOne(c: JwtConfig, where: string): CompiledJwt {
 
 function compileSignIn(raw: JwtConfig["signIn"], where: string): CompiledJwt["signIn"] {
   if (raw === undefined) return undefined;
-  if (raw !== true && (raw === null || typeof raw !== "object" || Array.isArray(raw))) fail(where, "signIn must be true or { label?, logoutUrl? }");
-  const { label = "your identity provider", logoutUrl } = raw === true ? {} : raw;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) fail(where, "signIn must be { label?, logoutUrl? }");
+  const { label = "your identity provider", logoutUrl } = raw;
   if (typeof label !== "string" || label.trim() === "" || label.length > 60) fail(where, "signIn.label must be a name of at most 60 characters");
   if (logoutUrl !== undefined) {
     let ok = false;

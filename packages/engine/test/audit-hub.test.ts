@@ -61,7 +61,7 @@ let n = 0;
 const freshEnv = () => `audit-${Date.now()}-${n++}`;
 const hub = (ns: DurableObjectNamespace, e: string) => ns.get(ns.idFromName(auditDOName(e))) as unknown as AuditStub;
 
-const alice: AuditActor = { id: "access:alice", name: "alice@example.com", source: "session", role: "operator", login: "access", session: "s_1" };
+const alice: AuditActor = { id: "jwt:https://acme.cloudflareaccess.com#alice", name: "alice@example.com", source: "session", role: "operator", login: "jwt", session: "s_1" };
 const ci: AuditActor = { id: "key:k_ci", name: "ci", source: "key", role: "operator" };
 
 const entry = (action: string, target: string, at = Date.now(), actor: AuditActor = alice): AuditEntryInput => ({

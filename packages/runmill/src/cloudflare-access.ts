@@ -22,8 +22,6 @@ export interface AccessClaims extends JWTPayload {
   email?: string;
   /** `"app"` for a person's application token. */
   type?: string;
-  /** A service token's client id. */
-  common_name?: string;
   [claim: string]: unknown;
 }
 

@@ -239,14 +239,13 @@ describe("env({ access })", () => {
     expect(env.RUNMILL_ACCESS_AUD).toBeUndefined();
   });
 
-  it("refuses a team, hostname or allow list it can't use, and the role lists that are gone, before anything is created", async () => {
+  it("refuses a team, hostname or allow list it can't use, before anything is created", async () => {
     for (const [bad, message] of [
       [{ teamDomain: "not a team" }, "teamDomain"],
       [{ hostnames: [] }, "hostnames"],
       [{ hostnames: ["https://jobs.example.com"] }, "hostnames"],
       [{ allow: ["owner"] }, "allow"],
       [{ allow: [] }, "allow"],
-      [{ admins: ["owner@example.com"] }, "admins is gone"],
       [{ basePath: "admin/runmill" }, "basePath"],
     ] as const) {
       await expect(plan(RunmillAlchemy.env({ access: { ...access, ...bad } }), { dev: false })).rejects.toThrow(message);

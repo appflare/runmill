@@ -448,15 +448,15 @@ function isolatedNamespace(): DurableObjectNamespace {
 
 describe("signing in on the sign-in path (signIn)", () => {
   const { roleClaim: _c, roles: _r, ...plain } = BASE_JWT;
-  const PROXY: JwtConfig = { ...plain, from: { header: "X-Proxy-Token" }, role: (claims) => (claims.sub === "user-1" ? "operator" : null), signIn: true };
+  const PROXY: JwtConfig = { ...plain, from: { header: "X-Proxy-Token" }, role: (claims) => (claims.sub === "user-1" ? "operator" : null), signIn: {} };
   const navigate = { "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document" };
 
   it("checks label and logoutUrl, and takes at most one configuration that signs in", () => {
-    expect(compileJwt({ ...PROXY, signIn: true })[0]!.signIn).toEqual({ label: "your identity provider" });
+    expect(compileJwt({ ...PROXY, signIn: {} })[0]!.signIn).toEqual({ label: "your identity provider" });
     expect(compileJwt({ ...PROXY, signIn: { label: "Okta", logoutUrl: "/oauth2/sign_out" } })[0]!.signIn).toEqual({ label: "Okta", logoutUrl: "/oauth2/sign_out" });
     expect(compileJwt({ ...PROXY, signIn: { logoutUrl: "https://idp.example.com/logout" } })[0]!.signIn?.logoutUrl).toBe("https://idp.example.com/logout");
-    for (const signIn of [{ label: "" }, { label: "x".repeat(61) }, { logoutUrl: "//evil.example" }, { logoutUrl: "http://idp.example.com/logout" }, { logoutUrl: "javascript:alert(1)" }, { logoutUrl: "logout" }]) {
-      expect(() => compileJwt({ ...PROXY, signIn }), JSON.stringify(signIn)).toThrow(JwtConfigError);
+    for (const signIn of [true, { label: "" }, { label: "x".repeat(61) }, { logoutUrl: "//evil.example" }, { logoutUrl: "http://idp.example.com/logout" }, { logoutUrl: "javascript:alert(1)" }, { logoutUrl: "logout" }]) {
+      expect(() => compileJwt({ ...PROXY, signIn: signIn as JwtConfig["signIn"] }), JSON.stringify(signIn)).toThrow(JwtConfigError);
     }
     expect(() => compileJwt([PROXY, { ...PROXY, issuer: "https://other.example.com/" }])).toThrow(/at most one configuration signs in/);
   });
@@ -478,7 +478,7 @@ describe("signing in on the sign-in path (signIn)", () => {
   });
 
   it("reads Authorization there when the configuration does, and a CLI posts it", async () => {
-    const h = createRunmillHandler({ auth: { jwt: { ...plain, role: () => "viewer", signIn: true } } });
+    const h = createRunmillHandler({ auth: { jwt: { ...plain, role: () => "viewer", signIn: {} } } });
     const res = await call(h, "/auth/sign-in/cli", { method: "POST", headers: bearer(await token(rsa)), body: {} });
     expect(res.status).toBe(200);
     expect(((await res.json()) as { principal: { login: string } }).principal.login).toBe("jwt");

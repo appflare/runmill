@@ -170,7 +170,7 @@ describe("runmill access setup", () => {
     expect(out.stdout).toContain(`aud: "${AUD}",`);
   });
 
-  it("stops without a Zero Trust organization, without --allow, with the role lists that are gone, and for a plain http URL", async () => {
+  it("stops without a Zero Trust organization, without --allow, and for a plain http URL", async () => {
     org = undefined;
     const noOrg = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--allow", "a@example.com"]);
     expect(noOrg.code).toBe(1);
@@ -178,9 +178,6 @@ describe("runmill access setup", () => {
     expect(seen.some((r) => r.method === "POST")).toBe(false);
     const nobody = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill"]);
     expect(nobody.stderr).toContain("--allow");
-    const lists = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--admins", "a@example.com"]);
-    expect(lists.code).toBe(1);
-    expect(lists.stderr).toContain("are gone");
     const http = await cli(["access", "setup", "--url", "http://jobs.example.com/admin/runmill", "--allow", "a@example.com"]);
     expect(http.stderr).toContain("https");
   });

@@ -46,7 +46,7 @@ handler's own `auth.jwt` replaces `createRunmill`'s.
 | `role` | none | `(claims, { token }) => role \| null`, or a promise of one, instead of `roleClaim` and `roles`. `token` is the verified token itself, for asking the issuer more. `null` is no role (then `defaultRole`); a throw, or any other answer (`undefined` included), answers `500` and lets nobody in. |
 | `idClaim` | `"sub"` | The claim that identifies the person. The principal is `jwt:<iss>#<id>`. |
 | `nameClaim` | `"email"`, then `"name"` | What the dashboard shows. |
-| `signIn` | none | `true` or `{ label?, logoutUrl? }`: read the token only on the sign-in path, and turn it into a session. See below. |
+| `signIn` | none | `{ label?, logoutUrl? }`: read the token only on the sign-in path, and turn it into a session. See below. |
 
 Several issuers are an array of configs: the token's (unverified) `iss`
 picks one, and that config's keys and rules verify it. A configuration that
@@ -127,8 +127,9 @@ latest. The session keeps the token, sealed with AES-GCM under a key derived
 from the signing secret (`RUNMILL_SIGNING_KEY`, else `RUNMILL_API_KEY`, which
 it then needs) and bound to the principal, and asks `role` again with it at
 each recheck, once a minute per isolate: a change applies within a minute,
-`null` ends the session for good, and a `role` that throws answers `503` and
-keeps the session. **Sign out** then goes to `logoutUrl`, a path on the
+`null` ends the session for good, a `role` that throws answers `503` and
+keeps the session, and a token whose audience or required claims the
+configuration no longer accepts ends it. **Sign out** then goes to `logoutUrl`, a path on the
 mount's host or an `https:` URL, to end the proxy's own session too.
 
 At most one configuration signs in this way.

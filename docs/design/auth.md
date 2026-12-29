@@ -301,9 +301,9 @@ interface Principal {
   /** What authenticated this request. */
   source:
     | "internal" | "env-key" | "key" | "cli-session"
-    | "session" | "authorize" | "jwt" | "access" | "open";
+    | "session" | "authorize" | "jwt" | "open";
   /** For a session or a CLI session: how it began. */
-  login?: "env-key" | "key" | "cloudflare" | "access";
+  login?: "env-key" | "key" | "cloudflare" | "jwt";
   /** App names this principal may register and run as. Keys only; the env key has "*". */
   apps?: readonly string[] | "*";
 }
@@ -2153,7 +2153,6 @@ env: { ...(yield* RunmillAlchemy.env({
 ```ts
 const jobs = runmill({
   environment: mode === "development" ? "development" : undefined,
-  access: { teamDomain: "acme", aud: "…", roles: { admin: ["owner@example.com"] } }, // declares the three text variables
 });
 ```
 
@@ -2161,9 +2160,10 @@ const jobs = runmill({
   so a `cf` owner already knows `RUNMILL_API_KEY`, and `runmill login` with
   that key signs them in.
 - `cf` can't create Access applications, so
-  `runmill access setup --url <mount> --admins you@example.com` does it with
-  the Cloudflare API and the user's token, then prints the `access` block
-  above (P4).
+  `runmill access setup --url <mount> --allow you@example.com` does it with
+  the Cloudflare API and the user's token, then prints the
+  `cloudflareAccess()` call to add (P4, #93). `runmill/cf` declares nothing
+  for Access.
 
 ### 9.4 Wrangler and `runmill init`
 
