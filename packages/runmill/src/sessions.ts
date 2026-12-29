@@ -35,7 +35,7 @@ import { sdkConfig } from "./config";
 import type { AuditOptions } from "./audit";
 import { isLoopbackHost } from "./env";
 import { decodeJwt } from "jose";
-import { compileJwt, RoleUnavailable, type CompiledJwt, type JwtConfig } from "./jwt";
+import { compileJwt, jwtConfigsOf, RoleUnavailable, type CompiledJwt, type JwtSettings } from "./jwt";
 import { openToken } from "./sealed-token";
 
 /** A role, lowest first: `viewer` < `operator` < `admin`. */
@@ -108,9 +108,11 @@ export interface AuthOptions {
    * Pomerium, and Cloudflare Access through `cloudflareAccess()`): verified
    * with the issuer's published keys, on every request or, with `signIn`,
    * on Runmill's sign-in path, and mapped to a role. Configuring it ends
-   * keyless open mode.
+   * keyless open mode. A function of the Worker's env is called on the
+   * first request under the mount, for settings read from bindings, such as
+   * `RUNMILL_ACCESS_AUD`; an empty list configures none.
    */
-  jwt?: JwtConfig | JwtConfig[];
+  jwt?: JwtSettings;
   /**
    * The audit log: how long its entries are kept (`retention`, default
    * `"90d"`), how many it holds at most (`maxEntries`, default 1,000,000),
@@ -162,8 +164,8 @@ export const CLOUDFLARE_LIFETIMES = {
   cliAbsolute: 7 * 86_400_000,
 } as const;
 
-/** The handler's settings over `createRunmill`'s, field by field. */
-export function resolveAuthOptions(own: AuthOptions | undefined): {
+/** The handler's settings over `createRunmill`'s, field by field. `env` is the Worker's, for a `jwt` function. */
+export function resolveAuthOptions(own: AuthOptions | undefined, env: unknown): {
   allowedOrigins: string[];
   lifetimes: SessionLifetimes;
   authorize?: Authorize<any>;
@@ -179,7 +181,7 @@ export function resolveAuthOptions(own: AuthOptions | undefined): {
   const loginUrl = own?.loginUrl ?? base.loginUrl;
   const logoutUrl = own?.logoutUrl ?? base.logoutUrl;
   return {
-    jwt: compileJwt(own?.jwt ?? base.jwt),
+    jwt: compileJwt(jwtConfigsOf(own?.jwt ?? base.jwt, env)),
     ...(authorize !== undefined ? { authorize } : {}),
     ...(loginUrl !== undefined ? { loginUrl } : {}),
     ...(logoutUrl !== undefined ? { logoutUrl } : {}),

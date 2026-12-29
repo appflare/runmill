@@ -205,3 +205,15 @@ export {
   type RunInitiator,
 } from "@runmill/engine";
 export type { AuditOptions } from "./audit";
+// Auth settings, here rather than in runmill/worker: an Alchemy host builds
+// the engine's settings at plan time too, where cloudflare:workers can't load.
+export type { AuthOptions } from "./sessions";
+export { JwtConfigError } from "./jwt-errors";
+export type { JwsAlgorithm, JwtConfig, JwtSettings, JwtSource } from "./jwt";
+export {
+  cloudflareAccess,
+  type AccessClaims,
+  type AccessGroup,
+  type AccessIdentity,
+  type CloudflareAccessOptions,
+} from "./cloudflare-access";

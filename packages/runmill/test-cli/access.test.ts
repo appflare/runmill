@@ -153,7 +153,7 @@ describe("runmill access setup", () => {
         },
       ],
     });
-    expect(out.stdout).toContain('import { cloudflareAccess } from "runmill/worker";');
+    expect(out.stdout).toContain('import { cloudflareAccess } from "runmill";');
     expect(out.stdout).toContain('teamDomain: "acme",');
     expect(out.stdout).toContain(`aud: "${AUD}",`);
     expect(out.stdout).toContain('role: (claims) => (claims.email === "owner@example.com" ? "admin" : null),');

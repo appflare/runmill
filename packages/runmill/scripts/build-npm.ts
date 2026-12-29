@@ -115,4 +115,19 @@ cpSync(join(ROOT, "bin"), join(DIST, "bin"), { recursive: true });
 cpSync(join(ROOT, "README.md"), join(DIST, "README.md"));
 cpSync(join(ROOT, "../../LICENSE"), join(DIST, "LICENSE"));
 
+// Everything but these loads outside workerd: an Alchemy host imports
+// runmill/alchemy and the engine's settings at plan time, under Bun or Node
+// (#96). Shared chunks decide what each entry pulls in, so check the output.
+const WORKERD_ONLY = new Set(["./worker", "./test", "./effect/test"]);
+for (const { subpath } of entries.filter((e) => !WORKERD_ONLY.has(e.subpath))) {
+  const specifier = `${pkg.name}${subpath.slice(1)}`;
+  const check = Bun.spawnSync(["node", "--input-type=module", "-e", `await import(${JSON.stringify(specifier)})`], {
+    cwd: DIST,
+    stderr: "pipe",
+  });
+  if (check.exitCode !== 0) {
+    throw new Error(`${specifier} does not load under Node:\n${check.stderr.toString()}`);
+  }
+}
+
 console.log(`\nBuilt ${pkg.name}@${pkg.version} in ${DIST}`);

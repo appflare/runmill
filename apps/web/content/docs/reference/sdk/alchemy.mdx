@@ -54,10 +54,10 @@ It creates `Cloudflare.Access.Application` `RunmillAccess`: type
 `self_hosted`, one public destination per hostname at
 `{host}{basePath}/auth/sign-in`, and an allow policy that includes who
 `allow` lists. `RUNMILL_ACCESS_AUD` is the application's `aud` output; read
-it, and `RUNMILL_ACCESS_TEAM_DOMAIN`, in the Worker with
-`import { env } from "cloudflare:workers"` and pass them to
-`cloudflareAccess()`, which you give only when they are set: under
-`alchemy dev` the option binds neither. The deploy token must be allowed to edit Access
+it, and `RUNMILL_ACCESS_TEAM_DOMAIN`, with `jwt` as a function of the
+Worker's env, and pass them to `cloudflareAccess()` only when they are set
+(`jwt: (env) => env.RUNMILL_ACCESS_AUD ? cloudflareAccess({ … }) : []`):
+under `alchemy dev` the option binds neither. The deploy token must be allowed to edit Access
 applications, and the account needs a Zero Trust organization. A team,
 hostname or `allow` entry it can't use fails the plan before anything is
 created. An Access application you manage yourself needs none of this: pass
