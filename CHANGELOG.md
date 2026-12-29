@@ -25,7 +25,7 @@ dashboard would notice. Internal fixes that change no answer are left out.
   `env({ access })` binds; the docs' `import { env } from
   "cloudflare:workers"` failed there as #96 did. What the function returns is
   checked on that request; a throw or a broken configuration answers `500`
-  under the mount and logs the rule.
+  under the mount, naming the rule.
 
 ## 0.1.0-alpha.6
 

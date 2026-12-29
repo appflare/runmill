@@ -541,14 +541,12 @@ describe("jwt as a function of the Worker's env", () => {
     }
   });
 
-  it("answers 500 for what breaks a rule, a promise or a throw, logs the rule, and is asked again", async () => {
+  it("answers 500 naming what breaks a rule, a promise or a throw, and is asked again", async () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     const failing = async (jwt: unknown, rule: RegExp) => {
       const res = await call(createRunmillHandler({ auth: { jwt: jwt as never } }), "/api/auth/me");
       expect(res.status).toBe(500);
-      const { error } = (await res.json()) as { error: string };
-      expect(error).toMatch(/auth settings failed to load/);
-      expect(error).not.toMatch(rule);
+      expect(((await res.json()) as { error: string }).error).toMatch(rule);
       expect(String(logged.mock.calls.at(-1)?.[1])).toMatch(rule);
     };
     await failing(() => ({ ...BASE_JWT, jwksUrl: "http://idp.example.com/keys" }), /https/);

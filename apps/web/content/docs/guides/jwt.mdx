@@ -53,9 +53,9 @@ configurations, for settings that come from bindings:
 `jwt: (env) => (env.IDP_AUDIENCE ? { ...config, audience: env.IDP_AUDIENCE } : [])`.
 It is called on the first request under the mount, and what it returns is
 checked then and kept for the isolate. A throw, or a configuration that
-breaks a rule, answers `500` to every request under the mount and logs the
-rule, rather than failing the Worker's load, until the function returns a
-valid configuration.
+breaks a rule, answers `500` naming it to every request under the mount,
+rather than failing the Worker's load, until the function returns a valid
+configuration.
 
 Several issuers are an array of configs: the token's (unverified) `iss`
 picks one, and that config's keys and rules verify it. A configuration that
