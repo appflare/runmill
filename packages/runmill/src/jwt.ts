@@ -42,6 +42,7 @@ import {
 } from "jose";
 import { isRole, parseDuration, type DurationInput, type Role } from "@runmill/engine";
 import { sessionNow } from "./sessions";
+import { JwtConfigError, RoleUnavailable } from "./jwt-errors";
 
 /** The signature algorithms a `jwt` method may accept: every asymmetric one Workers implements. */
 export const JWS_ALGORITHMS = [
@@ -164,19 +165,7 @@ export interface CompiledJwt {
   signIn?: { label: string; logoutUrl?: string };
 }
 
-/**
- * Thrown by a `role()` that couldn't reach what it asks (such as Cloudflare
- * Access's `get-identity`): the request is answered 503 with its message,
- * rather than 500, and nobody is let in.
- */
-export class RoleUnavailable extends Error {
-  override readonly name = "RoleUnavailable";
-}
-
-/** A `jwt` configuration that breaks a rule. Thrown when it is first loaded. */
-export class JwtConfigError extends Error {
-  override readonly name = "JwtConfigError";
-}
+export { JwtConfigError, RoleUnavailable } from "./jwt-errors";
 
 /** At most this many key sets per isolate, one per `jwksUrl`. */
 export const MAX_KEY_SETS = 8;
@@ -192,11 +181,32 @@ const fail = (where: string, rule: string): never => {
 };
 
 /**
+ * `auth.jwt`: one configuration, several, or a function of the Worker's env
+ * that returns them, for settings that come from bindings. The function is
+ * called once, on the first request under the mount, and what it returns is
+ * checked then; the others are checked when the Worker loads.
+ */
+export type JwtSettings = JwtConfig | JwtConfig[] | ((env: any) => JwtConfig | JwtConfig[]);
+
+/** `settings` as configurations, calling a function with `env`. */
+export function jwtConfigsOf(settings: JwtSettings | undefined, env: unknown): JwtConfig | JwtConfig[] | undefined {
+  return typeof settings === "function" ? settings(env) : settings;
+}
+
+/** Check `settings` now, unless they are a function, which waits for the Worker's env. */
+export function checkJwtSettings(settings: JwtSettings | undefined): void {
+  if (typeof settings !== "function") compileJwt(settings);
+}
+
+/**
  * Check `jwt` configurations and compile them. Throws a {@link JwtConfigError}
  * naming the rule a configuration breaks.
  */
 export function compileJwt(configs: JwtConfig | JwtConfig[] | undefined): CompiledJwt[] {
   if (configs === undefined) return [];
+  if (typeof (configs as { then?: unknown }).then === "function") {
+    fail("", "the function must return its configurations, not a promise");
+  }
   const list = Array.isArray(configs) ? configs : [configs];
   const compiled = list.map((c, i) => compileOne(c, Array.isArray(configs) ? `[${i}]` : ""));
   const schemes = new Map<string, "Bearer" | null>();

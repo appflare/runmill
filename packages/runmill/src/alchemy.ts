@@ -130,9 +130,9 @@ export interface EnvOptions {
    * on each of `hostnames`, with an allow policy for who `allow` lists, and
    * binds `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` for the
    * Worker's `cloudflareAccess()` call, which decides each person's role.
-   * Under `alchemy dev` it does nothing and binds neither, so give
-   * `cloudflareAccess()` only when `RUNMILL_ACCESS_AUD` is set, and the local
-   * API stays open on loopback.
+   * Under `alchemy dev` it does nothing and binds neither, so give `jwt` as a
+   * function of the Worker's env that calls `cloudflareAccess()` only when
+   * `RUNMILL_ACCESS_AUD` is set, and the local API stays open on loopback.
    *
    * Needs a Zero Trust organization on the account, and a deploy token
    * allowed to edit Access applications. An application you manage yourself

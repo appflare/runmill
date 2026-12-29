@@ -48,6 +48,13 @@ handler's own `auth.jwt` replaces `createRunmill`'s.
 | `nameClaim` | `"email"`, then `"name"` | What the dashboard shows. |
 | `signIn` | none | `{ label?, logoutUrl? }`: read the token only on the sign-in path, and turn it into a session. See below. |
 
+`jwt` may also be a function of the Worker's env that returns the
+configurations, for settings that come from bindings:
+`jwt: (env) => (env.IDP_AUDIENCE ? { ...config, audience: env.IDP_AUDIENCE } : [])`.
+It is called once, on the first request under the mount, and what it returns
+is checked then: a configuration that breaks a rule answers `500` with the
+rule, rather than failing the Worker's load.
+
 Several issuers are an array of configs: the token's (unverified) `iss`
 picks one, and that config's keys and rules verify it. A configuration that
 breaks a rule is refused when it loads, with a message that names the rule:

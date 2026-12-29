@@ -3,6 +3,29 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Fixes
+
+- `cloudflareAccess()`, `JwtConfigError`, and the `JwtConfig` and
+  `AuthOptions` types now come from `runmill`, not only `runmill/worker`. An
+  Alchemy host builds the engine's settings at plan time too, under Bun, where
+  `runmill/worker` can't load (`cloudflare:workers`), so `bun alchemy plan`
+  failed (#96). `runmill/worker` still exports them. The npm build now checks
+  that every entry but `runmill/worker`, `runmill/test` and
+  `runmill/effect/test` loads under Node.
+
+### Additions
+
+- `auth.jwt` may be a function of the Worker's env, called once on the first
+  request under the mount: `jwt: (env) => env.RUNMILL_ACCESS_AUD ?
+  cloudflareAccess({ … }) : []`. An Effect-native Alchemy host
+  (`RunmillAlchemy.engine()`) builds its settings at plan time, so it had no
+  way to read the `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` that
+  `env({ access })` binds; the docs' `import { env } from
+  "cloudflare:workers"` failed there as #96 did. What the function returns is
+  checked on that request, which answers `500` naming the rule it breaks.
+
 ## 0.1.0-alpha.6
 
 A seventh preview under the `next` tag.

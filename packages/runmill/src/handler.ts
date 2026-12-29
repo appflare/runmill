@@ -132,7 +132,7 @@ import {
 } from "./auth";
 import { appOfTask, currentDataRole, roleSeesData } from "./data-roles";
 import { signInBrowser, signInCli } from "./sign-in";
-import { compileJwt } from "./jwt";
+import { checkJwtSettings } from "./jwt";
 import {
   actor,
   authLogin,
@@ -609,8 +609,9 @@ function serveRunmill(opts: HandlerOptions) {
  */
 function buildHandler(opts: HandlerOptions) {
   // A jwt configuration that breaks a rule is refused now, with a message
-  // that names it, rather than on the first request.
-  compileJwt(opts.auth?.jwt);
+  // that names it, rather than on the first request. A function waits for
+  // the Worker's env, and is checked on the first request.
+  checkJwtSettings(opts.auth?.jwt);
   const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
   // Waitpoint URL builders use the registered mount path. A handler that
   // names none keeps the one another handler (or the default) registered.
@@ -645,7 +646,9 @@ function buildHandler(opts: HandlerOptions) {
     // never turns keyless open mode on.
     const keyOff = envKeyOff();
     const apiKey = keyOff ? undefined : configuredKey;
-    authOptions ??= resolveAuthOptions(opts.auth);
+    // A jwt function that throws, or returns a configuration that breaks a
+    // rule, answers 500 here, for every request until a deploy fixes it.
+    authOptions ??= resolveAuthOptions(opts.auth, env);
     // The host app's own sign-in: one the mount passes for this request (the
     // Effect mount's `Authorizer`), else the configured one. Either is a way
     // to sign in, so it ends open mode and lifts the production lock.

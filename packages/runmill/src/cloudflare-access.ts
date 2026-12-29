@@ -14,7 +14,8 @@
 import type { Role } from "@runmill/engine";
 import type { JWTPayload } from "jose";
 import { accessTeamName } from "./access-names";
-import { JwtConfigError, RoleUnavailable, type JwtConfig } from "./jwt";
+import type { JwtConfig } from "./jwt";
+import { JwtConfigError, RoleUnavailable } from "./jwt-errors";
 
 /** The claims of an Access application token. */
 export interface AccessClaims extends JWTPayload {

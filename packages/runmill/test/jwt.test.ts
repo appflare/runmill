@@ -509,6 +509,39 @@ describe("role(claims, { token })", () => {
   });
 });
 
+describe("jwt as a function of the Worker's env", () => {
+  it("is called once, with the env, on the first request, for settings read from bindings", async () => {
+    const seen: unknown[] = [];
+    const h = createRunmillHandler({
+      auth: {
+        jwt: (workerEnv: { IDP_AUDIENCE?: string }) => {
+          seen.push(workerEnv);
+          return workerEnv.IDP_AUDIENCE ? { ...BASE_JWT, audience: workerEnv.IDP_AUDIENCE } : [];
+        },
+      },
+    });
+    expect(seen).toEqual([]);
+    const withAudience = vars({ IDP_AUDIENCE: "from-binding" });
+    const t = await token(rsa, { aud: "from-binding" });
+    expect((await me(h, { headers: bearer(t), vars: withAudience })).body.principal?.role).toBe("operator");
+    expect((await me(h, { headers: bearer(await token(rsa)), vars: withAudience })).status).toBe(401);
+    expect(seen).toEqual([withAudience]);
+  });
+
+  it("answers 500 naming the rule for what breaks one, and for a promise", async () => {
+    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bad = createRunmillHandler({ auth: { jwt: () => ({ ...BASE_JWT, jwksUrl: "http://idp.example.com/keys" }) } });
+    const res = await call(bad, "/api/auth/me");
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as { error: string }).error).toMatch(/https/);
+    const promised = createRunmillHandler({ auth: { jwt: (async () => BASE_JWT) as never } });
+    const again = await call(promised, "/api/auth/me");
+    expect(again.status).toBe(500);
+    expect(((await again.json()) as { error: string }).error).toMatch(/not a promise/);
+    quiet.mockRestore();
+  });
+});
+
 describe("the first admin through an identity provider", () => {
   const kv = { get: async () => null, delete: async () => {} };
   const prodVars = (over: Record<string, unknown> = {}) => ({

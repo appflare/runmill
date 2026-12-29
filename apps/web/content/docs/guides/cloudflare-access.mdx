@@ -19,7 +19,8 @@ Runmill session; an assertion anywhere else under the mount is ignored.
 ## Set it up
 
 ```ts
-import { cloudflareAccess, createRunmill } from "runmill/worker";
+import { cloudflareAccess } from "runmill";
+import { createRunmill } from "runmill/worker";
 
 export const Runmill = createRunmill({
   tasks,
@@ -38,7 +39,9 @@ audience tag (or several). Neither is a secret. `cloudflareAccess()` returns
 an ordinary [`auth.jwt` configuration](/docs/guides/jwt) that signs in on
 the sign-in path (`signIn`): the team's issuer and published keys, RS256, and
 the `Cf-Access-Jwt-Assertion` header Access attaches. A team or tag that isn't
-one throws when it is called.
+one throws when it is called. It comes from `runmill`, which loads outside
+workerd too, so an Alchemy host whose Worker is built at plan time can call
+it there.
 
 A session keeps the person's Access token, sealed under the signing secret,
 to ask `role` again at each recheck, so the Worker needs `RUNMILL_SIGNING_KEY`
@@ -66,17 +69,21 @@ It creates a self-hosted Access application with one destination per
 hostname at `{host}{basePath}/auth/sign-in` and an allow policy for who
 `allow` lists, and binds `RUNMILL_ACCESS_TEAM_DOMAIN` and
 `RUNMILL_ACCESS_AUD` for your `cloudflareAccess()` call. Under `alchemy dev`
-it binds neither, so give the call only when they are set:
+it binds neither, so give `jwt` as a function of the Worker's env, which
+makes the call only when they are set:
 
 ```ts
-import { env } from "cloudflare:workers";
-
 auth: {
-  jwt: env.RUNMILL_ACCESS_AUD
-    ? cloudflareAccess({ teamDomain: env.RUNMILL_ACCESS_TEAM_DOMAIN, aud: env.RUNMILL_ACCESS_AUD, role })
-    : [],
+  jwt: (env) =>
+    env.RUNMILL_ACCESS_AUD
+      ? cloudflareAccess({ teamDomain: env.RUNMILL_ACCESS_TEAM_DOMAIN, aud: env.RUNMILL_ACCESS_AUD, role })
+      : [],
 },
 ```
+
+The function runs on the first request under the mount, in the Worker, so
+it works in `createRunmill` and in `RunmillAlchemy.engine()` alike, whose
+settings are also built at plan time, where there is no Worker env to read.
 
 A `workers.dev` host goes in `hostnames` too: the Worker's own hostnames are
 its outputs, so they can't be read from the `env` they feed. See
@@ -92,8 +99,8 @@ npx runmill access setup --url https://jobs.example.com/admin/runmill \
 
 **Local development.** Access can't sit in front of `localhost`, and a
 `cloudflareAccess()` configuration ends keyless open mode wherever it is
-given, local dev included. Leave it out locally, as the `jwt: … : []` above
-does, or sign in locally with a key.
+given, local dev included. Leave it out locally, as the `jwt: (env) => … : []`
+above does, or sign in locally with a key.
 
 **`workers.dev` and other hostnames.** The application covers only the
 destinations it lists. A Worker reached on its `workers.dev` host too either

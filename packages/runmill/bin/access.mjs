@@ -98,7 +98,7 @@ export function accessBlock({ team, aud, allow = [] }) {
   return [
     "Add this to createRunmill() in the Worker (neither value is a secret), and decide each person's role in role:",
     "",
-    '  import { cloudflareAccess } from "runmill/worker";',
+    '  import { cloudflareAccess } from "runmill";',
     "",
     "  auth: {",
     "    jwt: cloudflareAccess({",
