@@ -3,7 +3,9 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
-## Unreleased
+## 0.1.0-alpha.7
+
+An eighth preview under the `next` tag.
 
 ### Fixes
 

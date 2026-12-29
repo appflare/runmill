@@ -175,7 +175,7 @@
     },
     "packages/runmill": {
       "name": "runmill",
-      "version": "0.1.0-alpha.6",
+      "version": "0.1.0-alpha.7",
       "bin": {
         "runmill": "./bin/runmill.mjs",
       },
