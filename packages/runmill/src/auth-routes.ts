@@ -37,7 +37,8 @@ import {
   type Principal,
 } from "./auth";
 import { isPublicTokenShaped } from "./public-tokens";
-import type { AccessResolution } from "./jwt";
+import type { CompiledJwt } from "./jwt";
+import { signInMisconfigured } from "./sign-in";
 import { secretsEqual } from "./secret-compare";
 import {
   CLI_PREFIX,
@@ -117,10 +118,12 @@ export interface AuthRouteContext {
   setCookies: string[];
   /** Whether the host app's `authorize` signs people in. */
   authorize: boolean;
-  /** Whether a `jwt` method signs people in. */
+  /** Whether a `jwt` method reads its token on every request. */
   jwt: boolean;
-  /** Cloudflare Access, as this deployment configures it. */
-  access: AccessResolution;
+  /** The `jwt` configuration that signs in on the sign-in path, when there is one. */
+  signIn: CompiledJwt | undefined;
+  /** The deployment's signing secret, which sign-in sessions need. */
+  signingSecret: string | undefined;
   /** Where the dashboard sends someone to sign in to, and out of, the host app. */
   loginUrl?: string;
   logoutUrl?: string;
@@ -165,8 +168,8 @@ export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   // Keys exist only where someone signed in as an admin, which takes the
   // env key (now, or before `auth.envKey: false` turned it off), a
   // Cloudflare login, or an admin the host app's `authorize` signed in.
-  const accessOn = !("off" in ctx.access);
-  if (ctx.apiKey !== undefined || ctx.envKeyConfigured || ctx.loginKv !== undefined || ctx.authorize || ctx.jwt || accessOn) {
+  const signIn = ctx.signIn;
+  if (ctx.apiKey !== undefined || ctx.envKeyConfigured || ctx.loginKv !== undefined || ctx.authorize || ctx.jwt || signIn !== undefined) {
     methods.push("key");
   }
   let cloudflareLogin: BootstrapState | "none" | "unavailable" = "none";
@@ -184,18 +187,22 @@ export async function authMethods(ctx: AuthRouteContext): Promise<Response> {
   // A token an identity provider or a proxy puts on each request: nothing to
   // sign in to here, beyond the host's own loginUrl.
   if (ctx.jwt) methods.push("jwt");
-  if (accessOn) methods.push("access");
+  // A proxy that covers the sign-in path, which the dashboard links to.
+  if (signIn !== undefined) methods.push("sign-in");
+  const signInError = signInMisconfigured(signIn, ctx.signingSecret);
   return json({
-    ...(accessOn
-      ? {
-          access: {
-            login: `${ctx.publicMountUrl}/auth/access`,
-            cli: `${ctx.publicMountUrl}/auth/access/cli`,
-            logout: accessLogoutUrl(ctx.publicMountUrl),
-            ...("error" in ctx.access ? { error: ctx.access.error } : "access" in ctx.access ? { team: ctx.access.access.team } : {}),
+    ...(signIn === undefined
+      ? {}
+      : {
+          signIn: {
+            label: signIn.signIn!.label,
+            issuer: signIn.issuer,
+            login: `${ctx.publicMountUrl}/auth/sign-in`,
+            cli: `${ctx.publicMountUrl}/auth/sign-in/cli`,
+            ...(signIn.signIn!.logoutUrl === undefined ? {} : { logout: signOutUrl(signIn, ctx.publicMountUrl) }),
+            ...(signInError === undefined ? {} : { error: signInError }),
           },
-        }
-      : {}),
+        }),
     ...(ctx.loginUrl === undefined ? {} : { loginUrl: ctx.loginUrl }),
     ...(ctx.logoutUrl === undefined ? {} : { logoutUrl: ctx.logoutUrl }),
     environment: ctx.envName,
@@ -298,7 +305,7 @@ function parsePrincipal(json: string): StoredPrincipal {
   try {
     return JSON.parse(json) as StoredPrincipal;
   } catch {
-    return { id: "unknown", role: "viewer", login: "access" };
+    return { id: "unknown", role: "viewer", login: "jwt" };
   }
 }
 
@@ -328,8 +335,8 @@ async function exchangeLink(ctx: AuthRouteContext, link: unknown, wants: Set<Out
   );
   // An unknown, spent or expired link, or one minted with an env key the
   // Worker no longer has: no cookie is set, and the browser's current
-  // session, if any, is left alone. A link an Access session minted whose
-  // email has no role any more is refused too, after the exchange: by then
+  // session, if any, is left alone. A link a sign-in session minted whose
+  // identity has no role any more is refused too, after the exchange: by then
   // the hub has spent the link and ended the browser's current session,
   // which fails closed.
   if (record !== undefined && "orphan" in record) {
@@ -339,7 +346,7 @@ async function exchangeLink(ctx: AuthRouteContext, link: unknown, wants: Set<Out
     await ctx.audit.now({
       action: "session.orphaned",
       target: { kind: "session", id: record.orphan.id },
-      detail: { reason: "access-role-gone", expiresAt: record.orphan.expiresAt },
+      detail: { reason: "role-gone", expiresAt: record.orphan.expiresAt },
       // Whose link it was: the person the refused session would have signed in.
       actor: sessionActor(parsePrincipal(record.orphan.principal), "browser", record.orphan.id),
     });
@@ -680,16 +687,14 @@ export async function authLogout(ctx: AuthRouteContext): Promise<Response> {
     target: { kind: "session", id: session.id },
     detail: { all: body.all === true, ended },
   });
-  // A session Access began ends the Access session too, when the browser
-  // goes to the team's logout on the mount's host.
-  return json({
-    ended,
-    ...(session.principal.login === "access" ? { accessLogout: accessLogoutUrl(ctx.publicMountUrl) } : {}),
-  });
+  // A session the sign-in path began ends the proxy's session too, when the
+  // browser goes to its logout next.
+  const out = session.principal.login === "jwt" && ctx.signIn?.signIn?.logoutUrl !== undefined ? signOutUrl(ctx.signIn, ctx.publicMountUrl) : undefined;
+  return json({ ended, ...(out === undefined ? {} : { signOut: out }) });
 }
 
-/** The team's logout, on the mount's host, which ends the Access session. */
-const accessLogoutUrl = (publicMountUrl: string): string => `${new URL(publicMountUrl).origin}/cdn-cgi/access/logout`;
+/** Where signing out sends the browser next, to end the sign-in proxy's session: its `logoutUrl`, a path resolved on the mount's host. */
+const signOutUrl = (method: CompiledJwt, publicMountUrl: string): string => new URL(method.signIn!.logoutUrl!, publicMountUrl).href;
 
 /** A session row as the session list shows it. */
 function sessionView(r: AuthRecord, current: string | undefined): Record<string, unknown> {

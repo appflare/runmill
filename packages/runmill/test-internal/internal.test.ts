@@ -195,8 +195,8 @@ describe("the sign-in routes", () => {
   it("are not served through the entrypoint, which reads no credential from the request", async () => {
     for (const [method, path, init] of [
       ["POST", "/api/auth/login", { body: JSON.stringify({ key: KEY }) }],
-      ["GET", "/auth/access", { headers: { "Cf-Access-Jwt-Assertion": "a.b.c" } }],
-      ["POST", "/auth/access/cli", { body: "{}" }],
+      ["GET", "/auth/sign-in", { headers: { "Cf-Access-Jwt-Assertion": "a.b.c" } }],
+      ["POST", "/auth/sign-in/cli", { body: "{}" }],
     ] as const) {
       const res = await env.JOBS_ADMIN.fetch(`${MOUNT}${path}`, { method, ...init });
       expect(res.status, path).toBe(404);

@@ -45,7 +45,7 @@ interface AuthStub {
     rows: AuthRowInput[];
     end?: string;
     parent?: string;
-    close?: { by: string; reason: "jwt" | "access" };
+    close?: { by: string; reason: "jwt" };
   }): Promise<{
     ids: string[];
     hashes?: string[];
@@ -383,33 +383,34 @@ describe("the Cloudflare-login bootstrap", () => {
   });
 });
 
-describe("closing the bootstrap at an Access or jwt login", () => {
+describe("closing the bootstrap at a sign-in path login", () => {
+  const ID = "jwt:https://acme.cloudflareaccess.com#sub-1";
   const accessRow = (hash: string, over: Partial<AuthRowInput> = {}): AuthRowInput =>
     row(hash, {
-      principal: JSON.stringify({ id: "access:sub-1", name: "owner@example.com", role: "admin", login: "access", email: "owner@example.com" }),
-      group: "access:sub-1",
-      basis: JSON.stringify({ kind: "access" }),
+      principal: JSON.stringify({ id: ID, name: "owner@example.com", role: "admin", login: "jwt" }),
+      group: ID,
+      basis: JSON.stringify({ kind: "jwt", issuer: "https://acme.cloudflareaccess.com" }),
       ...over,
     });
-  const BY = JSON.stringify({ id: "access:sub-1", name: "owner@example.com" });
+  const BY = JSON.stringify({ id: ID, name: "owner@example.com" });
 
   it("closes in the same write that creates the session, ending every Cloudflare session, and a retry changes nothing", async () => {
     const e = newEnv();
     await hub(e).authCloudflareLogin({ env: e, now: T0, verifier: "v", spentUntil: T0 + 600_000, rows: [cfRow("cb"), cfRow("cl", { kind: "link" })] });
-    const created = await hub(e).authCreate({ env: e, now: T0 + 5, rows: [accessRow("a1")], close: { by: BY, reason: "access" } });
+    const created = await hub(e).authCreate({ env: e, now: T0 + 5, rows: [accessRow("a1")], close: { by: BY, reason: "jwt" } });
     expect(created.ids).toHaveLength(1);
     expect(created.hashes?.sort()).toEqual(["cb", "cl"]);
-    expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: true, closedAt: T0 + 5, closedBy: BY, reason: "access" });
+    expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: true, closedAt: T0 + 5, closedBy: BY, reason: "jwt" });
     expect(await hub(e).authLookup({ env: e, now: T0 + 6, hash: "cb" })).toBeUndefined();
-    expect((await hub(e).authLookup({ env: e, now: T0 + 6, hash: "a1" }))?.group).toBe("access:sub-1");
+    expect((await hub(e).authLookup({ env: e, now: T0 + 6, hash: "a1" }))?.group).toBe(ID);
     // A retry of the same call answers with the same row, and closes nothing again.
-    const retry = await hub(e).authCreate({ env: e, now: T0 + 7, rows: [accessRow("a1")], close: { by: "someone else", reason: "access" } });
+    const retry = await hub(e).authCreate({ env: e, now: T0 + 7, rows: [accessRow("a1")], close: { by: "someone else", reason: "jwt" } });
     expect(retry).toEqual({ ids: created.ids });
     expect(await hub(e).authBootstrap({ env: e })).toMatchObject({ closedAt: T0 + 5, closedBy: BY });
     // A later admin's login finds it closed and closes nothing.
     const later = await hub(e).authCreate({ env: e, now: T0 + 8, rows: [accessRow("a2")], close: { by: "x", reason: "jwt" } });
     expect(later.hashes).toEqual([]);
-    expect(await hub(e).authBootstrap({ env: e })).toMatchObject({ reason: "access" });
+    expect(await hub(e).authBootstrap({ env: e })).toMatchObject({ reason: "jwt" });
   });
 
   it("writes no closure when the create is refused, since both are one write", async () => {
@@ -421,7 +422,7 @@ describe("closing the bootstrap at an Access or jwt login", () => {
       now: T0 + 1,
       rows: [accessRow("a1", { kind: "link" })],
       parent: "no-such-cli-session",
-      close: { by: BY, reason: "access" },
+      close: { by: BY, reason: "jwt" },
     });
     expect(refused).toEqual({ refused: "ended" });
     expect(await hub(e).authBootstrap({ env: e })).toEqual({ closed: false });

@@ -1,11 +1,15 @@
 /**
  * Signing people in with a token an identity provider issued: the `jwt`
- * method (design §4.2) and its Cloudflare Access preset (§4.3).
+ * method (design §4.2). `cloudflareAccess()` (§4.3) is one such
+ * configuration.
  *
  * Runmill doesn't run a login flow here. It verifies a token something else
  * obtained (an identity provider, an identity-aware proxy, Cloudflare
- * Access), with `jose` and its remote key set, and maps the token's claims to
- * a role:
+ * Access), with `jose` and its remote key set, and asks the configuration
+ * for the token's role. A configuration reads its token on every request, or,
+ * with `signIn`, only on Runmill's sign-in path, where the token becomes a
+ * Runmill session that asks for the role again at every recheck
+ * (`sign-in.ts`).
  *
  * - **Algorithms**: the asymmetric ones Workers' Web Crypto implements,
  *   never `none` and never `HS*` (with a key set, an HMAC algorithm would
@@ -38,7 +42,6 @@ import {
 } from "jose";
 import { isRole, parseDuration, type DurationInput, type Role } from "@runmill/engine";
 import { sessionNow } from "./sessions";
-import { ACCESS_EMAIL_ENTRY, accessTeamName } from "./access-names";
 
 /** The signature algorithms a `jwt` method may accept: every asymmetric one Workers implements. */
 export const JWS_ALGORITHMS = [
@@ -113,31 +116,32 @@ export interface JwtConfig {
   roles?: Partial<Record<Role, string[]>>;
   /** The role of a valid token that matched nothing. Default: none, a 403 that names who signed in. */
   defaultRole?: Role;
-  /** Decide the role in code, instead of `roleClaim` and `roles`. `null` is no role. */
-  role?: (claims: JWTPayload) => Role | null;
+  /**
+   * Decide the role in code, instead of `roleClaim` and `roles`, from the
+   * verified token's claims; `token` is the token itself, for asking the
+   * issuer more. `null` is no role. Called on every request, or, with
+   * `signIn`, at sign-in and at every recheck of the session (once a minute
+   * per isolate), so a change applies within a minute and `null` ends the
+   * session. A throw refuses the request and, at a recheck, keeps the session.
+   */
+  role?: (claims: JWTPayload, context: { token: string }) => Role | null | Promise<Role | null>;
   /** The claim that identifies the person. Default `"sub"`. */
   idClaim?: string;
   /** The claim the dashboard shows. Default `"email"`, then `"name"`. */
   nameClaim?: string;
-}
-
-/**
- * Signing people in with Cloudflare Access, on Runmill's login path
- * (`{mount}/auth/access`) only. Each field falls back to the variable the
- * deploy integrations set.
- */
-export interface AccessConfig {
-  /** The team: `"acme"` or `"acme.cloudflareaccess.com"`. Default `RUNMILL_ACCESS_TEAM_DOMAIN`. */
-  teamDomain?: string;
-  /** The application audience tag, or tags. Default `RUNMILL_ACCESS_AUD`, comma-separated. */
-  aud?: string | string[];
   /**
-   * Emails, or `"*@domain"`, per role, compared in lower case. The highest
-   * match wins. Default `RUNMILL_ACCESS_ROLES`, the same object as JSON.
+   * Read the token only on Runmill's sign-in path, `{mount}/auth/sign-in`
+   * (a browser, on a page load) and `{mount}/auth/sign-in/cli` (a CLI), for
+   * a proxy that covers only that path, such as Cloudflare Access: the token
+   * becomes a Runmill session, which ends when the token expires. Needs a
+   * signing secret (`RUNMILL_SIGNING_KEY`, else `RUNMILL_API_KEY`), which the
+   * session keeps the token sealed under to ask `role` again. At most one
+   * configuration signs in this way. `label` names it on the sign-in screen
+   * (default "your identity provider"); `logoutUrl`, where signing out sends
+   * the browser next to end the proxy's own session: a path on the mount's
+   * host, or an `https:` URL.
    */
-  roles?: Partial<Record<Role, string[]>>;
-  /** The role of a signed-in identity that matches nothing. Default: none, a 403 that names the email. */
-  defaultRole?: Role;
+  signIn?: { label?: string; logoutUrl?: string };
 }
 
 /** A `jwt` method, checked and ready to verify with. */
@@ -152,9 +156,21 @@ export interface CompiledJwt {
   algorithms: JwsAlgorithm[];
   toleranceSec: number;
   requiredClaims: [string, string[]][];
-  roleOf: (claims: JWTPayload) => Role | null;
+  /** The role of a verified token: rejects when `role()` throws, with {@link RoleUnavailable} when it couldn't ask. */
+  roleOf: (claims: JWTPayload, token: string) => Promise<Role | null>;
   idClaim: string;
   nameClaims: string[];
+  /** Set for a configuration that signs in on Runmill's sign-in path only. */
+  signIn?: { label: string; logoutUrl?: string };
+}
+
+/**
+ * Thrown by a `role()` that couldn't reach what it asks (such as Cloudflare
+ * Access's `get-identity`): the request is answered 503 with its message,
+ * rather than 500, and nobody is let in.
+ */
+export class RoleUnavailable extends Error {
+  override readonly name = "RoleUnavailable";
 }
 
 /** A `jwt` configuration that breaks a rule. Thrown when it is first loaded. */
@@ -200,8 +216,9 @@ export function compileJwt(configs: JwtConfig | JwtConfig[] | undefined): Compil
     seen.add(key);
   }
   const urls = new Set(compiled.map((c) => c.jwksUrl));
-  if (urls.size > MAX_KEY_SETS - 1) {
-    fail("", `at most ${MAX_KEY_SETS - 1} distinct jwksUrl values (each isolate keeps ${MAX_KEY_SETS} key sets, one for Cloudflare Access)`);
+  if (urls.size > MAX_KEY_SETS) fail("", `at most ${MAX_KEY_SETS} distinct jwksUrl values (each isolate keeps ${MAX_KEY_SETS} key sets)`);
+  if (compiled.filter((c) => c.signIn !== undefined).length > 1) {
+    fail("", "at most one configuration signs in on Runmill's sign-in path (signIn): it is the one path a proxy covers");
   }
   return compiled;
 }
@@ -266,8 +283,8 @@ function compileOne(c: JwtConfig, where: string): CompiledJwt {
     if (name === "authorization") {
       if (from.scheme === null) fail(where, "a token in Authorization takes the Bearer scheme: a bare value there is refused (design §3.3)");
       source = { kind: "authorization", ambient: from.ambient === true };
-    } else if (name === "cookie" || name === "cf-access-jwt-assertion") {
-      source = fail(where, `from.header can't be ${from.header}: use from.cookie, or Runmill's Cloudflare Access sign-in`);
+    } else if (name === "cookie") {
+      source = fail(where, "from.header can't be Cookie: use from.cookie");
     } else {
       source = { kind: "header", name, scheme: from.scheme ?? null, ambient: from.ambient ?? true };
     }
@@ -306,6 +323,7 @@ function compileOne(c: JwtConfig, where: string): CompiledJwt {
   for (const field of ["idClaim", "nameClaim"] as const) {
     if (c[field] !== undefined && (typeof c[field] !== "string" || c[field] === "")) fail(where, `${field} must be a claim name`);
   }
+  const signIn = compileSignIn(c.signIn, where);
 
   return {
     issuer: c.issuer,
@@ -318,21 +336,43 @@ function compileOne(c: JwtConfig, where: string): CompiledJwt {
     roleOf,
     idClaim: c.idClaim ?? "sub",
     nameClaims: c.nameClaim !== undefined ? [c.nameClaim] : ["email", "name"],
+    ...(signIn === undefined ? {} : { signIn }),
   };
+}
+
+function compileSignIn(raw: JwtConfig["signIn"], where: string): CompiledJwt["signIn"] {
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) fail(where, "signIn must be { label?, logoutUrl? }");
+  const { label = "your identity provider", logoutUrl } = raw;
+  if (typeof label !== "string" || label.trim() === "" || label.length > 60) fail(where, "signIn.label must be a name of at most 60 characters");
+  if (logoutUrl !== undefined) {
+    let ok = false;
+    if (typeof logoutUrl === "string" && logoutUrl.startsWith("/") && !logoutUrl.startsWith("//") && !/[\\\s]/.test(logoutUrl)) ok = true;
+    else if (typeof logoutUrl === "string") {
+      try {
+        const u = new URL(logoutUrl);
+        ok = u.protocol === "https:" && u.username === "" && u.password === "";
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) fail(where, "signIn.logoutUrl must be a path on the mount's host (\"/cdn-cgi/access/logout\") or an https: URL");
+  }
+  return { label: label.trim(), ...(logoutUrl === undefined ? {} : { logoutUrl }) };
 }
 
 const ROLE_ORDER: Role[] = ["admin", "operator", "viewer"];
 
 /** How a configuration maps claims to a role: `role(claims)`, or `roleClaim` and `roles`, then `defaultRole`. */
-function compileRoles(c: JwtConfig, where: string): (claims: JWTPayload) => Role | null {
+function compileRoles(c: JwtConfig, where: string): CompiledJwt["roleOf"] {
   if (c.defaultRole !== undefined && !isRole(c.defaultRole)) fail(where, 'defaultRole must be "viewer", "operator" or "admin"');
   if (c.role !== undefined) {
     if (typeof c.role !== "function") fail(where, "role must be a function of the claims");
     if (c.roleClaim !== undefined || c.roles !== undefined) fail(where, "role decides in code instead of roleClaim and roles: give one or the other");
     const fn = c.role;
     const fallback = c.defaultRole ?? null;
-    return (claims) => {
-      const role = fn(claims);
+    return async (claims, token) => {
+      const role = await fn(claims, { token });
       // Only null is "no role"; undefined is a missing return, refused like
       // any other answer that isn't a role.
       if (role === null) return fallback;
@@ -358,7 +398,7 @@ function compileRoles(c: JwtConfig, where: string): (claims: JWTPayload) => Role
   table.sort((a, b) => ROLE_ORDER.indexOf(a[0]) - ROLE_ORDER.indexOf(b[0]));
   const path = c.roleClaim;
   const fallback = c.defaultRole ?? null;
-  return (claims) => {
+  return async (claims) => {
     if (path !== undefined) {
       const values = claimValues(claimAt(claims, path));
       for (const [role, wanted] of table) if (values.some((v) => wanted.has(v))) return role;
@@ -390,142 +430,18 @@ function claimValues(value: unknown): string[] {
   return [];
 }
 
-// The Cloudflare Access preset
-
-/** A team domain as `acme`, from `acme`, `acme.cloudflareaccess.com` or its https URL. */
-export function accessTeam(value: string): string {
-  const team = accessTeamName(value);
-  if (team === undefined) {
-    throw new JwtConfigError(
-      `the Cloudflare Access team domain ${JSON.stringify(value)} is not a team name such as "acme" or "acme.cloudflareaccess.com"`
-    );
-  }
-  return team;
-}
-
-const EMAIL_ENTRY = ACCESS_EMAIL_ENTRY;
-
-/** Cloudflare Access, resolved from its configuration and the deploy's variables. */
-export interface CompiledAccess {
-  team: string;
-  /** `https://<team>.cloudflareaccess.com`, the assertions' issuer. */
-  issuer: string;
-  jwt: CompiledJwt;
-  /** The role an email has now, or undefined for none. Compared in lower case. */
-  roleOf(email: string): Role | undefined;
-}
-
-/** The result of resolving Access: nothing configured, an error that names what is wrong, or the preset. */
-export type AccessResolution = { off: true } | { error: string } | { access: CompiledAccess };
-
-let accessMemo: { key: string; value: AccessResolution } | undefined;
-
-/**
- * Cloudflare Access as this deployment configures it: `auth.cloudflareAccess`
- * over `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and
- * `RUNMILL_ACCESS_ROLES`, field by field. Off with `cloudflareAccess: false`,
- * or when neither a team nor an audience is configured anywhere.
- *
- * A configuration that is half there, or wrong, is an `error`: only Access
- * fails with it (its login paths say so, and so does the sign-in screen), so
- * a typo in a variable never locks out the other ways in.
- */
-export function resolveAccess(config: AccessConfig | false | undefined, vars: Record<string, unknown>): AccessResolution {
-  if (config === false) return { off: true };
-  const str = (v: unknown) => (typeof v === "string" && v.trim() !== "" ? v : undefined);
-  const teamRaw = config?.teamDomain ?? str(vars.RUNMILL_ACCESS_TEAM_DOMAIN);
-  const audRaw = config?.aud ?? str(vars.RUNMILL_ACCESS_AUD);
-  const rolesRaw = config?.roles ?? str(vars.RUNMILL_ACCESS_ROLES);
-  // Roles alone are a half-done configuration, reported as one, not Access off.
-  if (config === undefined && teamRaw === undefined && audRaw === undefined && rolesRaw === undefined) return { off: true };
-  const key = JSON.stringify([teamRaw, audRaw, rolesRaw, config?.defaultRole]);
-  if (accessMemo?.key === key) return accessMemo.value;
-  const value = compileAccess(teamRaw, audRaw, rolesRaw, config?.defaultRole);
-  accessMemo = { key, value };
-  return value;
-}
-
-function compileAccess(
-  teamRaw: string | undefined,
-  audRaw: string | string[] | undefined,
-  rolesRaw: string | Partial<Record<Role, string[]>> | undefined,
-  defaultRole: Role | undefined
-): AccessResolution {
-  if (teamRaw === undefined) return { error: "Cloudflare Access needs its team domain: set RUNMILL_ACCESS_TEAM_DOMAIN, such as \"acme\"" };
-  if (audRaw === undefined) return { error: "Cloudflare Access needs the application's audience tag: set RUNMILL_ACCESS_AUD" };
-  let team: string;
-  try {
-    team = accessTeam(teamRaw);
-  } catch (err) {
-    return { error: (err as Error).message };
-  }
-  const aud = (Array.isArray(audRaw) ? audRaw : audRaw.split(",")).map((a) => a.trim()).filter((a) => a !== "");
-  if (aud.length === 0 || aud.some((a) => !/^[0-9a-f]{64}$/i.test(a))) {
-    return { error: "RUNMILL_ACCESS_AUD must be the Access application's audience tag (64 hexadecimal digits), or several, comma-separated" };
-  }
-  let roles: Partial<Record<Role, string[]>> = {};
-  if (rolesRaw !== undefined) {
-    try {
-      roles = typeof rolesRaw === "string" ? JSON.parse(rolesRaw) : rolesRaw;
-    } catch {
-      return { error: "RUNMILL_ACCESS_ROLES is not JSON: it is { \"admin\": [...], \"operator\": [...], \"viewer\": [...] }" };
-    }
-  }
-  if (roles === null || typeof roles !== "object" || Array.isArray(roles)) {
-    return { error: "RUNMILL_ACCESS_ROLES must be an object: { \"admin\": [...], \"operator\": [...], \"viewer\": [...] }" };
-  }
-  const table: [Role, string[]][] = [];
-  for (const [role, entries] of Object.entries(roles)) {
-    if (!isRole(role)) return { error: `RUNMILL_ACCESS_ROLES: ${JSON.stringify(role)} is not a role; use admin, operator or viewer` };
-    if (!Array.isArray(entries) || entries.some((e) => typeof e !== "string" || !EMAIL_ENTRY.test(e.trim()))) {
-      return { error: `RUNMILL_ACCESS_ROLES.${role} must list emails, or "*@domain"` };
-    }
-    table.push([role, entries.map((e) => e.trim().toLowerCase())]);
-  }
-  if (defaultRole !== undefined && !isRole(defaultRole)) return { error: 'cloudflareAccess.defaultRole must be "viewer", "operator" or "admin"' };
-  if (table.every(([, entries]) => entries.length === 0) && defaultRole === undefined) {
-    return { error: "Cloudflare Access gives nobody a role: list emails in RUNMILL_ACCESS_ROLES, or set cloudflareAccess.defaultRole" };
-  }
-  table.sort((a, b) => ROLE_ORDER.indexOf(a[0]) - ROLE_ORDER.indexOf(b[0]));
-  const issuer = `https://${team}.cloudflareaccess.com`;
-  const roleOf = (email: string): Role | undefined => {
-    const lower = email.trim().toLowerCase();
-    const at = lower.lastIndexOf("@");
-    if (at <= 0) return undefined;
-    const domain = lower.slice(at + 1);
-    for (const [role, entries] of table) {
-      if (entries.some((e) => e === lower || (e.startsWith("*@") && e.slice(2) === domain))) return role;
-    }
-    return defaultRole;
-  };
-  const jwt: CompiledJwt = {
-    issuer,
-    audience: aud,
-    jwksUrl: `${issuer}/cdn-cgi/access/certs`,
-    // Read only by the login paths, from Cf-Access-Jwt-Assertion.
-    source: { kind: "header", name: "cf-access-jwt-assertion", scheme: null, ambient: true },
-    algorithms: ["RS256"],
-    toleranceSec: 60,
-    requiredClaims: [],
-    roleOf: (claims) => (typeof claims.email === "string" ? roleOf(claims.email) ?? null : null),
-    idClaim: "sub",
-    nameClaims: ["email"],
-  };
-  return { access: { team, issuer, jwt, roleOf } };
-}
-
 // Verifying
 
 /** What verifying a token came to. */
 export type JwtVerdict =
   /** Valid, and mapped to a role. `exp` is in milliseconds. */
   | { ok: true; id: string; name?: string; role: Role; exp: number; claims: JWTPayload }
-  /** Valid, but the identity has no Runmill role: a 403 that names it. */
-  | { noRole: true; name: string }
+  /** Valid, but the identity has no Runmill role: a 403 that names it. `claims` and `exp` (milliseconds) are the verified token's. */
+  | { noRole: true; name: string; id: string; exp: number; claims: JWTPayload }
   /** Not accepted: bad signature, wrong issuer or audience, expired, or not a JWT. */
   | { refused: true; reason: string }
-  /** The issuer's keys could not be fetched and none are held: a 503, never a fall-through. */
-  | { unavailable: true }
+  /** The issuer's keys could not be fetched and none are held, or `role()` couldn't ask what it asks: a 503 with this message, never a fall-through. */
+  | { unavailable: string }
   /** `role(claims)` threw, or answered something that isn't a role: a 500, and nobody is let in. */
   | { failed: true };
 
@@ -595,6 +511,9 @@ export function unverifiedIssuer(token: string): string | undefined {
   }
 }
 
+/** What a 503 says while an issuer's keys can't be fetched. */
+export const KEYS_UNAVAILABLE = "could not fetch the keys to verify this token; try again shortly";
+
 /** Verify `token` with `config`'s keys and rules, and map it to a role. */
 export async function verifyJwt(token: string, config: CompiledJwt): Promise<JwtVerdict> {
   if (token.length > MAX_TOKEN_LENGTH) return { refused: true, reason: "the token is too long" };
@@ -612,7 +531,7 @@ export async function verifyJwt(token: string, config: CompiledJwt): Promise<Jwt
   } catch (err) {
     if (err instanceof KeysUnavailable) {
       console.warn(`[runmill] could not fetch the keys of ${config.jwksUrl} to verify a token`, err.cause ?? err);
-      return { unavailable: true };
+      return { unavailable: KEYS_UNAVAILABLE };
     }
     return { refused: true, reason: err instanceof Error ? err.message : String(err) };
   }
@@ -640,12 +559,13 @@ export async function verifyJwt(token: string, config: CompiledJwt): Promise<Jwt
   }
   let role: Role | null;
   try {
-    role = config.roleOf(claims);
+    role = await config.roleOf(claims, token);
   } catch (err) {
+    if (err instanceof RoleUnavailable) return { unavailable: err.message };
     console.error("[runmill] auth.jwt role() threw; the request is refused", err);
     return { failed: true };
   }
-  if (role === null || !isRole(role)) return { noRole: true, name: name ?? id };
+  if (role === null || !isRole(role)) return { noRole: true, name: name ?? id, id, exp: (claims.exp as number) * 1000, claims };
   return { ok: true, id, ...(name === undefined ? {} : { name }), role, exp: (claims.exp as number) * 1000, claims };
 }
 

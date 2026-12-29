@@ -10,6 +10,13 @@ export * from "./index";
 export { createRunmill, type RunmillClass, type RunmillConfig } from "./runmill";
 export { createRunmillHandler, type HandlerOptions } from "./handler";
 export type { AuthOptions } from "./sessions";
-export { JwtConfigError, type AccessConfig, type JwsAlgorithm, type JwtConfig, type JwtSource } from "./jwt";
+export { JwtConfigError, type JwsAlgorithm, type JwtConfig, type JwtSource } from "./jwt";
+export {
+  cloudflareAccess,
+  type AccessClaims,
+  type AccessGroup,
+  type AccessIdentity,
+  type CloudflareAccessOptions,
+} from "./cloudflare-access";
 export { RunmillInternal, type RunmillInternalProps } from "./internal";
 export { registerApp, listApps, removeApp, refreshApp, listRunners } from "./apps";

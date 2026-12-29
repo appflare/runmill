@@ -126,18 +126,21 @@ export interface EnvOptions {
   bucket?: Cloudflare.R2.Bucket;
   /**
    * Sign people in with Cloudflare Access. On a deploy, creates an Access
-   * self-hosted application that covers only `{host}{basePath}/auth/access`
-   * on each of `hostnames`, with an allow policy for everyone listed in a
-   * role, and binds `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and
-   * `RUNMILL_ACCESS_ROLES`. The first admin who signs in through it closes
-   * the Cloudflare-login bootstrap. Under `alchemy dev` it does nothing: the
-   * local API is open on loopback.
+   * self-hosted application that covers only `{host}{basePath}/auth/sign-in`
+   * on each of `hostnames`, with an allow policy for who `allow` lists, and
+   * binds `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` for the
+   * Worker's `cloudflareAccess()` call, which decides each person's role.
+   * Under `alchemy dev` it does nothing and binds neither, so give
+   * `cloudflareAccess()` only when `RUNMILL_ACCESS_AUD` is set, and the local
+   * API stays open on loopback.
    *
    * Needs a Zero Trust organization on the account, and a deploy token
-   * allowed to edit Access applications. Don't use Alchemy's own Worker
-   * `access` prop for this Worker: it puts the whole Worker behind Access,
-   * which refuses WebSockets and every machine caller (apps, runners,
-   * webhooks).
+   * allowed to edit Access applications. An application you manage yourself
+   * needs none of this: pass its audience tag to `cloudflareAccess()`.
+   *
+   * Don't use Alchemy's own Worker `access` prop for this Worker: it puts the
+   * whole Worker behind Access, which refuses WebSockets and every machine
+   * caller (apps, runners, webhooks).
    */
   access?: AccessOptions;
 }
@@ -153,12 +156,8 @@ export interface AccessOptions {
    * here rather than read from it.
    */
   hostnames: string[];
-  /** Emails, or `"*@domain"`, who are admins. */
-  admins?: string[];
-  /** Emails, or `"*@domain"`, who are operators. */
-  operators?: string[];
-  /** Emails, or `"*@domain"`, who are viewers. */
-  viewers?: string[];
+  /** Who may sign in: emails, or `"*@domain"`. What each may do is the Worker's `cloudflareAccess()` `role`. */
+  allow: string[];
   /** How long an Access session lasts, which also caps Runmill's session. Default `"24h"`. */
   sessionDuration?: string;
   /** Where the handler mounts Runmill. Default: the engine's `basePath`, else `/admin/runmill`. */
@@ -176,10 +175,9 @@ export interface RunmillVariables {
   RUNMILL_BUCKET?: Cloudflare.R2.Bucket;
   /** The namespace `runmill login` signs in through, bound when a deploy generates the key. */
   RUNMILL_LOGIN_KV?: Cloudflare.KV.Namespace;
-  /** Cloudflare Access, with `access`: the team, the application's audience tag, and the roles as JSON. */
+  /** Cloudflare Access, with `access`: the team and the application's audience tag, for the Worker's `cloudflareAccess()` call. */
   RUNMILL_ACCESS_TEAM_DOMAIN?: string;
   RUNMILL_ACCESS_AUD?: string | Alchemy.Output<string>;
-  RUNMILL_ACCESS_ROLES?: string;
 }
 
 /** The Durable Object binding of an async Worker: the class its module exports as `Runmill`. */
@@ -258,15 +256,14 @@ const variablesAt = (mount: string | undefined, options: EnvOptions = {}) =>
       const access = yield* accessApplication(options.access, mount);
       vars.RUNMILL_ACCESS_TEAM_DOMAIN = access.team;
       vars.RUNMILL_ACCESS_AUD = access.aud;
-      vars.RUNMILL_ACCESS_ROLES = access.roles;
     }
     return vars;
   });
 
 /**
  * The Access application of {@link EnvOptions.access}: self-hosted, one
- * public destination per hostname at the mount's login path, and an allow
- * policy for everyone listed in a role. Checked before anything is created.
+ * public destination per hostname at the mount's sign-in path, and an allow
+ * policy for who `allow` lists. Checked before anything is created.
  */
 const accessApplication = (options: AccessOptions, mount: string | undefined) =>
   Effect.gen(function* () {
@@ -284,25 +281,18 @@ const accessApplication = (options: AccessOptions, mount: string | undefined) =>
         return yield* die(`hostnames: ${JSON.stringify(host)} is not a hostname (no scheme, path or port)`);
       }
     }
-    const roles: Record<string, string[]> = {};
-    for (const [field, role] of [
-      ["admins", "admin"],
-      ["operators", "operator"],
-      ["viewers", "viewer"],
-    ] as const) {
-      const entries = (options[field] ?? []).map((e) => String(e).trim().toLowerCase());
-      for (const e of entries) {
-        if (!ACCESS_EMAIL_ENTRY.test(e)) return yield* die(`${field}: ${JSON.stringify(e)} is not an email or "*@domain"`);
-      }
-      if (entries.length > 0) roles[role] = entries;
+    if (!Array.isArray(options.allow) || options.allow.length === 0) {
+      return yield* die('allow must list who may sign in: emails, or "*@domain"');
     }
-    const everyone = [...new Set(Object.values(roles).flat())];
-    if (everyone.length === 0) return yield* die("gives nobody a role: list someone in admins, operators or viewers");
+    const everyone = [...new Set(options.allow.map((e) => String(e).trim().toLowerCase()))];
+    for (const e of everyone) {
+      if (!ACCESS_EMAIL_ENTRY.test(e)) return yield* die(`allow: ${JSON.stringify(e)} is not an email or "*@domain"`);
+    }
     if (options.basePath !== undefined && (typeof options.basePath !== "string" || !options.basePath.startsWith("/"))) {
       return yield* die(`basePath must be a path that starts with "/", such as "/admin/runmill"`);
     }
     const base = (options.basePath ?? mount ?? "/admin/runmill").replace(/\/+$/, "");
-    const uris = hostnames.map((h) => `${h.toLowerCase()}${base}/auth/access`);
+    const uris = hostnames.map((h) => `${h.toLowerCase()}${base}/auth/sign-in`);
     const app = yield* Cloudflare.Access.Application("RunmillAccess", {
       type: "self_hosted",
       domain: uris[0]!,
@@ -311,13 +301,13 @@ const accessApplication = (options: AccessOptions, mount: string | undefined) =>
       appLauncherVisible: false,
       policies: [
         {
-          name: "Runmill roles",
+          name: "Runmill sign-in",
           decision: "allow",
           include: everyone.map((e) => (e.startsWith("*@") ? { emailDomain: e.slice(2) } : { email: e })),
         },
       ],
     });
-    return { team, aud: app.aud, roles: JSON.stringify(roles) };
+    return { team, aud: app.aud };
   });
 
 /**

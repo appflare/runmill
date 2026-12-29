@@ -16,6 +16,7 @@ import { matchRoute, ROUTES, type RouteId } from "../src/auth";
 import { createRunmillHandler } from "../src/handler";
 import { configureSdk, sdkConfig } from "../src/config";
 import { clearJwksCache, setJwksFetch } from "../src/jwt";
+import { cloudflareAccess } from "../src/cloudflare-access";
 import { clearSessionCache, type AuthorizeResult } from "../src/sessions";
 import { clearDataRoleCache } from "../src/data-roles";
 import { rdOpen } from "./fixtures/worker";
@@ -295,10 +296,10 @@ describe("one entry per audited route", () => {
       "POST /api/auth/login session.orphaned",
       "POST /api/auth/cloudflare/close auth.bootstrap-close",
       "POST /api/keys auth.bootstrap-close",
-      "GET {mount}/auth/access session.login",
-      "GET {mount}/auth/access auth.bootstrap-close",
-      "POST {mount}/auth/access/cli session.login",
-      "POST {mount}/auth/access/cli auth.bootstrap-close",
+      "GET {mount}/auth/sign-in session.login",
+      "GET {mount}/auth/sign-in auth.bootstrap-close",
+      "POST {mount}/auth/sign-in/cli session.login",
+      "POST {mount}/auth/sign-in/cli auth.bootstrap-close",
     ]);
     const listed = ROUTES.flatMap((r) =>
       "audit" in r && Array.isArray(r.audit) ? (r.audit as readonly string[]).map((a) => `${r.id} ${a}`) : []
@@ -308,7 +309,7 @@ describe("one entry per audited route", () => {
     // test of its own below exercises (it needs an Access assertion).
     expect(
       ROUTES.filter((r) => !(r.methods as readonly string[]).some((m) => m !== "GET") && "audit" in r).map((r) => r.id)
-    ).toEqual(["GET {mount}/auth/access"]);
+    ).toEqual(["GET {mount}/auth/sign-in"]);
     // Every write declares what it records, or why it records nothing.
     const undeclared = ROUTES.filter((r) => (r.methods as readonly string[]).some((m) => m !== "GET") && !("audit" in r));
     expect(undeclared.map((r) => r.id)).toEqual([]);
@@ -735,8 +736,17 @@ describe("logins and closures from Access, Cloudflare and keys", () => {
       .setExpirationTime("1h")
       .sign(accessKey.privateKey);
 
-  /** A production environment of this test's own, with Access and the login namespace. */
+  /** Who has which role, as the Access configuration's role() reads it: emails, or `*@domain`. */
+  let lists: Record<string, string[]> = {};
+  const roleOf = (email: string): Role | null => {
+    for (const role of ["admin", "operator", "viewer"] as const) {
+      if ((lists[role] ?? []).some((e) => e === email || (e.startsWith("*@") && email.endsWith(e.slice(1))))) return role;
+    }
+    return null;
+  };
+  /** A production environment of this test's own, with the login namespace, and these roles. */
   const prod = (roles: Record<string, string[]> = { admin: ["owner@example.com"], viewer: ["*@example.com"] }) => {
+    lists = roles;
     const ns = new Proxy(env.RUNMILL, {
       get(target, prop) {
         if (prop === "idFromName") return (name: string) => target.idFromName(`${prefix}${name}`);
@@ -749,23 +759,22 @@ describe("logins and closures from Access, Cloudflare and keys", () => {
       RUNMILL: ns,
       RUNMILL_ENV: "production",
       RUNMILL_LOGIN_KV: kv,
-      RUNMILL_ACCESS_TEAM_DOMAIN: TEAM,
-      RUNMILL_ACCESS_AUD: ACCESS_AUD,
-      RUNMILL_ACCESS_ROLES: JSON.stringify(roles),
     });
   };
-  const plain = createRunmillHandler();
+  const plain = createRunmillHandler({
+    auth: { jwt: cloudflareAccess({ teamDomain: TEAM, aud: ACCESS_AUD, role: (claims) => roleOf(claims.email ?? "") }) },
+  });
   const navigate = { "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Sec-Fetch-Site": "cross-site" };
 
   it("records an Access login on both paths, and the bootstrap closure the first admin made", async () => {
     const v = prod();
-    const viewer = await call("/auth/access", {
+    const viewer = await call("/auth/sign-in", {
       handler: plain,
       vars: v,
       headers: { ...navigate, "Cf-Access-Jwt-Assertion": await assertion("ada@example.com") },
     });
     expect(viewer.status).toBe(302);
-    const admin = await call("/auth/access/cli", {
+    const admin = await call("/auth/sign-in/cli", {
       handler: plain,
       vars: v,
       method: "POST",
@@ -775,12 +784,12 @@ describe("logins and closures from Access, Cloudflare and keys", () => {
     expect(admin.status).toBe(200);
     const entries = await log("", v);
     expect(entries.map((e) => [e.action, e.actor.name, e.detail?.method ?? e.detail?.reason])).toEqual([
-      ["auth.bootstrap-close", "owner@example.com", "access"],
-      ["session.login", "owner@example.com", "access"],
-      ["session.login", "ada@example.com", "access"],
+      ["auth.bootstrap-close", "owner@example.com", "jwt"],
+      ["session.login", "owner@example.com", "jwt"],
+      ["session.login", "ada@example.com", "jwt"],
     ]);
-    expect(entries[1]!.actor).toMatchObject({ source: "cli-session", login: "access" });
-    expect(entries[2]!.actor).toMatchObject({ source: "session", login: "access", role: "viewer" });
+    expect(entries[1]!.actor).toMatchObject({ source: "cli-session", login: "jwt" });
+    expect(entries[2]!.actor).toMatchObject({ source: "session", login: "jwt", role: "viewer" });
   });
 
   it("records the closure by hand, and by the first admin key", async () => {
@@ -804,7 +813,7 @@ describe("logins and closures from Access, Cloudflare and keys", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     // Signed in through Access, then a link minted from that session.
     const v = prod({ admin: ["owner@example.com"], operator: ["ada@example.com"] });
-    const signIn = await call("/auth/access/cli", {
+    const signIn = await call("/auth/sign-in/cli", {
       handler: plain,
       vars: v,
       method: "POST",
@@ -829,7 +838,7 @@ describe("logins and closures from Access, Cloudflare and keys", () => {
       errors.mockRestore();
     }
     const [orphan] = (await log("", gone)).filter((e) => e.action === "session.orphaned");
-    expect(orphan).toMatchObject({ actor: { name: "ada@example.com" }, detail: { reason: "access-role-gone" }, target: { kind: "session" } });
+    expect(orphan).toMatchObject({ actor: { name: "ada@example.com" }, detail: { reason: "role-gone" }, target: { kind: "session" } });
     expect(JSON.stringify(orphan)).not.toContain(link);
   });
 });

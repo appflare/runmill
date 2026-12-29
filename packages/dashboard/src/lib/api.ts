@@ -197,7 +197,7 @@ export interface StepEntry {
 export interface AuditActor {
   id: string;
   name?: string;
-  source: "internal" | "env-key" | "key" | "cli-session" | "session" | "authorize" | "jwt" | "access" | "open" | "grant";
+  source: "internal" | "env-key" | "key" | "cli-session" | "session" | "authorize" | "jwt" | "open" | "grant";
   role?: "viewer" | "operator" | "admin";
   /** A public token's scope. */
   scope?: string;
@@ -709,14 +709,15 @@ export async function signOut(opts: { everywhere?: boolean } = {}): Promise<{ ok
   } catch {
     return { ok: false, error: "Could not reach the server to sign out. This page is still signed in." };
   }
-  // A session Cloudflare Access began: end the Access session too, on this
-  // host, so the next visit asks the identity provider again. The path is
-  // fixed here rather than taken from the answer.
+  // A session the sign-in path began: end the proxy's session too (Cloudflare
+  // Access's logout, for one), so the next visit asks the identity provider
+  // again. Only an https: URL, or one on this page's origin, is followed.
   if (res.ok) {
-    const body = (await res.clone().json().catch(() => ({}))) as { accessLogout?: unknown };
-    if (typeof body.accessLogout === "string") {
+    const body = (await res.clone().json().catch(() => ({}))) as { signOut?: unknown };
+    const next = typeof body.signOut === "string" ? signOutTarget(body.signOut) : undefined;
+    if (next !== undefined) {
       signedOut();
-      window.location.assign("/cdn-cgi/access/logout");
+      window.location.assign(next);
       return { ok: true };
     }
   }
@@ -724,6 +725,17 @@ export async function signOut(opts: { everywhere?: boolean } = {}): Promise<{ ok
   if (res.ok || (await runmillUnauthorized(res))) return signedOut();
   const body = (await res.json().catch(() => ({}))) as { error?: string };
   return { ok: false, error: `Sign out failed (${res.status}${body.error ? `: ${body.error}` : ""}). This page is still signed in.` };
+}
+
+/** Where signing out goes next: an https: URL, or a URL on this page's origin; undefined for anything else. */
+function signOutTarget(raw: string): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(raw, window.location.href);
+  } catch {
+    return undefined;
+  }
+  return url.protocol === "https:" || url.origin === window.location.origin ? url.href : undefined;
 }
 
 /** Whether this page is using a key from memory as a bearer, because it has no session. */
@@ -786,11 +798,11 @@ export interface AuthMethods {
   /** Where **Sign out** sends someone, to end the host app's session. */
   logoutUrl?: string;
   /**
-   * Cloudflare Access, when this mount signs people in with it: the login
-   * path to navigate to, and the team's logout. `error` says what is wrong
-   * with its configuration.
+   * The sign-in path a proxy covers (Cloudflare Access, for one), when this
+   * mount signs people in there: what to call it, the path to navigate to,
+   * and the proxy's logout. `error` says what the deployment lacks for it.
    */
-  access?: { login: string; cli: string; logout: string; team?: string; error?: string };
+  signIn?: { label: string; issuer: string; login: string; cli: string; logout?: string; error?: string };
 }
 
 /** Who this page is signed in as, from `GET /api/auth/me`. */

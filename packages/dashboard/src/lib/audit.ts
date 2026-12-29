@@ -6,7 +6,7 @@
 import type { AuditActor, AuditEntry, RunCanceler, RunInitiator } from "./api";
 
 const LOGIN: Record<string, string> = {
-  access: "Access",
+  jwt: "identity provider",
   key: "key",
   "env-key": "env key",
   cloudflare: "Cloudflare",
@@ -23,8 +23,6 @@ function how(actor: AuditActor): string | undefined {
       return "app sign-in";
     case "jwt":
       return "identity provider";
-    case "access":
-      return "Access";
     case "internal":
       return "service binding";
     default:

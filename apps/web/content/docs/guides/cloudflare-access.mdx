@@ -1,104 +1,202 @@
 ---
 title: Sign in with Cloudflare Access
-description: Sign people in to the dashboard and the CLI with your Zero Trust identity provider, with roles mapped from their emails.
+description: Sign people in to the dashboard and the CLI through Cloudflare Access, and decide each person's role in your own code.
 ---
 
 With Cloudflare Access, nobody pastes a key: people sign in with the identity
-provider your Zero Trust organization uses, and Runmill gives each email a
-role.
+provider your Zero Trust organization uses. Access decides **who may sign
+in**, with its policy. Your code decides **what each person may do here**,
+with a `role` function. Runmill names no groups and keeps no role lists of
+its own, so it fits however your Access and your identity provider are set
+up.
 
-Access protects **only the mount's login path**, `{mount}/auth/access`.
+Access protects **only the mount's sign-in path**, `{mount}/auth/sign-in`.
 Everything else under the mount stays Runmill's to authenticate, so
 completion URLs, apps, runners and `runmill/react` keep working without an
-Access identity. A verified Access assertion on the login path becomes a
+Access identity. A verified Access assertion on the sign-in path becomes a
 Runmill session; an assertion anywhere else under the mount is ignored.
 
 ## Set it up
 
-You need a Zero Trust organization on the account, and a Cloudflare
-credential allowed to edit Access applications.
+```ts
+import { cloudflareAccess, createRunmill } from "runmill/worker";
 
-**With Alchemy**, one option does it on the next deploy:
+export const Runmill = createRunmill({
+  tasks,
+  auth: {
+    jwt: cloudflareAccess({
+      teamDomain: "acme", // acme.cloudflareaccess.com
+      aud: "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2",
+      role: (claims) => (claims.email === "owner@example.com" ? "admin" : null),
+    }),
+  },
+});
+```
+
+`teamDomain` is your Zero Trust team, and `aud` is the Access application's
+audience tag (or several). Neither is a secret. `cloudflareAccess()` returns
+an ordinary [`auth.jwt` configuration](/docs/guides/jwt) that signs in on
+the sign-in path (`signIn`): the team's issuer and published keys, RS256, and
+the `Cf-Access-Jwt-Assertion` header Access attaches. A team or tag that isn't
+one throws when it is called.
+
+A session keeps the person's Access token, sealed under the signing secret,
+to ask `role` again at each recheck, so the Worker needs `RUNMILL_SIGNING_KEY`
+or `RUNMILL_API_KEY`. Without either, the sign-in path answers `500` saying
+so, and so does the sign-in screen.
+
+You need an Access application that covers `{host}{mount}/auth/sign-in`.
+Use one you already have (add that path as one of its destinations, once per
+host), or create one:
+
+**With Alchemy**, one option creates it on the next deploy:
 
 ```ts
 env: { ...(yield* RunmillAlchemy.env({
   access: {
-    teamDomain: "acme",                      // acme.cloudflareaccess.com
+    teamDomain: "acme",
     hostnames: ["jobs.example.com"],         // every host people sign in at
-    admins: ["owner@example.com"],
-    operators: ["*@example.com"],            // emails, or "*@domain"
+    allow: ["owner@example.com", "*@example.com"],
     sessionDuration: "24h",
   },
 })) }
 ```
 
 It creates a self-hosted Access application with one destination per
-hostname at `{host}{basePath}/auth/access`, an allow policy for everyone
-listed in a role, and binds the three variables below. A `workers.dev` host
-goes in `hostnames` too (`jobs.<subdomain>.workers.dev`): the Worker's own
-hostnames are its outputs, so they can't be read from the `env` they feed.
-See [the Alchemy reference](/docs/reference/sdk/alchemy#accessoptions).
+hostname at `{host}{basePath}/auth/sign-in` and an allow policy for who
+`allow` lists, and binds `RUNMILL_ACCESS_TEAM_DOMAIN` and
+`RUNMILL_ACCESS_AUD` for your `cloudflareAccess()` call. Under `alchemy dev`
+it binds neither, so give the call only when they are set:
 
-**Anywhere else**, the CLI creates the application with your credential and
-prints what to set:
+```ts
+import { env } from "cloudflare:workers";
+
+auth: {
+  jwt: env.RUNMILL_ACCESS_AUD
+    ? cloudflareAccess({ teamDomain: env.RUNMILL_ACCESS_TEAM_DOMAIN, aud: env.RUNMILL_ACCESS_AUD, role })
+    : [],
+},
+```
+
+A `workers.dev` host goes in `hostnames` too: the Worker's own hostnames are
+its outputs, so they can't be read from the `env` they feed. See
+[the Alchemy reference](/docs/reference/sdk/alchemy#accessoptions).
+
+**Anywhere else**, the CLI creates it with your credential and prints the
+`cloudflareAccess()` call to add:
 
 ```sh
 npx runmill access setup --url https://jobs.example.com/admin/runmill \
-  --admins owner@example.com --operators '*@example.com'
+  --allow 'owner@example.com,*@example.com'
 ```
 
-Then declare the variables. They are not secrets.
+**Local development.** Access can't sit in front of `localhost`, and a
+`cloudflareAccess()` configuration ends keyless open mode wherever it is
+given, local dev included. Leave it out locally, as the `jwt: … : []` above
+does, or sign in locally with a key.
 
-| Variable | Value |
-| --- | --- |
-| `RUNMILL_ACCESS_TEAM_DOMAIN` | the team, `acme` or `acme.cloudflareaccess.com` |
-| `RUNMILL_ACCESS_AUD` | the application's audience tag; several, comma-separated |
-| `RUNMILL_ACCESS_ROLES` | JSON: `{ "admin": [...], "operator": [...], "viewer": [...] }` |
-
-With [`runmill/cf`](/docs/reference/sdk/cf), pass the block `access setup`
-prints: `runmill({ access: { teamDomain, aud, roles } })`. In code,
-`createRunmill({ auth: { cloudflareAccess: { teamDomain, aud, roles, defaultRole } } })`
-sets the same, field by field over the variables; `cloudflareAccess: false`
-turns Access off even where the variables are set.
-
-**Local development.** Access can't sit in front of `localhost`, and the
-`RUNMILL_ACCESS_*` variables (or `runmill({ access })`, or
-`auth.cloudflareAccess`) end keyless open mode wherever they are set, local
-dev included. Leave them out of `.dev.vars` and local config, as
-`runmill/alchemy` does under `alchemy dev`, or sign in locally with a key.
-
-**`workers.dev` and other hostnames.** The Access application covers only the
-hostnames it lists. A Worker reached on its `workers.dev` host too, outside
-Alchemy, either turns `workers.dev` off or adds that host to the application:
+**`workers.dev` and other hostnames.** The application covers only the
+destinations it lists. A Worker reached on its `workers.dev` host too either
+turns `workers.dev` off or adds that host's sign-in path to the application:
 `runmill access setup` covers the host of the `--url` it is given, so run it
 once per host, or add the destination in the Zero Trust dashboard. An
 assertion is accepted on any host the application covers, and the
 application's audience tag is what pins it.
-
-Configuring Access ends keyless open mode and lifts the production lock. A
-configuration that is half there (a team without an audience tag, say), or
-wrong, fails only Access: its login paths answer `500` with what is wrong,
-the sign-in screen shows it, and keys keep working.
 
 **Don't put the whole Worker behind Access**, and don't use Alchemy's Worker
 `access` prop for it: Worker-level Access refuses WebSocket upgrades, and it
 stops every caller without an Access identity, such as apps, runners and
 webhook senders.
 
+## Deciding roles
+
+`role(claims, { identity })` answers `"viewer"`, `"operator"`, `"admin"`, or
+`null` for no role here (a `403` that names who signed in). It may be async.
+
+`claims` are the verified assertion's: `email`, `sub`, `iss`, `aud`, and
+whatever else Access put in it. `identity()` asks Access's `get-identity`
+for what your identity provider sent at the person's Access login: `groups`,
+`idp`, and `custom` for the SAML attributes and OIDC claims Access was told to
+pass on. It is asked at most once per call, and only when you call it.
+
+```ts
+// A list in code.
+role: ({ email }) => ({ "lead@example.com": "admin", "dev@example.com": "operator" })[email ?? ""] ?? null,
+
+// Your identity provider's groups, by whatever names they already have.
+role: async (_claims, { identity }) => {
+  const { groups = [] } = await identity();
+  const names = groups.map((g) => (typeof g === "string" ? g : g.name));
+  if (names.includes("eng-leads")) return "admin";
+  if (names.includes("samarkand-devs")) return "operator";
+  return null;
+},
+
+// Your own database.
+role: async ({ email }) => (await db.roleOf(email)) ?? null,
+```
+
+How groups arrive depends on the identity provider: names, ids (Microsoft
+Entra sends group ids unless told otherwise), or `{ id, name, email }`
+objects. Cloudflare's one-time PIN login sends none.
+
+<Callout type="warn">
+Whoever can create or rename a group your `role` reads can grant that role.
+Read groups only where naming them is your administrators' alone, or match
+group ids rather than names.
+</Callout>
+
+`role` is asked at sign-in and again at every recheck, once a minute per
+isolate:
+
+- a change in what it answers applies within a minute;
+- `null` ends the session at once, for good: a role given back later means
+  signing in again;
+- when Access no longer accepts the person's token (their Access session was
+  revoked), `identity()` gives up and the answer is `null`, whatever `role`
+  returns, even if it caught the error;
+- when `role` throws, or `identity()` can't reach Access, the request is
+  answered (`500` at sign-in, or `503` when Access couldn't be reached and at
+  every recheck) and nobody is let in on a guess. A session isn't ended for
+  it, and works again once `role` answers.
+
+Access computes what `get-identity` returns when the person signs in to
+Access, so a group change in the identity provider reaches Runmill at their
+next Access login (or through SCIM provisioning where you use it). Revoking
+their Access session ends their Runmill session at the next recheck when
+`role` calls `identity()`; a `role` that never calls it can't see the
+revocation, and the session runs to the assertion's `exp`. Removing someone
+from the Access policy stops any new sign-in at once.
+
+Each recheck also checks the assertion's audience against `aud` as it is
+now, so pointing `aud` at another application ends sessions from the old
+one.
+
+### Several instances, one application
+
+Several Runmill instances can share one Access application: add each
+instance's sign-in path as one of its destinations, and give each instance
+its own `role`, which knows which instance it is because it is that
+instance's code. The policy says who is on the team, once.
+
+Every instance then accepts the same audience tag, so an assertion minted
+for one verifies on all of them. Each instance still decides the role
+itself, but whoever can change or tail one instance's Worker sees the
+assertions of the people who sign in there, and could replay them on the
+others until they expire. Give an instance an application of its own when
+its deployers shouldn't be trusted with the others.
+
 ## Signing in
 
 The dashboard's sign-in screen shows **Sign in with Cloudflare Access**. It
-is a page load of `{mount}/auth/access?return=<this page>`: Access sends the
+is a page load of `{mount}/auth/sign-in?return=<this page>`: Access sends the
 browser to your identity provider when it has no Access session, and Runmill
 then:
 
 - verifies the `Cf-Access-Jwt-Assertion` header Access attached (RS256, the
   team's issuer, a configured audience tag, and the team's published keys,
-  fetched once per isolate per 10 minutes). The `CF_Authorization` cookie is
-  never read;
-- maps the email to a role: each entry is an email or `*@domain`, compared in
-  lower case, and the highest match wins. An email that matches nothing gets
-  `defaultRole`, which is none by default: a `403` that names the email;
+  fetched once per isolate per 10 minutes);
+- asks `role`;
 - creates a session that ends at the earlier of 24 hours and the assertion's
   `exp`, so a Runmill session never outlives the Access session that started
   it;
@@ -108,12 +206,6 @@ then:
 Only a top-level navigation signs in: a request whose `Sec-Fetch-Mode` or
 `Sec-Fetch-Dest` says it is a `fetch()` or a frame gets `403`, so a script on
 the host's origin can't mint a session without a page load you see.
-
-Each session rechecks its email against the current roles once a minute:
-moving someone between roles applies within a minute, and removing them from
-every role ends their session. Removing someone from the Access policy ends
-their Runmill session at its expiry, or at once when an admin revokes it in
-**Settings → Sessions**.
 
 **Sign out** ends the Runmill session, then sends the browser to
 `/cdn-cgi/access/logout` on the mount's host, so the Access session ends too
@@ -126,20 +218,19 @@ npx runmill login --url https://jobs.example.com/admin/runmill --access
 ```
 
 The CLI asks [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
-for the application's token (`cloudflared access token -app=<mount>/auth/access`,
+for the application's token (`cloudflared access token -app=<mount>/auth/sign-in`,
 running `cloudflared access login` first when it has none), posts it to
-`{mount}/auth/access/cli` as the `cf-access-token` header (which the route
+`{mount}/auth/sign-in/cli` as the `cf-access-token` header (which the route
 doesn't require; Access attaches the assertion it checks), and keeps the CLI
 session it gets back, which ends with the Access session. It also opens the
 dashboard signed in. Without `--access`, `runmill login` picks Access by
-itself when the mount offers it and there is no key and no open Cloudflare
-sign-in.
+itself when the mount signs in through it and there is no key and no open
+Cloudflare sign-in.
 
 The CLI route refuses, with `403`, anything a browser sends: an `Origin` or
-`Referer` header, any `Sec-Fetch-*` header, or the `CF_Authorization`
-cookie. Access attaches an assertion for a browser's cookie too, and this
-keeps a script on the host's origin from turning it into a credential it
-keeps.
+`Referer` header, any `Sec-Fetch-*` header, or a cookie. Access attaches an
+assertion for a browser's `CF_Authorization` cookie too, and this keeps a
+script on the host's origin from turning it into a credential it keeps.
 
 ## The first admin
 
@@ -150,6 +241,4 @@ session, and ends every Cloudflare session.
 
 ## Not yet
 
-Access as a gate over the whole mount, Access service tokens, and roles from
-Access groups are not supported yet. An Access identity with no email (a
-service token) gets `403`.
+Access as a gate over the whole mount is not supported.

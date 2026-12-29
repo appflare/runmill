@@ -319,8 +319,8 @@ const SAMPLES: Record<RouteId, [method: string, path: string]> = {
   "POST /api/keys": ["POST", "/api/keys"],
   "PATCH /api/keys/:id": ["PATCH", "/api/keys/k_1"],
   "DELETE /api/keys/:id": ["DELETE", "/api/keys/k_1"],
-  "GET {mount}/auth/access": ["GET", "/auth/access"],
-  "POST {mount}/auth/access/cli": ["POST", "/auth/access/cli"],
+  "GET {mount}/auth/sign-in": ["GET", "/auth/sign-in"],
+  "POST {mount}/auth/sign-in/cli": ["POST", "/auth/sign-in/cli"],
   "GET {mount}/login": ["GET", "/login"],
   "GET {mount}/*": ["GET", "/"],
 };
@@ -360,10 +360,10 @@ describe("the route table", () => {
       if ("role" in route.need || "any" in route.need) {
         expect(res!.status, route.id).toBe(401);
         expect(JSON.parse(body), route.id).toEqual({ error: "unauthorized" });
-      } else if (route.id.includes("{mount}/auth/access")) {
-        // Cloudflare Access's login paths, on a mount that doesn't configure Access.
+      } else if (route.id.includes("{mount}/auth/sign-in")) {
+        // The sign-in path, on a mount where nothing signs in there.
         expect(res!.status, route.id).toBe(404);
-        expect(JSON.parse(body).error, route.id).toContain("Cloudflare Access is not configured");
+        expect(JSON.parse(body).error, route.id).toContain("nothing signs in on this mount's sign-in path");
       } else if ("login" in route.need) {
         // A login with no credential and no link is a malformed login.
         expect(res!.status, route.id).toBe(400);

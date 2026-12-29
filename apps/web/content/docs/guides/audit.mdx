@@ -35,7 +35,7 @@ run whole, as the token grants, but each `by` and `completedBy` as
 email. A principal sees them whole.
 
 The run page's **Activity** panel reads these, and adds what the log says
-about the run, such as "Replayed by bob@example.com (Access) as run_…".
+about the run, such as "Replayed by bob@example.com (identity provider) as run_…".
 These fields are kept in a redacted view: a viewer below a task's
 `dataRole` still sees who started and canceled its runs.
 
@@ -50,10 +50,11 @@ before it answers. Recorded:
 
 - logins, logouts and ended sessions, from every way of signing in:
   a pasted key, `runmill login` with a key or Cloudflare credentials, and
-  Cloudflare Access;
+  the sign-in path (Cloudflare Access);
 - API keys created, changed and revoked;
 - Cloudflare sign-in closing, by hand or by the first admin key, or the
-  first admin that `authorize`, a `jwt` issuer or Access signs in;
+  first admin that `authorize` or a `jwt` configuration (Cloudflare Access
+  among them) signs in;
 - cancels, replays, bulk actions, batch and bulk kicks;
 - schedule, queue and app changes, and test alerts, acks and snoozes;
 - public tokens lasting longer than an hour, or minted by a CLI session;
@@ -176,10 +177,10 @@ An IP address is personal data, so it is off by default, and only an admin
 reads it back. Turning it off stops recording addresses, and those already
 recorded stay on their entries until retention removes them.
 
-A refused Access sign-in can leave one session behind: a sign-in link an
-Access session minted signs in as the role its email has when it is used,
-and when the email has none any more the link is refused and the session the
-exchange made is ended at once. If ending it fails, the entry
+A refused sign-in can leave one session behind: a sign-in link a sign-in
+path session (Cloudflare Access, say) minted signs in as the role its
+configuration's `role` gives when it is used, and when it gives none the link
+is refused and the session the exchange made is ended at once. If ending it fails, the entry
 `session.orphaned` names the session. No cookie holds it and no recheck
 accepts it; it expires within a day, and an admin can end it sooner from
 **Settings → Sessions**.

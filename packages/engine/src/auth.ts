@@ -125,10 +125,10 @@ export type AuthBootstrap =
 
 /**
  * Why the bootstrap closed: the first admin key, someone closing it by hand,
- * or the first admin the host app's `authorize`, a `jwt` issuer or
- * Cloudflare Access signed in.
+ * or the first admin the host app's `authorize` or a `jwt` issuer (Cloudflare
+ * Access among them) signed in.
  */
-export type AuthClosureReason = "admin-key" | "closed" | "authorize" | "jwt" | "access";
+export type AuthClosureReason = "admin-key" | "closed" | "authorize" | "jwt";
 
 /**
  * The session group of every session a Cloudflare login began, which closing

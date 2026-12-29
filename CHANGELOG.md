@@ -3,6 +3,59 @@
 Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
 dashboard would notice. Internal fixes that change no answer are left out.
 
+## Unreleased
+
+### Cloudflare Access (breaking, #93)
+
+Who may sign in is the Access policy's to say; what each person may do is now
+your code's, through one callback. Runmill names no groups and keeps no role
+lists, so it fits however your Access and identity provider are set up.
+
+```ts
+import { cloudflareAccess, createRunmill } from "runmill/worker";
+
+createRunmill({
+  tasks,
+  auth: {
+    jwt: cloudflareAccess({
+      teamDomain: "acme",
+      aud: "<the application's audience tag>",
+      role: async (claims, { identity }) => {
+        const { groups = [] } = await identity(); // Access's get-identity
+        return groups.some((g) => (typeof g === "string" ? g : g.name) === "eng-leads") ? "admin" : null;
+      },
+    }),
+  },
+});
+```
+
+- **`cloudflareAccess()` replaces `auth.cloudflareAccess`** and the
+  `RUNMILL_ACCESS_TEAM_DOMAIN`, `RUNMILL_ACCESS_AUD` and `RUNMILL_ACCESS_ROLES`
+  variables, which Runmill no longer reads. It returns an ordinary `auth.jwt`
+  configuration. `role` is asked at sign-in and at every recheck (once a
+  minute per isolate): a change applies within a minute, `null` ends the
+  session for good, and a throw answers `503` at a recheck and keeps the
+  session. `identity()` reads the person's groups and attributes from Access,
+  and when Access no longer accepts their token the answer is `null`.
+- **The sign-in path is `{mount}/auth/sign-in`** (and `/auth/sign-in/cli`),
+  not `/auth/access`. Fix: change the Access application's destinations, or
+  run `npx runmill access setup` again.
+- **A sign-in session needs a signing secret** (`RUNMILL_SIGNING_KEY`, else
+  `RUNMILL_API_KEY`): it keeps the person's token, sealed under it, to ask
+  `role` again. Without one, the sign-in path answers `500` saying so.
+  Rotating that secret ends every sign-in session.
+- **`auth.jwt` gains `signIn: { label?, logoutUrl? }`**, for any proxy that covers only the sign-in
+  path, and `role(claims, { token })`, which may be async. A `jwt`
+  principal and a session from the sign-in path are both `jwt:<iss>#<sub>`
+  (Access's were `access:<sub>`), with `login: "jwt"`. `/api/auth/methods`
+  lists `"sign-in"` and a `signIn` object in place of `"access"` and
+  `access`, and logout answers `signOut` in place of `accessLogout`.
+- **`runmill access setup` takes `--allow`** (who may sign in) in place of
+  `--admins`, `--operators` and `--viewers`, and prints the `cloudflareAccess()`
+  call. `runmill/alchemy`'s `access` takes `allow` likewise, and binds the team
+  and audience tag for that call. `runmill/cf`'s `access` option is gone.
+- Existing Access sessions end on upgrade.
+
 ## 0.1.0-alpha.5
 
 A sixth preview under the `next` tag.

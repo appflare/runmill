@@ -79,7 +79,7 @@ export function AuditLog() {
       >
         <Input
           className="min-w-0 flex-1 basis-40"
-          placeholder="Actor id, such as key:k_… or access:…"
+          placeholder="Actor id, such as key:k_… or jwt:…"
           aria-label="Actor"
           value={actor}
           onChange={(e) => setActor(e.target.value)}

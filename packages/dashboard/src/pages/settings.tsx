@@ -623,9 +623,7 @@ function describePrincipal(p: { id?: string; name?: string; login?: string; sour
       ? "the env key"
       : p.login === "cloudflare" || p.id === "cloudflare"
         ? "a Cloudflare login"
-        : p.login === "access"
-          ? "Cloudflare Access"
-          : p.source === "jwt"
+        : p.source === "jwt" || p.login === "jwt"
             ? `a token from ${p.id?.replace(/^jwt:/, "").replace(/#.*$/, "") ?? "an identity provider"}`
             : p.login === "key" || p.source === "key" || p.id?.startsWith("key:")
               ? `the key ${p.id?.replace(/^key:/, "") ?? ""}`.trim()

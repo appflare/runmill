@@ -1,10 +1,10 @@
 /**
- * How Cloudflare Access names things in Runmill's configuration, shared by
- * the Worker (`jwt.ts`) and `runmill/alchemy`, which loads at plan time and
+ * How Cloudflare Access names things, shared by the Worker
+ * (`cloudflare-access.ts`) and `runmill/alchemy`, which loads at plan time and
  * must not import the engine. Nothing here imports anything.
  */
 
-/** An entry of an Access role list: an email, or `*@domain`. */
+/** An entry of an Access policy's list of who may sign in: an email, or `*@domain`. */
 export const ACCESS_EMAIL_ENTRY = /^(?:\*|[^@\s*,]+)@[^@\s*,]+$/;
 
 /**

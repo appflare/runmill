@@ -131,8 +131,8 @@ import {
   type RouteId,
 } from "./auth";
 import { appOfTask, currentDataRole, roleSeesData } from "./data-roles";
-import { accessCli, accessLogin } from "./access";
-import { compileJwt, resolveAccess } from "./jwt";
+import { signInBrowser, signInCli } from "./sign-in";
+import { compileJwt } from "./jwt";
 import {
   actor,
   authLogin,
@@ -208,7 +208,7 @@ export interface HandlerOptions {
   dashboard?: boolean;
   /**
    * Sign-in settings for this mount, over `createRunmill`'s, field by field:
-   * `authorize`, `loginUrl` and `logoutUrl`, `jwt`, `cloudflareAccess`,
+   * `authorize`, `loginUrl` and `logoutUrl`, `jwt`,
    * sessions and cross-site origins. A `jwt` configuration that breaks a rule
    * throws here.
    * `dataRole` is not one of them: each run is stamped inside the engine,
@@ -654,18 +654,17 @@ function buildHandler(opts: HandlerOptions) {
     // a way to sign in, so it lifts the production lock and ends open mode,
     // as a key does.
     const loginKv = loginKvOf(vars);
-    // Tokens from an identity provider, and Cloudflare Access (configured in
-    // code or by the variables the deploy integrations set): ways to sign in
-    // too, so either ends open mode and lifts the production lock. A
-    // half-configured Access counts as configured, which only ever locks.
-    const access = resolveAccess(authOptions.cloudflareAccess, vars);
-    const accessOn = !("off" in access);
+    // Tokens from an identity provider or a proxy (Cloudflare Access among
+    // them), read on every request or on the sign-in path: ways to sign in
+    // too, so either ends open mode and lifts the production lock.
     const jwtOn = authOptions.jwt.length > 0;
+    const signInMethod = authOptions.jwt.find((j) => j.signIn !== undefined);
+    const perRequestJwt = authOptions.jwt.filter((j) => j.signIn === undefined);
     // Keyless non-production environments use open mode, on a loopback host
     // unless RUNMILL_OPEN=any-host. Production remains locked when no API
     // key is configured.
     const keyless =
-      configuredKey === undefined && !keyOff && loginKv === undefined && authorizeFn === undefined && !accessOn && !jwtOn
+      configuredKey === undefined && !keyOff && loginKv === undefined && authorizeFn === undefined && !jwtOn
         ? keylessAccess(vars, envInfo, url)
         : "locked";
     // A call through RunmillInternal has its principal already: open mode,
@@ -700,7 +699,6 @@ function buildHandler(opts: HandlerOptions) {
       configuredKey === undefined &&
       loginKv === undefined &&
       authorizeFn === undefined &&
-      !accessOn &&
       !jwtOn &&
       envInfo.isProduction &&
       jwtSecret === undefined &&
@@ -718,8 +716,8 @@ function buildHandler(opts: HandlerOptions) {
             "no mode: start it with `cf dev --mode development`. " +
             "Under Alchemy, spread runmill/alchemy's env() (runmill.env() in an Effect-native Worker) into the " +
             "Worker's env: it names the environment under alchemy dev and binds a generated key on a deploy. " +
-            "Or sign people in with Cloudflare Access: `npx runmill access setup --url <mount> --admins you@example.com` " +
-            "creates the Access application and prints the variables to set.",
+            "Or sign people in with Cloudflare Access: `npx runmill access setup --url <mount> --allow you@example.com` " +
+            "creates the Access application and prints the cloudflareAccess() configuration to add.",
         },
         403
       );
@@ -775,18 +773,18 @@ function buildHandler(opts: HandlerOptions) {
     // cookie, so a request with a key or a token pays nothing for sessions.
     const sessions = new SessionStore(ns, envInfo.name, apiKey, {
       cloudflareLogin: envInfo.isProduction && loginKv !== undefined,
-      // An Access session's email is mapped through the current roles at
-      // every recheck; with Access gone, or misconfigured, they end.
-      ...("access" in access ? { accessRole: access.access.roleOf } : {}),
+      // A sign-in session asks its configuration's role() again at every
+      // recheck; with the configuration or the signing secret gone, it ends.
+      ...(signInMethod === undefined || jwtSecret === undefined ? {} : { signIn: { method: signInMethod, secret: jwtSecret } }),
     });
-    // The sign-in routes read a key, a cookie or an Access assertion from
+    // The sign-in routes read a key, a cookie or a proxy's token from
     // the request, and a call through RunmillInternal reads no credential:
     // they are not served there, as the dashboard isn't.
     if (internal !== undefined && matched !== undefined && "login" in matched.route.need) {
       return json({ error: "not found" }, 404);
     }
     const needsAuth = matched !== undefined && ("role" in matched.route.need || "any" in matched.route.need);
-    const isLogin = matched?.route.id === "POST /api/auth/login" || matched?.route.id === "GET {mount}/auth/access";
+    const isLogin = matched?.route.id === "POST /api/auth/login" || matched?.route.id === "GET {mount}/auth/sign-in";
     const wantsCookie = internal === undefined && (isLogin || ((needsAuth || notices) && req.headers.has("Cookie")));
     const publicMountUrl = wantsCookie ? mountPublicUrl(vars, url, basePath) : undefined;
     const cookie = publicMountUrl !== undefined ? await sessionCookie(url, publicMountUrl) : undefined;
@@ -807,7 +805,8 @@ function buildHandler(opts: HandlerOptions) {
             sessions,
             cookie: cookieHeld,
             ...(authorizeFn === undefined ? {} : { authorize: (copy: Request) => authorizeFn(copy, env) }),
-            jwt: authOptions.jwt,
+            // A signIn configuration's token counts on the sign-in path only.
+            jwt: perRequestJwt,
           })
         : undefined;
     // A cookie that named no session is cleared, whatever the route answers.
@@ -837,8 +836,8 @@ function buildHandler(opts: HandlerOptions) {
     // in closes the Cloudflare-login bootstrap, before the request is
     // answered: the owner has a way in that isn't a KV write. After the
     // cross-site check, so a request refused there closes nothing. Once
-    // closed, this isolate knows it for good and asks nothing more. (An
-    // Access login closes it in the write that creates its session.)
+    // closed, this isolate knows it for good and asks nothing more. (A login
+    // on the sign-in path closes it in the write that creates its session.)
     if (
       (principal?.source === "authorize" || principal?.source === "jwt") &&
       isAdmin &&
@@ -909,18 +908,20 @@ function buildHandler(opts: HandlerOptions) {
       auth,
       setCookies,
       authorize: authorizeFn !== undefined,
-      jwt: jwtOn,
-      access,
+      jwt: perRequestJwt.length > 0,
+      signIn: signInMethod,
+      signingSecret: jwtSecret,
       audit,
       ...(authOptions!.loginUrl === undefined ? {} : { loginUrl: authOptions!.loginUrl }),
       ...(authOptions!.logoutUrl === undefined ? {} : { logoutUrl: authOptions!.logoutUrl }),
     });
-    if (routeId === "GET {mount}/auth/access" || routeId === "POST {mount}/auth/access/cli") {
+    if (routeId === "GET {mount}/auth/sign-in" || routeId === "POST {mount}/auth/sign-in/cli") {
       const mountUrl = publicMountUrl ?? mountPublicUrl(vars, url, basePath);
-      const accessContext = {
+      const signInContext = {
         req,
         url,
-        access,
+        method: signInMethod,
+        secret: jwtSecret,
         publicMountUrl: mountUrl,
         lifetimes: authOptions.lifetimes,
         sessions,
@@ -930,7 +931,7 @@ function buildHandler(opts: HandlerOptions) {
         closesBootstrap: envInfo.isProduction && loginKv !== undefined,
         audit,
       };
-      return routeId === "GET {mount}/auth/access" ? accessLogin(accessContext) : accessCli(accessContext);
+      return routeId === "GET {mount}/auth/sign-in" ? signInBrowser(signInContext) : signInCli(signInContext);
     }
     if (routeId === "GET /api/auth/methods") return authMethods(authContext());
     if (routeId === "GET /api/auth/me") return authMe(authContext());

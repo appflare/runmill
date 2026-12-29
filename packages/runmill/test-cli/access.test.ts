@@ -2,7 +2,7 @@
  * `runmill access setup` against a stand-in for the Cloudflare API, and
  * `runmill login` through Cloudflare Access with a stand-in for
  * `cloudflared` (a script named by `CLOUDFLARED`) and a server that answers
- * as the handler's Access CLI route does and records what it was sent.
+ * as the handler's sign-in CLI route does and records what it was sent.
  * Nothing here reaches Cloudflare.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
@@ -10,7 +10,7 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error the CLI ships plain ESM without type declarations
-import { accessRoles, loginPathDomain, parseEmails, policyRules, postAccessCli } from "../bin/access.mjs";
+import { loginPathDomain, parseEmails, policyRules, postAccessCli } from "../bin/access.mjs";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
 const AUD = "4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2";
@@ -51,9 +51,9 @@ beforeAll(() => {
       }
       // The mount.
       if (url.pathname === "/admin/runmill/api/auth/methods") return Response.json(methods);
-      if (url.pathname === "/admin/runmill/auth/access/cli") {
+      if (url.pathname === "/admin/runmill/auth/sign-in/cli") {
         return Response.json({
-          principal: { id: "access:sub-1", name: "owner@example.com", role: "admin", source: "cli-session", login: "access" },
+          principal: { id: "jwt:https://acme.cloudflareaccess.com#sub-1", name: "owner@example.com", role: "admin", source: "cli-session", login: "jwt" },
           cli: { token: "rmc_from_access", id: "s_1", expiresAt: Date.UTC(2030, 0, 1) },
         });
       }
@@ -72,7 +72,11 @@ beforeEach(() => {
   seen = [];
   org = { auth_domain: "acme.cloudflareaccess.com" };
   apps = [];
-  methods = { methods: ["key", "access"], cloudflareLogin: "none", access: { login: `${mount}/auth/access` } };
+  methods = {
+    methods: ["key", "sign-in"],
+    cloudflareLogin: "none",
+    signIn: { label: "Cloudflare Access", issuer: "https://acme.cloudflareaccess.com", login: `${mount}/auth/sign-in`, cli: `${mount}/auth/sign-in/cli` },
+  };
   config = mkdtempSync(join(tmpdir(), "runmill-access-"));
 });
 
@@ -113,16 +117,15 @@ async function cli(argv: string[], extraEnv: Record<string, string> = {}) {
 }
 
 describe("the Access helpers", () => {
-  it("parses role lists in lower case, and refuses an entry that is no email", () => {
-    expect(parseEmails("Owner@Example.com, *@Ops.Example.com", "--admins")).toEqual(["owner@example.com", "*@ops.example.com"]);
-    expect(() => parseEmails("owner", "--admins")).toThrow("--admins");
-    expect(() => parseEmails(true, "--admins")).toThrow("needs a value");
-    expect(accessRoles({ admins: ["a@x.com"], viewers: [] })).toEqual({ admin: ["a@x.com"] });
+  it("parses who may sign in in lower case, and refuses an entry that is no email", () => {
+    expect(parseEmails("Owner@Example.com, *@Ops.Example.com", "--allow")).toEqual(["owner@example.com", "*@ops.example.com"]);
+    expect(() => parseEmails("owner", "--allow")).toThrow("--allow");
+    expect(() => parseEmails(true, "--allow")).toThrow("needs a value");
   });
 
-  it("covers only the login path, and lets in everyone given a role", () => {
-    expect(loginPathDomain("https://Jobs.Example.com/admin/runmill/")).toBe("jobs.example.com/admin/runmill/auth/access");
-    expect(policyRules({ admin: ["a@x.com"], viewer: ["*@x.com", "a@x.com"] })).toEqual([
+  it("covers only the sign-in path, and lets in who --allow lists", () => {
+    expect(loginPathDomain("https://Jobs.Example.com/admin/runmill/")).toBe("jobs.example.com/admin/runmill/auth/sign-in");
+    expect(policyRules(["a@x.com", "*@x.com", "a@x.com"])).toEqual([
       { email: { email: "a@x.com" } },
       { email_domain: { domain: "x.com" } },
     ]);
@@ -130,17 +133,8 @@ describe("the Access helpers", () => {
 });
 
 describe("runmill access setup", () => {
-  it("creates the application for the login path and prints the variables", async () => {
-    const out = await cli([
-      "access",
-      "setup",
-      "--url",
-      "https://jobs.example.com/admin/runmill",
-      "--admins",
-      "Owner@example.com",
-      "--viewers",
-      "*@example.com",
-    ]);
+  it("creates the application for the sign-in path and prints the cloudflareAccess() configuration", async () => {
+    const out = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--allow", "Owner@example.com,*@example.com"]);
     expect(out.stderr).toBe("");
     expect(out.code).toBe(0);
     const post = seen.find((r) => r.method === "POST")!;
@@ -148,40 +142,43 @@ describe("runmill access setup", () => {
     expect(post.headers.authorization).toBe("Bearer cf-token");
     expect(JSON.parse(post.body!)).toMatchObject({
       type: "self_hosted",
-      domain: "jobs.example.com/admin/runmill/auth/access",
-      destinations: [{ type: "public", uri: "jobs.example.com/admin/runmill/auth/access" }],
+      domain: "jobs.example.com/admin/runmill/auth/sign-in",
+      destinations: [{ type: "public", uri: "jobs.example.com/admin/runmill/auth/sign-in" }],
       session_duration: "24h",
       policies: [
         {
+          name: "Runmill sign-in",
           decision: "allow",
           include: [{ email: { email: "owner@example.com" } }, { email_domain: { domain: "example.com" } }],
         },
       ],
     });
-    expect(out.stdout).toContain("RUNMILL_ACCESS_TEAM_DOMAIN=acme");
-    expect(out.stdout).toContain(`RUNMILL_ACCESS_AUD=${AUD}`);
-    expect(out.stdout).toContain('RUNMILL_ACCESS_ROLES={"admin":["owner@example.com"],"viewer":["*@example.com"]}');
-    expect(out.stdout).toContain(`runmill({ access: { teamDomain: "acme", aud: "${AUD}"`);
+    expect(out.stdout).toContain('import { cloudflareAccess } from "runmill/worker";');
+    expect(out.stdout).toContain('teamDomain: "acme",');
+    expect(out.stdout).toContain(`aud: "${AUD}",`);
+    expect(out.stdout).toContain('role: (claims) => (claims.email === "owner@example.com" ? "admin" : null),');
+    expect(out.stdout).toContain("RUNMILL_SIGNING_KEY");
+    expect(out.stdout).toContain("https://jobs.example.com/admin/runmill/auth/sign-in");
   });
 
   it("leaves an application that already covers the login path as it is", async () => {
-    apps = [{ id: "app0", aud: AUD, domain: "jobs.example.com/admin/runmill/auth/access" }];
-    const out = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--admins", "a@example.com"]);
+    apps = [{ id: "app0", aud: AUD, domain: "jobs.example.com/admin/runmill/auth/sign-in" }];
+    const out = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--allow", "a@example.com"]);
     expect(out.code).toBe(0);
     expect(seen.some((r) => r.method === "POST")).toBe(false);
     expect(out.stdout).toContain("already covers");
-    expect(out.stdout).toContain(`RUNMILL_ACCESS_AUD=${AUD}`);
+    expect(out.stdout).toContain(`aud: "${AUD}",`);
   });
 
-  it("stops without a Zero Trust organization, without a role, and for a plain http URL", async () => {
+  it("stops without a Zero Trust organization, without --allow, and for a plain http URL", async () => {
     org = undefined;
-    const noOrg = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--admins", "a@example.com"]);
+    const noOrg = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill", "--allow", "a@example.com"]);
     expect(noOrg.code).toBe(1);
     expect(noOrg.stderr).toContain("Zero Trust organization");
     expect(seen.some((r) => r.method === "POST")).toBe(false);
-    const noRole = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill"]);
-    expect(noRole.stderr).toContain("--admins");
-    const http = await cli(["access", "setup", "--url", "http://jobs.example.com/admin/runmill", "--admins", "a@example.com"]);
+    const nobody = await cli(["access", "setup", "--url", "https://jobs.example.com/admin/runmill"]);
+    expect(nobody.stderr).toContain("--allow");
+    const http = await cli(["access", "setup", "--url", "http://jobs.example.com/admin/runmill", "--allow", "a@example.com"]);
     expect(http.stderr).toContain("https");
   });
 });
@@ -192,8 +189,8 @@ describe("runmill login through Cloudflare Access", () => {
     const out = await cli(["login", "--url", mount, "--access", "--no-open"], { CLOUDFLARED: fake.bin });
     expect(out.stderr).toBe("");
     expect(out.code).toBe(0);
-    expect(readFileSync(fake.log, "utf8").trim()).toBe(`access token -app=${mount}/auth/access`);
-    const post = seen.find((r) => r.path === "/admin/runmill/auth/access/cli")!;
+    expect(readFileSync(fake.log, "utf8").trim()).toBe(`access token -app=${mount}/auth/sign-in`);
+    const post = seen.find((r) => r.path === "/admin/runmill/auth/sign-in/cli")!;
     expect(post.method).toBe("POST");
     expect(post.headers["cf-access-token"]).toBe(ACCESS_TOKEN);
     for (const name of Object.keys(post.headers)) {
@@ -215,31 +212,36 @@ describe("runmill login through Cloudflare Access", () => {
     expect(out.stderr).toBe("");
     expect(out.code).toBe(0);
     expect(readFileSync(fake.log, "utf8").trim().split("\n")).toEqual([
-      `access token -app=${mount}/auth/access`,
-      `access login ${mount}/auth/access`,
-      `access token -app=${mount}/auth/access`,
+      `access token -app=${mount}/auth/sign-in`,
+      `access login ${mount}/auth/sign-in`,
+      `access token -app=${mount}/auth/sign-in`,
     ]);
   });
 
-  it("doesn't run cloudflared when the mount reports Access misconfigured, or doesn't offer it", async () => {
+  it("doesn't run cloudflared when the mount can't sign in yet, signs in with something else, or doesn't offer it", async () => {
     const fake = fakeCloudflared();
-    methods = { methods: ["key", "access"], cloudflareLogin: "none", access: { error: "RUNMILL_ACCESS_AUD is not set" } };
+    const signIn = methods.signIn as Record<string, string>;
+    methods = { ...methods, signIn: { ...signIn, error: "set RUNMILL_SIGNING_KEY (or RUNMILL_API_KEY)" } };
     const broken = await cli(["login", "--url", mount, "--access", "--no-open"], { CLOUDFLARED: fake.bin });
     expect(broken.code).toBe(1);
-    expect(broken.stderr).toContain("misconfigured");
-    expect(broken.stderr).toContain("RUNMILL_ACCESS_AUD is not set");
+    expect(broken.stderr).toContain("can't sign people in yet");
+    expect(broken.stderr).toContain("RUNMILL_SIGNING_KEY");
+    methods = { ...methods, signIn: { ...signIn, label: "Okta", issuer: "https://acme.okta.com" } };
+    const other = await cli(["login", "--url", mount, "--access", "--no-open"], { CLOUDFLARED: fake.bin });
+    expect(other.code).toBe(1);
+    expect(other.stderr).toContain("doesn't sign people in with Cloudflare Access");
     methods = { methods: ["key"], cloudflareLogin: "none" };
     const absent = await cli(["login", "--url", mount, "--access", "--no-open"], { CLOUDFLARED: fake.bin });
     expect(absent.code).toBe(1);
     expect(absent.stderr).toContain("doesn't sign people in with Cloudflare Access");
     expect(() => readFileSync(fake.log, "utf8")).toThrow();
-    expect(seen.some((r) => r.path.endsWith("/auth/access/cli"))).toBe(false);
+    expect(seen.some((r) => r.path.endsWith("/auth/sign-in/cli"))).toBe(false);
   });
 
   it("gives up on the CLI route after its timeout, and settles", async () => {
     const silent = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
     try {
-      const res = await postAccessCli(`http://127.0.0.1:${silent.port}/admin/runmill/auth/access/cli`, ACCESS_TOKEN, {}, { timeoutMs: 200 });
+      const res = await postAccessCli(`http://127.0.0.1:${silent.port}/admin/runmill/auth/sign-in/cli`, ACCESS_TOKEN, {}, { timeoutMs: 200 });
       expect(res.error?.message).toContain("no answer within");
     } finally {
       silent.stop(true);

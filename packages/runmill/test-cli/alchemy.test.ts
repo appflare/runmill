@@ -194,27 +194,26 @@ describe("env({ access })", () => {
   const access = {
     teamDomain: "Acme.cloudflareaccess.com",
     hostnames: ["jobs.example.com", "jobs.acme.workers.dev"],
-    admins: ["Owner@Example.com"],
-    viewers: ["*@example.com"],
+    allow: ["Owner@Example.com", "*@example.com"],
   };
 
-  it("on a deploy, creates an Access application for the login path only, and binds what the Worker reads", async () => {
+  it("on a deploy, creates an Access application for the sign-in path only, and binds the team and audience tag", async () => {
     const { env, resources, graph } = await plan(RunmillAlchemy.env({ access }), { dev: false });
     expect(resources.sort()).toEqual(["RunmillAccess", "RunmillApiKey", "RunmillLoginKv"]);
     const app = graph.RunmillAccess!;
     expect(app.Type).toBe("Cloudflare.Access.Application");
     expect(app.Props).toEqual({
       type: "self_hosted",
-      domain: "jobs.example.com/admin/runmill/auth/access",
+      domain: "jobs.example.com/admin/runmill/auth/sign-in",
       destinations: [
-        { type: "public", uri: "jobs.example.com/admin/runmill/auth/access" },
-        { type: "public", uri: "jobs.acme.workers.dev/admin/runmill/auth/access" },
+        { type: "public", uri: "jobs.example.com/admin/runmill/auth/sign-in" },
+        { type: "public", uri: "jobs.acme.workers.dev/admin/runmill/auth/sign-in" },
       ],
       sessionDuration: "24h",
       appLauncherVisible: false,
       policies: [
         {
-          name: "Runmill roles",
+          name: "Runmill sign-in",
           decision: "allow",
           include: [{ email: "owner@example.com" }, { emailDomain: "example.com" }],
         },
@@ -224,13 +223,14 @@ describe("env({ access })", () => {
     // The audience is the application's own output, wired at deploy.
     expect(env.RUNMILL_ACCESS_AUD).toBeDefined();
     expect(typeof env.RUNMILL_ACCESS_AUD).not.toBe("string");
-    expect(JSON.parse(env.RUNMILL_ACCESS_ROLES as string)).toEqual({ admin: ["owner@example.com"], viewer: ["*@example.com"] });
+    // Roles are the Worker's cloudflareAccess() role, in code.
+    expect(env).not.toHaveProperty("RUNMILL_ACCESS_ROLES");
   });
 
   it("follows the engine's basePath", async () => {
     const engine = RunmillAlchemy.engine({ tasks: [], basePath: "/ops/jobs" } as never);
     const { graph } = await plan(engine.env({ access: { ...access, hostnames: ["jobs.example.com"] } }), { dev: false });
-    expect(graph.RunmillAccess!.Props.domain).toBe("jobs.example.com/ops/jobs/auth/access");
+    expect(graph.RunmillAccess!.Props.domain).toBe("jobs.example.com/ops/jobs/auth/sign-in");
   });
 
   it("creates nothing under alchemy dev", async () => {
@@ -239,13 +239,13 @@ describe("env({ access })", () => {
     expect(env.RUNMILL_ACCESS_AUD).toBeUndefined();
   });
 
-  it("refuses a team, hostname or role list it can't use, before anything is created", async () => {
+  it("refuses a team, hostname or allow list it can't use, before anything is created", async () => {
     for (const [bad, message] of [
       [{ teamDomain: "not a team" }, "teamDomain"],
       [{ hostnames: [] }, "hostnames"],
       [{ hostnames: ["https://jobs.example.com"] }, "hostnames"],
-      [{ admins: ["owner"], viewers: [] }, "admins"],
-      [{ admins: [], viewers: [] }, "nobody"],
+      [{ allow: ["owner"] }, "allow"],
+      [{ allow: [] }, "allow"],
       [{ basePath: "admin/runmill" }, "basePath"],
     ] as const) {
       await expect(plan(RunmillAlchemy.env({ access: { ...access, ...bad } }), { dev: false })).rejects.toThrow(message);
