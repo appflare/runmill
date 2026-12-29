@@ -1,7 +1,7 @@
 /**
  * The errors a `jwt` configuration and its `role()` throw, apart from the
- * verifier so `cloudflareAccess()` reaches `runmill` without it: an Alchemy
- * host builds the engine's settings at plan time too, under Bun or Node.
+ * verifier for weight: `runmill` exports `cloudflareAccess()`, which throws
+ * them, without pulling in jose or the session store.
  */
 
 /**

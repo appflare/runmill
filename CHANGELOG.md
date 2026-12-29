@@ -17,14 +17,15 @@ dashboard would notice. Internal fixes that change no answer are left out.
 
 ### Additions
 
-- `auth.jwt` may be a function of the Worker's env, called once on the first
-  request under the mount: `jwt: (env) => env.RUNMILL_ACCESS_AUD ?
+- `auth.jwt` may be a function of the Worker's env, called on the first
+  request under the mount and kept once it returns a valid configuration: `jwt: (env) => env.RUNMILL_ACCESS_AUD ?
   cloudflareAccess({ … }) : []`. An Effect-native Alchemy host
   (`RunmillAlchemy.engine()`) builds its settings at plan time, so it had no
   way to read the `RUNMILL_ACCESS_TEAM_DOMAIN` and `RUNMILL_ACCESS_AUD` that
   `env({ access })` binds; the docs' `import { env } from
   "cloudflare:workers"` failed there as #96 did. What the function returns is
-  checked on that request, which answers `500` naming the rule it breaks.
+  checked on that request; a throw or a broken configuration answers `500`
+  under the mount and logs the rule.
 
 ## 0.1.0-alpha.6
 

@@ -647,8 +647,16 @@ function buildHandler(opts: HandlerOptions) {
     const keyOff = envKeyOff();
     const apiKey = keyOff ? undefined : configuredKey;
     // A jwt function that throws, or returns a configuration that breaks a
-    // rule, answers 500 here, for every request until a deploy fixes it.
-    authOptions ??= resolveAuthOptions(opts.auth, env);
+    // rule, answers 500 here, for every request until a deploy fixes it. What
+    // went wrong goes to the log: it is the Worker's settings, not the caller's.
+    if (authOptions === undefined) {
+      try {
+        authOptions = resolveAuthOptions(opts.auth, env);
+      } catch (err) {
+        console.error("[runmill] loading the auth settings failed; every request under the mount answers 500", err);
+        return json({ error: "Runmill's auth settings failed to load; see the Worker's logs" }, 500);
+      }
+    }
     // The host app's own sign-in: one the mount passes for this request (the
     // Effect mount's `Authorizer`), else the configured one. Either is a way
     // to sign in, so it ends open mode and lifts the production lock.

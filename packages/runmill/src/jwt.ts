@@ -183,8 +183,10 @@ const fail = (where: string, rule: string): never => {
 /**
  * `auth.jwt`: one configuration, several, or a function of the Worker's env
  * that returns them, for settings that come from bindings. The function is
- * called once, on the first request under the mount, and what it returns is
- * checked then; the others are checked when the Worker loads.
+ * called on the first request under the mount, and what it returns is
+ * checked then and kept for the isolate; until it returns a valid
+ * configuration it is called again on each request. The others are checked
+ * when the Worker loads.
  */
 export type JwtSettings = JwtConfig | JwtConfig[] | ((env: any) => JwtConfig | JwtConfig[]);
 
@@ -204,7 +206,7 @@ export function checkJwtSettings(settings: JwtSettings | undefined): void {
  */
 export function compileJwt(configs: JwtConfig | JwtConfig[] | undefined): CompiledJwt[] {
   if (configs === undefined) return [];
-  if (typeof (configs as { then?: unknown }).then === "function") {
+  if (typeof (configs as { then?: unknown } | null)?.then === "function") {
     fail("", "the function must return its configurations, not a promise");
   }
   const list = Array.isArray(configs) ? configs : [configs];

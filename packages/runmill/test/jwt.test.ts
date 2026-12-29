@@ -14,6 +14,7 @@ import { authDOName } from "@runmill/engine";
 import { createRunmillHandler } from "../src/handler";
 import { claimAt, clearJwksCache, compileJwt, JwtConfigError, setJwksFetch, type JwtConfig } from "../src/jwt";
 import { clearSessionCache, setSessionClock } from "../src/sessions";
+import { configureSdk, sdkConfig } from "../src/config";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -528,17 +529,44 @@ describe("jwt as a function of the Worker's env", () => {
     expect(seen).toEqual([withAudience]);
   });
 
-  it("answers 500 naming the rule for what breaks one, and for a promise", async () => {
-    const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
-    const bad = createRunmillHandler({ auth: { jwt: () => ({ ...BASE_JWT, jwksUrl: "http://idp.example.com/keys" }) } });
-    const res = await call(bad, "/api/auth/me");
-    expect(res.status).toBe(500);
-    expect(((await res.json()) as { error: string }).error).toMatch(/https/);
-    const promised = createRunmillHandler({ auth: { jwt: (async () => BASE_JWT) as never } });
-    const again = await call(promised, "/api/auth/me");
-    expect(again.status).toBe(500);
-    expect(((await again.json()) as { error: string }).error).toMatch(/not a promise/);
-    quiet.mockRestore();
+  it("is read from createRunmill's auth by a handler that sets none, with the handler's env", async () => {
+    const saved = sdkConfig().auth;
+    configureSdk({ auth: { ...saved, jwt: (workerEnv: { IDP_AUDIENCE?: string }) => ({ ...BASE_JWT, audience: workerEnv.IDP_AUDIENCE ?? "unset" }) } });
+    try {
+      const h = createRunmillHandler({});
+      const t = await token(rsa, { aud: "base-binding" });
+      expect((await me(h, { headers: bearer(t), vars: vars({ IDP_AUDIENCE: "base-binding" }) })).body.principal?.role).toBe("operator");
+    } finally {
+      configureSdk({ auth: saved });
+    }
+  });
+
+  it("answers 500 for what breaks a rule, a promise or a throw, logs the rule, and is asked again", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const failing = async (jwt: unknown, rule: RegExp) => {
+      const res = await call(createRunmillHandler({ auth: { jwt: jwt as never } }), "/api/auth/me");
+      expect(res.status).toBe(500);
+      const { error } = (await res.json()) as { error: string };
+      expect(error).toMatch(/auth settings failed to load/);
+      expect(error).not.toMatch(rule);
+      expect(String(logged.mock.calls.at(-1)?.[1])).toMatch(rule);
+    };
+    await failing(() => ({ ...BASE_JWT, jwksUrl: "http://idp.example.com/keys" }), /https/);
+    await failing(async () => BASE_JWT, /not a promise/);
+    await failing(() => null, /must be an object/);
+    await failing(() => {
+      throw new Error("IDP_AUDIENCE is missing");
+    }, /IDP_AUDIENCE/);
+
+    let calls = 0;
+    const flaky = createRunmillHandler({
+      auth: { jwt: () => (++calls === 1 ? (null as never) : BASE_JWT) },
+    });
+    expect((await call(flaky, "/api/auth/me")).status).toBe(500);
+    expect((await me(flaky, { headers: bearer(await token(rsa)) })).body.principal?.role).toBe("operator");
+    await me(flaky);
+    expect(calls).toBe(2);
+    logged.mockRestore();
   });
 });
 
